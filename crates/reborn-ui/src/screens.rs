@@ -115,6 +115,7 @@ fn native_screen(
         | Screen::Customize
         | Screen::Storage
         | Screen::LastFm
+        | Screen::Navidrome
         | Screen::ErrorReports
         | Screen::Update => views_settings::screen(c, ui, m, tracks, interactive),
         Screen::Playlists | Screen::Playlist => {
@@ -176,6 +177,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::PcTransfer => keys!("computer"),
         Screen::SettingsAudio => keys!("sound"),
         Screen::LastFm => keys!("lastfm"),
+        Screen::Navidrome => keys!("navidrome"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -757,6 +759,7 @@ fn in_settings(screen: Screen) -> bool {
             | Screen::HomeMenu
             | Screen::Storage
             | Screen::LastFm
+            | Screen::Navidrome
             | Screen::Update
             | Screen::TimeZone
             | Screen::DateTime
@@ -819,6 +822,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::PcTransfer => "Computer".into(),
         Screen::SettingsAudio => "Sound".into(),
         Screen::LastFm => "Last.fm".into(),
+        Screen::Navidrome => "Navidrome".into(),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

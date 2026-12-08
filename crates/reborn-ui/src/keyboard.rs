@@ -44,6 +44,18 @@ pub enum Purpose {
     LastFmPassword {
         username: String,
     },
+    /// Navidrome sign-in: the server address (`next`: the user name and password follow),
+    /// then the user name, then the password.
+    NavidromeServer {
+        next: bool,
+    },
+    NavidromeUser {
+        url: String,
+    },
+    NavidromePassword {
+        url: String,
+        user: String,
+    },
     /// The name cars, phones and headphones list the player by (#217).
     DeviceName,
 }
@@ -59,6 +71,9 @@ impl Purpose {
             Self::PlaylistNew | Self::PlaylistRename => 60,
             Self::LastFmUser => 32,
             Self::LastFmPassword { .. } => 64,
+            Self::NavidromeServer { .. } => 200,
+            Self::NavidromeUser { .. } => 64,
+            Self::NavidromePassword { .. } => 128,
             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
         }
     }
@@ -73,7 +88,9 @@ impl Purpose {
     fn secret(&self) -> bool {
         matches!(
             self,
-            Self::WifiPassword { .. } | Self::LastFmPassword { .. }
+            Self::WifiPassword { .. }
+                | Self::LastFmPassword { .. }
+                | Self::NavidromePassword { .. }
         )
     }
     pub fn done_label(&self) -> &'static str {
@@ -84,7 +101,9 @@ impl Purpose {
             Self::PlaylistNew => "Create",
             Self::PlaylistRename => "Rename",
             Self::LastFmUser => "Next",
-            Self::LastFmPassword { .. } => "Sign In",
+            Self::LastFmPassword { .. } | Self::NavidromePassword { .. } => "Sign In",
+            Self::NavidromeServer { next: true } | Self::NavidromeUser { .. } => "Next",
+            Self::NavidromeServer { next: false } => "Save",
             Self::DeviceName => "Save",
         }
     }
@@ -99,6 +118,9 @@ impl Purpose {
             Self::PlaylistRename => "Rename Playlist".into(),
             Self::LastFmUser => "Last.fm Username".into(),
             Self::LastFmPassword { .. } => "Last.fm Password".into(),
+            Self::NavidromeServer { .. } => "Navidrome Server".into(),
+            Self::NavidromeUser { .. } => "Navidrome User".into(),
+            Self::NavidromePassword { .. } => "Navidrome Password".into(),
             Self::DeviceName => "Name".into(),
         }
     }
@@ -117,6 +139,9 @@ impl Purpose {
             Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
             Self::LastFmUser => "Username".into(),
             Self::LastFmPassword { username } => format!("Password for “{username}”"),
+            Self::NavidromeServer { .. } => "Server address".into(),
+            Self::NavidromeUser { .. } => "User name".into(),
+            Self::NavidromePassword { user, .. } => format!("Password for “{user}”"),
             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
         }
     }

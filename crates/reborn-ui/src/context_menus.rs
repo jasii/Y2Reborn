@@ -98,6 +98,9 @@ impl Ui {
                     ConfirmAction::ForgetAllWifi => Effect::ForgetAllWifi,
                     ConfirmAction::ForgetAllBluetooth => Effect::ForgetAllBluetooth,
                     ConfirmAction::ClearCache => Effect::ClearCache,
+                    ConfirmAction::NavidromeSignOut => {
+                        Effect::Navidrome(reborn_core::NavidromeRequest::SignOut)
+                    }
                     ConfirmAction::DeletePlaylist => match self.playlists.target.take() {
                         Some(path) => {
                             Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Delete(path)))
@@ -581,6 +584,45 @@ impl Ui {
                         let password = std::mem::take(&mut k.text);
                         self.keyboard = None;
                         Effect::LastFm(reborn_core::LastFmRequest::Login { username, password })
+                    }
+                    Purpose::NavidromeServer { next } => {
+                        let url = text;
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        if next {
+                            self.keyboard =
+                                Some(keyboard::Keyboard::new(Purpose::NavidromeUser { url }, ""));
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::Navidrome(reborn_core::NavidromeRequest::SetServer(url))
+                    }
+                    Purpose::NavidromeUser { url } => {
+                        let user = text;
+                        if user.is_empty() {
+                            self.flash("Type your Navidrome user name");
+                            return Effect::None;
+                        }
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::NavidromePassword { url, user },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::NavidromePassword { url, user } => {
+                        if k.text.is_empty() {
+                            self.flash("Type your Navidrome password");
+                            return Effect::None;
+                        }
+                        let password = std::mem::take(&mut k.text);
+                        self.keyboard = None;
+                        Effect::Navidrome(reborn_core::NavidromeRequest::SignIn {
+                            url,
+                            user,
+                            password,
+                        })
                     }
                     Purpose::RadioSearch => {
                         if text.chars().count() < 2 {

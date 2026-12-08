@@ -335,6 +335,36 @@ impl Ui {
             "lastfm_cancel" => Effect::LastFm(reborn_core::LastFmRequest::Cancel),
             "lastfm_send" => Effect::LastFm(reborn_core::LastFmRequest::SendNow),
             "lastfm_disconnect" => Effect::LastFm(reborn_core::LastFmRequest::Disconnect),
+            "navidrome_sign_in" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::NavidromeServer { next: true },
+                    "",
+                ));
+                Effect::None
+            }
+            "navidrome_server" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::NavidromeServer { next: false },
+                    &self.navidrome.server,
+                ));
+                Effect::None
+            }
+            "navidrome_user" => {
+                let purpose = keyboard::Purpose::NavidromeUser {
+                    url: self.navidrome.server.clone(),
+                };
+                self.keyboard = Some(keyboard::Keyboard::new(purpose, &self.navidrome.user));
+                Effect::None
+            }
+            "navidrome_test" => Effect::Navidrome(reborn_core::NavidromeRequest::TestConnection),
+            "navidrome_quality" => Effect::Navidrome(reborn_core::NavidromeRequest::NextQuality),
+            "navidrome_sync_format" => {
+                Effect::Navidrome(reborn_core::NavidromeRequest::NextSyncFormat)
+            }
+            "navidrome_cache_size" => {
+                Effect::Navidrome(reborn_core::NavidromeRequest::NextCacheSize)
+            }
+            "navidrome_clear_cache" => Effect::Navidrome(reborn_core::NavidromeRequest::ClearCache),
             "lastfm_password" => {
                 self.keyboard = Some(keyboard::Keyboard::new(keyboard::Purpose::LastFmUser, ""));
                 Effect::None

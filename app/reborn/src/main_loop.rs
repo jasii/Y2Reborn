@@ -332,6 +332,7 @@ pub(crate) fn run() -> Result<(), String> {
         root: root.clone(),
         radio_favorites: reborn_platform::radio::load_favorites(&root.join("state/radio.json")),
         radio_current: None,
+        navidrome: navidrome::Navidrome::load(&root),
         radio_sequence: 0,
         whats_new_reply: None,
         whats_new_asked: false,
@@ -391,6 +392,8 @@ pub(crate) fn run() -> Result<(), String> {
         .map(|s| s.key().to_owned())
         .collect();
     rt.lastfm_view();
+    rt.navidrome_view();
+    rt.navidrome_import();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
         // A skin on a missing SD card or a refused skin falls back to Reborn's
@@ -1630,6 +1633,7 @@ impl MainLoop {
         for reply in radio_replies {
             rt.radio_reply(reply);
         }
+        rt.navidrome_tick();
         rt.radio_tick();
         rt.whats_new_tick();
         rt.lost_peer_tick();
@@ -2112,6 +2116,7 @@ impl MainLoop {
                     }
                     let g = rt.model.generation;
                     rt.model.apply(Event::SourceChanged(sources.clone()));
+                    rt.navidrome_import();
                     rt.retry_saved_skin();
                     rt.ui.invalidate_catalog();
                     if let Some(worker) = &mut rt.thumbs {

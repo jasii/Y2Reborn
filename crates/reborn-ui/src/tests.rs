@@ -5243,7 +5243,8 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
             "scan_library",
             "storage",
             "wifi_share",
-            "lastfm"
+            "lastfm",
+            "navidrome"
         ]
     );
     assert_eq!(select_key(&mut ui, &mut m, "wifi_share"), Effect::None);
@@ -6783,8 +6784,8 @@ fn lastfm_settings_follow_the_account_and_the_sign_in() {
     assert_eq!(row(&ui, &m).secondary, "Off");
     m.settings.scrobble_log = true;
     assert_eq!(row(&ui, &m).secondary, "Log file");
-    // Library: Home Menu, Browsing, Scan for Music, Storage, Wi-Fi Share and Last.fm.
-    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 6);
+    // Library: Home Menu, Browsing, Scan for Music, Storage, Wi-Fi Share, Last.fm and Navidrome.
+    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 7);
     assert_eq!(select_key(&mut ui, &mut m, "lastfm"), Effect::None);
     assert_eq!(m.screen, Screen::LastFm);
     // A build without the app key: the log still works.
@@ -6871,6 +6872,123 @@ fn lastfm_settings_follow_the_account_and_the_sign_in() {
     );
     m.screen = Screen::SettingsLibrary;
     assert_eq!(row(&ui, &m).secondary, "luca");
+}
+
+#[test]
+fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
+    use crate::keyboard::Purpose;
+    use crate::NavidromeView;
+    use reborn_core::NavidromeRequest;
+    let mut ui = radios();
+    let mut m = app(Screen::Navidrome);
+    // Not signed in: the page says how to add an account, and offers typing one.
+    let page = crate::pages::page(&ui, &m, &m.library.tracks.clone());
+    let body = page.hero.expect("how to").body;
+    assert!(body.contains("Navidrome.json"));
+    assert!(
+        crate::text::wrap(crate::text::Face::R13, &body, 380., 4).len() <= 3,
+        "the how-to fits its three lines"
+    );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_sign_in"),
+        Effect::None
+    );
+    assert_eq!(
+        ui.keyboard.as_ref().map(|k| k.purpose.clone()),
+        Some(Purpose::NavidromeServer { next: true })
+    );
+    // A server that is no address stays on the keyboard.
+    ui.keyboard.as_mut().unwrap().text = "music.example.com".into();
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    assert!(ui.keyboard.is_some());
+    ui.keyboard.as_mut().unwrap().text = "https://music.example.com".into();
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    ui.keyboard.as_mut().unwrap().text = "luca".into();
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    ui.keyboard.as_mut().unwrap().text = "hunter2-secret".into();
+    let draw = ui.draw(&m, &m.library.tracks, false);
+    assert!(!drawn_text(&draw).contains("hunter2-secret"));
+    let effect = ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(
+        effect,
+        Effect::Navidrome(NavidromeRequest::SignIn {
+            url: "https://music.example.com".into(),
+            user: "luca".into(),
+            password: "hunter2-secret".into(),
+        })
+    );
+    assert!(!format!("{effect:?}").contains("hunter2-secret"));
+    assert!(ui.keyboard.is_none());
+    // Signed in: the rows, the values and what each does.
+    ui.navidrome = NavidromeView {
+        signed_in: true,
+        server: "https://music.example.com".into(),
+        user: "luca".into(),
+        quality: "Original".into(),
+        sync_format: "Opus 192".into(),
+        cache_size: "1 GB".into(),
+        status: Some("OK, Navidrome 0.54.1".into()),
+        busy: false,
+    };
+    let rows = ui.rows(&m, &m.library.tracks);
+    let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "navidrome_server",
+            "navidrome_user",
+            "navidrome_test",
+            "navidrome_quality",
+            "navidrome_sync_format",
+            "navidrome_cache_size",
+            "navidrome_clear_cache",
+            "confirm:navidrome_sign_out"
+        ]
+    );
+    assert_eq!(rows[2].secondary, "OK, Navidrome 0.54.1");
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_test"),
+        Effect::Navidrome(NavidromeRequest::TestConnection)
+    );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_quality"),
+        Effect::Navidrome(NavidromeRequest::NextQuality)
+    );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_clear_cache"),
+        Effect::Navidrome(NavidromeRequest::ClearCache)
+    );
+    // The server keeps its address on the keyboard, and saves without the user steps.
+    select_key(&mut ui, &mut m, "navidrome_server");
+    assert_eq!(
+        ui.keyboard.as_ref().unwrap().text,
+        "https://music.example.com"
+    );
+    ui.keyboard.as_mut().unwrap().text = "https://nd.example.org".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Navidrome(NavidromeRequest::SetServer("https://nd.example.org".into()))
+    );
+    // Sign Out asks first.
+    assert_eq!(
+        select_key(&mut ui, &mut m, "confirm:navidrome_sign_out"),
+        Effect::None
+    );
+    let (title, body) = ui.modal_copy(&m);
+    assert!(title.ends_with('?') && body.len() > 20);
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Navidrome(NavidromeRequest::SignOut)
+    );
+    // The row on Settings > Library follows the account.
+    m.screen = Screen::SettingsLibrary;
+    let row = ui
+        .rows(&m, &m.library.tracks)
+        .into_iter()
+        .find(|r| r.key == "navidrome")
+        .expect("Navidrome row");
+    assert_eq!(row.secondary, "luca");
 }
 
 #[test]
