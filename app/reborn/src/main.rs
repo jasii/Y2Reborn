@@ -3,6 +3,7 @@ mod airplay;
 mod airplay_pin;
 mod artwork;
 mod audiobookshelf;
+mod audiobookshelf_bookmarks;
 mod audiobookshelf_browse;
 mod audiobookshelf_play;
 mod background;

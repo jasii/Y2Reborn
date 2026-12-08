@@ -4,6 +4,7 @@
 pub use reborn_core::AbsRead;
 use std::collections::HashMap;
 
+pub use crate::audiobookshelf_bookmarks::AbsBookmark;
 pub use crate::navidrome_browse::{named, OFFLINE};
 
 /// The first part of a cover's address in `Ui::take_wanted_logos`; the application fetches what
@@ -179,6 +180,7 @@ pub enum AbsData {
     Episodes(Vec<AbsEpisode>),
     Author(AbsAuthorPage),
     Book(Box<AbsBookPage>),
+    Bookmarks(Vec<AbsBookmark>),
     Found(AbsFound),
 }
 
@@ -228,6 +230,8 @@ pub struct AbsBrowse {
     stamp: u64,
     /// The words last typed in Search.
     pub query: String,
+    /// The Bookmarks page lists the newest first instead of by place in the book.
+    pub bookmarks_by_added: bool,
 }
 
 impl AbsBrowse {
@@ -281,6 +285,15 @@ impl AbsBrowse {
                 _ => None,
             })
         })
+    }
+
+    /// The bookmarks of a book, when its page was read.
+    pub(crate) fn bookmarks_mut(&mut self, id: &str) -> Option<&mut Vec<AbsBookmark>> {
+        let key = AbsRead::Bookmarks(id.to_owned()).key();
+        match self.entries.get_mut(&key)?.data.as_mut()? {
+            AbsData::Bookmarks(list) => Some(list),
+            _ => None,
+        }
     }
 
     pub fn book_page(&self, id: &str) -> Option<&AbsBookPage> {

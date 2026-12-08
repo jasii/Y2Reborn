@@ -165,6 +165,7 @@ impl Runtime {
         let target = match start {
             BookStart::Resume => return Ok(()),
             BookStart::Beginning => (0, 0),
+            BookStart::At(seconds) => play::locate(&listening.part_ms, u64::from(seconds) * 1000),
             BookStart::Chapter(n) => listening
                 .chapters
                 .get(n)

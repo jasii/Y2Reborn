@@ -719,6 +719,21 @@ pub enum AudiobookshelfRequest {
     HideFromContinue {
         progress: String,
     },
+    /// A bookmark at a whole second of a book; offline it waits for the next connection.
+    AddBookmark {
+        item: String,
+        time: u32,
+        title: String,
+    },
+    RenameBookmark {
+        item: String,
+        time: u32,
+        title: String,
+    },
+    DeleteBookmark {
+        item: String,
+        time: u32,
+    },
 }
 
 impl std::fmt::Debug for AudiobookshelfRequest {
@@ -738,6 +753,9 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
             Self::SetFinished { finished, .. } => write!(f, "SetFinished({finished})"),
             Self::HideFromContinue { .. } => f.write_str("HideFromContinue"),
+            Self::AddBookmark { time, .. } => write!(f, "AddBookmark({time})"),
+            Self::RenameBookmark { time, .. } => write!(f, "RenameBookmark({time})"),
+            Self::DeleteBookmark { time, .. } => write!(f, "DeleteBookmark({time})"),
         }
     }
 }
@@ -1911,6 +1929,8 @@ pub enum BookStart {
     Beginning,
     /// At the start of chapter `n`.
     Chapter(usize),
+    /// At a whole second of the book (a bookmark).
+    At(u32),
 }
 
 /// Effects are requests to the application/service boundary. They carry no

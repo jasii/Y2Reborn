@@ -40,6 +40,16 @@ pub enum Purpose {
     NavidromeSearch,
     /// Searching the Audiobookshelf server.
     AudiobookshelfSearch,
+    /// The title of a new Audiobookshelf bookmark at `time` seconds of the book `item`, and the
+    /// new title of the bookmark at that time.
+    AudiobookshelfBookmark {
+        item: String,
+        time: u32,
+    },
+    AudiobookshelfBookmarkRename {
+        item: String,
+        time: u32,
+    },
     /// A new playlist's name, or a playlist's new name.
     PlaylistNew,
     PlaylistRename,
@@ -102,6 +112,9 @@ impl Purpose {
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => 40,
             Self::PlaylistNew | Self::PlaylistRename => 60,
+            Self::AudiobookshelfBookmark { .. } | Self::AudiobookshelfBookmarkRename { .. } => {
+                crate::audiobookshelf_bookmarks::TITLE_MAX
+            }
             Self::LastFmUser => 32,
             Self::LastFmPassword { .. } => 64,
             Self::NavidromeServer { .. } => 200,
@@ -141,7 +154,8 @@ impl Purpose {
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => "Search",
             Self::PlaylistNew => "Create",
-            Self::PlaylistRename => "Rename",
+            Self::PlaylistRename | Self::AudiobookshelfBookmarkRename { .. } => "Rename",
+            Self::AudiobookshelfBookmark { .. } => "Save",
             Self::LastFmUser => "Next",
             Self::LastFmPassword { .. }
             | Self::NavidromePassword { .. }
@@ -170,6 +184,8 @@ impl Purpose {
             Self::AudiobookshelfSearch => "Audiobookshelf Search".into(),
             Self::PlaylistNew => "New Playlist".into(),
             Self::PlaylistRename => "Rename Playlist".into(),
+            Self::AudiobookshelfBookmark { .. } => "Add Bookmark".into(),
+            Self::AudiobookshelfBookmarkRename { .. } => "Rename Bookmark".into(),
             Self::LastFmUser => "Last.fm Username".into(),
             Self::LastFmPassword { .. } => "Last.fm Password".into(),
             Self::NavidromeServer { .. } => "Navidrome Server".into(),
@@ -199,6 +215,9 @@ impl Purpose {
             Self::LibrarySearch | Self::NavidromeSearch => "Artist, album or song".into(),
             Self::AudiobookshelfSearch => "Title, author or series".into(),
             Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
+            Self::AudiobookshelfBookmark { .. } | Self::AudiobookshelfBookmarkRename { .. } => {
+                "Bookmark name".into()
+            }
             Self::LastFmUser => "Username".into(),
             Self::LastFmPassword { username } => format!("Password for “{username}”"),
             Self::NavidromeServer { .. } => "Server address".into(),

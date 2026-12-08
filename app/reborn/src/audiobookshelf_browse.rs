@@ -6,6 +6,7 @@
 //! call is named by a [`Key`]; an answer to an older call than the newest about the same thing
 //! is dropped. Every answer carries the account's tokens as the call left them (a refresh
 //! changes them) and the tick saves any change.
+use crate::audiobookshelf_bookmarks::BookmarkCall;
 use crate::*;
 use reborn_core::{AbsRead, AbsSort, ABS_BATCH};
 use reborn_platform::audiobookshelf::{
@@ -14,8 +15,8 @@ use reborn_platform::audiobookshelf::{
     SeriesSort, Shelf,
 };
 use reborn_ui::audiobookshelf_browse::{
-    AbsAuthor, AbsAuthorPage, AbsBook, AbsBookPage, AbsChapter, AbsData, AbsDelivered, AbsEpisode,
-    AbsFound, AbsGroup, AbsLibrary, AbsName, AbsProgress, AbsSeries,
+    AbsAuthor, AbsAuthorPage, AbsBook, AbsBookPage, AbsBookmark, AbsChapter, AbsData, AbsDelivered,
+    AbsEpisode, AbsFound, AbsGroup, AbsLibrary, AbsName, AbsProgress, AbsSeries,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -46,6 +47,7 @@ pub(crate) enum Call {
     Hide {
         progress: String,
     },
+    Bookmark(BookmarkCall),
     /// Save a cover to `dest`; `key` is the thumbnail it becomes.
     Cover {
         key: u64,
@@ -60,6 +62,9 @@ pub(crate) enum Key {
     Browse(String, AbsRead),
     Finish(String),
     Hide(String),
+    /// A bookmark of the queue on its way to the server.
+    BookmarkAdd(String, u32),
+    Bookmark(String, u32),
     Cover(u64),
 }
 
@@ -69,6 +74,12 @@ impl Call {
             Call::Browse { library, read } => Key::Browse(library.clone(), read.clone()),
             Call::Finish { item, .. } => Key::Finish(item.clone()),
             Call::Hide { progress } => Key::Hide(progress.clone()),
+            Call::Bookmark(BookmarkCall::Add { item, time, .. }) => {
+                Key::BookmarkAdd(item.clone(), *time)
+            }
+            Call::Bookmark(
+                BookmarkCall::Rename { item, time, .. } | BookmarkCall::Delete { item, time },
+            ) => Key::Bookmark(item.clone(), *time),
             Call::Cover { key, .. } => Key::Cover(*key),
         }
     }
@@ -263,6 +274,7 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
         Call::Hide { progress } => client
             .hide_from_continue_listening(&progress)
             .map(|()| Answer::Done),
+        Call::Bookmark(call) => call.carry_out(client).map(|()| Answer::Done),
         Call::Cover { path, dest, .. } => {
             let saved = client
                 .fetch_image(&path)
@@ -552,6 +564,23 @@ fn book_page(client: &Client, id: &str) -> Result<AbsData, Error> {
     })))
 }
 
+/// A book's bookmarks, from the user's record.
+fn bookmarks_page(client: &Client, id: &str) -> Result<AbsData, Error> {
+    let me = client.me()?;
+    Ok(AbsData::Bookmarks(
+        me.bookmarks
+            .iter()
+            .filter(|b| b.library_item_id == id)
+            .map(|b| AbsBookmark {
+                time: whole(b.time),
+                title: b.title.clone(),
+                created: b.created_at,
+                waiting: false,
+            })
+            .collect(),
+    ))
+}
+
 fn podcast_page(client: &Client, id: &str) -> Result<AbsData, Error> {
     let show = client.item(id)?;
     let progress = progresses(client);
@@ -803,6 +832,7 @@ fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelive
                 }
                 AbsRead::Podcast(id) => podcast_page(client, id)?,
                 AbsRead::Book(id) => book_page(client, id)?,
+                AbsRead::Bookmarks(id) => bookmarks_page(client, id)?,
                 AbsRead::Search(query) => search_page(client, library, query)?,
                 AbsRead::Books { .. } | AbsRead::Podcasts { .. } => AbsData::Books(Vec::new()),
             },
@@ -846,7 +876,7 @@ impl Runtime {
         }
     }
 
-    fn abs_send(&mut self, call: Call) -> Result<(), String> {
+    pub(crate) fn abs_send(&mut self, call: Call) -> Result<(), String> {
         let credentials = self
             .audiobookshelf
             .state
@@ -898,7 +928,8 @@ impl Runtime {
             }
             self.audiobookshelf_keep_tokens(credentials);
             match (key, result) {
-                (Key::Browse(_, _), Ok(Answer::Browsed(delivered))) => {
+                (Key::Browse(_, _), Ok(Answer::Browsed(mut delivered))) => {
+                    self.abs_bookmarks_merge(&mut delivered);
                     self.ui.abs.apply(delivered);
                 }
                 (Key::Browse(_, read), Err(error)) => {
@@ -909,7 +940,10 @@ impl Runtime {
                 (Key::Cover(thumb), _) => {
                     self.audiobookshelf.browser.settled.insert(thumb);
                 }
-                (Key::Finish(_) | Key::Hide(_), Err(error)) => {
+                (Key::BookmarkAdd(item, time), result) => {
+                    self.abs_bookmark_added(&item, time, result.map(|_| ()));
+                }
+                (Key::Finish(_) | Key::Hide(_) | Key::Bookmark(_, _), Err(error)) => {
                     self.ui.flash(error.to_string());
                 }
                 _ => {}

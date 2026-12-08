@@ -295,6 +295,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
                 .map(|e| episode_row(e, matches!(read, AbsRead::Episodes)))
                 .collect(),
             AbsData::Author(author) => author_rows(author),
+            AbsData::Bookmarks(list) => crate::audiobookshelf_bookmarks::list_rows(ui, list),
             AbsData::Book(_) | AbsData::Found(_) => Vec::new(),
         };
         if rows.is_empty() {
@@ -336,6 +337,7 @@ fn empty_title(read: &AbsRead) -> &'static str {
         AbsRead::Playlists => "No Playlists",
         AbsRead::Episodes | AbsRead::Podcast(_) => "No Episodes",
         AbsRead::Podcasts { .. } => "No Podcasts",
+        AbsRead::Bookmarks(_) => "No Bookmarks",
         _ => "No Books",
     }
 }
@@ -348,6 +350,7 @@ fn empty_body(read: &AbsRead) -> &'static str {
         AbsRead::Shelf(_) => "The server has nothing on this shelf.",
         AbsRead::Playlists | AbsRead::Collections => "This library has none yet.",
         AbsRead::Episodes | AbsRead::Podcast(_) => "There are no episodes yet.",
+        AbsRead::Bookmarks(_) => crate::audiobookshelf_bookmarks::empty_body(),
         _ => "This library has nothing here yet.",
     }
 }
@@ -360,7 +363,7 @@ fn book(ui: &Ui, filter: &str) -> Page {
     loaded(
         ui.abs.entry(&AbsRead::Book(id).key()),
         |_, data| match data {
-            AbsData::Book(page) => book_facts(page).with_rows(book_actions(page)),
+            AbsData::Book(page) => book_facts(page).with_rows(book_actions(ui, page)),
             _ => Page::default(),
         },
     )
@@ -389,14 +392,15 @@ fn book_facts(page: &AbsBookPage) -> Page {
         })
 }
 
-/// What can be done with a book. Download, Bookmarks and Add to Playlist stand here once the
-/// download, bookmark and playlist steps have them.
-fn book_actions(page: &AbsBookPage) -> Vec<Item> {
+/// What can be done with a book. Download and Add to Playlist stand here once the download and
+/// playlist steps have them.
+fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
     let mut rows = play_rows(&page.book);
     if !page.chapters.is_empty() {
         let detail = crate::components::count(page.chapters.len(), "chapter", "chapters");
         rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));
     }
+    rows.extend(crate::audiobookshelf_bookmarks::page_row(ui, &page.book));
     let finished = page.book.progress.as_ref().is_some_and(|p| p.finished);
     rows.push(if finished {
         row("Mark Not Finished", "abs_unfinish", "")

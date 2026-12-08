@@ -20,6 +20,9 @@ mod glyph_cache;
 pub use glyph_cache::{
     available as cjk_font_available, set_budget as set_glyph_budget, GLYPHS_PER_FRAME,
 };
+pub mod audiobookshelf_bookmarks;
+#[cfg(test)]
+mod audiobookshelf_bookmarks_tests;
 pub mod audiobookshelf_browse;
 #[cfg(test)]
 mod audiobookshelf_browse_tests;

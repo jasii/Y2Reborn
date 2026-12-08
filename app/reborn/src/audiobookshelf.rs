@@ -4,6 +4,7 @@
 //! Signing in needs the network (the password is traded for tokens, then dropped), so the
 //! import waits for Wi-Fi with its file left in place, and deletes it only after the account is
 //! saved. A call that changed the tokens (a refresh) is saved too.
+use crate::audiobookshelf_bookmarks::{BookmarkCall, Bookmarks};
 use crate::audiobookshelf_browse::{Browser, Call as BrowseCall};
 use crate::*;
 use reborn_core::AudiobookshelfRequest;
@@ -104,6 +105,8 @@ pub struct Audiobookshelf {
     pub(crate) path: PathBuf,
     /// The worker the browse pages read through.
     pub(crate) browser: Browser,
+    /// Bookmarks made on the player that wait for the server.
+    pub(crate) bookmarks: Bookmarks,
     jobs: Option<Sender<Job>>,
     replies: Receiver<Reply>,
     /// The newest request; an older answer is dropped (so is every answer after a sign-out).
@@ -137,6 +140,7 @@ impl Audiobookshelf {
             state: State::load(&path),
             path,
             browser: Browser::start(),
+            bookmarks: Bookmarks::load(root),
             jobs,
             replies,
             latest: 0,
@@ -234,6 +238,7 @@ impl Runtime {
             self.audiobookshelf_view();
         }
         self.audiobookshelf_browse_tick();
+        self.abs_bookmarks_flush();
         if self.audiobookshelf.import_waiting && self.abs_online() {
             self.audiobookshelf_import();
         }
@@ -388,6 +393,7 @@ impl Runtime {
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
+                a.bookmarks.clear();
                 self.audiobookshelf_forget_covers();
                 let a = &mut self.audiobookshelf;
                 a.check = Check::Untested;
@@ -428,6 +434,15 @@ impl Runtime {
             }
             AudiobookshelfRequest::HideFromContinue { progress } => {
                 self.audiobookshelf_progress(BrowseCall::Hide { progress })?;
+            }
+            AudiobookshelfRequest::AddBookmark { item, time, title } => {
+                self.abs_bookmark_request(BookmarkCall::Add { item, time, title })?;
+            }
+            AudiobookshelfRequest::RenameBookmark { item, time, title } => {
+                self.abs_bookmark_request(BookmarkCall::Rename { item, time, title })?;
+            }
+            AudiobookshelfRequest::DeleteBookmark { item, time } => {
+                self.abs_bookmark_request(BookmarkCall::Delete { item, time })?;
             }
         }
         self.audiobookshelf_view();

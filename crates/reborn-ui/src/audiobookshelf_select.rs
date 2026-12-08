@@ -113,6 +113,9 @@ impl Ui {
             "abs_play" => return self.abs_play(m, None, BookStart::Resume),
             "abs_restart" => return self.abs_play(m, None, BookStart::Beginning),
             _ => {
+                if let Some(effect) = self.abs_bookmark_select(m, key) {
+                    return effect;
+                }
                 let chapter = key
                     .strip_prefix("abs_chapter:")
                     .and_then(|n| n.parse::<usize>().ok());
@@ -191,6 +194,9 @@ impl Ui {
     /// Continue Listening. The actions that download, bookmark and add to a playlist come with
     /// their own steps.
     pub(crate) fn abs_context_rows(&self, key: &str) -> Vec<Item> {
+        if key.starts_with("abs_bookmark:") {
+            return crate::audiobookshelf_bookmarks::menu_rows();
+        }
         let Some(book) = book_id_of_key(key).and_then(|id| self.abs.find_book(&id)) else {
             return Vec::new();
         };
@@ -215,6 +221,9 @@ impl Ui {
         choice: &str,
     ) -> Effect {
         Self::close_modal(m);
+        if let Some(effect) = self.abs_bookmark_action(m, key, choice) {
+            return effect;
+        }
         match choice {
             "abs_finish" | "abs_unfinish" => {
                 self.abs_set_finished(m, Some(key), choice == "abs_finish")
