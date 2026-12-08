@@ -2,6 +2,7 @@
 mod airplay;
 mod airplay_pin;
 mod artwork;
+mod audiobookshelf;
 mod background;
 mod books;
 mod buttons;
@@ -359,6 +360,8 @@ struct Runtime {
     radio_current: Option<reborn_core::RadioStation>,
     /// The Navidrome account, its worker and its connection test.
     navidrome: navidrome::Navidrome,
+    /// The Audiobookshelf account, its worker and its connection test.
+    audiobookshelf: audiobookshelf::Audiobookshelf,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

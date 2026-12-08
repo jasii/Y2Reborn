@@ -616,3 +616,40 @@ A review pass over the Chromecast, HTTP, discovery and AirPlay code.
   keys; SRP rejects u = 0; the AP2 requests echo the Session header; a failed thread start stops and joins the
   threads already running; a flush waits at most 100 ms; the pacer and resend answers send without holding the core
   lock; the long open runs on its own worker with a request sequence, not on the audio thread.
+
+## Audiobookshelf account (Settings > Library > Audiobookshelf)
+
+The fork can sign in to a self-hosted Audiobookshelf server (2.26 or newer). The plan is in
+`.ai/tasks/audiobookshelf/PLAN.md`; this section covers the account and its settings.
+
+Sign in by copying `Audiobookshelf.json` to the root of Internal Storage or the SD card:
+
+    {"url": "https://abs.example.com", "alt_url": "http://100.64.0.5:13378", "user": "luca", "password": "secret"}
+
+`alt_url` is optional: it is tried when `url` can't be reached (a LAN address and a Tailscale one, say).
+Reborn reads the file at start, whenever a storage changes, and once Wi-Fi is up if it was not (the password
+is traded for tokens, which needs the server). It signs in, saves `<root>/state/audiobookshelf.json`
+(mode 0600: server, alternate address, user, the access and refresh tokens, the device id play sessions are
+recorded under, the libraries and the settings; never the password) and only then deletes the file. A file that
+can't be used, or a sign-in that fails, leaves the file in place and shows the reason ("Wrong user name or
+password.", "Couldn't reach <address>.", "Audiobookshelf 2.26.0 or newer is needed."). The page also signs in with
+the on-screen keyboard (server, user, password); the alternate address is its own row.
+
+Settings > Library > Audiobookshelf, signed in:
+
+- **Server**, **Alternate Address** (empty clears it), **User** (shown only; sign out to change it).
+- **Test Connection**: checks the server version and the tokens, reads the libraries again and saves tokens a
+  refresh renewed.
+- **Libraries**: one switch per library of the server; a library switched off is left out of the browse pages.
+  A library added later shows until it is switched off.
+- **Cache Size** (256 MB to 4 GB) and **Clear Cache**: the streaming cache lives in `.audiobookshelf-cache`
+  under the music storage, hidden from the scan like the Navidrome cache. Streaming itself arrives in step 4.
+- **Download Location** (Internal Storage or SD Card), **Keep Next Books Offline** (0 to 3) and
+  **Auto-download Podcasts** (Wi-Fi and charger): saved now, used by the download steps.
+- **Sign Out** asks first, removes the tokens and the library list from the file and keeps the settings and the
+  device id.
+
+Code: `crates/reborn-platform/src/audiobookshelf_account.rs` (state file, import, device id; tests there),
+`app/reborn/src/audiobookshelf.rs` (worker, sign-in, import, what the page shows),
+`crates/reborn-ui/src/pages.rs` (`audiobookshelf`), `crates/reborn-ui/src/audiobookshelf_tests.rs`. Settings >
+Library now holds eight rows.

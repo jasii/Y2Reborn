@@ -138,6 +138,7 @@ impl Runtime {
             Effect::Radio(request) => self.radio(request)?,
             Effect::LastFm(request) => self.lastfm_request(request)?,
             Effect::Navidrome(request) => self.navidrome_request(request)?,
+            Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
             Effect::SetScrobbleLog(on) => {
                 self.model.settings.scrobble_log = on;
                 self.checkpoint();

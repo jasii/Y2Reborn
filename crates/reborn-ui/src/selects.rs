@@ -398,6 +398,54 @@ impl Ui {
                 Effect::Navidrome(reborn_core::NavidromeRequest::NextCacheSize)
             }
             "navidrome_clear_cache" => Effect::Navidrome(reborn_core::NavidromeRequest::ClearCache),
+            "audiobookshelf_sign_in" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::AudiobookshelfServer { next: true },
+                    "",
+                ));
+                Effect::None
+            }
+            "audiobookshelf_server" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::AudiobookshelfServer { next: false },
+                    &self.audiobookshelf.server,
+                ));
+                Effect::None
+            }
+            "audiobookshelf_alt_server" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::AudiobookshelfAltServer,
+                    &self.audiobookshelf.alt_server,
+                ));
+                Effect::None
+            }
+            "audiobookshelf_libraries" => {
+                Self::go(m, Screen::Audiobookshelf, crate::ABS_LIBRARIES);
+                Effect::None
+            }
+            "audiobookshelf_test" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::TestConnection)
+            }
+            "audiobookshelf_cache_size" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::NextCacheSize)
+            }
+            "audiobookshelf_location" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::NextLocation)
+            }
+            "audiobookshelf_keep_next" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::NextKeepNext)
+            }
+            "audiobookshelf_auto_podcasts" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleAutoPodcasts)
+            }
+            "audiobookshelf_clear_cache" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ClearCache)
+            }
+            k if k.starts_with("abs_library:") => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleLibrary(
+                    k.trim_start_matches("abs_library:").to_owned(),
+                ))
+            }
             "lastfm_password" => {
                 self.keyboard = Some(keyboard::Keyboard::new(keyboard::Purpose::LastFmUser, ""));
                 Effect::None

@@ -1,0 +1,453 @@
+//! The Audiobookshelf account: the worker that signs in and tests the connection, the state
+//! file, the `Audiobookshelf.json` import and what Settings > Audiobookshelf shows.
+//!
+//! Signing in needs the network (the password is traded for tokens, then dropped), so the
+//! import waits for Wi-Fi with its file left in place, and deletes it only after the account is
+//! saved. A call that changed the tokens (a refresh) is saved too.
+use crate::*;
+use reborn_core::AudiobookshelfRequest;
+use reborn_platform::audiobookshelf::{Client, Credentials, Error, Library};
+use reborn_platform::audiobookshelf_account::{self as account, State};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// One call to the server. Not `Debug`: a sign-in holds the password.
+enum Call {
+    SignIn {
+        url: String,
+        alt_url: Option<String>,
+        user: String,
+        password: String,
+        /// The import file to delete once the account is saved.
+        import: Option<PathBuf>,
+    },
+    Test(Credentials),
+}
+
+struct Job {
+    sequence: u64,
+    call: Call,
+}
+
+/// What a finished call found out.
+struct Found {
+    credentials: Credentials,
+    libraries: Vec<Library>,
+    /// "OK, Audiobookshelf 2.26.0".
+    said: String,
+    import: Option<PathBuf>,
+}
+
+struct Reply {
+    sequence: u64,
+    result: Result<Found, Error>,
+}
+
+/// "OK, Audiobookshelf 2.26.0" for a server that said its version.
+fn said_ok(version: Option<&str>) -> String {
+    match version.filter(|v| !v.is_empty()) {
+        Some(version) => format!("OK, Audiobookshelf {version}"),
+        None => "OK, Audiobookshelf".to_owned(),
+    }
+}
+
+fn run(call: Call) -> Result<Found, Error> {
+    match call {
+        Call::SignIn {
+            url,
+            alt_url,
+            user,
+            password,
+            import,
+        } => {
+            let (client, authorized) = Client::sign_in(&url, alt_url.as_deref(), &user, &password)?;
+            Ok(Found {
+                libraries: client.libraries()?,
+                credentials: client.credentials(),
+                said: said_ok(authorized.server_settings.version.as_deref()),
+                import,
+            })
+        }
+        Call::Test(credentials) => {
+            let client = Client::from_credentials(&credentials)?;
+            let status = client.status()?;
+            status.check_supported()?;
+            let authorized = client.authorize()?;
+            let libraries = client.libraries()?;
+            Ok(Found {
+                libraries,
+                // A refreshed token is in the client now.
+                credentials: client.credentials(),
+                said: said_ok(
+                    authorized
+                        .server_settings
+                        .version
+                        .as_deref()
+                        .or(status.server_version.as_deref()),
+                ),
+                import: None,
+            })
+        }
+    }
+}
+
+/// What the last sign-in or connection test said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Check {
+    Untested,
+    Running,
+    Said(String),
+}
+
+pub struct Audiobookshelf {
+    pub(crate) state: State,
+    path: PathBuf,
+    jobs: Option<Sender<Job>>,
+    replies: Receiver<Reply>,
+    /// The newest request; an older answer is dropped (so is every answer after a sign-out).
+    latest: u64,
+    check: Check,
+    /// An import file is waiting for Wi-Fi.
+    import_waiting: bool,
+}
+
+impl Audiobookshelf {
+    pub fn load(root: &Path) -> Audiobookshelf {
+        let path = root.join(account::STATE_FILE);
+        let (jobs, queue) = channel::<Job>();
+        let (replies_tx, replies) = channel::<Reply>();
+        let jobs = std::thread::Builder::new()
+            .name("audiobookshelf".into())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let reply = Reply {
+                        sequence: job.sequence,
+                        result: run(job.call),
+                    };
+                    if replies_tx.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()
+            .map(|_| jobs);
+        Audiobookshelf {
+            state: State::load(&path),
+            path,
+            jobs,
+            replies,
+            latest: 0,
+            check: Check::Untested,
+            import_waiting: false,
+        }
+    }
+
+    /// Queue a call; whether the worker took it.
+    fn send(&mut self, call: Call) -> bool {
+        self.latest += 1;
+        let job = Job {
+            sequence: self.latest,
+            call,
+        };
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        self.check = if sent {
+            Check::Running
+        } else {
+            Check::Said(NO_WORKER.into())
+        };
+        sent
+    }
+
+    /// Every answer still on the way is stale (sign out, another account).
+    fn forget(&mut self) {
+        self.latest += 1;
+    }
+}
+
+const NO_WORKER: &str = "The network worker isn't running";
+const OFFLINE: &str = "Connect to Wi-Fi first";
+
+impl Runtime {
+    fn abs_online(&self) -> bool {
+        matches!(
+            self.ui.wifi.status,
+            WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
+        )
+    }
+
+    /// What Settings > Audiobookshelf shows.
+    pub(crate) fn audiobookshelf_view(&mut self) {
+        let a = &self.audiobookshelf;
+        let settings = &a.state.settings;
+        let credentials = a.state.credentials.as_ref();
+        let view = reborn_ui::AudiobookshelfView {
+            signed_in: credentials.is_some(),
+            server: credentials.map(|c| c.url.clone()).unwrap_or_default(),
+            alt_server: credentials
+                .and_then(|c| c.alt_url.clone())
+                .unwrap_or_default(),
+            user: credentials.map(|c| c.user.clone()).unwrap_or_default(),
+            libraries: a
+                .state
+                .libraries
+                .iter()
+                .map(|l| (l.id.clone(), l.name.clone(), !a.state.is_hidden(&l.id)))
+                .collect(),
+            cache_size: account::cache_label(settings.cache_mb),
+            location: settings.download_location.label().to_owned(),
+            keep_next: settings.keep_next,
+            auto_podcasts: settings.auto_podcasts,
+            status: match &a.check {
+                Check::Said(text) => Some(text.clone()),
+                Check::Untested | Check::Running => None,
+            },
+            busy: a.check == Check::Running,
+        };
+        if view != self.ui.audiobookshelf {
+            self.ui.audiobookshelf = view;
+            self.dirty.mark_render();
+        }
+    }
+
+    /// Answers from the worker; those to an older request than the newest are dropped.
+    pub(crate) fn audiobookshelf_tick(&mut self) {
+        let replies: Vec<Reply> = self.audiobookshelf.replies.try_iter().collect();
+        for reply in replies {
+            if reply.sequence != self.audiobookshelf.latest {
+                continue;
+            }
+            match reply.result {
+                Ok(found) => self.audiobookshelf_found(found),
+                Err(error) => {
+                    let said = error.to_string();
+                    self.ui.flash(said.clone());
+                    self.audiobookshelf.check = Check::Said(said);
+                }
+            }
+            self.audiobookshelf_view();
+        }
+        if self.audiobookshelf.import_waiting && self.abs_online() {
+            self.audiobookshelf_import();
+        }
+    }
+
+    /// A sign-in or test succeeded: keep the (maybe new) tokens and libraries.
+    fn audiobookshelf_found(&mut self, found: Found) {
+        let a = &mut self.audiobookshelf;
+        a.state.adopt(found.credentials, &found.libraries);
+        a.check = Check::Said(found.said.clone());
+        if let Err(e) = a.state.save(&a.path) {
+            let said = format!("Couldn't save the account: {e}");
+            self.ui.flash(said.clone());
+            a.check = Check::Said(said);
+            return;
+        }
+        // The file goes only now that the account is on disk.
+        let mut left_file = false;
+        if let Some(file) = found.import {
+            left_file = (self.import_remover())(&file).is_err();
+        }
+        self.ui.flash(if left_file {
+            format!("Delete {} yourself", account::IMPORT_FILE)
+        } else {
+            found.said
+        });
+    }
+
+    fn audiobookshelf_saved(&mut self, failure: &str) -> Result<(), String> {
+        let a = &mut self.audiobookshelf;
+        a.state.save(&a.path).map_err(|e| format!("{failure}: {e}"))
+    }
+
+    /// Ping the server and read the libraries; the answer arrives in the tick.
+    fn audiobookshelf_test(&mut self) {
+        let Some(credentials) = self.audiobookshelf.state.credentials.clone() else {
+            return;
+        };
+        if !self.abs_online() {
+            self.audiobookshelf.forget();
+            self.audiobookshelf.check = Check::Said(OFFLINE.into());
+            return;
+        }
+        self.audiobookshelf.send(Call::Test(credentials));
+    }
+
+    /// Look for `Audiobookshelf.json` on the storages and sign in with it. At start, whenever a
+    /// storage comes or goes, and once Wi-Fi is up when it was not.
+    pub(crate) fn audiobookshelf_import(&mut self) {
+        let roots = self.storage_roots();
+        let pending = match account::find_import(&roots) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                self.audiobookshelf.import_waiting = false;
+                return;
+            }
+            Err(why) => {
+                self.audiobookshelf.import_waiting = false;
+                self.log.emit(
+                    Level::Warn,
+                    "audiobookshelf",
+                    "import_failed",
+                    &why,
+                    None,
+                    json!({}),
+                );
+                self.ui.flash(why);
+                return;
+            }
+        };
+        if !self.abs_online() {
+            if !self.audiobookshelf.import_waiting {
+                self.ui
+                    .flash("Connect to Wi-Fi to sign in to Audiobookshelf");
+            }
+            self.audiobookshelf.import_waiting = true;
+            return;
+        }
+        self.audiobookshelf.import_waiting = false;
+        self.log.emit(
+            Level::Info,
+            "audiobookshelf",
+            "import_found",
+            "Audiobookshelf account file found",
+            None,
+            json!({}),
+        );
+        self.audiobookshelf.send(Call::SignIn {
+            url: pending.url,
+            alt_url: pending.alt_url,
+            user: pending.user,
+            password: pending.password,
+            import: Some(pending.file),
+        });
+        self.audiobookshelf_view();
+        self.dirty.mark_render();
+    }
+
+    pub(crate) fn audiobookshelf_request(
+        &mut self,
+        request: AudiobookshelfRequest,
+    ) -> Result<(), String> {
+        match request {
+            AudiobookshelfRequest::SignIn {
+                url,
+                alt_url,
+                user,
+                password,
+            } => {
+                // The addresses are checked before the network is.
+                Client::new(&url, alt_url.as_deref()).map_err(|e| e.to_string())?;
+                if !self.abs_online() {
+                    return Err(OFFLINE.into());
+                }
+                self.audiobookshelf.send(Call::SignIn {
+                    url,
+                    alt_url,
+                    user,
+                    password,
+                    import: None,
+                });
+                self.model.navigation.focus = 0;
+            }
+            AudiobookshelfRequest::SetServer(url) => {
+                let a = &mut self.audiobookshelf;
+                let credentials = a.state.credentials.as_mut().ok_or("Sign in first")?;
+                let previous = std::mem::replace(&mut credentials.url, url);
+                if let Err(e) = Client::from_credentials(credentials) {
+                    credentials.url = previous;
+                    return Err(e.to_string());
+                }
+                self.audiobookshelf_saved("Couldn't save the server")?;
+                self.audiobookshelf_test();
+            }
+            AudiobookshelfRequest::SetAltServer(url) => {
+                let a = &mut self.audiobookshelf;
+                let credentials = a.state.credentials.as_mut().ok_or("Sign in first")?;
+                let previous = std::mem::replace(
+                    &mut credentials.alt_url,
+                    Some(url.trim().to_owned()).filter(|u| !u.is_empty()),
+                );
+                if let Err(e) = Client::from_credentials(credentials) {
+                    credentials.alt_url = previous;
+                    return Err(e.to_string());
+                }
+                self.audiobookshelf_saved("Couldn't save the address")?;
+                self.audiobookshelf_test();
+            }
+            AudiobookshelfRequest::TestConnection => self.audiobookshelf_test(),
+            AudiobookshelfRequest::SignOut => {
+                let a = &mut self.audiobookshelf;
+                a.state.sign_out();
+                a.forget();
+                a.check = Check::Untested;
+                self.audiobookshelf_saved("Couldn't save the change")?;
+                self.model.navigation.focus = 0;
+                self.ui.flash("Signed out of Audiobookshelf");
+            }
+            AudiobookshelfRequest::ToggleLibrary(id) => {
+                self.audiobookshelf.state.toggle_library(&id);
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
+            AudiobookshelfRequest::NextCacheSize => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.cache_mb = settings.next_cache_mb();
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
+            AudiobookshelfRequest::NextLocation => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.download_location = settings.download_location.next();
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
+            AudiobookshelfRequest::NextKeepNext => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.keep_next = settings.next_keep();
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
+            AudiobookshelfRequest::ToggleAutoPodcasts => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.auto_podcasts = !settings.auto_podcasts;
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
+            AudiobookshelfRequest::ClearCache => self.audiobookshelf_clear_cache(),
+        }
+        self.audiobookshelf_view();
+        self.dirty.mark_render();
+        Ok(())
+    }
+
+    fn audiobookshelf_clear_cache(&mut self) {
+        let dir = self.model.settings.music_directory.join(account::CACHE_DIR);
+        let freed = account::clear_cache(&dir).unwrap_or(0);
+        self.ui.flash(if freed == 0 {
+            "Cache is empty".to_owned()
+        } else {
+            format!("Cache cleared ({} MB)", freed.div_ceil(1_000_000))
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ok_line_names_the_server_version_when_it_sent_one() {
+        assert_eq!(said_ok(Some("2.26.0")), "OK, Audiobookshelf 2.26.0");
+        assert_eq!(said_ok(Some("")), "OK, Audiobookshelf");
+        assert_eq!(said_ok(None), "OK, Audiobookshelf");
+    }
+
+    #[test]
+    fn a_wrong_password_and_an_unreachable_server_read_as_the_plan_says() {
+        assert_eq!(
+            Error::WrongCredentials.to_string(),
+            "Wrong user name or password."
+        );
+        let down = Error::Unreachable {
+            address: "https://abs.example.com".into(),
+        };
+        assert!(down.to_string().contains("https://abs.example.com"));
+    }
+}

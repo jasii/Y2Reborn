@@ -118,6 +118,7 @@ fn native_screen(
         | Screen::Storage
         | Screen::LastFm
         | Screen::Navidrome
+        | Screen::Audiobookshelf
         | Screen::ErrorReports
         | Screen::Update => views_settings::screen(c, ui, m, tracks, interactive),
         Screen::Playlists | Screen::Playlist => {
@@ -193,6 +194,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::SettingsAudio => keys!("sound"),
         Screen::LastFm => keys!("lastfm"),
         Screen::Navidrome => keys!("navidrome"),
+        Screen::Audiobookshelf => keys!("audiobookshelf"),
         Screen::NavidromeRoot => keys!("navidrome_library"),
         Screen::NavidromeArtists => keys!("navidrome_artists"),
         Screen::NavidromeArtist => keys!("navidrome_artist"),
@@ -786,6 +788,7 @@ fn in_settings(screen: Screen) -> bool {
             | Screen::Storage
             | Screen::LastFm
             | Screen::Navidrome
+            | Screen::Audiobookshelf
             | Screen::Update
             | Screen::TimeZone
             | Screen::DateTime
@@ -852,6 +855,8 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::SettingsAudio => "Sound".into(),
         Screen::LastFm => "Last.fm".into(),
         Screen::Navidrome | Screen::NavidromeRoot => "Navidrome".into(),
+        Screen::Audiobookshelf if filter == crate::ABS_LIBRARIES => "Libraries".into(),
+        Screen::Audiobookshelf => "Audiobookshelf".into(),
         Screen::NavidromeArtists => "Artists".into(),
         Screen::NavidromeAlbums => "Albums".into(),
         Screen::NavidromePlaylists => "Playlists".into(),
