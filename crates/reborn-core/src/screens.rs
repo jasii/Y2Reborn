@@ -91,6 +91,24 @@ pub enum Screen {
     LastFm,
     /// Settings > Navidrome: account, connection test, quality and cache.
     Navidrome,
+    /// The Navidrome library: Artists, Albums, Playlists, Search.
+    NavidromeRoot,
+    /// Navidrome's artists, A to Z.
+    NavidromeArtists,
+    /// One Navidrome artist's albums (`filter`: the artist's id).
+    NavidromeArtist,
+    /// Navidrome's album lists: Recently Added, Most Played, Random, A to Z.
+    NavidromeAlbums,
+    /// One of those lists (`filter`: its kind).
+    NavidromeAlbumList,
+    /// One Navidrome album's songs (`filter`: the album's id).
+    NavidromeAlbum,
+    /// Navidrome's playlists.
+    NavidromePlaylists,
+    /// One Navidrome playlist's songs (`filter`: the playlist's id).
+    NavidromePlaylist,
+    /// Searching Navidrome: the field, then artists, albums and songs.
+    NavidromeSearch,
     /// One playlist; the navigation filter holds its file's path.
     Playlist,
     /// About & Updates > Error Reports; filter "info": what is sent, "save":

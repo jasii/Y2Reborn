@@ -24,9 +24,18 @@ fn sandbox(name: &str) -> PathBuf {
 
 /// A stand-in for curl: a shell script run instead of `/usr/bin/curl`.
 fn fake_curl(dir: &Path, script: &str) -> String {
+    use std::io::Write;
     let path = dir.join("curl");
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    // Written under another name, synced and closed, then renamed: no thread of this process holds
+    // the executable open for writing when another test runs it ("Text file busy").
+    let temp = dir.join(".curl.tmp");
+    let mut file = fs::File::create(&temp).expect("script");
+    file.write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
+        .expect("script");
+    file.sync_all().expect("sync");
+    drop(file);
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::rename(&temp, &path).expect("rename");
     path.to_string_lossy().into_owned()
 }
 

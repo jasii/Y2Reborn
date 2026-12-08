@@ -947,6 +947,7 @@ impl MainLoop {
                             if let Some(fetcher) = &mut rt.radio_logos {
                                 fetcher.settle(reply.thumb);
                             }
+                            rt.navidrome.settle(reply.thumb);
                         }
                     }
                     _ => {}
@@ -977,6 +978,18 @@ impl MainLoop {
                     if rt.graphics.as_ref().is_some_and(|g| g.thumb_resident(key))
                         || rt.radio_logos.as_ref().is_some_and(|f| f.is_settled(key))
                     {
+                        continue;
+                    }
+                    // A Navidrome cover: fetched through the Navidrome worker.
+                    if let Some(id) = url.strip_prefix(reborn_ui::navidrome_browse::COVER_PREFIX) {
+                        let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
+                        if let Some(file) = rt.navidrome.cover(&cache, online, key, id) {
+                            jobs.push(artwork::Job {
+                                thumb: key,
+                                art: artwork::Art::Logo(file),
+                                cache: cache.clone(),
+                            });
+                        }
                         continue;
                     }
                     let file = reborn_platform::radio::logo_file(&cache, key);

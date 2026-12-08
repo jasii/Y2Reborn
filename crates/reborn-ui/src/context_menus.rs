@@ -640,6 +640,13 @@ impl Ui {
                         Self::go(m, Screen::RadioStations, &title);
                         Effect::Radio(RadioRequest::Search(text))
                     }
+                    Purpose::NavidromeSearch => {
+                        if text.is_empty() {
+                            self.flash("Type a name to search for");
+                            return Effect::None;
+                        }
+                        self.navidrome_search(m, text)
+                    }
                     Purpose::LibrarySearch => {
                         if text.is_empty() {
                             self.flash("Type a name to search for");

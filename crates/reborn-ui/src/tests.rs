@@ -391,6 +391,7 @@ fn home_menu_switches_pin_and_unpin_from_library() {
             "home_pin:folders",
             "home_show:playlists",
             "home_show:radio",
+            "home_show:navidrome_library",
             "home_show:search"
         ]
     );
@@ -9778,21 +9779,21 @@ fn home_menu_moves_a_place_and_home_follows_its_order() {
         m.navigation.modal.is_none(),
         "no menu: the place is carried"
     );
-    for _ in 0..10 {
+    for _ in 0..11 {
         ui.model_action(&mut m, Action::WheelClockwise(1));
     }
     assert_eq!(
-        keys(&ui, &m)[10],
+        keys(&ui, &m)[11],
         "home_show:music",
         "drawn at its new place"
     );
-    assert_eq!(m.navigation.focus, 10);
+    assert_eq!(m.navigation.focus, 11);
     let Effect::SetHomeOrder(order) = ui.model_action(&mut m, Action::Select) else {
         panic!("Select places it");
     };
     assert_eq!(order.last().map(String::as_str), Some("music"));
     m.settings.home_order = order;
-    let home: Vec<_> = crate::pages::home_rows(&m.settings, (false, false))
+    let home: Vec<_> = crate::pages::home_rows(&m.settings, (false, false), false)
         .into_iter()
         .map(|r| r.key)
         .collect();

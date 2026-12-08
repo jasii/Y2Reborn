@@ -107,5 +107,10 @@ Reborn reads it at start and whenever a storage changes, turns the password into
 the file. A file that can't be used is left in place and the reason is shown. The page also signs in with the
 on-screen keyboard (server, user, password).
 
-`reborn-platform` `subsonic::tests::error_text_from_the_server_and_curl_is_redacted` can fail with
-"Text file busy" (a script is executed while another test thread still holds it open); it passes on a rerun.
+## Navidrome browse UI
+
+Home has a "Navidrome" place (key `navidrome_library`), shown only when signed in and appended after the
+saved order, so existing Home orders keep their positions. It opens Artists, Albums (Recently Added, Most
+Played, Random, A-Z, 100 per batch as the list is scrolled), Playlists and Search. Covers are fetched by the
+Navidrome worker into `<root>/cache/navidrome-covers/` and decoded like radio logos; sign-in, sign-out and
+import clear that cache. Songs only highlight until playback lands.

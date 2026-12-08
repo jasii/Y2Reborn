@@ -425,6 +425,15 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         Screen::Radio | Screen::RadioStations | Screen::RadioCategories | Screen::RadioInfo => {
             Mark::Icon(Icon::Broadcast)
         }
+        Screen::NavidromeRoot
+        | Screen::NavidromeArtists
+        | Screen::NavidromeArtist
+        | Screen::NavidromeAlbums
+        | Screen::NavidromeAlbumList
+        | Screen::NavidromeAlbum
+        | Screen::NavidromePlaylists
+        | Screen::NavidromePlaylist
+        | Screen::NavidromeSearch => Mark::Icon(Icon::Note),
         _ => Mark::Icon(Icon::Info),
     }
 }

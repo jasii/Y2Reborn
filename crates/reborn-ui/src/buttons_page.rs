@@ -446,6 +446,7 @@ impl Ui {
             Command::OpenVideos => Some(Screen::Videos),
             Command::OpenPlaylists => Some(Screen::Playlists),
             Command::OpenRadio => Some(Screen::Radio),
+            Command::OpenNavidrome => Some(Screen::NavidromeRoot),
             Command::OpenSettings => Some(Screen::Settings),
             _ => None,
         };

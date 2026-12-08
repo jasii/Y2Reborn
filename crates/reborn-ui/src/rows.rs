@@ -176,6 +176,13 @@ impl Ui {
                     | Screen::Playlists
                     | Screen::Playlist
                     | Screen::RadioStations
+                    | Screen::NavidromeArtists
+                    | Screen::NavidromeArtist
+                    | Screen::NavidromeAlbumList
+                    | Screen::NavidromePlaylists
+                    | Screen::NavidromePlaylist
+                    | Screen::NavidromeAlbum
+                    | Screen::NavidromeSearch
                     | Screen::TimeZone
                     | Screen::Audiobooks
                     | Screen::Book
