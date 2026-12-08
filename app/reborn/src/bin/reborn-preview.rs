@@ -2201,7 +2201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..song.clone()
             };
             let queue = vec![Track::navidrome(&song), Track::navidrome(&next)];
-            m.replace_queue(queue, 0).unwrap();
+            let _ = m.replace_queue(queue, 0); // two tracks: always in bounds
             m.set_source("Night Drive", None);
             m.position_ms = 61_000;
         }

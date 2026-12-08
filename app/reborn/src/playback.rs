@@ -72,10 +72,13 @@ enum Source {
     /// Held only so dropping the decoder also stops what feeds it: a station's network transfer
     /// or the FM tuner's capture.
     Radio(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
-    /// A Navidrome song arriving over the network: dropping it lets go of the download.
-    Streaming(#[allow(dead_code)] navidrome_stream::Stream),
-    /// A Navidrome song in the stream cache, kept from eviction while it plays.
-    Cached(#[allow(dead_code)] navidrome_stream::Protect),
+    /// A Navidrome song: either arriving over the network (dropping the hold lets go of the
+    /// download; `piped`, so it cannot be sought in) or in the stream cache (the hold keeps it
+    /// from eviction while it plays).
+    Navidrome {
+        piped: bool,
+        _hold: Box<dyn std::any::Any + Send>,
+    },
 }
 struct BoundDecoder {
     decoder: Decoder,
@@ -167,7 +170,7 @@ impl BoundDecoder {
                 })?;
                 Ok(Self {
                     decoder,
-                    _source: Source::Cached(keep),
+                    _source: Source::Navidrome { piped: false, _hold: Box::new(keep) },
                     base_ms: 0,
                 })
             }
@@ -180,7 +183,7 @@ impl BoundDecoder {
                 })?;
                 Ok(Self {
                     decoder,
-                    _source: Source::Streaming(stream),
+                    _source: Source::Navidrome { piped: true, _hold: Box::new(stream) },
                     base_ms,
                 })
             }
@@ -188,7 +191,7 @@ impl BoundDecoder {
     }
     /// A song in a pipe cannot be sought in; a file can.
     fn seekable(&self) -> bool {
-        !matches!(self._source, Source::Streaming(_))
+        !matches!(self._source, Source::Navidrome { piped: true, .. })
     }
 }
 impl std::ops::Deref for BoundDecoder {

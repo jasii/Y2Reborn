@@ -482,7 +482,8 @@ fn navidrome(ui: &Ui) -> Page {
     if !n.signed_in {
         return Page::hero(
             "No Navidrome Account",
-            "Copy a Navidrome.json file (url, user, password) to the player's storage. It is read and deleted, and the password isn't kept.",
+            "Copy a Navidrome.json file (url, user, password) to the player's storage. \
+             It is read and deleted, and the password isn't kept.",
         )
         .with_rows(vec![row("Sign In", "navidrome_sign_in", "").with_kind(RowKind::Chevron)]);
     }
