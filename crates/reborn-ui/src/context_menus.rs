@@ -539,6 +539,14 @@ impl Ui {
                         self.keyboard = None;
                         Effect::BluetoothName(text)
                     }
+                    Purpose::AirPlayPin { .. } => {
+                        if text.len() < 4 {
+                            self.flash("Type the code the device shows");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::AirPlayPin(text)
+                    }
                     Purpose::WifiName => {
                         // A name may start or end with a space: keep it as typed.
                         if text.is_empty() {

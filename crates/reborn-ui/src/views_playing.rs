@@ -319,7 +319,9 @@ pub(crate) fn sleep_note(m: &AppModel) -> Option<String> {
 pub(crate) fn casting_to(m: &AppModel) -> Option<&str> {
     match &m.cast_target {
         reborn_core::CastTarget::Chromecast(device) => Some(device.name.as_str()),
-        reborn_core::CastTarget::AirPlay1(device) if on_receiver(m, device) => {
+        reborn_core::CastTarget::AirPlay1(device) | reborn_core::CastTarget::AirPlay2(device)
+            if on_receiver(m, device) =>
+        {
             Some(device.name.as_str())
         }
         reborn_core::CastTarget::ThisPlayer

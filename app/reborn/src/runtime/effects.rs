@@ -104,6 +104,7 @@ impl Runtime {
                 | Effect::BluetoothPower
                 | Effect::BluetoothScan
                 | Effect::BluetoothName(_)
+                | Effect::AirPlayPin(_)
                 | Effect::ConfirmPairing(_)
                 | Effect::ScreenSleep
                 | Effect::ScreenWake
@@ -228,6 +229,7 @@ impl Runtime {
                 .commands
                 .try_send(bluetooth::Command::Name(name))
                 .map_err(|_| "Bluetooth busy")?,
+            Effect::AirPlayPin(pin) => self.airplay_pin_typed(&pin),
             Effect::Output(o) => self.switch(o)?,
             Effect::ConfirmPairing(ok) => self
                 .bluetooth
