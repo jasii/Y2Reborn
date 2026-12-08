@@ -436,7 +436,11 @@ fn rfc3339_ms(text: &str) -> Option<u64> {
     let (date, time) = text.split_once(['T', 't', ' '])?;
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
     let (year, month, day) = (d.next()??, d.next()??, d.next()??);
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let zone_at = time.find(['Z', 'z', '+', '-']);
@@ -817,6 +821,10 @@ mod tests {
         assert_eq!(at("null"), None);
         assert_eq!(at("-5"), None);
         assert_eq!(at("[1]"), None);
+        // A year outside 1970..=9999 is no start (and cannot overflow the day count).
+        assert_eq!(at("\"1969-12-31T23:59:59Z\""), None);
+        assert_eq!(at("\"10000-01-01T00:00:00Z\""), None);
+        assert_eq!(at("\"9223372036854775807-01-01T00:00:00Z\""), None);
     }
 
     #[test]
