@@ -2453,6 +2453,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.model_action(m, Action::ContextMenu);
         }
     );
+    // Casting: the Quick Menu's Cast row and the Cast page in its states.
+    let cast_device = |id: &str, name: &str, kind| reborn_ui::CastEntry {
+        device: reborn_core::CastDevice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        },
+        found: true,
+    };
+    case!(
+        "96a-cast-quick-menu",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.platform.battery.percent = Some(72);
+            ui.model_action(m, Action::PowerHold);
+            ui.model_action(m, Action::PowerHoldCancel);
+            m.navigation.modal_focus = 3;
+        }
+    );
+    case!(
+        "96b-cast-quick-menu-receiver",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.platform.battery.percent = Some(72);
+            m.cast_target = reborn_core::CastTarget::of(
+                cast_device(
+                    "5660c6866e52",
+                    "Living Room",
+                    reborn_core::CastKind::AirPlay2,
+                )
+                .device,
+            );
+            ui.model_action(m, Action::PowerHold);
+            ui.model_action(m, Action::PowerHoldCancel);
+            m.navigation.modal_focus = 3;
+        }
+    );
+    case!("96c-cast-searching", at(Screen::Cast, ""), |_, _| {});
+    case!("96d-cast-devices", at(Screen::Cast, ""), move |ui, m| {
+        use reborn_core::CastKind::{AirPlay1, AirPlay2, Chromecast};
+        ui.accent = orange;
+        let mut porch = cast_device("old", "Porch", Chromecast);
+        porch.found = false;
+        ui.cast = reborn_ui::CastView {
+            phase: reborn_ui::CastPhase::Found,
+            devices: vec![
+                porch,
+                cast_device("a", "Bedroom", Chromecast),
+                cast_device("b", "Living Room", AirPlay2),
+                cast_device("c", "Kitchen", AirPlay1),
+            ],
+        };
+        m.cast_target =
+            reborn_core::CastTarget::of(cast_device("b", "Living Room", AirPlay2).device);
+        m.navigation.focus = 2;
+    });
+    case!("96e-cast-none-found", at(Screen::Cast, ""), |ui, _| {
+        ui.cast.phase = reborn_ui::CastPhase::Empty;
+    });
+    case!("96f-cast-offline", at(Screen::Cast, ""), |ui, _| {
+        ui.cast.phase = reborn_ui::CastPhase::Offline;
+        ui.wifi.status = WifiStatus::Disconnected;
+    });
     // Playlists (Beta 6)
     let lists = || {
         let entry = |l: &str| reborn_core::playlist::PlaylistEntry {

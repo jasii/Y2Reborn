@@ -1,6 +1,6 @@
 //! The Quick Menu: holding Power opens it on any screen (Y2Linux #85). Wi-Fi, Bluetooth,
-//! Brightness, the sleep timer, Restart and Power Off, in the wheel's order over the panel's tiles
-//! (`views_quick`); holding on turns the player off as before.
+//! Brightness, Cast, the sleep timer, Restart and Power Off, in the wheel's order over the
+//! panel's tiles (`views_quick`); holding on turns the player off as before.
 use crate::*;
 use reborn_core::platform::ChargingState;
 
@@ -72,6 +72,8 @@ impl Ui {
             let level = format!("{}%", m.settings.brightness);
             rows.push(Item::new("Brightness", "quick:brightness").with_secondary(level));
         }
+        // Where the music plays: This Player, or the receiver the Cast page chose.
+        rows.push(Item::new("Cast", "quick:cast").with_secondary(m.cast_target.name()));
         let timer = match (m.sleep_timer, sleep_minutes_left(m)) {
             (None, _) => "Off".to_owned(),
             (Some(_), Some(left)) => format!("{} left", minutes_label(left)),
@@ -125,6 +127,7 @@ impl Ui {
             Some("quick:bluetooth") => Screen::Bluetooth,
             Some("quick:brightness") => Screen::SettingsDisplay,
             Some("quick:buttons") => Screen::Customize,
+            Some("quick:cast") => Screen::Cast,
             _ => return true,
         };
         self.adjusting_brightness = false;
@@ -150,6 +153,11 @@ impl Ui {
             "quick:buttons" => {
                 Self::close_modal(m);
                 self.run_command(m, &[], reborn_core::buttons::Command::RebornDefault)
+            }
+            "quick:cast" => {
+                Self::close_modal(m);
+                Self::go(m, Screen::Cast, "");
+                Effect::None
             }
             "quick:sleep" => {
                 Self::open_sleep_timer(m);

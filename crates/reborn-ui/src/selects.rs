@@ -304,6 +304,16 @@ impl Ui {
                 let key = &k["home_show:".len()..];
                 Effect::SetHomeShown(key.into(), !m.settings.home_shows(key))
             }
+            "cast_set:this" => Effect::SetCastTarget(reborn_core::CastTarget::ThisPlayer),
+            k if k.starts_with("cast_set:") => {
+                let id = &k["cast_set:".len()..];
+                let entry = self
+                    .cast
+                    .devices
+                    .iter()
+                    .find(|e| e.found && e.device.id == id)?;
+                Effect::SetCastTarget(reborn_core::CastTarget::of(entry.device.clone()))
+            }
             "output_set:wired" => Effect::Output(AudioOutput::Wired),
             k if k.starts_with("output_set:") => Effect::BluetoothDevice {
                 path: k["output_set:".len()..].into(),

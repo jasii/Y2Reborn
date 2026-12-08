@@ -1,0 +1,518 @@
+//! Quick Menu > Cast: finding the Chromecasts and AirPlay receivers while the Cast page is
+//! open, the receiver the music goes to, and the last one used (`<root>/state/cast.json`).
+//!
+//! The scan runs on its own thread (`reborn_platform::cast_discovery`). The page starts it when
+//! it opens and Wi-Fi is up, and stops it when the page closes or Wi-Fi goes; an answer to an
+//! older scan than the newest is dropped. Choosing a receiver records it as
+//! `AppModel::cast_target`; sending audio there comes with the steps after this one.
+use crate::*;
+use reborn_core::{CastDevice, CastKind, CastTarget};
+use reborn_platform::cast_discovery::{self as discovery, Kind, Scanner};
+use reborn_ui::{CastEntry, CastPhase, CastView};
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{channel, Sender, TryRecvError};
+
+/// Where the last-used receiver is kept, under the player's root.
+pub(crate) const STATE_FILE: &str = "state/cast.json";
+
+/// A scan that has found nothing after this long says so.
+const NOTHING_AFTER: Duration = Duration::from_secs(6);
+
+/// How long the worker listens between looks at its requests.
+const LISTEN: Duration = Duration::from_millis(100);
+
+/// What the worker is asked.
+enum Request {
+    /// Scan on the Wi-Fi address; answers carry `sequence`.
+    Scan {
+        sequence: u64,
+    },
+    Stop,
+}
+
+/// What the worker found, for the scan with the same `sequence`.
+pub(crate) struct Reply {
+    sequence: u64,
+    answer: Answer,
+}
+
+enum Answer {
+    /// Every receiver heard so far.
+    Devices(Vec<discovery::CastDevice>),
+    /// There is no address to scan from, or its socket would not open.
+    Unavailable,
+}
+
+/// Scans for receivers on its own thread, one scan at a time.
+struct Worker {
+    requests: Receiver<Request>,
+    replies: Sender<Reply>,
+}
+
+impl Worker {
+    fn run(self) {
+        let mut scan: Option<(u64, Scanner)> = None;
+        loop {
+            let request = if scan.is_some() {
+                match self.requests.try_recv() {
+                    Ok(request) => Some(request),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match self.requests.recv() {
+                    Ok(request) => Some(request),
+                    Err(_) => return,
+                }
+            };
+            match request {
+                Some(Request::Scan { sequence }) => {
+                    scan = Self::open(sequence);
+                    if scan.is_none() && self.say(sequence, Answer::Unavailable).is_err() {
+                        return;
+                    }
+                }
+                Some(Request::Stop) => scan = None,
+                None => {}
+            }
+            let Some((sequence, scanner)) = &mut scan else {
+                continue;
+            };
+            let sequence = *sequence;
+            // A failed send or read is not told: the page reads "No devices found" by itself.
+            let grew = scanner.step(Instant::now(), LISTEN).unwrap_or(false);
+            if grew {
+                let devices = scanner.directory().devices();
+                if self.say(sequence, Answer::Devices(devices)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn open(sequence: u64) -> Option<(u64, Scanner)> {
+        let address = reborn_platform::share::own_address()?;
+        Scanner::open(address, Instant::now())
+            .ok()
+            .map(|scanner| (sequence, scanner))
+    }
+
+    fn say(&self, sequence: u64, answer: Answer) -> Result<(), ()> {
+        self.replies
+            .send(Reply { sequence, answer })
+            .map_err(|_| ())
+    }
+}
+
+/// The saved file: the receiver last chosen.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    last: Option<CastDevice>,
+}
+
+impl Saved {
+    fn load(path: &Path) -> Saved {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write `.tmp`, then rename, so a power cut never leaves half a file.
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(
+            &tmp,
+            serde_json::to_vec(self).map_err(std::io::Error::other)?,
+        )?;
+        fs::rename(tmp, path)
+    }
+}
+
+/// A scan that is running for the open page.
+struct Scan {
+    sequence: u64,
+    started: Instant,
+}
+
+/// The receivers found, the last one chosen and the scan.
+pub(crate) struct Cast {
+    path: PathBuf,
+    requests: Option<Sender<Request>>,
+    replies: Receiver<Reply>,
+    sequence: u64,
+    scan: Option<Scan>,
+    found: Vec<discovery::CastDevice>,
+    unavailable: bool,
+    last: Option<CastDevice>,
+}
+
+fn kind_of(kind: Kind) -> CastKind {
+    match kind {
+        Kind::Chromecast => CastKind::Chromecast,
+        Kind::AirPlay1 => CastKind::AirPlay1,
+        Kind::AirPlay2 => CastKind::AirPlay2,
+    }
+}
+
+fn device_of(found: &discovery::CastDevice) -> CastDevice {
+    CastDevice {
+        id: found.id.clone(),
+        name: found.name.clone(),
+        kind: kind_of(found.kind),
+    }
+}
+
+/// What the Cast page shows: the last-used receiver first (greyed while the scan has not
+/// seen it), then the others as found, and how the scan is going.
+pub(crate) fn view(
+    online: bool,
+    scanning: Option<Duration>,
+    found: &[discovery::CastDevice],
+    last: Option<&CastDevice>,
+) -> CastView {
+    let seen = |id: &str| found.iter().any(|d| d.id == id);
+    let mut devices: Vec<CastEntry> = Vec::new();
+    if let Some(device) = last {
+        devices.push(CastEntry {
+            device: device.clone(),
+            found: online && seen(&device.id),
+        });
+    }
+    for item in found {
+        if last.is_some_and(|d| d.id == item.id) {
+            continue;
+        }
+        devices.push(CastEntry {
+            device: device_of(item),
+            found: true,
+        });
+    }
+    let phase = match scanning {
+        _ if !online => CastPhase::Offline,
+        _ if devices.iter().any(|e| e.found) => CastPhase::Found,
+        Some(elapsed) if elapsed < NOTHING_AFTER => CastPhase::Searching,
+        _ => CastPhase::Empty,
+    };
+    CastView { phase, devices }
+}
+
+impl Cast {
+    pub(crate) fn load(root: &Path) -> Cast {
+        let path = root.join(STATE_FILE);
+        let (requests, queue) = channel::<Request>();
+        let (replies_tx, replies) = channel();
+        let worker = Worker {
+            requests: queue,
+            replies: replies_tx,
+        };
+        let requests = std::thread::Builder::new()
+            .name("cast".into())
+            .spawn(move || worker.run())
+            .ok()
+            .map(|_| requests);
+        Cast {
+            last: Saved::load(&path).last,
+            path,
+            requests,
+            replies,
+            sequence: 0,
+            scan: None,
+            found: Vec::new(),
+            unavailable: false,
+        }
+    }
+
+    /// `device` is the one last used: listed first from now on, and again after a restart.
+    fn remember(&mut self, device: &CastDevice) -> std::io::Result<()> {
+        self.last = Some(device.clone());
+        Saved {
+            last: self.last.clone(),
+        }
+        .save(&self.path)
+    }
+
+    fn send(&mut self, request: Request) {
+        if self
+            .requests
+            .as_ref()
+            .is_some_and(|requests| requests.send(request).is_err())
+        {
+            self.requests = None;
+        }
+    }
+
+    /// Start or stop the scan to match whether the page wants one.
+    fn follow(&mut self, wanted: bool) {
+        match (wanted, self.scan.is_some()) {
+            (true, false) => {
+                self.sequence += 1;
+                self.found.clear();
+                self.unavailable = false;
+                self.scan = Some(Scan {
+                    sequence: self.sequence,
+                    started: Instant::now(),
+                });
+                self.send(Request::Scan {
+                    sequence: self.sequence,
+                });
+            }
+            (false, true) => {
+                self.scan = None;
+                self.send(Request::Stop);
+            }
+            _ => {}
+        }
+    }
+
+    /// Take the worker's answers; those of an older scan than the one running are dropped.
+    fn collect(&mut self) -> bool {
+        let mut changed = false;
+        let current = self.scan.as_ref().map(|scan| scan.sequence);
+        while let Ok(reply) = self.replies.try_recv() {
+            if Some(reply.sequence) != current {
+                continue;
+            }
+            changed = true;
+            match reply.answer {
+                Answer::Devices(devices) => self.found = devices,
+                Answer::Unavailable => self.unavailable = true,
+            }
+        }
+        changed
+    }
+}
+
+impl Runtime {
+    /// Once per tick: the scan follows the page and Wi-Fi, and the page reads what it found.
+    pub(crate) fn cast_tick(&mut self) {
+        let online = matches!(
+            self.ui.wifi.status,
+            WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
+        );
+        let wanted = online && self.model.screen == Screen::Cast;
+        self.cast.follow(wanted);
+        self.cast.collect();
+        let scanning = self.cast.scan.as_ref().map(|scan| scan.started.elapsed());
+        // Nothing to look with counts as a scan that found nothing, at once.
+        let scanning = scanning.map(|elapsed| {
+            if self.cast.unavailable {
+                NOTHING_AFTER
+            } else {
+                elapsed
+            }
+        });
+        let view = view(online, scanning, &self.cast.found, self.cast.last.as_ref());
+        if view != self.ui.cast {
+            self.ui.cast = view;
+            self.dirty.mark_render();
+        }
+    }
+
+    /// Cast > a receiver or This Player: that is where the music goes now. A receiver is
+    /// remembered as the last used.
+    pub(crate) fn set_cast_target(&mut self, target: CastTarget) {
+        if let Some(device) = target.device() {
+            if let Err(error) = self.cast.remember(device) {
+                self.log.emit(
+                    Level::Warn,
+                    "cast",
+                    "cast_state_not_saved",
+                    &error.to_string(),
+                    None,
+                    json!({}),
+                );
+            }
+        }
+        self.model.cast_target = target;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn found(id: &str, name: &str, kind: Kind) -> discovery::CastDevice {
+        discovery::CastDevice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+            address: Ipv4Addr::new(10, 0, 0, 9),
+            port: 7000,
+            raop_port: None,
+            txt: Vec::new(),
+        }
+    }
+
+    fn remembered(id: &str, name: &str, kind: CastKind) -> CastDevice {
+        CastDevice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        }
+    }
+
+    fn ids(view: &CastView) -> Vec<(&str, bool)> {
+        view.devices
+            .iter()
+            .map(|e| (e.device.id.as_str(), e.found))
+            .collect()
+    }
+
+    #[test]
+    fn the_page_says_searching_then_nothing_found_after_six_seconds() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(view(true, secs(0), &[], None).phase, CastPhase::Searching);
+        assert_eq!(view(true, secs(5), &[], None).phase, CastPhase::Searching);
+        assert_eq!(view(true, secs(6), &[], None).phase, CastPhase::Empty);
+        assert_eq!(view(true, None, &[], None).phase, CastPhase::Empty);
+    }
+
+    #[test]
+    fn without_wi_fi_the_page_says_so_and_greys_the_remembered_receiver() {
+        let last = remembered("a", "Den", CastKind::AirPlay2);
+        let list = [found("a", "Den", Kind::AirPlay2)];
+        let page = view(false, None, &list, Some(&last));
+        assert_eq!(page.phase, CastPhase::Offline);
+        assert_eq!(ids(&page), [("a", false)]);
+    }
+
+    #[test]
+    fn the_last_used_receiver_is_listed_first_and_greyed_until_it_is_found() {
+        let last = remembered("z", "Zed", CastKind::Chromecast);
+        let list = [found("a", "Den", Kind::AirPlay1)];
+        let secs = Some(Duration::from_secs(1));
+        let page = view(true, secs, &list, Some(&last));
+        assert_eq!(ids(&page), [("z", false), ("a", true)]);
+        assert_eq!(page.phase, CastPhase::Found);
+        // Seen: first, once, and with the name it has now.
+        let list = [
+            found("a", "Den", Kind::AirPlay1),
+            found("z", "Zed Room", Kind::Chromecast),
+        ];
+        let page = view(true, secs, &list, Some(&last));
+        assert_eq!(ids(&page), [("z", true), ("a", true)]);
+        // Only the remembered one, not seen: still searching, nothing to choose.
+        let page = view(true, secs, &[], Some(&last));
+        assert_eq!(page.phase, CastPhase::Searching);
+        let page = view(true, Some(NOTHING_AFTER), &[], Some(&last));
+        assert_eq!(
+            (page.phase, ids(&page)),
+            (CastPhase::Empty, vec![("z", false)])
+        );
+    }
+
+    #[test]
+    fn the_kinds_map_one_to_one() {
+        assert_eq!(kind_of(Kind::Chromecast), CastKind::Chromecast);
+        assert_eq!(kind_of(Kind::AirPlay1), CastKind::AirPlay1);
+        assert_eq!(kind_of(Kind::AirPlay2), CastKind::AirPlay2);
+    }
+
+    /// A `Cast` with no worker behind it; the tests give it the channels they need.
+    fn cast_in(dir: &Path) -> Cast {
+        let (_, replies) = channel::<Reply>();
+        Cast {
+            path: dir.join(STATE_FILE),
+            requests: None,
+            replies,
+            sequence: 0,
+            scan: None,
+            found: Vec::new(),
+            unavailable: false,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_to_an_older_scan_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("reborn-cast-{}", std::process::id()));
+        let (replies_tx, replies) = channel();
+        let mut cast = cast_in(&dir);
+        cast.replies = replies;
+        cast.follow(true);
+        assert_eq!(cast.sequence, 1);
+        let mine = vec![found("a", "Den", Kind::AirPlay1)];
+        let said = |sequence, devices| Reply {
+            sequence,
+            answer: Answer::Devices(devices),
+        };
+        // The page closed and opened again: scan 2 is the one wanted.
+        cast.follow(false);
+        cast.follow(true);
+        assert_eq!(cast.sequence, 2);
+        assert!(replies_tx.send(said(1, mine.clone())).is_ok());
+        assert!(!cast.collect(), "scan 1 is over");
+        assert!(cast.found.is_empty());
+        assert!(replies_tx.send(said(2, mine)).is_ok());
+        assert!(cast.collect());
+        assert_eq!(cast.found.len(), 1);
+        // Closed: nothing is taken any more.
+        cast.follow(false);
+        assert!(replies_tx.send(said(2, Vec::new())).is_ok());
+        assert!(!cast.collect());
+        assert_eq!(cast.found.len(), 1);
+    }
+
+    #[test]
+    fn a_new_scan_starts_from_nothing_and_asks_the_worker() {
+        let dir = std::env::temp_dir().join(format!("reborn-cast-ask-{}", std::process::id()));
+        let (requests, queue) = channel::<Request>();
+        let mut cast = cast_in(&dir);
+        cast.requests = Some(requests);
+        cast.found = vec![found("a", "Den", Kind::AirPlay1)];
+        cast.follow(true);
+        assert!(cast.found.is_empty());
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(Request::Scan { sequence: 1 })
+        ));
+        cast.follow(true);
+        assert!(queue.try_recv().is_err(), "one scan at a time");
+        cast.follow(false);
+        assert!(matches!(queue.try_recv(), Ok(Request::Stop)));
+    }
+
+    #[test]
+    fn the_last_receiver_is_saved_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("reborn-cast-save-{}", std::process::id()));
+        let path = dir.join(STATE_FILE);
+        let device = remembered("a", "Den", CastKind::AirPlay2);
+        let mut cast = cast_in(&dir);
+        assert!(cast.remember(&device).is_ok());
+        assert_eq!(cast.last, Some(device.clone()));
+        assert_eq!(Saved::load(&path).last, Some(device));
+        assert!(!path.with_extension("json.tmp").exists());
+        // A file that is not ours reads as nothing remembered.
+        assert!(fs::write(&path, b"{not json").is_ok());
+        assert_eq!(Saved::load(&path).last, None);
+        assert_eq!(Saved::load(&dir.join("missing.json")).last, None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_worker_scans_from_a_request_and_stops_when_its_owner_goes() {
+        let (requests, queue) = channel::<Request>();
+        let (replies_tx, replies) = channel();
+        let worker = Worker {
+            requests: queue,
+            replies: replies_tx,
+        };
+        let thread = std::thread::spawn(move || worker.run());
+        assert!(requests.send(Request::Scan { sequence: 7 }).is_ok());
+        // Without a network the scan may not open; either way the worker answers or listens
+        // and goes when its owner does.
+        std::thread::sleep(Duration::from_millis(300));
+        for reply in replies.try_iter() {
+            assert_eq!(reply.sequence, 7);
+        }
+        assert!(requests.send(Request::Stop).is_ok());
+        drop(requests);
+        assert!(thread.join().is_ok());
+    }
+}

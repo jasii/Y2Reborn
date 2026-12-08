@@ -274,3 +274,47 @@ Stations, Remove), `reborn_core::redact` (address redaction). The plan is `.ai/t
 
 Previews: `target-previews/subwave/{native,classic}/98s..98v` (Now Playing with a song and with the DJ, My
 Stations, a station's menu with Remove).
+
+## Casting (Quick Menu > Cast)
+
+Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; the audio paths come in later steps.
+
+- **Quick Menu:** a **Cast** tile between Brightness and the lower row shows where the music goes ("This Player",
+  or the receiver's name). Select (or hold Select) opens the Cast page (`Screen::Cast`); the panel is 46 px
+  taller for the tile (`views_quick.rs`).
+- **Cast page:** This Player, then the receivers found, each with its kind (Chromecast, AirPlay, AirPlay 2) and a
+  check on the target. The last receiver used (`<root>/state/cast.json`, `{"last": {id, name, kind}}`) stands first,
+  greyed while a scan has not seen it. The last row says what the scan is doing: "Searching…", "No devices found"
+  (after 6 s with nothing) or "Connect to Wi-Fi first" (Wi-Fi not connected). Choosing a receiver stores it as
+  `AppModel::cast_target` (`reborn_core::CastTarget`: `ThisPlayer`, `Chromecast`, `AirPlay1`, `AirPlay2`, one
+  variant per kind so each later step matches exhaustively). The target is not saved across restarts and nothing
+  is routed yet.
+- **Discovery:** `reborn_platform::cast_discovery` (std only, no new crates): mDNS questions over UDP to
+  224.0.0.251:5353 for `_googlecast._tcp`, `_raop._tcp` and `_airplay._tcp` from a socket bound to the Wi-Fi
+  address (`share::own_address`), asking for unicast answers, so nothing listens on port 5353 and no Avahi runs.
+  Queries go at 0, 2 and 4 s, then every 10 s, while the page is open; each asks for the instances' missing SRV,
+  TXT and A records by name as well, since an answer from an ordinary port need not carry them. PTR/SRV/TXT/A are
+  parsed with name compression (backward pointers only, at most 16 jumps); a malformed packet is dropped.
+- **Merging:** a Chromecast takes its name from TXT `fn` and its id from `id`. AirPlay's `_raop._tcp` instance is
+  `<MAC>@<Name>`, `_airplay._tcp`'s is `<Name>` with TXT `deviceid`; the MAC pairs the two into one device. It is
+  AirPlay 2 when the features (`ft` in RAOP, `features` in AirPlay: two hex words, low then high) have bit 38
+  (SupportsUnifiedMediaControl) or bit 48 (SupportsTransientPairing) set, from the public AirPlay notes
+  (openairplay's unofficial specification, Emanuele Cozzi's AirPlay 2 notes); otherwise AirPlay 1. An AirPlay 2
+  device's `port` is the AirPlay service's, with the RAOP port kept as `raop_port` for a fallback.
+- **Worker:** `app/reborn/src/cast.rs`, the shape of `navidrome.rs`: requests (`Scan { sequence }`, `Stop`) and
+  replies carrying the sequence; an answer to an older scan than the one running is dropped. Scan starts when
+  the page is open and Wi-Fi is connected, and stops when either ends.
+- **Linux interface:** the socket is bound to the Wi-Fi address and Linux sends multicast out of the interface that
+  address belongs to. `std` cannot set `IP_MULTICAST_IF`; on a Mac with several interfaces the route decides.
+- **Host tool:** `crates/reborn-platform/examples/cast_scan.rs` includes the discovery file, so it builds on a Mac
+  (where the platform crate cannot, because of D-Bus), without cargo:
+
+      rustc --edition 2021 -O crates/reborn-platform/examples/cast_scan.rs -o cast-scan && ./cast-scan 8
+
+  It prints each device with its kind, address, ports, id and TXT records. The module's tests run the same way
+  with `rustc --edition 2021 --test crates/reborn-platform/examples/cast_scan.rs -o t && ./t`.
+- **Ratchet:** run it from `/Users/macserver/Y2Reborn` detached at `feat/casting`, then restore main:
+  `cd /Users/macserver/Y2Reborn && git checkout -q --detach feat/casting && cd /Users/macserver/Y2Linux && python3 tools/development/code-quality.py; cd /Users/macserver/Y2Reborn && git checkout -q main`.
+
+Previews: `target-previews/casting/{native,classic}/96a..96f` (Quick Menu with the Cast row, with a receiver as the
+target; the Cast page searching, with receivers, with none found, offline).

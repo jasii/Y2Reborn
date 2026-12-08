@@ -105,6 +105,7 @@ fn native_screen(
         | Screen::Balance
         | Screen::ScreenTimeout
         | Screen::Output
+        | Screen::Cast
         | Screen::HeadphoneLevel
         | Screen::DacFilter
         | Screen::Theme
@@ -203,6 +204,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::Balance => keys!("balance"),
         Screen::ScreenTimeout => keys!("screen_off"),
         Screen::Output => keys!("output"),
+        Screen::Cast => keys!("cast"),
         Screen::HeadphoneLevel => keys!("headphone_level"),
         Screen::DacFilter => keys!("dac_filter"),
         Screen::ErrorReports => keys!("error_reports"),
@@ -869,6 +871,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::Balance => "Balance".into(),
         Screen::ScreenTimeout => "Screen Off After".into(),
         Screen::Output => "Output".into(),
+        Screen::Cast => "Cast".into(),
         Screen::HeadphoneLevel => "Headphone Level".into(),
         Screen::DacFilter => "DAC Filter".into(),
         Screen::ErrorReports if filter == "save" => "Save Report".into(),

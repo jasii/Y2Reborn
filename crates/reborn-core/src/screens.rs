@@ -27,6 +27,8 @@ pub enum Screen {
     Settings,
     Wifi,
     Bluetooth,
+    /// Quick Menu > Cast: This Player and the receivers found on the network.
+    Cast,
     PcTransfer,
     SettingsAudio,
     Equalizer,

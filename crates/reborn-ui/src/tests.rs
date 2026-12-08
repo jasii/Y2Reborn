@@ -1475,12 +1475,14 @@ fn the_quick_menu_switches_radios_sets_brightness_and_turns_off() {
             "quick:wifi",
             "quick:bluetooth",
             "quick:brightness",
+            "quick:cast",
             "quick:sleep",
             "quick:restart",
             "quick:power_off"
         ]
     );
     assert_eq!(m.navigation.modal_focus, 2, "it opens on Brightness");
+    assert_eq!(row("quick:cast").secondary, "This Player");
     assert_eq!(row("quick:brightness").secondary, "60%");
     assert_eq!(row("quick:wifi").secondary, "Home");
     assert_eq!(row("quick:bluetooth").secondary, "AirPods Pro");
@@ -1509,7 +1511,7 @@ fn the_quick_menu_switches_radios_sets_brightness_and_turns_off() {
     assert_eq!(m.navigation.modal, Some(Modal::QuickMenu));
     assert!(ui.modal_copy(&m).1.is_empty() || ui.modal_copy(&m).1.starts_with("Battery"));
     // The sleep timer opens its picker.
-    assert_eq!(select(&mut ui, &mut m, 3), Effect::None);
+    assert_eq!(select(&mut ui, &mut m, 4), Effect::None);
     assert_eq!(m.navigation.modal, Some(Modal::SleepTimer));
     // While an update installs, Restart and Power Off wait.
     ui.model_action(&mut m, Action::Back);
@@ -1521,8 +1523,150 @@ fn the_quick_menu_switches_radios_sets_brightness_and_turns_off() {
         .filter(|r| r.key.starts_with("quick:p") || r.key == "quick:restart")
         .all(|r| !r.enabled));
     m.platform.busy = None;
-    assert_eq!(select(&mut ui, &mut m, 5), Effect::PowerOff);
+    assert_eq!(select(&mut ui, &mut m, 6), Effect::PowerOff);
     assert_eq!(m.navigation.modal, None);
+}
+
+fn cast_device(id: &str, name: &str, kind: reborn_core::CastKind) -> reborn_core::CastDevice {
+    reborn_core::CastDevice {
+        id: id.into(),
+        name: name.into(),
+        kind,
+    }
+}
+
+fn cast_entry(id: &str, name: &str, kind: reborn_core::CastKind, found: bool) -> CastEntry {
+    CastEntry {
+        device: cast_device(id, name, kind),
+        found,
+    }
+}
+
+fn cast_page_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {
+    crate::pages::page(ui, m, &[]).rows
+}
+
+#[test]
+fn the_quick_menu_cast_row_shows_the_target_and_opens_the_cast_page() {
+    use reborn_core::{CastKind, CastTarget};
+    let mut ui = radios();
+    let mut m = app(Screen::Albums);
+    ui.model_action(&mut m, Action::PowerHold);
+    let row = |ui: &Ui, m: &AppModel| {
+        ui.modal_rows(m, &[])
+            .into_iter()
+            .find(|r| r.key == "quick:cast")
+            .unwrap()
+    };
+    assert_eq!(row(&ui, &m).label, "Cast");
+    assert_eq!(row(&ui, &m).secondary, "This Player");
+    let den = cast_device("2811a5b364df", "Den", CastKind::AirPlay2);
+    m.cast_target = CastTarget::of(den);
+    assert_eq!(row(&ui, &m).secondary, "Den");
+    assert!(drawn_text(&ui.draw(&m, &m.library.tracks, false)).contains("Den"));
+    // Select leaves the menu for the page; Back returns to the screen it was opened on.
+    m.navigation.modal_focus = 3;
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    assert_eq!(m.navigation.modal, None);
+    assert_eq!(m.screen, Screen::Cast);
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(m.screen, Screen::Albums);
+    // Holding Select on the row opens the page as well.
+    ui.model_action(&mut m, Action::PowerHold);
+    m.navigation.modal_focus = 3;
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(m.screen, Screen::Cast);
+}
+
+#[test]
+fn the_cast_page_lists_this_player_then_the_receivers_and_chooses_one() {
+    use reborn_core::{CastKind, CastTarget};
+    let mut ui = radios();
+    let mut m = app(Screen::Cast);
+    ui.cast = CastView {
+        phase: CastPhase::Found,
+        devices: vec![
+            cast_entry("2811a5b364df", "Den", CastKind::AirPlay2, true),
+            cast_entry("abc", "Kitchen", CastKind::Chromecast, true),
+            cast_entry("5855ca1ae288", "Study", CastKind::AirPlay1, true),
+        ],
+    };
+    let rows = cast_page_rows(&ui, &m);
+    let labels: Vec<_> = rows
+        .iter()
+        .map(|r| (r.label.as_str(), r.secondary.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("This Player", ""),
+            ("Den", "AirPlay 2"),
+            ("Kitchen", "Chromecast"),
+            ("Study", "AirPlay"),
+        ]
+    );
+    assert!(matches!(rows[0].kind, RowKind::Check(true)));
+    assert!(matches!(rows[1].kind, RowKind::Check(false)));
+    assert_eq!(crate::screens::screen_title(&m), "Cast");
+    // Choosing a receiver records it as the target, and the check follows it.
+    m.navigation.focus = 2;
+    let effect = ui.model_action(&mut m, Action::Select);
+    let target = CastTarget::of(cast_device("abc", "Kitchen", CastKind::Chromecast));
+    assert_eq!(effect, Effect::SetCastTarget(target.clone()));
+    m.cast_target = target;
+    let rows = cast_page_rows(&ui, &m);
+    assert!(matches!(rows[0].kind, RowKind::Check(false)));
+    assert!(matches!(rows[2].kind, RowKind::Check(true)));
+    m.navigation.focus = 0;
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetCastTarget(CastTarget::ThisPlayer)
+    );
+    assert!(drawn_text(&ui.draw(&m, &m.library.tracks, false)).contains("Kitchen"));
+}
+
+#[test]
+fn the_cast_page_says_what_the_scan_is_doing() {
+    use reborn_core::CastKind;
+    let mut ui = radios();
+    let m = app(Screen::Cast);
+    let last = |ui: &Ui| cast_page_rows(ui, &m).pop().unwrap();
+    for (phase, text) in [
+        (CastPhase::Searching, "Searching…"),
+        (CastPhase::Empty, "No devices found"),
+        (CastPhase::Offline, "Connect to Wi-Fi first"),
+    ] {
+        ui.cast = CastView {
+            phase,
+            devices: vec![],
+        };
+        let row = last(&ui);
+        assert_eq!((row.label.as_str(), row.enabled), (text, false));
+        assert!(drawn_text(&ui.draw(&m, &m.library.tracks, false)).contains(text));
+    }
+    // With receivers there is no status row; a remembered one the scan has not seen is
+    // listed, greyed and not chosen.
+    ui.cast = CastView {
+        phase: CastPhase::Found,
+        devices: vec![
+            cast_entry("old", "Porch", CastKind::Chromecast, false),
+            cast_entry("new", "Den", CastKind::AirPlay1, true),
+        ],
+    };
+    let rows = cast_page_rows(&ui, &m);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].label, "Porch");
+    assert!(!rows[1].enabled && rows[2].enabled);
+    let mut m = m;
+    assert_eq!(ui.select_row(&mut m, &[], "cast_set:old"), Effect::None);
+    assert_eq!(
+        ui.select_row(&mut m, &[], "cast_set:new"),
+        Effect::SetCastTarget(reborn_core::CastTarget::of(cast_device(
+            "new",
+            "Den",
+            CastKind::AirPlay1
+        )))
+    );
 }
 
 #[test]
