@@ -468,3 +468,63 @@ playable yet (a later step).
 
 Previews: `target-previews/casting/{native,classic}/96j..96k` (Now Playing with an AirPlay output, the
 password-needed note).
+
+## Step 5: AirPlay 2 output
+
+AirPlay 2 receivers (HomePod, Apple TV, Sonos, Bose, shairport-sync with nqptp) are sent to on the AirPlay 1
+architecture: the same `Link`/sink shape, ALAC framing (verbatim frames, 352 frames per packet), RTP ring and
+retransmit, latency, volume and loss handling (`raop/stream.rs` is shared; `Cipher` and `Clock` say what differs).
+`CastTarget::AirPlay2` is now selectable on the Cast page; AirPlay 1 is chosen for devices that only have `_raop`.
+
+- **Files:** `crates/reborn-platform/src/raop/airplay2/`: `session.rs` (RTSP to `_airplay._tcp` port 7000, `GET /info`,
+  pairing, SETUP, SETPEERS, RECORD, `PinSession`), `bplist.rs` (the binary plist subset, hand written; reads Apple's
+  16-byte integers), `tlv8.rs`, `srp.rs` (SRP-6a 3072, SHA-512, "Pair-Setup"), `pairing.rs` (transient and PIN
+  pair-setup, pair-verify), `channel.rs` (the HAP framed ChaCha20-Poly1305 control channel), `crypto.rs` (HKDF,
+  X25519, Ed25519, audio sealing), `ptp.rs` (a minimal PTP master), `store.rs` (pairings), and the in-test fake
+  accessory/receiver (`fake_accessory_tests.rs`). Host tool: `cargo run -p reborn-platform --example airplay2_send --
+  <ip> <file.wav | --info> [--port N] [--volume N]`. App: `app/reborn/src/airplay.rs` (the AirPlay 2 target and
+  fallback), `airplay_pin.rs` (the code entry), `cast.rs`.
+- **Pairing:** a receiver that advertises features bit 48 (transient pairing) is paired with transient pair-setup
+  (X-Apple-HKP 4, PIN "3939"); the SRP key is the control channel secret. A receiver that wants a code (an Apple TV)
+  answers with an error: the player sends `POST /pair-pin-start`, the receiver shows a code, the Reborn keyboard
+  asks for it (digits layer, "Pair"), M1..M6 follow, and the Ed25519 long-term keys are kept in
+  `<root>/state/airplay-pairings.json` (0600, keyed by device id). Every later session runs pair-verify with them.
+  A receiver that forgot the pairing drops it and asks for a code again. A wrong code says "Wrong code. Try again."
+  on the keyboard and asks the receiver for a new one.
+- **Errors in words:** "Wrong code. Try again.", "The device refused to pair.", "The device is busy. Try again in a
+  minute.", the timing-unsupported sentence (what is missing, precisely) and "This AirPlay device needs a password".
+- **Fallback:** AirPlay 2 is preferred when a device has both. If AirPlay 2 fails (not for a code, not for busy) and
+  the device has `_raop`, the player logs `airplay_fallback` ("AirPlay 2 failed (...); using AirPlay 1") and connects
+  with AirPlay 1.
+- **Timing:** NTP is offered first. A receiver that refuses it (shairport-sync: "can not handle NTP streams") gets a
+  second connection with PTP: the player is the PTP master (Announce, Sync, Follow_Up sent from UDP ports 319/320 to
+  the receiver's 319/320) and tells the receiver with SETPEERS. Binding 319/320 needs root (the player runs as root)
+  and no other PTP daemon on the host; otherwise the answer is "PTP port N is not available here: ...".
+- **Audio:** RTP header, ChaCha20-Poly1305 of the verbatim ALAC frame under the 32-byte `shk`, the 16-byte tag and an
+  8-byte nonce (a per-stream packet counter, little endian; the header bytes 4..12 are the AAD). Sync packets are
+  0xd7 under PTP (latency 77175 frames), 0xd4 under NTP. `POST /feedback` every 2 s keeps the session (this replaces
+  the OPTIONS keepalive of AirPlay 1). Volume, FLUSH and TEARDOWN as AirPlay 1.
+- **Keepalive fix (also AirPlay 1):** the keepalive timer was reset on every loop turn, so it never fired. It resets
+  only on a real request now.
+- **Tests:** unit tests for the bplist round trip, TLV8, SRP (RFC 5054 vector and a test server), HKDF and the
+  framing, pair-verify against the fake accessory, the sealed packet layout; the fake accessory and receiver cover
+  transient pairing, a wrong code, the error codes, PIN pairing, pair-verify, an impostor, the whole session (ordered
+  methods, SETUP plists, volume, sealed music that opens and matches the PCM, unique nonces, syncs, feedback,
+  TEARDOWN), the NTP refusal and PTP retry, and a receiver that needs a code. App and UI tests: the AirPlay 2 target
+  and fallback, the password refusal, the code keyboard (digits layer, short code kept, `Effect::AirPlayPin`), the
+  output name and "Casting to" for AirPlay 2.
+- **Real receiver test:** shairport-sync AirPlay 2 (with nqptp) in Docker on a private network (never a household
+  device): `airplay2_send <ip> tone.wav` paired transiently, opened the HAP channel, ran as PTP master and sent the
+  3-second 440 Hz (left) / 660 Hz (right) tone; the pipe backend received it with the same frequencies, duration and
+  amplitude (after the receiver's own resampling to 48 kHz S32, so not checkable bit for bit). The receiver applies its
+  own volume curve.
+- **Bose `GET /info` (read only; nothing was streamed or paired):** supports transient pairing (bit 48) and PTP
+  (bit 41), no PIN or password flags (statusFlags 4). It should work through transient pairing and PTP.
+- **Not tried:** PIN pairing against a real device (only the fake accessory), the NTP-in-AirPlay-2 path against a real
+  device (only the fake), the event channel (`eventPort` is not connected; shairport does not need it), a real Apple
+  TV or HomePod, and PTP as non-root on the player.
+- **Checks:** `tools/dev/check-docker.sh`: fmt and clippy clean; tests match the baseline (the same 20 `reborn`, 28
+  `reborn-media` and 1 `reborn-platform` failures as above, nothing new). The ratchet passes.
+
+Previews: `target-previews/casting/{native,classic}/96l..96o` (the code entry, a wrong code, pairing refused, Now
+Playing on an AirPlay 2 device).
