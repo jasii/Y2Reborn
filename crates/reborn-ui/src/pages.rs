@@ -501,6 +501,8 @@ fn navidrome(ui: &Ui) -> Page {
             "navidrome_sync_format",
             n.sync_format.clone(),
         ),
+        row("Send plays to Navidrome", "navidrome_send_plays", "")
+            .with_kind(RowKind::Toggle(n.send_plays)),
         row("Cache Size", "navidrome_cache_size", n.cache_size.clone()),
         row("Clear Cache", "navidrome_clear_cache", ""),
         row("Sign Out", "confirm:navidrome_sign_out", ""),

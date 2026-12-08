@@ -205,3 +205,23 @@ Synced albums and playlists carry a check mark and "On this player" in browse li
 - Playing a synced song uses the local file (`Setup::synced_file`), so it needs no network.
 
 Previews: `target-previews/navidrome/{native,classic}/99a..99m`.
+
+## Plays sent to Navidrome
+
+Settings > Navidrome > "Send plays to Navidrome" (on by default). A song streamed from the server, or a synced
+file (its path is mapped to the server's id through the sync manifest, `navidrome_scrobble::id_of`), reports to
+the server's `scrobble` call.
+
+- Play start: `submission=false` (Now Playing), only while the player is online anyway. A missed one is not sent
+  late.
+- Play counted: `submission=true` with `time=` the start in Unix milliseconds. The rule is Last.fm's
+  (`reborn_core::scrobble::threshold_ms`: half the song, at most four minutes of heard time; seeks and pauses add
+  nothing). A play that counts before the clock is trusted is stamped once it is.
+- Offline: counted plays wait in `<root>/state/navidrome-scrobbles.json` (atomic rewrite, at most 1000, the oldest
+  go first) and are sent in order when Wi-Fi is up. Nothing wakes Wi-Fi for a scrobble. A failure that may pass
+  (network, server down) retries after a minute; a play the server refuses for good (song gone, not authorized) is
+  dropped.
+- Off: nothing is followed or queued. Songs that are not the server's are never reported.
+- Code: `reborn_platform::navidrome_scrobble` (`Reporter`, `Queue`, `flush`), `app/reborn/src/navidrome_plays.rs`.
+
+Previews: `target-previews/navidrome/{native,classic}/99n`.

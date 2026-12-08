@@ -361,6 +361,9 @@ impl Ui {
             "navidrome_sync_format" => {
                 Effect::Navidrome(reborn_core::NavidromeRequest::NextSyncFormat)
             }
+            "navidrome_send_plays" => {
+                Effect::Navidrome(reborn_core::NavidromeRequest::ToggleSendPlays)
+            }
             "navidrome_cache_size" => {
                 Effect::Navidrome(reborn_core::NavidromeRequest::NextCacheSize)
             }

@@ -25,6 +25,7 @@ fn signed_in_navidrome() -> reborn_ui::NavidromeView {
         user: "luca".into(),
         quality: "Original".into(),
         sync_format: "Opus 192".into(),
+        send_plays: true,
         cache_size: "1 GB".into(),
         status: None,
         busy: false,
@@ -2061,6 +2062,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..signed_in_navidrome()
             };
             m.navigation.focus = 2;
+        }
+    );
+    case!(
+        "99n-navidrome-send-plays-off",
+        at(Screen::Navidrome, ""),
+        |ui, m| {
+            ui.navidrome = reborn_ui::NavidromeView {
+                send_plays: false,
+                ..signed_in_navidrome()
+            };
+            m.navigation.focus = 5;
         }
     );
     // Navidrome library (home entry, pages, loading and error states).

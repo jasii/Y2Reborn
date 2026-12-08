@@ -686,6 +686,8 @@ pub enum NavidromeRequest {
     /// Streaming Quality, Sync Format and Cache Size step to their next value.
     NextQuality,
     NextSyncFormat,
+    /// Send plays to the server: on or off.
+    ToggleSendPlays,
     NextCacheSize,
     ClearCache,
     /// Read a page of the library from the server.
@@ -845,6 +847,7 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::SignOut => f.write_str("SignOut"),
             Self::NextQuality => f.write_str("NextQuality"),
             Self::NextSyncFormat => f.write_str("NextSyncFormat"),
+            Self::ToggleSendPlays => f.write_str("ToggleSendPlays"),
             Self::NextCacheSize => f.write_str("NextCacheSize"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse(browse) => write!(f, "Browse({browse:?})"),

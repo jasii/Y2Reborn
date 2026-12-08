@@ -1651,6 +1651,7 @@ impl MainLoop {
         rt.whats_new_tick();
         rt.lost_peer_tick();
         rt.scrobble_tick();
+        rt.navidrome_plays_tick();
         rt.note_history();
         rt.lastfm_tick();
     }
