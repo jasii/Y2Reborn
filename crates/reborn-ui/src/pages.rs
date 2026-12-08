@@ -1485,9 +1485,10 @@ pub(crate) fn sub_page(key: &str) -> Option<(Screen, String)> {
 /// Settings > System: the player itself (owner, 9.2.10: About & Updates grew Error Reports, the
 /// version and a reset; the clock sat in Display).
 fn system_menu(ui: &Ui, m: &AppModel) -> Page {
-    let mut rows =
-        vec![row("Software Update", "software_update", update_row_summary(m))
-            .with_kind(RowKind::Chevron)];
+    let mut rows = vec![
+        row("Software Update", "software_update", update_row_summary(m))
+            .with_kind(RowKind::Chevron),
+    ];
     // The player's Bluetooth name (#217), when the platform tells it: Settings v2 took it out of
     // About, where nobody looked for it.
     if let Some(name) = &ui.bluetooth.name {
