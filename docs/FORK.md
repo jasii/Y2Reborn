@@ -34,13 +34,13 @@ so conflicts should be rare. Keep `OFFICIAL_UPDATES = false` when resolving them
 ## Checking on Linux
 
 Reborn links Linux-only libraries (D-Bus, DRM, ALSA, FFmpeg), so it does not build on macOS. Run
-`tools/dev/check-docker.sh [tree]` instead: it builds the `reborn-check:1.99.0` image once (Rust 1.99.0 from
+`tools/dev/check-docker.sh [tree]` instead: it builds the `reborn-check:1.99.0-ssl` image once (Rust 1.99.0 from
 `rust-toolchain.toml` plus the dev libraries) and runs `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` and `cargo test --workspace --locked --no-fail-fast`.
 
 The Y2Linux code-quality ratchet must also pass (no unsafe, unwrap/expect, allow or long-line regressions). It keys
 paths on a directory named `Y2Reborn`, so run it against this branch through that checkout, then restore main:
-`cd /Users/macserver/Y2Reborn && git checkout -q --detach feat/navidrome && cd /Users/macserver/Y2Linux && python3 tools/development/code-quality.py; cd /Users/macserver/Y2Reborn && git checkout -q main`.
+`cd /Users/macserver/Y2Reborn && git checkout -q --detach feat/casting && cd /Users/macserver/Y2Linux && python3 tools/development/code-quality.py; cd /Users/macserver/Y2Reborn && git checkout -q main`.
 
 ## Known container test failures
 
@@ -277,7 +277,8 @@ Stations, a station's menu with Remove).
 
 ## Casting (Quick Menu > Cast)
 
-Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; the audio paths come in later steps.
+Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; step 2 is Chromecast control (below);
+step 3 is the HTTP server for local songs.
 
 - **Quick Menu:** a **Cast** tile between Brightness and the lower row shows where the music goes ("This Player",
   or the receiver's name). Select (or hold Select) opens the Cast page (`Screen::Cast`); the panel is 46 px
@@ -287,8 +288,7 @@ Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; the au
   greyed while a scan has not seen it. The last row says what the scan is doing: "Searching…", "No devices found"
   (after 6 s with nothing) or "Connect to Wi-Fi first" (Wi-Fi not connected). Choosing a receiver stores it as
   `AppModel::cast_target` (`reborn_core::CastTarget`: `ThisPlayer`, `Chromecast`, `AirPlay1`, `AirPlay2`, one
-  variant per kind so each later step matches exhaustively). The target is not saved across restarts and nothing
-  is routed yet.
+  variant per kind so each later step matches exhaustively). The target is not saved across restarts.
 - **Discovery:** `reborn_platform::cast_discovery` (std only, no new crates): mDNS questions over UDP to
   224.0.0.251:5353 for `_googlecast._tcp`, `_raop._tcp` and `_airplay._tcp` from a socket bound to the Wi-Fi
   address (`share::own_address`), asking for unicast answers, so nothing listens on port 5353 and no Avahi runs.
@@ -318,3 +318,64 @@ Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; the au
 
 Previews: `target-previews/casting/{native,classic}/96a..96f` (Quick Menu with the Cast row, with a receiver as the
 target; the Cast page searching, with receivers, with none found, offline).
+
+### Chromecast control (step 2)
+
+Code: `reborn_platform::chromecast` (protocol and worker), `reborn_platform::cast_formats` (what a receiver can
+play), `app/reborn/src/cast_play.rs` (the player side).
+
+- **Protocol:** CASTV2 over TLS to port 8009, each message a 4-byte big-endian length and a hand-written protobuf
+  `CastMessage` (`proto.rs`, unknown fields skipped, 1 MiB limit). Namespaces: connection, heartbeat, receiver,
+  media. The Default Media Receiver (`CC1AD845`) is launched; `LOAD`/`QUEUE_LOAD` with
+  `MusicTrackMediaMetadata` (title, artist, album, track, disc, cover images), the next song preloaded with
+  `QUEUE_INSERT`, then `PLAY`/`PAUSE`/`SEEK`, `SET_VOLUME` and `STOP` on leaving. A station is a `LIVE` item.
+  `PING` goes out every 5 s; three unanswered end the session (`Loss::Unreachable`).
+- **Worker:** `chromecast::Worker { requests, replies, timing }`, run as `move || worker.run()`. Requests and
+  replies carry an epoch, so a stale answer from an earlier session is dropped. The worker blocks on its channel
+  while no session is open and ends when the sender is dropped.
+- **Queue master:** while a Chromecast is the target `Runtime::load` hands the current song and the next to the
+  receiver instead of the local output (`cast_play.rs`: `cast_load`, `cast_pause`, `cast_play`, `cast_seek`,
+  `cast_volume`, `cast_next_changed`); pause, resume, seek, next/previous and the wheel volume go there too.
+  Position and play state come from `MEDIA_STATUS`, moved on between reports; a state that contradicts a Play or
+  Pause sent in the last 2.5 s is ignored. When the receiver goes on to the preloaded song, the queue moves on
+  (`Event::TrackBoundary`); when it finishes its last song, `finish_track` decides (Repeat, end of queue).
+- **Volume:** the wheel sets the receiver's volume. The player's own volume is kept aside and restored on leaving.
+  A receiver with `controlType: "fixed"` (the Office TV) takes no volume, so no volume is read from it.
+- **Leaving:** choosing This Player closes the receiver's player (`STOP`) and plays on here from the receiver's
+  position, if it was playing. A receiver that is lost (no heartbeat, connection broken), closed from elsewhere
+  or taken over puts the player back on This Player, paused, with a note ("Lost connection to Bedroom"). Now
+  Playing says "Casting to <name>" (a CAST tag in the native view, the output line in skins).
+- **Wi-Fi:** kept up while casting (`Runtime::casting` beside `navidrome_needs_wifi` in `idle.rs`), and the dark
+  loop keeps its normal pace so the heartbeat runs.
+- **What the receiver is given:** a Navidrome song, the stream address for the quality setting (`raw` for
+  Original); ALAC, APE, WavPack, AIFF and unknown originals come as MP3 320 (`cast_formats::navidrome`; an `.m4a`
+  above 400 kbit/s counts as ALAC). A station, its address through `subwave::playable_url` (so a saved SUB/WAVE
+  station gets its `?auth=`), with its logo; FM is refused. A song the receiver cannot play is said ("Can't cast
+  ALAC files") and skipped, at most once round the queue. Local files are refused until step 3.
+- **TLS / OpenSSL:** the system OpenSSL through the `openssl` crate (0.10.82, `=` pinned; default features, not
+  `vendored`; with openssl-sys 0.9.118, openssl-macros 0.1.1, foreign-types 0.3.2, foreign-types-shared 0.1.1),
+  all in `vendor/`. The certificate is not checked (receivers sign for themselves), SNI and hostname checks are
+  off. No rustls.
+  - **Container:** `tools/dev/Dockerfile.check` installs `libssl-dev`; the image tag is now
+    `reborn-check:1.99.0-ssl`.
+  - **ARM build:** `tools/build/cross.sh` already sets `PKG_CONFIG_ALLOW_CROSS=1`,
+    `PKG_CONFIG_SYSROOT_DIR=$sysroot` and `PKG_CONFIG_LIBDIR=$sysroot/usr/lib/pkgconfig:...`, so openssl-sys finds
+    Buildroot's `openssl.pc` and libssl in the sysroot (the Y2Linux defconfig has `BR2_PACKAGE_OPENSSL=y`). The
+    one change the Y2Linux recipe needs is `REBORN_DEPENDENCIES += openssl` in
+    `buildroot/package/reborn/reborn.mk`, so OpenSSL is built and staged before Reborn. Not done here (Y2Linux
+    is not edited from this branch). Nothing else: libssl and libcrypto are shared libraries already in the image.
+- **Host tool:** `cast_status` connects, prints the `RECEIVER_STATUS` and closes. It launches nothing, loads
+  nothing and sets no volume:
+  `cargo run -q -p reborn-platform --example cast_status --locked -- 10.10.10.98`, run in the
+  `reborn-check:1.99.0-ssl` container (on a Mac the platform crate does not build because of D-Bus; the container
+  reaches the LAN).
+  Office TV (10.10.10.123): `volume.controlType: "fixed"`, level 1.00, no app. Bedroom (10.10.10.98): `"master"`,
+  level 0.18, no app.
+- **Tests:** a fake receiver in `chromecast/fake_receiver_tests.rs` (a local TLS server, self-signed EC certificate
+  made in the test) covers connect, launch, load, queue, advance, preload, end, failure, app closed, taken over,
+  heartbeat loss and the transport; `session_tests.rs` the protobuf round trip and message shapes;
+  `cast_formats.rs` the format table.
+- **Not tried on a device:** nothing was launched, loaded or played on a real Chromecast (status only).
+
+Previews: `target-previews/casting/{native,classic}/96g..96i` (Now Playing while casting, a refused-format note,
+the receiver-lost note).

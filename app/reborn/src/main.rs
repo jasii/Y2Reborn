@@ -4,6 +4,7 @@ mod background;
 mod books;
 mod buttons;
 mod cast;
+mod cast_play;
 mod dark;
 mod diagnostics;
 mod eq_files;
@@ -355,6 +356,8 @@ struct Runtime {
     navidrome: navidrome::Navidrome,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
+    /// The Chromecast the music goes to, while one is the target.
+    remote: Option<cast_play::Remote>,
     radio_sequence: u64,
     /// What's New being fetched (Y2Linux #128), and whether it was asked for after an update.
     whats_new_reply:

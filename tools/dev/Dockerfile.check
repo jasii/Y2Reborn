@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl build-essential git cmake pkg-config libclang-dev \
         libdbus-1-dev libdrm-dev libgbm-dev libegl-dev libgles-dev libasound2-dev \
-        libudev-dev libinput-dev libfreetype-dev libsqlite3-dev \
+        libudev-dev libinput-dev libfreetype-dev libsqlite3-dev libssl-dev \
         libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev \
         libavfilter-dev libavdevice-dev \
     && rm -rf /var/lib/apt/lists/*

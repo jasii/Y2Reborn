@@ -17,7 +17,8 @@ impl Runtime {
         // So does a Navidrome song that is not in the cache yet, and a download in flight.
         let streaming = (playing
             && (self.model.current().is_some_and(|t| t.is_radio()) || self.navidrome_needs_wifi()))
-            || self.navidrome_syncing();
+            || self.navidrome_syncing()
+            || self.casting();
         if streaming && self.wifi_idle_off {
             return self.wifi_idle_restore();
         }
@@ -295,6 +296,7 @@ impl Runtime {
             )
             && !self.model.library.scanning
             && !self.navidrome_syncing()
+            && !self.casting()
             && self.query.is_none()
             && self.pending_reconfiguration.is_none()
             && self.model.platform.busy.is_none()

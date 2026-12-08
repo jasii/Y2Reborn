@@ -227,6 +227,14 @@ impl Cast {
         }
     }
 
+    /// Where the Chromecast `id` answers, when the scan has seen it.
+    fn address_of(&self, id: &str) -> Option<std::net::SocketAddr> {
+        self.found
+            .iter()
+            .find(|d| d.id == id && d.kind == Kind::Chromecast)
+            .map(|d| crate::cast_play::socket_of(d.address, d.port))
+    }
+
     /// `device` is the one last used: listed first from now on, and again after a restart.
     fn remember(&mut self, device: &CastDevice) -> std::io::Result<()> {
         self.last = Some(device.clone());
@@ -328,7 +336,29 @@ impl Runtime {
                 );
             }
         }
+        // Whatever played on a receiver before ends there; the music moves with the target.
+        let chromecast = match &target {
+            CastTarget::Chromecast(device) => Some(device.clone()),
+            CastTarget::ThisPlayer | CastTarget::AirPlay1(_) | CastTarget::AirPlay2(_) => None,
+        };
+        let address = chromecast
+            .as_ref()
+            .and_then(|device| self.cast.address_of(&device.id));
+        if chromecast.is_some() && address.is_none() {
+            self.ui.flash("That receiver is not on the network");
+            self.dirty.mark_render();
+            return;
+        }
+        let resume = self.cast_stop();
         self.model.cast_target = target;
+        match (chromecast, address) {
+            (Some(device), Some(address)) => self.cast_start(device, address, resume),
+            _ => {
+                if let Some(resume) = resume {
+                    self.cast_resume_local(resume);
+                }
+            }
+        }
     }
 }
 

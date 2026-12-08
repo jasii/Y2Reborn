@@ -334,6 +334,7 @@ pub(crate) fn run() -> Result<(), String> {
         radio_current: None,
         navidrome: navidrome::Navidrome::load(&root),
         cast: cast::Cast::load(&root),
+        remote: None,
         radio_sequence: 0,
         whats_new_reply: None,
         whats_new_asked: false,
@@ -1651,6 +1652,7 @@ impl MainLoop {
         }
         rt.navidrome_tick();
         rt.cast_tick();
+        rt.cast_play_tick();
         rt.radio_tick();
         rt.whats_new_tick();
         rt.lost_peer_tick();

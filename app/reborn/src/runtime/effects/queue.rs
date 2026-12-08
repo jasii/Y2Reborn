@@ -51,6 +51,8 @@ impl Runtime {
             || self.model.step(delta)
         {
             self.load()?
+        } else if self.casting() {
+            self.cast_pause();
         } else {
             self.model.invalidate();
             self.playback.stop(self.model.generation);

@@ -1,0 +1,805 @@
+//! A Chromecast made of a local TLS server (a self-signed certificate made here), driven
+//! through the real worker: connect, launch, load, preload, advance, and the ways a receiver
+//! is lost.
+use super::messages::{self as msg, Media};
+use super::proto::{take_frame, CastMessage, Payload};
+use super::*;
+use openssl::asn1::Asn1Time;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::ssl::{ErrorCode, SslAcceptor, SslMethod, SslStream};
+use openssl::x509::{X509Builder, X509NameBuilder};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+fn acceptor() -> SslAcceptor {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "fake-chromecast")
+        .unwrap();
+    let name = name.build();
+    let mut cert = X509Builder::new().unwrap();
+    cert.set_version(2).unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+        .unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder.set_private_key(&key).unwrap();
+    builder.set_certificate(&cert.build()).unwrap();
+    builder.build()
+}
+
+/// What a test makes the fake do besides answering.
+enum Act {
+    /// The receiver moves on to its next queue item by itself.
+    Advance,
+    /// The queue ends.
+    Finish,
+    /// The app is closed from a remote.
+    CloseApp,
+    /// Someone else loads something.
+    Interrupt,
+    /// The connection breaks.
+    Drop,
+    /// Stop answering pings.
+    Silent,
+    /// Say the player's state with no media change.
+    Raw(CastMessage),
+}
+
+#[derive(Debug, Clone)]
+struct Got {
+    namespace: String,
+    to: String,
+    body: Value,
+}
+
+impl Got {
+    fn kind(&self) -> &str {
+        self.body.get("type").and_then(Value::as_str).unwrap_or("")
+    }
+}
+
+struct Fake {
+    address: SocketAddr,
+    log: Arc<Mutex<Vec<Got>>>,
+    acts: Sender<Act>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct State {
+    app: bool,
+    queue: Vec<(i64, String)>,
+    at: usize,
+    next_id: i64,
+    position: f64,
+    playing: bool,
+    volume: f64,
+    silent: bool,
+    finished: bool,
+}
+
+impl Fake {
+    fn start() -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (acts, rx) = channel();
+        let seen = log.clone();
+        let acceptor = acceptor();
+        let thread = std::thread::spawn(move || {
+            let Ok((tcp, _)) = listener.accept() else {
+                return;
+            };
+            if let Ok(stream) = acceptor.accept(tcp) {
+                serve(stream, &seen, &rx);
+            }
+        });
+        Fake {
+            address,
+            log,
+            acts,
+            thread: Some(thread),
+        }
+    }
+
+    fn act(&self, act: Act) {
+        self.acts.send(act).unwrap();
+    }
+
+    fn got(&self, kind: &str) -> Vec<Got> {
+        let log = self.log.lock().unwrap();
+        log.iter().filter(|g| g.kind() == kind).cloned().collect()
+    }
+
+    fn wait_for(&self, kind: &str, count: usize) -> Vec<Got> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = self.got(kind);
+            if found.len() >= count || Instant::now() > end {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.acts.send(Act::Drop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn reply(stream: &mut SslStream<TcpStream>, from: &str, ns: &str, body: Value) -> bool {
+    let message = CastMessage::text(from, msg::SENDER, ns, body.to_string());
+    stream.write_all(&message.frame()).is_ok()
+}
+
+fn media_status(state: &State, player: &str, with_media: bool, request: u64) -> Value {
+    let (item, content) = state.queue.get(state.at).cloned().unwrap_or_default();
+    let player = if state.finished { "IDLE" } else { player };
+    let mut status = json!({
+        "mediaSessionId": 1,
+        "playerState": player,
+        "currentTime": state.position,
+        "currentItemId": item,
+    });
+    if state.finished {
+        status["idleReason"] = json!("FINISHED");
+    }
+    if with_media {
+        status["media"] = json!({"contentId": content});
+    }
+    json!({"type": "MEDIA_STATUS", "requestId": request, "status": [status]})
+}
+
+fn receiver_status(state: &State, request: u64) -> Value {
+    let apps = if state.app {
+        json!([{"appId": "CC1AD845", "transportId": "web-1", "sessionId": "sess-1"}])
+    } else {
+        json!([])
+    };
+    json!({"type": "RECEIVER_STATUS", "requestId": request, "status": {
+        "applications": apps, "volume": {"level": state.volume, "muted": false}}})
+}
+
+fn state_name(state: &State) -> &'static str {
+    if state.playing {
+        "PLAYING"
+    } else {
+        "PAUSED"
+    }
+}
+
+fn serve(mut stream: SslStream<TcpStream>, log: &Arc<Mutex<Vec<Got>>>, acts: &Receiver<Act>) {
+    let _ = stream
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(20)));
+    let mut state = State {
+        volume: 1.0,
+        next_id: 1,
+        ..State::default()
+    };
+    let mut buffer = Vec::new();
+    loop {
+        while let Ok(act) = acts.try_recv() {
+            let alive = match act {
+                Act::Drop => return,
+                Act::Silent => {
+                    state.silent = true;
+                    true
+                }
+                Act::Advance => {
+                    state.at += 1;
+                    state.position = 0.0;
+                    state.playing = true;
+                    let status = media_status(&state, "PLAYING", false, 0);
+                    reply(&mut stream, "web-1", msg::NS_MEDIA, status)
+                }
+                Act::Finish => {
+                    state.playing = false;
+                    state.finished = true;
+                    let status = media_status(&state, "IDLE", false, 0);
+                    reply(&mut stream, "web-1", msg::NS_MEDIA, status)
+                }
+                Act::Interrupt => {
+                    let mut status = media_status(&state, "IDLE", false, 0);
+                    status["status"][0]["idleReason"] = json!("INTERRUPTED");
+                    reply(&mut stream, "web-1", msg::NS_MEDIA, status)
+                }
+                Act::CloseApp => {
+                    state.app = false;
+                    reply(
+                        &mut stream,
+                        msg::RECEIVER,
+                        msg::NS_RECEIVER,
+                        receiver_status(&state, 0),
+                    )
+                }
+                Act::Raw(message) => stream.write_all(&message.frame()).is_ok(),
+            };
+            if !alive {
+                return;
+            }
+        }
+        let mut chunk = [0u8; 8192];
+        match stream.ssl_read(&mut chunk) {
+            Ok(0) => return,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error) if matches!(error.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {}
+            Err(error)
+                if error.io_error().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                }) => {}
+            Err(_) => return,
+        }
+        while let Ok(Some(message)) = take_frame(&mut buffer) {
+            let Payload::Text(text) = &message.payload else {
+                continue;
+            };
+            let body: Value = serde_json::from_str(text).unwrap_or_default();
+            log.lock().unwrap().push(Got {
+                namespace: message.namespace.clone(),
+                to: message.destination.clone(),
+                body: body.clone(),
+            });
+            if !answer(&mut stream, &mut state, &message.namespace, &body) {
+                return;
+            }
+        }
+    }
+}
+
+fn items_of(body: &Value) -> Vec<String> {
+    body.get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.get("media")?.get("contentId")?.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: &Value) -> bool {
+    let kind = body.get("type").and_then(Value::as_str).unwrap_or("");
+    let request = body.get("requestId").and_then(Value::as_u64).unwrap_or(0);
+    let time = |body: &Value| {
+        body.get("currentTime")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    if state.silent {
+        return true;
+    }
+    match (ns, kind) {
+        (msg::NS_HEARTBEAT, "PING") => reply(stream, msg::RECEIVER, ns, json!({"type": "PONG"})),
+        (msg::NS_RECEIVER, "GET_STATUS") => {
+            reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
+        }
+        (msg::NS_RECEIVER, "LAUNCH") => {
+            state.app = true;
+            reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
+        }
+        (msg::NS_RECEIVER, "STOP") => {
+            state.app = false;
+            reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
+        }
+        (msg::NS_RECEIVER, "SET_VOLUME") => {
+            state.volume = body
+                .get("volume")
+                .and_then(|v| v.get("level"))
+                .and_then(Value::as_f64)
+                .unwrap_or(state.volume);
+            reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
+        }
+        (msg::NS_MEDIA, "LOAD" | "QUEUE_LOAD") => {
+            let urls = if kind == "LOAD" {
+                body.get("media")
+                    .and_then(|m| m.get("contentId"))
+                    .and_then(Value::as_str)
+                    .map(|u| vec![u.to_owned()])
+                    .unwrap_or_default()
+            } else {
+                items_of(body)
+            };
+            if urls.iter().any(|u| u.contains("bad")) {
+                let failed = json!({"type": "LOAD_FAILED", "requestId": request});
+                return reply(stream, "web-1", ns, failed);
+            }
+            state.queue.clear();
+            for url in urls {
+                state.queue.push((state.next_id, url));
+                state.next_id += 1;
+            }
+            state.at = 0;
+            state.playing = true;
+            state.finished = false;
+            state.position = body
+                .get("items")
+                .and_then(|i| i.get(0))
+                .and_then(|i| i.get("startTime"))
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| time(body));
+            let buffering = media_status(state, "BUFFERING", true, request);
+            reply(stream, "web-1", ns, buffering)
+                && reply(
+                    stream,
+                    "web-1",
+                    ns,
+                    media_status(state, "PLAYING", true, request),
+                )
+        }
+        (msg::NS_MEDIA, "QUEUE_INSERT") => {
+            for url in items_of(body) {
+                state.queue.push((state.next_id, url));
+                state.next_id += 1;
+            }
+            reply(
+                stream,
+                "web-1",
+                ns,
+                media_status(state, state_name(state), false, request),
+            )
+        }
+        (msg::NS_MEDIA, "PAUSE" | "PLAY") => {
+            state.playing = kind == "PLAY";
+            reply(
+                stream,
+                "web-1",
+                ns,
+                media_status(state, state_name(state), false, request),
+            )
+        }
+        (msg::NS_MEDIA, "SEEK") => {
+            state.position = time(body);
+            reply(
+                stream,
+                "web-1",
+                ns,
+                media_status(state, state_name(state), false, request),
+            )
+        }
+        (msg::NS_MEDIA, "GET_STATUS") => reply(
+            stream,
+            "web-1",
+            ns,
+            media_status(state, state_name(state), false, request),
+        ),
+        _ => true,
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+struct Harness {
+    fake: Fake,
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn quick() -> Timing {
+    Timing {
+        ping_every: Duration::from_millis(60),
+        missed_limit: 3,
+        launch_timeout: Duration::from_secs(5),
+        advance_timeout: Duration::from_millis(400),
+    }
+}
+
+impl Harness {
+    fn start(timing: Timing) -> Harness {
+        let fake = Fake::start();
+        let (requests, rx) = channel();
+        let (tx, replies) = channel();
+        let worker = Worker {
+            requests: rx,
+            replies: tx,
+            timing,
+        };
+        let thread = std::thread::spawn(move || worker.run());
+        requests
+            .send(Request::Open {
+                epoch: 1,
+                address: fake.address,
+            })
+            .unwrap();
+        Harness {
+            fake,
+            requests,
+            replies,
+            thread: Some(thread),
+        }
+    }
+
+    fn send(&self, request: Request) {
+        self.requests.send(request).unwrap();
+    }
+
+    /// Events until one matches, within five seconds.
+    fn until(&self, mut pick: impl FnMut(&Event) -> bool) -> Event {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if let Ok(reply) = self.replies.recv_timeout(Duration::from_millis(50)) {
+                if pick(&reply.event) {
+                    return reply.event;
+                }
+            }
+        }
+        panic!("the event never came");
+    }
+
+    fn none_within(&self, wait: Duration, mut bad: impl FnMut(&Event) -> bool) -> bool {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            if let Ok(reply) = self.replies.recv_timeout(Duration::from_millis(20)) {
+                if bad(&reply.event) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.requests.send(Request::Close { stop_app: false });
+        drop(std::mem::replace(&mut self.requests, channel().0));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn media(name: &str) -> Media {
+    Media {
+        url: format!("http://10.0.0.2:5000/tok/{name}.mp3"),
+        content_type: "audio/mpeg".into(),
+        live: false,
+        title: name.into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        album_artist: "Artist".into(),
+        track_number: 1,
+        disc_number: 0,
+        duration_ms: 180_000,
+        images: vec!["http://10.0.0.2:5000/tok/cover.jpg".into()],
+    }
+}
+
+fn item(entry: u64, name: &str) -> Item {
+    Item {
+        entry,
+        media: media(name),
+    }
+}
+
+fn load(current: Item, next: Option<Item>, start_ms: u64) -> Request {
+    Request::Load {
+        epoch: 1,
+        load: Box::new(Load {
+            current,
+            next,
+            start_ms,
+            autoplay: true,
+        }),
+    }
+}
+
+fn is_playing(entry: u64) -> impl FnMut(&Event) -> bool {
+    move |e| matches!(e, Event::Status(s) if s.entry == entry && s.state == PlayerState::Playing)
+}
+
+#[test]
+fn it_connects_launches_the_media_receiver_and_loads_the_queue() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 12_500));
+    let event = h.until(is_playing(1));
+    assert_eq!(
+        event,
+        Event::Status(Status {
+            entry: 1,
+            state: PlayerState::Playing,
+            position_ms: 12_500
+        })
+    );
+    // The conversation, in order: connect, ask, launch, connect to the app, queue.
+    let log = h.fake.log.lock().unwrap().clone();
+    let kinds: Vec<(&str, &str)> = log.iter().map(|g| (g.to.as_str(), g.kind())).collect();
+    assert_eq!(kinds[0], ("receiver-0", "CONNECT"));
+    assert_eq!(kinds[1], ("receiver-0", "GET_STATUS"));
+    assert_eq!(kinds[2], ("receiver-0", "LAUNCH"));
+    assert_eq!(log[2].body.get("appId"), Some(&json!("CC1AD845")));
+    assert_eq!(kinds[3], ("web-1", "CONNECT"));
+    assert_eq!(kinds[4], ("web-1", "QUEUE_LOAD"));
+    let queue = &log[4].body;
+    let items = queue.get("items").and_then(Value::as_array).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["startTime"], json!(12.5));
+    assert_eq!(items[0]["media"]["metadata"]["metadataType"], json!(3));
+    assert_eq!(items[0]["media"]["metadata"]["title"], json!("one"));
+    assert_eq!(
+        items[0]["media"]["metadata"]["images"][0]["url"],
+        json!("http://10.0.0.2:5000/tok/cover.jpg")
+    );
+    assert_eq!(items[0]["media"]["streamType"], json!("BUFFERED"));
+    assert_eq!(items[1]["media"]["metadata"]["title"], json!("two"));
+    assert_eq!(queue["sessionId"], json!("sess-1"));
+}
+
+#[test]
+fn when_the_receiver_moves_on_the_player_hears_it_and_preloads_the_next() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Advance);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Advanced { .. })),
+        Event::Advanced { entry: 2 }
+    );
+    h.until(is_playing(2));
+    // Nothing is queued after song 2 yet: the player says what comes next.
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(3, "three")),
+    });
+    let inserts = h.fake.wait_for("QUEUE_INSERT", 1);
+    assert_eq!(inserts.len(), 1);
+    assert_eq!(inserts[0].body["mediaSessionId"], json!(1));
+    assert_eq!(
+        inserts[0].body["items"][0]["media"]["metadata"]["title"],
+        json!("three")
+    );
+    // Asking again for the same next song sends nothing more.
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(3, "three")),
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(h.fake.got("QUEUE_INSERT").len(), 1);
+    // The receiver goes on to it: the player hears entry 3.
+    h.fake.act(Act::Advance);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Advanced { .. })),
+        Event::Advanced { entry: 3 }
+    );
+}
+
+#[test]
+fn a_different_next_song_starts_the_receiver_queue_again_where_it_is() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 30_000));
+    h.until(is_playing(1));
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(9, "nine")),
+    });
+    let loads = h.fake.wait_for("QUEUE_LOAD", 2);
+    assert_eq!(loads.len(), 2);
+    let items = loads[1].body["items"].as_array().unwrap();
+    assert_eq!(items[0]["media"]["metadata"]["title"], json!("one"));
+    assert_eq!(items[1]["media"]["metadata"]["title"], json!("nine"));
+    // It resumes near where it was (30 s plus the moment it took), not at the start.
+    let start = items[0]["startTime"].as_f64().unwrap();
+    assert!((30.0..40.0).contains(&start), "start {start}");
+    // The app is not launched twice.
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+}
+
+#[test]
+fn transport_and_volume_reach_the_receiver() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.send(Request::Pause);
+    h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+    assert_eq!(h.fake.got("PAUSE")[0].body["mediaSessionId"], json!(1));
+    h.send(Request::Seek(90_000));
+    h.until(|e| matches!(e, Event::Status(s) if s.position_ms == 90_000));
+    assert_eq!(h.fake.got("SEEK")[0].body["currentTime"], json!(90.0));
+    h.send(Request::Play);
+    h.until(is_playing(1));
+    h.send(Request::Volume(0.35));
+    let volume = h.until(|e| matches!(e, Event::Volume(v) if (*v - 0.35).abs() < 0.001));
+    assert!(matches!(volume, Event::Volume(_)));
+    assert_eq!(h.fake.got("SET_VOLUME")[0].to, "receiver-0");
+}
+
+#[test]
+fn a_station_loads_as_a_live_stream_with_no_queue() {
+    let h = Harness::start(Timing::default());
+    let mut station = item(1, "radio");
+    station.media.live = true;
+    station.media.images.clear();
+    h.send(load(station, Some(item(2, "ignored")), 0));
+    h.until(is_playing(1));
+    let loads = h.fake.got("LOAD");
+    assert_eq!(loads.len(), 1);
+    assert_eq!(loads[0].body["media"]["streamType"], json!("LIVE"));
+    assert!(h.fake.got("QUEUE_LOAD").is_empty());
+    // A live stream has no queue to preload into.
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(3, "three")),
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(h.fake.got("QUEUE_INSERT").is_empty());
+}
+
+#[test]
+fn the_end_of_the_queue_and_a_refused_song_are_told() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Finish);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Ended { .. })),
+        Event::Ended { entry: 1 }
+    );
+    h.send(load(item(2, "bad"), None, 0));
+    let failed = h.until(|e| matches!(e, Event::Failed { .. }));
+    assert!(matches!(failed, Event::Failed { entry: 2, .. }));
+}
+
+#[test]
+fn a_finish_with_a_song_queued_waits_for_the_receiver_to_go_on() {
+    let h = Harness::start(quick());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Finish);
+    // The receiver should start the next song; this one never does, so it ends after a while.
+    assert!(h.none_within(Duration::from_millis(150), |e| matches!(
+        e,
+        Event::Ended { .. }
+    )));
+    h.until(|e| matches!(e, Event::Ended { entry: 1 }));
+}
+
+#[test]
+fn a_closed_app_is_a_loss() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::CloseApp);
+    // The status after the next beat or at once: either way the app is gone.
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Lost(_))),
+        Event::Lost(Loss::AppClosed)
+    );
+}
+
+#[test]
+fn another_sender_taking_over_is_a_loss() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Interrupt);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Lost(_))),
+        Event::Lost(Loss::TakenOver)
+    );
+}
+
+#[test]
+fn a_broken_connection_is_a_loss() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Drop);
+    let lost = h.until(|e| matches!(e, Event::Lost(_)));
+    assert!(
+        matches!(lost, Event::Lost(Loss::Disconnected(_))),
+        "{lost:?}"
+    );
+}
+
+#[test]
+fn three_missed_heartbeats_drop_the_receiver() {
+    let h = Harness::start(quick());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Silent);
+    let started = Instant::now();
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Lost(_))),
+        Event::Lost(Loss::Unreachable)
+    );
+    // Three beats of 60 ms went unanswered, so not at once and not much later.
+    assert!(
+        started.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn the_receiver_pinging_the_player_is_answered() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    let ping = CastMessage::text(msg::RECEIVER, msg::SENDER, msg::NS_HEARTBEAT, msg::ping());
+    h.fake.act(Act::Raw(ping));
+    let pongs = h.fake.wait_for("PONG", 1);
+    assert_eq!(pongs.len(), 1);
+    assert_eq!(pongs[0].namespace, msg::NS_HEARTBEAT);
+}
+
+#[test]
+fn an_unreachable_receiver_says_so_and_a_new_open_starts_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+    let (requests, rx) = channel();
+    let (tx, replies) = channel();
+    let worker = Worker {
+        requests: rx,
+        replies: tx,
+        timing: Timing::default(),
+    };
+    let thread = std::thread::spawn(move || worker.run());
+    requests
+        .send(Request::Open {
+            epoch: 4,
+            address: dead,
+        })
+        .unwrap();
+    let reply = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(reply.epoch, 4);
+    assert!(
+        matches!(reply.event, Event::Lost(Loss::Refused(_))),
+        "{:?}",
+        reply.event
+    );
+    // A command with no session open is ignored.
+    requests.send(Request::Pause).unwrap();
+    let fake = Fake::start();
+    requests
+        .send(Request::Open {
+            epoch: 5,
+            address: fake.address,
+        })
+        .unwrap();
+    requests.send(load(item(1, "one"), None, 0)).unwrap();
+    // The load carries the old epoch (1): the new session ignores it.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(fake.got("LAUNCH").is_empty());
+    drop(requests);
+    assert!(thread.join().is_ok());
+}
+
+#[test]
+fn leaving_can_end_the_receivers_player() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.send(Request::Close { stop_app: true });
+    let stops = h.fake.wait_for("STOP", 1);
+    assert_eq!(stops[0].body["sessionId"], json!("sess-1"));
+    assert_eq!(stops[0].namespace, msg::NS_RECEIVER);
+    let closes = h.fake.wait_for("CLOSE", 1);
+    assert!(!closes.is_empty());
+}

@@ -27,6 +27,10 @@ impl Runtime {
 
     /// `Effect::AdjustVolume`.
     pub(crate) fn on_adjust_volume(&mut self, delta: i8) -> Result<(), String> {
+        if self.casting() {
+            self.cast_volume(delta);
+            return Ok(());
+        }
         let now = self.model.settings.volume;
         let mut volume = (now as i16 + delta as i16).clamp(0, 100) as u8;
         let limit = self.model.settings.wired_volume_limit();

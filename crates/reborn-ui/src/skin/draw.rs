@@ -262,7 +262,11 @@ impl Scene<'_> {
             Var::Quality => t
                 .and_then(crate::views_playing::quality_label)
                 .unwrap_or_default(),
-            Var::Output => pages::output_name(self.ui, m),
+            // A receiver plays it: the skin's output line names the receiver.
+            Var::Output => crate::views_playing::casting_to(m).map_or_else(
+                || pages::output_name(self.ui, m),
+                |name| format!("Casting to {name}"),
+            ),
             Var::Screen => screen_title(m),
             Var::Battery => m
                 .platform

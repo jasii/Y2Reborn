@@ -123,6 +123,11 @@ pub fn now_playing(
             "Starting…"
         };
         c.text_mid(222., info_cy, 236., note, Face::S13, color::WARNING);
+    } else if let Some(name) = casting_to(m) {
+        // The receiver plays it: the file's own quality is not what is heard.
+        let x = 222. + components::tag(c, 222., info_cy, "CAST", accent) + 8.;
+        let words = format!("Casting to {name}");
+        c.text_mid(x, info_cy, 458. - x, &words, Face::R13, color::MUTED);
     } else if radio && song.is_none() && !t.artist.is_empty() && t.artist != "Live" {
         // Connecting… / Reconnecting… (try n): how the connection is doing.
         c.text_mid(222., info_cy, 236., &t.artist, Face::S13, color::WARNING);
@@ -307,6 +312,16 @@ pub(crate) fn sleep_note(m: &AppModel) -> Option<String> {
             minutes => format!("Sleeps in {minutes}"),
         },
     )
+}
+
+/// The Chromecast the music plays on, while it does.
+pub(crate) fn casting_to(m: &AppModel) -> Option<&str> {
+    match &m.cast_target {
+        reborn_core::CastTarget::Chromecast(device) => Some(device.name.as_str()),
+        reborn_core::CastTarget::ThisPlayer
+        | reborn_core::CastTarget::AirPlay1(_)
+        | reborn_core::CastTarget::AirPlay2(_) => None,
+    }
 }
 
 /// A song is being opened, so the info line says "Starting…". Not when the song on screen is

@@ -1,0 +1,706 @@
+//! Playing on a Chromecast: Reborn's queue stays the master, the receiver does the sound.
+//!
+//! While a Chromecast is the target, `Runtime::load` hands the current song (and the next one,
+//! for a gapless change) to the receiver instead of the local output, and the transport (pause,
+//! seek, volume, next) goes there too. The receiver's status comes back through
+//! [`Runtime::cast_play_tick`]: it moves the position, the play state and the song on the
+//! screen. A receiver that is lost or closed leaves the player paused on This Player.
+//!
+//! Local files are given to the receiver by `cast_http` (a small server on the Wi-Fi address);
+//! Navidrome songs and stations are given as the address the receiver fetches itself.
+use crate::runtime::{art_owner_of, keeps_art};
+use crate::*;
+use reborn_core::{CastDevice, CastTarget};
+use reborn_platform::cast_formats::{self, StreamPlan};
+use reborn_platform::chromecast::{
+    Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Status, Timing,
+    Worker,
+};
+use reborn_platform::navidrome_stream::{self, Song};
+use reborn_platform::subsonic::StreamOptions;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// A receiver state that contradicts a Play or Pause sent this recently is the receiver
+/// catching up, not someone else pressing a button.
+const ASK_GRACE: Duration = Duration::from_millis(2500);
+
+/// Our own volume change comes back as the receiver's status; it is not applied again.
+const VOLUME_ECHO: Duration = Duration::from_millis(1500);
+
+/// The size of the cover the receiver is asked to show.
+const COVER_SIZE: u32 = 512;
+
+/// A receiver the player is connected to.
+pub(crate) struct Remote {
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+    epoch: u64,
+    device: CastDevice,
+    /// The player's own volume, back when the cast ends.
+    local_volume: u8,
+    /// The queue entry the receiver plays, and the one it has ready after it.
+    current: Option<u64>,
+    next: Option<u64>,
+    /// What the receiver last said about the current song, and when.
+    seen: Option<(Status, Instant)>,
+    /// The receiver has a song of ours (false after it finished its last one).
+    loaded: bool,
+    /// The last Play (true) or Pause (false) sent.
+    asked: Option<(bool, Instant)>,
+    volume_sent: Option<Instant>,
+}
+
+/// Where the music was when the cast ended.
+pub(crate) struct Resume {
+    position_ms: u64,
+    playing: bool,
+}
+
+impl Remote {
+    fn spawn(device: CastDevice, address: SocketAddr, local_volume: u8) -> Option<Remote> {
+        let (requests, queue) = channel();
+        let (replies_tx, replies) = channel();
+        let worker = Worker {
+            requests: queue,
+            replies: replies_tx,
+            timing: Timing::default(),
+        };
+        std::thread::Builder::new()
+            .name("chromecast".into())
+            .spawn(move || worker.run())
+            .ok()?;
+        let epoch = 1;
+        requests.send(Request::Open { epoch, address }).ok()?;
+        Some(Remote {
+            requests,
+            replies,
+            epoch,
+            device,
+            local_volume,
+            current: None,
+            next: None,
+            seen: None,
+            loaded: false,
+            asked: None,
+            volume_sent: None,
+        })
+    }
+
+    /// The song's position now: what the receiver said, moved on by the time since.
+    fn position_ms(&self) -> Option<u64> {
+        let (status, at) = self.seen.as_ref()?;
+        let moving = status.state == PlayerState::Playing;
+        let elapsed = if moving {
+            at.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+        Some(status.position_ms.saturating_add(elapsed))
+    }
+
+    fn asks(&mut self, playing: bool) {
+        self.asked = Some((playing, Instant::now()));
+    }
+}
+
+/// What the player says when the receiver goes.
+fn lost_message(name: &str, loss: &Loss) -> String {
+    match loss {
+        Loss::Unreachable | Loss::Disconnected(_) => format!("Lost connection to {name}"),
+        Loss::Refused(_) => format!("Can't reach {name}"),
+        Loss::AppClosed => format!("{name} closed the player"),
+        Loss::TakenOver => format!("{name} is playing something else"),
+    }
+}
+
+impl Runtime {
+    /// Whether the music goes to a receiver now.
+    pub(crate) fn casting(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn cast_send(&mut self, request: Request) {
+        let failed = self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.requests.send(request).is_err());
+        if failed {
+            self.cast_lost(Loss::Disconnected("the cast worker stopped".into()));
+        }
+    }
+
+    /// The receiver `device` is chosen: stop here, connect, and carry on there.
+    pub(crate) fn cast_start(
+        &mut self,
+        device: CastDevice,
+        address: SocketAddr,
+        resume: Option<Resume>,
+    ) {
+        let playing = resume.as_ref().map_or_else(
+            || {
+                matches!(
+                    self.model.playback,
+                    PlaybackState::Playing | PlaybackState::Buffering
+                )
+            },
+            |resume| resume.playing,
+        );
+        if let Some(resume) = &resume {
+            self.model.position_ms = resume.position_ms;
+        }
+        self.stop_local_sound();
+        let volume = self.model.settings.volume;
+        let name = device.name.clone();
+        let Some(remote) = Remote::spawn(device, address, volume) else {
+            self.model.cast_target = CastTarget::ThisPlayer;
+            self.ui.flash(format!("Can't reach {name}"));
+            self.dirty.mark_both();
+            return;
+        };
+        self.remote = Some(remote);
+        self.log.emit(
+            Level::Info,
+            "cast",
+            "cast_started",
+            "Casting to a Chromecast",
+            None,
+            json!({"name":name,"playing":playing}),
+        );
+        if self.model.current().is_some() {
+            if let Err(error) = self.cast_load(playing) {
+                self.fail("cast", error);
+            }
+        }
+        self.dirty.mark_both();
+    }
+
+    /// Nothing plays here any more: the sink is let go, whatever was playing or held.
+    fn stop_local_sound(&mut self) {
+        self.seek_until = None;
+        self.held_since = None;
+        self.abandon_pending_reconfiguration();
+        self.model.invalidate();
+        self.playback.stop(self.model.generation);
+        self.active_transport_generation = None;
+    }
+
+    /// Leave the receiver: its player ends, the player's volume is back. Says where the music
+    /// was.
+    pub(crate) fn cast_stop(&mut self) -> Option<Resume> {
+        let remote = self.remote.take()?;
+        let position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
+        let playing = matches!(
+            self.model.playback,
+            PlaybackState::Playing | PlaybackState::Buffering
+        );
+        // The worker closes its session on this and ends when `requests` is dropped.
+        let _ = remote.requests.send(Request::Close { stop_app: true });
+        self.model.settings.volume = remote.local_volume;
+        self.dirty.mark_persistence();
+        Some(Resume {
+            position_ms,
+            playing,
+        })
+    }
+
+    /// Back on This Player: from where the receiver was, playing if it was.
+    pub(crate) fn cast_resume_local(&mut self, resume: Resume) {
+        self.cap_wired_volume();
+        self.playback.set_volume(self.sink_volume());
+        if self.model.current().is_none() {
+            return;
+        }
+        let radio = self.model.current().is_some_and(Track::is_radio);
+        self.model.position_ms = if radio { 0 } else { resume.position_ms };
+        if resume.playing {
+            self.paused_at = None;
+            if let Err(error) = self.with_model_action(|runtime| runtime.load()) {
+                self.fail("playback", error);
+            }
+        } else {
+            self.model.playback = PlaybackState::Paused;
+        }
+        self.dirty.mark_both();
+    }
+
+    /// The receiver went: This Player, paused, where the receiver was, and a word about it.
+    fn cast_lost(&mut self, loss: Loss) {
+        let Some(name) = self.remote.as_ref().map(|r| r.device.name.clone()) else {
+            return;
+        };
+        self.log.emit(
+            Level::Warn,
+            "cast",
+            "cast_lost",
+            &format!("{loss:?}"),
+            None,
+            json!({"name":name}),
+        );
+        let position = self.cast_stop().map(|resume| resume.position_ms);
+        self.model.cast_target = CastTarget::ThisPlayer;
+        if let Some(position) = position {
+            self.model.position_ms = position;
+        }
+        self.cast_resume_local(Resume {
+            position_ms: self.model.position_ms,
+            playing: false,
+        });
+        self.model.playback = PlaybackState::Paused;
+        self.ui.flash(lost_message(&name, &loss));
+        self.dirty.mark_both();
+        self.checkpoint();
+    }
+
+    // ---------------------------------------------------------------- what the receiver gets
+
+    fn cast_entry(&self, index: usize) -> u64 {
+        self.model
+            .queue_entry_ids
+            .get(index)
+            .map_or(index as u64 + 1, |id| id.0)
+    }
+
+    /// The song as the receiver is told it, or what to say when it cannot play it.
+    fn cast_item(&self, track: &Track, entry: u64) -> Result<Item, String> {
+        let mut media = Media {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            album_artist: track.album_artist.clone(),
+            track_number: track.track,
+            disc_number: track.disc,
+            duration_ms: track.duration_ms,
+            ..Media::default()
+        };
+        if track.is_radio() {
+            self.cast_station(track, &mut media)?;
+        } else if let Some(song) = Song::of(track) {
+            Self::cast_navidrome(track, &song, &mut media)?;
+        } else {
+            self.cast_local(track, &mut media)?;
+        }
+        Ok(Item { entry, media })
+    }
+
+    fn cast_station(&self, track: &Track, media: &mut Media) -> Result<(), String> {
+        let url = track.path.to_string_lossy().into_owned();
+        if url.starts_with("fm:") {
+            return Err("Can't cast FM radio".into());
+        }
+        media.content_type = cast_formats::station(&track.codec, &url).into();
+        media.url = reborn_platform::subwave::playable_url(&url);
+        media.live = true;
+        media.duration_ms = 0;
+        media.images = self
+            .radio_current
+            .as_ref()
+            .filter(|station| station.url == url && !station.favicon.is_empty())
+            .map(|station| station.favicon.clone())
+            .into_iter()
+            .collect();
+        Ok(())
+    }
+
+    fn cast_navidrome(track: &Track, song: &Song, media: &mut Media) -> Result<(), String> {
+        let setup = navidrome_stream::setup().ok_or("Sign in to Navidrome to play this song")?;
+        let plan = cast_formats::navidrome(&song.suffix, track.bitrate, setup.quality);
+        let (options, content_type) = match plan {
+            StreamPlan::Original { content_type } => (
+                StreamOptions {
+                    format: Some("raw".into()),
+                    ..StreamOptions::default()
+                },
+                content_type,
+            ),
+            StreamPlan::Convert {
+                format,
+                kbps,
+                content_type,
+            } => (
+                StreamOptions {
+                    format: Some(format.into()),
+                    max_bit_rate: Some(kbps),
+                    ..StreamOptions::default()
+                },
+                content_type,
+            ),
+        };
+        media.url = setup.client.stream_url(&song.id, &options);
+        media.content_type = content_type.into();
+        media
+            .images
+            .push(setup.client.cover_art_url(&song.id, Some(COVER_SIZE)));
+        Ok(())
+    }
+
+    fn cast_local(&self, _track: &Track, _media: &mut Media) -> Result<(), String> {
+        Err("Can't cast songs from this player yet".into())
+    }
+
+    /// The song after the current one, when the receiver can have it ready.
+    fn cast_next_item(&self) -> Option<Item> {
+        let (tracks, ids) = self.model.upcoming(1);
+        let (track, id) = tracks.first().zip(ids.first())?;
+        self.cast_item(track, id.0).ok()
+    }
+
+    /// `Runtime::load` while casting: the current song goes to the receiver. A song it cannot
+    /// play is said and skipped, as far as the queue goes.
+    pub(crate) fn cast_load(&mut self, autoplay: bool) -> Result<(), String> {
+        let mut tries = self.model.queue.len();
+        let (current, skipped) = loop {
+            let track = self.model.current().cloned().ok_or("queue is empty")?;
+            let entry = self.cast_entry(self.model.queue_position);
+            match self.cast_item(&track, entry) {
+                Ok(item) => break (item, tries != self.model.queue.len()),
+                Err(message) => {
+                    self.ui.flash(message);
+                    self.model.position_ms = 0;
+                    if tries == 0 || !self.model.step(1) {
+                        self.model.playback = PlaybackState::Paused;
+                        self.dirty.mark_both();
+                        return Ok(());
+                    }
+                    tries -= 1;
+                }
+            }
+        };
+        let radio = self.model.current().is_some_and(Track::is_radio);
+        let load = Load {
+            next: self.cast_next_item(),
+            start_ms: if radio { 0 } else { self.model.position_ms },
+            autoplay,
+            current,
+        };
+        let Some(remote) = self.remote.as_mut() else {
+            return Err("not casting".into());
+        };
+        remote.current = Some(load.current.entry);
+        remote.next = load.next.as_ref().map(|item| item.entry);
+        remote.loaded = true;
+        remote.seen = None;
+        remote.asks(autoplay);
+        let epoch = remote.epoch;
+        self.cast_send(Request::Load {
+            epoch,
+            load: Box::new(load),
+        });
+        self.model.playback = if autoplay {
+            PlaybackState::Buffering
+        } else {
+            PlaybackState::Paused
+        };
+        self.model.reopening = false;
+        self.paused_at = None;
+        self.art &= !skipped && keeps_art(self.art_owner, art_owner_of(&self.model));
+        self.dirty.mark_both();
+        Ok(())
+    }
+
+    /// The queue changed after the song playing: the receiver gets the new next song.
+    pub(crate) fn cast_next_changed(&mut self) {
+        let next = self.cast_next_item();
+        let wanted = next.as_ref().map(|item| item.entry);
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if remote.next == wanted || !remote.loaded {
+            return;
+        }
+        remote.next = wanted;
+        let epoch = remote.epoch;
+        self.cast_send(Request::Next { epoch, next });
+    }
+
+    // ---------------------------------------------------------------- the transport
+
+    pub(crate) fn cast_pause(&mut self) {
+        self.paused_at = Some(Instant::now());
+        if let Some(remote) = self.remote.as_mut() {
+            remote.asks(false);
+        }
+        self.cast_send(Request::Pause);
+        self.model.playback = PlaybackState::Paused;
+        self.dirty.mark_both();
+        self.checkpoint();
+    }
+
+    /// Play while casting: the receiver continues, or gets the song again after its last one.
+    pub(crate) fn cast_play(&mut self) -> Result<(), String> {
+        self.paused_at = None;
+        let loaded = self.remote.as_ref().is_some_and(|remote| remote.loaded);
+        if !loaded {
+            return self.cast_load(true);
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            remote.asks(true);
+        }
+        self.cast_send(Request::Play);
+        self.model.playback = PlaybackState::Buffering;
+        self.dirty.mark_both();
+        Ok(())
+    }
+
+    /// The collected seek goes to the receiver.
+    pub(crate) fn cast_seek(&mut self) {
+        let position = self.model.position_ms;
+        if let Some(remote) = self.remote.as_mut() {
+            if let Some((status, at)) = remote.seen.as_mut() {
+                status.position_ms = position;
+                *at = Instant::now();
+            }
+        }
+        self.cast_send(Request::Seek(position));
+    }
+
+    /// The wheel while casting: the receiver's volume, not the player's.
+    pub(crate) fn cast_volume(&mut self, delta: i8) {
+        let volume = (self.model.settings.volume as i16 + delta as i16).clamp(0, 100) as u8;
+        self.model.settings.volume = volume;
+        if let Some(remote) = self.remote.as_mut() {
+            remote.volume_sent = Some(Instant::now());
+        }
+        self.cast_send(Request::Volume(f32::from(volume) / 100.0));
+        self.ui.show_volume();
+        self.dirty.mark_render();
+        self.dirty.mark_persistence();
+    }
+
+    // ---------------------------------------------------------------- what the receiver says
+
+    /// Once per tick: the receiver's news, and the position moved on between them.
+    pub(crate) fn cast_play_tick(&mut self) {
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let epoch = remote.epoch;
+        let events: Vec<CastEvent> = remote
+            .replies
+            .try_iter()
+            .filter(|reply| reply.epoch == epoch)
+            .map(|reply| reply.event)
+            .collect();
+        for event in events {
+            if self.remote.is_none() {
+                return;
+            }
+            self.cast_event(event);
+        }
+        self.cast_interpolate();
+    }
+
+    fn cast_event(&mut self, event: CastEvent) {
+        match event {
+            CastEvent::Status(status) => self.cast_status(status),
+            CastEvent::Advanced { entry } => self.cast_advanced(entry),
+            CastEvent::Ended { entry } => self.cast_ended(entry),
+            CastEvent::Failed { entry, message } => self.cast_failed(entry, &message),
+            CastEvent::Volume(level) => self.cast_receiver_volume(level),
+            CastEvent::Lost(loss) => self.cast_lost(loss),
+        }
+    }
+
+    fn cast_status(&mut self, status: Status) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if remote.current != Some(status.entry) {
+            return;
+        }
+        remote.seen = Some((status, Instant::now()));
+        let state = match status.state {
+            PlayerState::Playing => PlaybackState::Playing,
+            PlayerState::Buffering => PlaybackState::Buffering,
+            PlayerState::Paused => PlaybackState::Paused,
+            PlayerState::Idle => return,
+        };
+        let playing = state != PlaybackState::Paused;
+        let settling = remote
+            .asked
+            .is_some_and(|(wanted, at)| wanted != playing && at.elapsed() < ASK_GRACE);
+        if settling {
+            return;
+        }
+        if self.seek_until.is_none() {
+            self.model.position_ms = status.position_ms;
+        }
+        if self.model.playback != state {
+            self.model.playback = state;
+            self.model.reopening = false;
+            self.dirty.mark_both();
+            self.dirty.mark_persistence();
+        }
+    }
+
+    /// The receiver went on to the next song by itself: so does the queue.
+    fn cast_advanced(&mut self, entry: u64) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if remote.next != Some(entry) {
+            return;
+        }
+        remote.current = Some(entry);
+        remote.next = None;
+        remote.seen = None;
+        let generation = self.model.generation;
+        self.model.apply(reborn_core::Event::TrackBoundary {
+            generation,
+            next_entry_id: Some(reborn_core::QueueEntryId(entry)),
+            next_track_id: None,
+            output_position_ms: 0,
+        });
+        self.art = false;
+        self.dirty.mark_both();
+        self.dirty.mark_persistence();
+        self.cast_next_changed();
+    }
+
+    /// The receiver finished its last song: the queue decides what comes.
+    fn cast_ended(&mut self, entry: u64) {
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        if remote.current != Some(entry) {
+            return;
+        }
+        remote.loaded = false;
+        let generation = self.model.generation;
+        self.model
+            .apply(reborn_core::Event::TrackEnded { generation });
+        self.dirty.mark_both();
+        if let Err(error) = self.finish_track() {
+            self.fail("cast", error);
+        }
+    }
+
+    /// The receiver could not play the song: said, and the queue goes on.
+    fn cast_failed(&mut self, entry: u64, message: &str) {
+        let current = self.remote.as_ref().and_then(|remote| remote.current);
+        self.log.emit(
+            Level::Warn,
+            "cast",
+            "cast_song_failed",
+            message,
+            None,
+            json!({"entry":entry}),
+        );
+        if current != Some(entry) {
+            return;
+        }
+        self.ui.flash("The receiver can't play this song");
+        let more = self.model.step(1);
+        self.model.position_ms = 0;
+        let result = if more {
+            self.cast_load(true)
+        } else {
+            self.model.playback = PlaybackState::Paused;
+            Ok(())
+        };
+        if let Err(error) = result {
+            self.fail("cast", error);
+        }
+        self.dirty.mark_both();
+    }
+
+    /// The receiver's volume changed (its remote, another phone): the wheel follows.
+    fn cast_receiver_volume(&mut self, level: f32) {
+        let ours = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.volume_sent)
+            .is_some_and(|at| at.elapsed() < VOLUME_ECHO);
+        let volume = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if ours || volume == self.model.settings.volume {
+            return;
+        }
+        self.model.settings.volume = volume;
+        self.ui.show_volume();
+        self.dirty.mark_render();
+        self.dirty.mark_persistence();
+    }
+
+    /// Between the receiver's reports the position moves on by itself.
+    fn cast_interpolate(&mut self) {
+        if self.model.playback != PlaybackState::Playing || self.seek_until.is_some() {
+            return;
+        }
+        let Some(mut ms) = self.remote.as_ref().and_then(Remote::position_ms) else {
+            return;
+        };
+        let length = self.model.current().map_or(0, |t| t.duration_ms);
+        if length > 0 {
+            ms = ms.min(length);
+        }
+        if ms == self.model.position_ms {
+            return;
+        }
+        let new_second = ms / 1000 != self.model.position_ms / 1000;
+        self.model.position_ms = ms;
+        self.dirty.mark_persistence();
+        if new_second && self.model.screen == Screen::NowPlaying && !self.model.screen_off {
+            self.dirty.mark_render();
+        }
+    }
+}
+
+/// The address a receiver is reached at.
+pub(crate) fn socket_of(address: std::net::Ipv4Addr, port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(address), port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote_at(status: Option<(Status, Instant)>) -> Remote {
+        let (requests, _) = channel();
+        let (_, replies) = channel();
+        Remote {
+            requests,
+            replies,
+            epoch: 1,
+            device: CastDevice {
+                id: "a".into(),
+                name: "Bedroom".into(),
+                kind: reborn_core::CastKind::Chromecast,
+            },
+            local_volume: 40,
+            current: Some(1),
+            next: None,
+            seen: status,
+            loaded: true,
+            asked: None,
+            volume_sent: None,
+        }
+    }
+
+    fn status(state: PlayerState, position_ms: u64) -> Status {
+        Status {
+            entry: 1,
+            state,
+            position_ms,
+        }
+    }
+
+    #[test]
+    fn the_player_says_why_the_receiver_went() {
+        let said = |loss| lost_message("Bedroom", &loss);
+        assert_eq!(said(Loss::Unreachable), "Lost connection to Bedroom");
+        assert_eq!(said(Loss::Refused("x".into())), "Can't reach Bedroom");
+        assert_eq!(said(Loss::AppClosed), "Bedroom closed the player");
+        assert_eq!(said(Loss::TakenOver), "Bedroom is playing something else");
+    }
+
+    #[test]
+    fn the_position_moves_on_only_while_the_receiver_plays() {
+        let ago = Instant::now() - Duration::from_secs(3);
+        let playing = remote_at(Some((status(PlayerState::Playing, 10_000), ago)));
+        let moved = playing.position_ms().unwrap_or(0);
+        assert!((13_000..14_000).contains(&moved), "{moved}");
+        let paused = remote_at(Some((status(PlayerState::Paused, 10_000), ago)));
+        assert_eq!(paused.position_ms(), Some(10_000));
+        assert_eq!(remote_at(None).position_ms(), None);
+    }
+}

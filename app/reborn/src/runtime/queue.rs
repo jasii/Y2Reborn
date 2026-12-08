@@ -199,6 +199,9 @@ impl Runtime {
     /// The queue changed after the song playing: the decoder learns the
     /// songs to come without the song starting over.
     pub(crate) fn upcoming_changed(&mut self) {
+        if self.casting() {
+            return self.cast_next_changed();
+        }
         let (tracks, ids) = self.model.upcoming(UPCOMING);
         self.playback
             .set_upcoming(self.model.generation, tracks, ids);
