@@ -1,0 +1,12 @@
+# Read by the conductor and agents. Edit by hand or with repo-new.
+[repo]
+name = "Y2Reborn"
+forgejo = "projects/Y2Reborn"
+github = "jasii/Y2Reborn"
+remote = "both"
+primary = "github"
+created = "2026-12-08"
+
+[deploy]
+enabled = false
+komodo_stack = ""
