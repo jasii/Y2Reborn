@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::Duration;
 use stream::{Setup, Wire};
 
+pub mod airplay2;
 pub mod alac;
 pub mod crypto;
 pub mod rtp;
@@ -295,13 +296,17 @@ pub fn connect(target: &Target) -> Result<Stream, Error> {
     let wire = Wire {
         audio,
         control,
-        timing,
+        timing: Some(timing),
         audio_to: SocketAddr::new(IpAddr::V4(target.address), audio_port),
         control_to: SocketAddr::new(IpAddr::V4(target.address), control_to),
     };
     let setup = Setup {
         latency,
-        key,
+        cipher: match key {
+            Some(key) => stream::Cipher::Aes(key),
+            None => stream::Cipher::Clear,
+        },
+        clock: stream::Clock::Ntp,
         ssrc: random_u32()?,
     };
     Stream::start(
