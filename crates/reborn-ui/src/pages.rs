@@ -1404,6 +1404,9 @@ fn storage(m: &AppModel) -> Page {
 }
 
 pub fn update_summary(m: &AppModel) -> String {
+    if !reborn_core::OFFICIAL_UPDATES {
+        return reborn_core::UPDATES_OFF_TEXT.into();
+    }
     let s = &m.platform.snapshot;
     // The live record also covers a download Reborn found running after a restart.
     if m.platform.busy.is_some_and(PlatformTask::is_update_stage)
@@ -1686,6 +1689,12 @@ fn update_page(ui: &Ui, m: &AppModel) -> Page {
     let s = &m.platform.snapshot;
     let u = &s.update;
     let busy = m.platform.busy;
+    if !reborn_core::OFFICIAL_UPDATES {
+        return Page::hero(
+            reborn_core::UPDATES_OFF_TEXT,
+            "This is a fork build. Rebuild it from source to update.",
+        );
+    }
     if busy == Some(PlatformTask::UpdateCheck) {
         return Page::hero("Checking for Updates…", "This takes a moment.");
     }

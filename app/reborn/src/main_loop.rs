@@ -1130,11 +1130,12 @@ impl MainLoop {
         // Platform screens observe on demand; one observation after start (20 s in, after the
         // boot work) also on any other screen, so the error report question comes without opening
         // Settings. With Update Notifications on, every screen observes while online (#97).
-        let update_watch = update_watch_due(
-            &rt.model.settings,
-            rt.ui.online(),
-            self.platform_refresh.elapsed(),
-        );
+        let update_watch = reborn_core::OFFICIAL_UPDATES
+            && update_watch_due(
+                &rt.model.settings,
+                rt.ui.online(),
+                self.platform_refresh.elapsed(),
+            );
         if !rt.model.screen_off
             && !rt.platform_refresh_pending
             && rt.model.platform.busy.is_none()
