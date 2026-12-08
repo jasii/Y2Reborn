@@ -81,7 +81,7 @@ pub struct Share {
     pub address: String,
 }
 
-fn random_hex(bytes: usize) -> io::Result<String> {
+pub(crate) fn random_hex(bytes: usize) -> io::Result<String> {
     let mut data = vec![0u8; bytes];
     File::open("/dev/urandom")?.read_exact(&mut data)?;
     Ok(data.iter().map(|b| format!("{b:02x}")).collect())

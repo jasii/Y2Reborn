@@ -278,7 +278,7 @@ Stations, a station's menu with Remove).
 ## Casting (Quick Menu > Cast)
 
 Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; step 2 is Chromecast control (below);
-step 3 is the HTTP server for local songs.
+step 3 is the HTTP server for local songs (also below).
 
 - **Quick Menu:** a **Cast** tile between Brightness and the lower row shows where the music goes ("This Player",
   or the receiver's name). Select (or hold Select) opens the Cast page (`Screen::Cast`); the panel is 46 px
@@ -351,7 +351,7 @@ play), `app/reborn/src/cast_play.rs` (the player side).
   Original); ALAC, APE, WavPack, AIFF and unknown originals come as MP3 320 (`cast_formats::navidrome`; an `.m4a`
   above 400 kbit/s counts as ALAC). A station, its address through `subwave::playable_url` (so a saved SUB/WAVE
   station gets its `?auth=`), with its logo; FM is refused. A song the receiver cannot play is said ("Can't cast
-  ALAC files") and skipped, at most once round the queue. Local files are refused until step 3.
+  ALAC files") and skipped, at most once round the queue. Local files: see the next section.
 - **TLS / OpenSSL:** the system OpenSSL through the `openssl` crate (0.10.82, `=` pinned; default features, not
   `vendored`; with openssl-sys 0.9.118, openssl-macros 0.1.1, foreign-types 0.3.2, foreign-types-shared 0.1.1),
   all in `vendor/`. The certificate is not checked (receivers sign for themselves), SNI and hostname checks are
@@ -376,6 +376,38 @@ play), `app/reborn/src/cast_play.rs` (the player side).
   heartbeat loss and the transport; `session_tests.rs` the protobuf round trip and message shapes;
   `cast_formats.rs` the format table.
 - **Not tried on a device:** nothing was launched, loaded or played on a real Chromecast (status only).
+
+### Local songs (step 3)
+
+Code: `reborn_platform::cast_http` (the server), `cast_play.rs::cast_local` (what is given out).
+
+- **Server:** a `std` `TcpListener` on the Wi-Fi address (`share::own_address`) with port 0 (the system picks),
+  started with the cast session (`Remote::spawn`) and dropped with it, so the port is open only while a
+  Chromecast is the target. One accept thread polls a stop flag every 25 ms; each connection gets a thread, at
+  most 4 at once (a fifth gets `503` with `Retry-After`). Requests time out after 5 s, responses after 30 s.
+- **Addresses:** `/<token>/<queue entry>.<extension>`. The token is 128 random bits (`/dev/urandom`) made when the
+  server starts. Only the song playing and the one after it are registered (`Server::retain`, called from
+  `cast_load`, `cast_next_changed` and when the receiver advances). Anything else, a wrong token, entry or
+  extension, a path with more parts, a method other than GET and HEAD, a head that is not complete, is a `404`
+  with no body.
+- **HTTP:** `Content-Type` from the extension, `Content-Length`, `Accept-Ranges: bytes`, `Connection: close`,
+  and `Access-Control-Allow-Origin: *` (receivers fetch media as web content). One `Range`: `206` with
+  `Content-Range`, or `416` with `Content-Range: bytes */<length>` when it lies outside the file; a suffix
+  (`-N`) and an open end (`N-`) work; an end past the file is the end of the file. Several ranges, a unit
+  other than `bytes` and a malformed header get the whole file (`200`), which the standard allows. HEAD sends
+  the headers only. The file is opened on each request, so a song that was deleted is a `404`.
+- **Formats** (`cast_formats::local`, from the scan's codec and the file's extension): MP3, AAC in `.m4a`/`.m4b`/
+  `.aac`, FLAC, Vorbis and Opus in `.ogg`/`.oga`/`.opus`, WAV (PCM). ALAC in an `.m4a`, APE, WavPack, AIFF, WMA
+  and anything else is refused: the player says "Can't cast ALAC files" (the format named) and goes on to the
+  next song, at most once round the queue. A refused file that is a synced Navidrome song
+  (`navidrome_sync::id_of_path`) is given as the server's stream instead, per the quality setting, when the
+  player is signed in.
+- **No Wi-Fi address:** the server does not start and local songs say "Connect to Wi-Fi to cast this song".
+- **Covers:** a local song goes without a picture on the receiver's screen (the receiver would need a second
+  address for it); Navidrome songs and stations carry theirs.
+- **Tests:** `cast_http.rs` runs the server on 127.0.0.1: whole file, HEAD, each range form, 416, the 404 cases
+  (token, entry, extension, method, path, garbage), retain and a deleted file, the URL, the connection limit
+  (a fifth is turned away, served again once the four are gone), and the port closing on drop.
 
 Previews: `target-previews/casting/{native,classic}/96g..96i` (Now Playing while casting, a refused-format note,
 the receiver-lost note).

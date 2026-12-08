@@ -3,6 +3,7 @@ pub mod avrcp;
 pub mod bluetooth;
 pub mod cast_discovery;
 pub mod cast_formats;
+pub mod cast_http;
 pub mod chromecast;
 pub mod client;
 pub mod codecs;
