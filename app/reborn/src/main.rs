@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod airplay;
+mod airplay_pin;
 mod artwork;
 mod background;
 mod books;
@@ -363,6 +364,8 @@ struct Runtime {
     airplay: airplay::Link,
     /// When the AirPlay receiver was last told where the song is.
     airplay_progress: Option<Instant>,
+    /// An AirPlay 2 receiver showing a code to pair with.
+    airplay_pin: airplay_pin::Pairer,
     radio_sequence: u64,
     /// What's New being fetched (Y2Linux #128), and whether it was asked for after an update.
     whats_new_reply:

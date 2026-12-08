@@ -643,6 +643,13 @@ impl Ui {
         ));
     }
 
+    /// Ask for the code the AirPlay 2 receiver `name` shows; `note` says why again.
+    pub fn open_airplay_pin(&mut self, name: String, note: &str) {
+        let mut keyboard = keyboard::Keyboard::new(keyboard::Purpose::AirPlayPin { name }, "");
+        keyboard.note = note.into();
+        self.keyboard = Some(keyboard);
+    }
+
     /// The name of saved network `id` when its password failed.
     pub(crate) fn wifi_failed_ssid(&self, id: &str) -> Option<String> {
         let ssid = &self

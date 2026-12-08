@@ -60,6 +60,10 @@ pub enum Purpose {
     },
     /// The name cars, phones and headphones list the player by (#217).
     DeviceName,
+    /// The code an AirPlay 2 receiver shows to pair with it (`name`: the receiver).
+    AirPlayPin {
+        name: String,
+    },
 }
 
 impl Purpose {
@@ -77,6 +81,7 @@ impl Purpose {
             Self::NavidromeUser { .. } => 64,
             Self::NavidromePassword { .. } => 128,
             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
+            Self::AirPlayPin { .. } => 8,
         }
     }
     /// Wi-Fi limits are in bytes (a 32 byte SSID, a 63 byte passphrase), and so is the
@@ -107,6 +112,7 @@ impl Purpose {
             Self::NavidromeServer { next: true } | Self::NavidromeUser { .. } => "Next",
             Self::NavidromeServer { next: false } => "Save",
             Self::DeviceName => "Save",
+            Self::AirPlayPin { .. } => "Pair",
         }
     }
     pub(crate) fn title(&self) -> String {
@@ -125,6 +131,7 @@ impl Purpose {
             Self::NavidromeUser { .. } => "Navidrome User".into(),
             Self::NavidromePassword { .. } => "Navidrome Password".into(),
             Self::DeviceName => "Name".into(),
+            Self::AirPlayPin { .. } => "AirPlay Code".into(),
         }
     }
     fn prompt(&self) -> String {
@@ -146,6 +153,7 @@ impl Purpose {
             Self::NavidromeUser { .. } => "User name".into(),
             Self::NavidromePassword { user, .. } => format!("Password for “{user}”"),
             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
+            Self::AirPlayPin { name } => format!("Code shown on “{name}”"),
         }
     }
 }
@@ -233,10 +241,16 @@ impl Keyboard {
     }
 
     pub fn new(purpose: Purpose, text: impl Into<String>) -> Self {
+        // A code is digits: the keys start on them.
+        let layer = if matches!(purpose, Purpose::AirPlayPin { .. }) {
+            Layer::Digits
+        } else {
+            Layer::Letters
+        };
         Self {
             purpose,
             text: text.into(),
-            layer: Layer::Letters,
+            layer,
             shift: Shift::Off,
             reveal: false,
             row: 0,

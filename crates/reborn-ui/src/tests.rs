@@ -10471,3 +10471,41 @@ fn battery_saver_is_a_picker_of_battery() {
     let page = crate::pages::page(&ui, &m, &m.library.tracks.clone());
     assert_eq!(page.rows[0].secondary, "On now");
 }
+
+#[test]
+fn an_airplay_2_receiver_that_shows_a_code_gets_it_from_the_digits_keyboard() {
+    use crate::keyboard::{Layer, Purpose};
+    let mut ui = radios();
+    let mut m = app(Screen::Cast);
+    ui.open_airplay_pin("Den".into(), "Wrong code. Try again.");
+    let k = ui.keyboard.as_ref().expect("the keyboard opens");
+    assert_eq!(k.layer, Layer::Digits);
+    assert_eq!(k.note, "Wrong code. Try again.");
+    assert_eq!(k.purpose.done_label(), "Pair");
+    // Hold Select is Done: too short a code stays on the keyboard and says so.
+    ui.keyboard.as_mut().unwrap().text = "39".into();
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    assert!(ui.keyboard.is_some());
+    ui.keyboard.as_mut().unwrap().text = "3939".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::AirPlayPin("3939".into())
+    );
+    assert!(ui.keyboard.is_none());
+    assert!(matches!(
+        Purpose::AirPlayPin { name: "Den".into() },
+        Purpose::AirPlayPin { .. }
+    ));
+}
+
+#[test]
+fn an_airplay_2_output_is_named_by_its_receiver_and_the_player_says_it_casts() {
+    use reborn_core::{AudioOutput, CastKind, CastTarget};
+    let ui = radios();
+    let mut m = app(Screen::Cast);
+    m.cast_target = CastTarget::of(cast_device("2811a5b364df", "Den", CastKind::AirPlay2));
+    assert_eq!(crate::views_playing::casting_to(&m), None);
+    m.output = AudioOutput::AirPlay("2811a5b364df".into());
+    assert_eq!(crate::views_playing::casting_to(&m), Some("Den"));
+    assert_eq!(crate::pages::output_name(&ui, &m), "Den");
+}

@@ -2570,6 +2570,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.flash("This AirPlay device needs a password");
         }
     );
+    // Casting to an AirPlay 2 receiver: the code a receiver shows to pair, a wrong code, a
+    // pairing it refuses, and Now Playing on it.
+    let den = cast_device("2811a5b364df", "Den", reborn_core::CastKind::AirPlay2).device;
+    case!(
+        "96l-airplay2-pin-entry",
+        at(Screen::Cast, ""),
+        move |ui, _| {
+            ui.open_airplay_pin("Den".into(), "");
+        }
+    );
+    case!(
+        "96m-airplay2-wrong-code",
+        at(Screen::Cast, ""),
+        move |ui, _| {
+            ui.open_airplay_pin("Den".into(), "Wrong code. Try again.");
+            if let Some(k) = ui.keyboard.as_mut() {
+                k.text = "3940".into();
+            }
+        }
+    );
+    case!(
+        "96n-airplay2-pairing-refused",
+        at(Screen::Cast, ""),
+        move |ui, _| {
+            ui.flash("The device refused to pair.");
+        }
+    );
+    let airplay = den.clone();
+    case!(
+        "96o-airplay2-now-playing",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.cast_target = reborn_core::CastTarget::of(airplay.clone());
+            m.output = AudioOutput::AirPlay(airplay.id.clone());
+        }
+    );
     // Playlists (Beta 6)
     let lists = || {
         let entry = |l: &str| reborn_core::playlist::PlaylistEntry {

@@ -244,7 +244,7 @@ pub(crate) fn run() -> Result<(), String> {
         "ALSA card discovery",
     );
     startup_phase(&log, process_started, "core_services_ready");
-    let airplay = airplay::Link::default();
+    let airplay = airplay::Link::at(&root);
     let playback = playback::Playback::spawn(log.clone(), root.join("cache"), airplay.clone())?;
     startup_phase(&log, process_started, "audio_ready");
     // Before the radios: Bluetooth's status wakes the UI's wait through it.
@@ -338,6 +338,7 @@ pub(crate) fn run() -> Result<(), String> {
         remote: None,
         airplay: airplay.clone(),
         airplay_progress: None,
+        airplay_pin: airplay_pin::Pairer::default(),
         radio_sequence: 0,
         whats_new_reply: None,
         whats_new_asked: false,

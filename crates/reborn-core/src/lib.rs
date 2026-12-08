@@ -1913,6 +1913,8 @@ pub enum Effect {
     },
     /// The name other devices list the player by; empty: the standard name (#217).
     BluetoothName(String),
+    /// The code an AirPlay 2 receiver showed, typed to pair with it.
+    AirPlayPin(String),
     Output(AudioOutput),
     ConfirmPairing(bool),
     ScreenSleep,

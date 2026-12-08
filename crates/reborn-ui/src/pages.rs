@@ -369,7 +369,8 @@ pub fn output_name(ui: &Ui, m: &AppModel) -> String {
             .unwrap_or_else(|| output_label(&m.output)),
         // The receiver's own name while it is the cast target (it is, whenever this output is).
         reborn_core::AudioOutput::AirPlay(_) => match &m.cast_target {
-            reborn_core::CastTarget::AirPlay1(device) => device.name.clone(),
+            reborn_core::CastTarget::AirPlay1(device)
+            | reborn_core::CastTarget::AirPlay2(device) => device.name.clone(),
             _ => output_label(&m.output),
         },
     }

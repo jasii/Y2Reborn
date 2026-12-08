@@ -235,11 +235,12 @@ impl Cast {
             .map(|d| crate::cast_play::socket_of(d.address, d.port))
     }
 
-    /// The AirPlay 1 receiver the scan has seen: where to send, or what to tell the listener.
+    /// The AirPlay receiver (1 or 2) the scan has seen: where to send, or what to tell the
+    /// listener.
     pub(crate) fn found_airplay(&self, id: &str) -> Option<&discovery::CastDevice> {
         self.found
             .iter()
-            .find(|d| d.id == id && d.kind == Kind::AirPlay1)
+            .find(|d| d.id == id && matches!(d.kind, Kind::AirPlay1 | Kind::AirPlay2))
     }
 
     /// `device` is the one last used: listed first from now on, and again after a restart.
@@ -307,7 +308,7 @@ impl Runtime {
     fn airplay_target(
         &self,
         device: &CastDevice,
-    ) -> Result<(CastDevice, reborn_platform::raop::Target), &'static str> {
+    ) -> Result<(CastDevice, crate::airplay::Receiver), &'static str> {
         let found = self
             .cast
             .found_airplay(&device.id)
@@ -370,15 +371,17 @@ impl Runtime {
             return;
         }
         let airplay = match &target {
-            CastTarget::AirPlay1(device) => match self.airplay_target(device) {
-                Ok(airplay) => Some(airplay),
-                Err(words) => {
-                    self.ui.flash(words);
-                    self.dirty.mark_render();
-                    return;
+            CastTarget::AirPlay1(device) | CastTarget::AirPlay2(device) => {
+                match self.airplay_target(device) {
+                    Ok(airplay) => Some(airplay),
+                    Err(words) => {
+                        self.ui.flash(words);
+                        self.dirty.mark_render();
+                        return;
+                    }
                 }
-            },
-            CastTarget::ThisPlayer | CastTarget::Chromecast(_) | CastTarget::AirPlay2(_) => None,
+            }
+            CastTarget::ThisPlayer | CastTarget::Chromecast(_) => None,
         };
         let resume = self.cast_stop();
         if let Some((device, receiver)) = airplay {

@@ -1,4 +1,4 @@
-//! The AirPlay 1 output: the player decodes, applies the equalizer, ReplayGain and crossfade,
+//! The AirPlay output (1 and 2): the player decodes, applies the equalizer, ReplayGain and crossfade,
 //! and sends the PCM to a receiver over RAOP (`reborn_platform::raop`).
 //!
 //! The connection to the receiver lives in a [`Link`], not in the sink: a sink is opened and
@@ -9,11 +9,15 @@
 use crate::*;
 use reborn_audio::{AudioSink, Parameters, SinkSpec};
 use reborn_core::{CastDevice, PcmFormat};
+use reborn_platform::raop::airplay2 as two;
 use reborn_platform::raop::{self, Pipe, Stream, Support, Target};
 use std::sync::{MutexGuard, PoisonError};
 
 /// What the player says when a receiver wants a password.
 pub(crate) const PASSWORD: &str = "This AirPlay device needs a password";
+
+/// What a sink open says when the receiver wants a code typed first (AirPlay 2 pairing).
+pub(crate) const PIN_NEEDED: &str = "AirPlay: needs a code";
 
 /// What a sink open says when the receiver is gone.
 const GONE: &str = "AirPlay receiver lost";
@@ -25,10 +29,39 @@ pub(crate) const START_VOLUME_CAP: u8 = 40;
 /// How often the receiver is told where the song is.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
+/// What an AirPlay 2 receiver is reached by, and what to try when AirPlay 2 does not work.
+#[derive(Clone)]
+pub(crate) struct TwoTarget {
+    pub(crate) target: two::Target,
+    /// The receiver's RAOP service, when it has a usable one.
+    pub(crate) fallback: Option<Target>,
+}
+
+/// Where a receiver is reached, by the protocol it is cast to with.
+#[derive(Clone)]
+pub(crate) enum Receiver {
+    One(Target),
+    Two(TwoTarget),
+}
+
+impl Receiver {
+    fn set_volume(&mut self, percent: u8) {
+        match self {
+            Receiver::One(target) => target.volume = percent,
+            Receiver::Two(two) => {
+                two.target.volume = percent;
+                if let Some(one) = &mut two.fallback {
+                    one.volume = percent;
+                }
+            }
+        }
+    }
+}
+
 /// A receiver the player is connected to, or about to be.
 struct Session {
     device: CastDevice,
-    target: Target,
+    target: Receiver,
     stream: Option<Arc<Stream>>,
     /// The player's own volume, back when the cast ends.
     local_volume: u8,
@@ -44,9 +77,19 @@ pub(crate) struct Ended {
 }
 
 /// The receiver shared by the runtime and the sink thread.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Link {
     session: Arc<Mutex<Option<Session>>>,
+    /// The AirPlay 2 pairings, shared with the code entry that makes them.
+    pairings: Arc<Mutex<two::Store>>,
+    /// Things worth a log line that happened on the sink thread.
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for Link {
+    fn default() -> Link {
+        Link::with_store(two::Store::at(std::path::PathBuf::new()))
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,11 +97,44 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Link {
+    /// A link that keeps AirPlay 2 pairings under `root`.
+    pub(crate) fn at(root: &Path) -> Link {
+        Link::with_store(two::Store::load(root))
+    }
+
+    fn with_store(store: two::Store) -> Link {
+        Link {
+            session: Arc::default(),
+            pairings: Arc::new(Mutex::new(store)),
+            notes: Arc::default(),
+        }
+    }
+
+    /// Keep the pairing made with the receiver `id`.
+    pub(crate) fn keep_pairing(&self, id: &str, pairing: two::Pairing) -> std::io::Result<()> {
+        locked(&self.pairings).insert(id, pairing)
+    }
+
+    /// What the sink thread has to say, once.
+    pub(crate) fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *locked(&self.notes))
+    }
+
+    /// The receiver and its AirPlay 2 address, while an AirPlay 2 receiver is the session.
+    pub(crate) fn pairing_target(&self) -> Option<(CastDevice, two::Target)> {
+        let session = locked(&self.session);
+        let session = session.as_ref()?;
+        match &session.target {
+            Receiver::Two(two) => Some((session.device.clone(), two.target.clone())),
+            Receiver::One(_) => None,
+        }
+    }
+
     /// The receiver `device` is the output from now on.
     pub(crate) fn begin(
         &self,
         device: CastDevice,
-        target: Target,
+        target: Receiver,
         local_volume: u8,
         before: AudioOutput,
     ) {
@@ -102,7 +178,7 @@ impl Link {
     /// The wheel: the receiver's volume, 0 to 100 (a receiver not connected yet starts at it).
     pub(crate) fn set_volume(&self, percent: u8) {
         if let Some(session) = locked(&self.session).as_mut() {
-            session.target.volume = percent;
+            session.target.set_volume(percent);
             if let Some(stream) = &session.stream {
                 stream.set_volume(percent);
             }
@@ -128,19 +204,23 @@ impl Link {
     /// A sink on the receiver, connecting first when there is no connection yet. Runs on the
     /// sink thread: connecting takes a second or two.
     pub(crate) fn open(&self) -> Result<AirPlaySink, String> {
-        let (target, existing) = {
+        let (id, target, existing) = {
             let session = locked(&self.session);
             let session = session.as_ref().ok_or("AirPlay is not the output")?;
-            (session.target.clone(), session.stream.clone())
+            (
+                session.device.id.clone(),
+                session.target.clone(),
+                session.stream.clone(),
+            )
         };
         let stream = match existing {
             Some(stream) if stream.lost().is_none() => stream,
             Some(_) => return Err(GONE.into()),
             None => {
-                let stream = Arc::new(raop::connect(&target).map_err(|error| match error {
-                    raop::Error::Password => PASSWORD.to_owned(),
-                    other => format!("AirPlay: {}", other.text()),
-                })?);
+                let stream = Arc::new(match &target {
+                    Receiver::One(one) => connect_one(one)?,
+                    Receiver::Two(two) => self.connect_two(&id, two)?,
+                });
                 match locked(&self.session).as_mut() {
                     Some(session) => session.stream = Some(stream.clone()),
                     None => {
@@ -159,6 +239,42 @@ impl Link {
                 .unwrap_or_default(),
             latency_ms: stream.latency_ms(),
         })
+    }
+}
+
+fn connect_one(target: &Target) -> Result<Stream, String> {
+    raop::connect(target).map_err(|error| match error {
+        raop::Error::Password => PASSWORD.to_owned(),
+        other => format!("AirPlay: {}", other.text()),
+    })
+}
+
+impl Link {
+    /// An AirPlay 2 session with the receiver `id`: its kept pairing, else transient pairing;
+    /// a receiver that wants a code says so ([`PIN_NEEDED`]); any other failure falls back to
+    /// AirPlay 1 when the receiver has it.
+    fn connect_two(&self, id: &str, two: &TwoTarget) -> Result<Stream, String> {
+        let pairing = locked(&self.pairings).get(id).cloned();
+        match two::connect(&two.target, pairing.as_ref()) {
+            Ok(stream) => Ok(stream),
+            Err(two::Error::PinNeeded) => Err(PIN_NEEDED.into()),
+            Err(two::Error::Unpaired) => {
+                // The receiver forgot us (or never knew us): the kept pairing is no use.
+                let _ = locked(&self.pairings).remove(id);
+                Err(PIN_NEEDED.into())
+            }
+            Err(error @ two::Error::Busy) => Err(format!("AirPlay: {}", error.text())),
+            Err(error) => match &two.fallback {
+                Some(one) => {
+                    locked(&self.notes).push(format!(
+                        "AirPlay 2 failed ({}); using AirPlay 1",
+                        error.text()
+                    ));
+                    connect_one(one)
+                }
+                None => Err(format!("AirPlay: {}", error.text())),
+            },
+        }
     }
 }
 
@@ -221,7 +337,30 @@ pub(crate) fn spec(id: &str) -> SinkSpec {
 pub(crate) fn target_of(
     found: &reborn_platform::cast_discovery::CastDevice,
     volume: u8,
-) -> Result<Target, &'static str> {
+) -> Result<Receiver, &'static str> {
+    use reborn_platform::cast_discovery::Kind;
+    if found.kind == Kind::AirPlay2 {
+        if Support::of(&found.txt).password {
+            return Err(PASSWORD);
+        }
+        let fallback = found.raop_port.and_then(|port| {
+            let support = Support::of(&found.txt);
+            (support.clear || support.rsa).then_some(Target {
+                address: found.address,
+                port,
+                support,
+                volume,
+            })
+        });
+        return Ok(Receiver::Two(TwoTarget {
+            target: two::Target {
+                address: found.address,
+                port: found.port,
+                volume,
+            },
+            fallback,
+        }));
+    }
     let support = Support::of(&found.txt);
     if support.password {
         return Err(PASSWORD);
@@ -229,12 +368,12 @@ pub(crate) fn target_of(
     if !support.clear && !support.rsa {
         return Err("That AirPlay device can't be used");
     }
-    Ok(Target {
+    Ok(Receiver::One(Target {
         address: found.address,
         port: found.port,
         support,
         volume,
-    })
+    }))
 }
 
 impl Runtime {
@@ -242,7 +381,7 @@ impl Runtime {
     pub(crate) fn airplay_begin(
         &mut self,
         device: CastDevice,
-        target: Target,
+        target: Receiver,
     ) -> Result<(), String> {
         let previous = self.airplay.end();
         let (local_volume, before) = match previous {
@@ -255,7 +394,7 @@ impl Runtime {
         let volume = local_volume.min(START_VOLUME_CAP);
         self.model.settings.volume = volume;
         self.airplay.set_volume(volume);
-        self.model.cast_target = reborn_core::CastTarget::AirPlay1(device);
+        self.model.cast_target = reborn_core::CastTarget::of(device);
         self.switch(AudioOutput::AirPlay(id))?;
         self.playback.set_volume(self.sink_volume());
         Ok(())
@@ -270,7 +409,10 @@ impl Runtime {
         };
         self.model.settings.volume = ended.local_volume;
         self.dirty.mark_persistence();
-        if matches!(self.model.cast_target, reborn_core::CastTarget::AirPlay1(_)) {
+        if matches!(
+            self.model.cast_target,
+            reborn_core::CastTarget::AirPlay1(_) | reborn_core::CastTarget::AirPlay2(_)
+        ) {
             self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
         }
         if matches!(self.model.output, AudioOutput::AirPlay(_)) {
@@ -293,6 +435,17 @@ impl Runtime {
     /// song is. A session whose output is no longer the receiver (the headphones took over, a
     /// start that failed was rolled back) ends too.
     pub(crate) fn airplay_tick(&mut self) {
+        self.airplay_pin_poll();
+        for note in self.airplay.take_notes() {
+            self.log.emit(
+                Level::Info,
+                "cast",
+                "airplay_fallback",
+                &note,
+                None,
+                json!({}),
+            );
+        }
         let Some(id) = self.airplay.id() else {
             return;
         };
@@ -351,6 +504,7 @@ impl Runtime {
     /// A start on the receiver failed: the player leaves it and says why.
     pub(crate) fn airplay_start_failed(&mut self, error: &str) {
         let name = self.airplay.device().map(|device| device.name);
+        let pairing = self.airplay.pairing_target();
         let on_receiver = matches!(self.model.output, AudioOutput::AirPlay(_));
         self.release_hold();
         if let Err(error) = self.airplay_leave() {
@@ -359,8 +513,17 @@ impl Runtime {
         if on_receiver {
             self.model.playback = PlaybackState::Paused;
         }
+        if let (PIN_NEEDED, Some((device, target))) = (error, pairing.clone()) {
+            self.ui.flash(format!("{} wants a code", device.name));
+            self.airplay_pin_start(device, target, "");
+            self.dirty.mark_both();
+            return;
+        }
         self.ui.flash(if error == PASSWORD {
             PASSWORD.to_owned()
+        } else if let (Some(words), Some(_)) = (error.strip_prefix("AirPlay: "), &pairing) {
+            // AirPlay 2 says what went wrong in words (busy, pairing refused, timing).
+            words.to_owned()
         } else {
             format!(
                 "Can't reach {}",
@@ -400,7 +563,7 @@ mod tests {
         }
     }
 
-    fn target(volume: u8) -> Target {
+    fn target(volume: u8) -> Receiver {
         target_of(&found(&[("et", "0,1")]), volume).expect("usable receiver")
     }
 
@@ -425,7 +588,55 @@ mod tests {
 
     #[test]
     fn the_target_starts_at_the_volume_given() {
-        assert_eq!(target(25).volume, 25);
+        assert!(matches!(target(25), Receiver::One(one) if one.volume == 25));
+    }
+
+    fn two_found(raop_port: Option<u16>, txt: &[(&str, &str)]) -> Found {
+        Found {
+            kind: Kind::AirPlay2,
+            port: 7000,
+            raop_port,
+            ..found(txt)
+        }
+    }
+
+    #[test]
+    fn an_airplay_2_receiver_is_reached_on_its_airplay_port_with_raop_as_the_fallback() {
+        let Ok(Receiver::Two(two)) = target_of(&two_found(Some(5000), &[]), 30) else {
+            panic!("an AirPlay 2 target");
+        };
+        assert_eq!((two.target.port, two.target.volume), (7000, 30));
+        assert_eq!(two.fallback.as_ref().map(|one| one.port), Some(5000));
+        let mut receiver = Receiver::Two(two.clone());
+        receiver.set_volume(12);
+        let Receiver::Two(after) = receiver else {
+            panic!("still AirPlay 2");
+        };
+        assert_eq!(after.target.volume, 12);
+        assert_eq!(after.fallback.map(|one| one.volume), Some(12));
+        // No RAOP service, or one that takes neither stream kind: nothing to fall back to.
+        let Ok(Receiver::Two(none)) = target_of(&two_found(None, &[]), 30) else {
+            panic!("an AirPlay 2 target");
+        };
+        assert!(none.fallback.is_none());
+        let Ok(Receiver::Two(odd)) = target_of(&two_found(Some(5000), &[("et", "4")]), 30) else {
+            panic!("an AirPlay 2 target");
+        };
+        assert!(odd.fallback.is_none());
+    }
+
+    #[test]
+    fn an_airplay_2_receiver_with_a_password_is_refused_in_words() {
+        assert_eq!(
+            target_of(&two_found(None, &[("pw", "true")]), 30).err(),
+            Some(PASSWORD)
+        );
+    }
+
+    #[test]
+    fn a_receiver_that_wants_a_code_ends_the_cast_in_words() {
+        assert!(receiver_error(PIN_NEEDED));
+        assert!(PIN_NEEDED.starts_with("AirPlay: "));
     }
 
     #[test]
