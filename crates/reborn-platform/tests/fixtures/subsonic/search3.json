@@ -1,0 +1,4 @@
+{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.53.3 (13ba2f8)","openSubsonic":true,"searchResult3":{
+"artist":[{"id":"ar-1","name":"Ancient Lights","albumCount":2}],
+"album":[{"id":"al-1","name":"First Light","artist":"Ancient Lights","artistId":"ar-1","songCount":10,"duration":2400}],
+"song":[{"id":"tr-1","title":"Dawn","album":"First Light","artist":"Ancient Lights","duration":201,"suffix":"flac"}]}}}
