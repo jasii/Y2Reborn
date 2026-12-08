@@ -7,7 +7,7 @@ use reborn_media::{
     DspConfig, OutputSpec, Pcm,
 };
 use reborn_observability::{HealthState, Level, Observer};
-use reborn_platform::navidrome_stream;
+use reborn_platform::{audiobookshelf_stream, navidrome_stream};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -72,9 +72,9 @@ enum Source {
     /// Held only so dropping the decoder also stops what feeds it: a station's network transfer
     /// or the FM tuner's capture.
     Radio(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
-    /// A Navidrome song: either arriving over the network (dropping the hold lets go of the
-    /// download; `piped`, so it cannot be sought in) or in the stream cache (the hold keeps it
-    /// from eviction while it plays).
+    /// A file of a server (Navidrome, Audiobookshelf): either arriving over the network
+    /// (dropping the hold lets go of the download; `piped`, so it cannot be sought in) or in
+    /// the stream cache (the hold keeps it from eviction while it plays).
     Navidrome {
         piped: bool,
         _hold: Box<dyn std::any::Any + Send>,
@@ -109,6 +109,9 @@ impl BoundDecoder {
     ) -> Result<Self, String> {
         if track.is_navidrome() {
             return Self::open_navidrome(track, position, spec, dsp, cancel);
+        }
+        if track.is_audiobookshelf() {
+            return Self::open_audiobookshelf(track, position, spec, dsp, cancel);
         }
         if track.is_radio() && reborn_platform::fm::is_fm(&track.path.to_string_lossy()) {
             // The tuner's sound as a WAV stream through the same decoder.
@@ -160,6 +163,33 @@ impl BoundDecoder {
         let opened = setup
             .open(&song, position, &|| cancel.is_cancelled())
             .map_err(|e| e.0)?;
+        Self::bind_streamed(opened, spec, dsp, cancel)
+    }
+    /// A file of an Audiobookshelf book, from the cache or the stream.
+    fn open_audiobookshelf(
+        track: &Track,
+        position: u64,
+        spec: OutputSpec,
+        dsp: DspConfig,
+        cancel: Cancel,
+    ) -> Result<Self, String> {
+        let setup =
+            audiobookshelf_stream::setup().ok_or("Sign in to Audiobookshelf to play this book")?;
+        let file = audiobookshelf_stream::File::of(track).ok_or("not an Audiobookshelf file")?;
+        let opened = setup
+            .open(track.audiobookshelf_item(), &file, position, &|| {
+                cancel.is_cancelled()
+            })
+            .map_err(|e| e.0)?;
+        Self::bind_streamed(opened, spec, dsp, cancel)
+    }
+    /// The decoder of a file of a server, opened from the cache or as a pipe from the stream.
+    fn bind_streamed(
+        opened: navidrome_stream::Opened,
+        spec: OutputSpec,
+        dsp: DspConfig,
+        cancel: Cancel,
+    ) -> Result<Self, String> {
         match opened {
             navidrome_stream::Opened::File { path, keep } => {
                 let opened = Decoder::open_with(&path, spec, dsp, cancel.clone());

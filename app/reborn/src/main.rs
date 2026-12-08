@@ -4,6 +4,7 @@ mod airplay_pin;
 mod artwork;
 mod audiobookshelf;
 mod audiobookshelf_browse;
+mod audiobookshelf_play;
 mod background;
 mod books;
 mod buttons;
@@ -363,6 +364,8 @@ struct Runtime {
     navidrome: navidrome::Navidrome,
     /// The Audiobookshelf account, its worker and its connection test.
     audiobookshelf: audiobookshelf::Audiobookshelf,
+    /// The Audiobookshelf book playing: its session and where the listener is.
+    abs_play: audiobookshelf_play::AbsPlay,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

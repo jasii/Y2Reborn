@@ -335,6 +335,7 @@ pub(crate) fn run() -> Result<(), String> {
         radio_current: None,
         navidrome: navidrome::Navidrome::load(&root),
         audiobookshelf: audiobookshelf::Audiobookshelf::load(&root),
+        abs_play: audiobookshelf_play::AbsPlay::load(&root),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -1674,6 +1675,7 @@ impl MainLoop {
         }
         rt.navidrome_tick();
         rt.audiobookshelf_tick();
+        rt.abs_play_tick();
         rt.cast_tick();
         rt.cast_play_tick();
         rt.airplay_tick();

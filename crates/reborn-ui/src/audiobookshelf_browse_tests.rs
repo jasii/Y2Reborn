@@ -3,7 +3,7 @@
 use crate::audiobookshelf_browse::*;
 use crate::*;
 use reborn_core::{
-    AbsSort, Accounts, AudiobookshelfRequest as Request, Settings, AUDIOBOOKSHELF_PLACE,
+    AbsSort, Accounts, AudiobookshelfRequest as Request, BookStart, Settings, AUDIOBOOKSHELF_PLACE,
 };
 
 fn at(screen: Screen, filter: &str) -> AppModel {
@@ -429,7 +429,7 @@ fn the_row_menu_of_a_finished_book_offers_not_finished_and_no_removal() {
         .into_iter()
         .map(|r| r.key)
         .collect();
-    assert_eq!(menu, ["abs_unfinish"]);
+    assert_eq!(menu, ["abs_play", "abs_restart", "abs_unfinish"]);
 }
 
 #[test]
@@ -617,4 +617,117 @@ fn lengths_and_dates_read_plainly() {
     assert_eq!(clock(3_725), "1:02:05");
     assert_eq!(date_text(0), "1970-01-01");
     assert_eq!(date_text(1_796_688_000), "2026-12-08");
+}
+
+fn book_page_of(book: AbsBook) -> (Ui, AppModel) {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let read = AbsRead::Book(book.id.clone());
+    let filter = named(&read.key(), &book.title);
+    let chapters = (0..3)
+        .map(|n| AbsChapter {
+            title: format!("Part {}", n + 1),
+            start: n * 2400,
+            end: (n + 1) * 2400,
+        })
+        .collect();
+    let page = AbsBookPage {
+        book,
+        subtitle: String::new(),
+        chapters,
+    };
+    deliver(&mut ui, read, AbsData::Book(Box::new(page)), false, 0);
+    let mut m = at(Screen::AudiobookshelfRoot, "");
+    Ui::go(&mut m, Screen::AudiobookshelfBook, filter);
+    (ui, m)
+}
+
+#[test]
+fn a_book_not_begun_offers_play_and_a_begun_one_continue_and_start_over() {
+    let (ui, m) = book_page_of(book("b1", "New", 0));
+    let keys_now = keys(&ui, &m);
+    assert_eq!(&keys_now[..1], ["abs_play"], "{keys_now:?}");
+    assert!(!keys_now.contains(&"abs_restart".to_owned()));
+    assert_eq!(labels(&ui, &m)[0], "Play");
+
+    let (ui, m) = book_page_of(book("b2", "Begun", 30));
+    assert_eq!(&keys(&ui, &m)[..2], ["abs_play", "abs_restart"]);
+    assert_eq!(&labels(&ui, &m)[..2], ["Continue", "Start Over"]);
+
+    let mut done = book("b3", "Done", 100);
+    done.progress.as_mut().expect("progress").finished = true;
+    let (ui, m) = book_page_of(done);
+    assert_eq!(&labels(&ui, &m)[..2], ["Play", "Start Over"]);
+}
+
+#[test]
+fn play_and_start_over_play_the_book_from_the_player_and_open_now_playing() {
+    let (mut ui, mut m) = book_page_of(book("b1", "Begun", 30));
+    ui.wifi.status = WifiStatus::Connected("Home".into());
+    let effect = select(&mut ui, &mut m, "abs_play");
+    assert!(matches!(
+        effect,
+        Effect::PlayBook(ref key, BookStart::Resume) if key == "abs:b1"
+    ));
+    assert_eq!(m.screen, Screen::NowPlaying);
+
+    let (mut ui, mut m) = book_page_of(book("b1", "Begun", 30));
+    ui.wifi.status = WifiStatus::Connected("Home".into());
+    let effect = select(&mut ui, &mut m, "abs_restart");
+    assert!(matches!(
+        effect,
+        Effect::PlayBook(ref key, BookStart::Beginning) if key == "abs:b1"
+    ));
+}
+
+#[test]
+fn a_chapter_of_the_list_starts_the_book_there() {
+    let (mut ui, mut m) = book_page_of(book("b1", "Begun", 30));
+    ui.wifi.status = WifiStatus::Connected("Home".into());
+    select(&mut ui, &mut m, "abs_chapters");
+    assert_eq!(m.screen, Screen::AudiobookshelfChapters);
+    let effect = select(&mut ui, &mut m, "abs_chapter:2");
+    assert!(matches!(
+        effect,
+        Effect::PlayBook(ref key, BookStart::Chapter(2)) if key == "abs:b1"
+    ));
+    assert_eq!(m.screen, Screen::NowPlaying);
+}
+
+#[test]
+fn playing_a_book_without_wi_fi_says_so_and_stays_on_the_page() {
+    let (mut ui, mut m) = book_page_of(book("b1", "Begun", 30));
+    let effect = select(&mut ui, &mut m, "abs_play");
+    assert!(matches!(effect, Effect::None));
+    assert_eq!(m.screen, Screen::AudiobookshelfBook);
+    assert_eq!(ui.notice, OFFLINE);
+}
+
+#[test]
+fn the_row_menu_of_a_book_plays_it_too() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    ui.wifi.status = WifiStatus::Connected("Home".into());
+    let begun = book("b1", "One", 20);
+    deliver(
+        &mut ui,
+        books_list(AbsSort::Title),
+        AbsData::Books(vec![begun.clone()]),
+        false,
+        1,
+    );
+    let key = crate::audiobookshelf_select::book_key(&begun);
+    let menu: Vec<String> = ui
+        .abs_context_rows(&key)
+        .into_iter()
+        .map(|r| r.label)
+        .collect();
+    assert_eq!(&menu[..2], ["Continue", "Start Over"]);
+    let mut m = at(
+        Screen::AudiobookshelfList,
+        &books_list(AbsSort::Title).key(),
+    );
+    let effect = ui.abs_context_action(&mut m, &key, "abs_restart");
+    assert!(matches!(
+        effect,
+        Effect::PlayBook(ref id, BookStart::Beginning) if id == "abs:b1"
+    ));
 }

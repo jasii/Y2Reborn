@@ -6,7 +6,9 @@ use crate::audiobookshelf_browse::{
     clock, hours, named, AbsAuthor, AbsBook, AbsBookPage, AbsData, AbsEntry, AbsEpisode, AbsFound,
     AbsGroup, AbsName, AbsRead, AbsSeries, OFFLINE,
 };
-use crate::audiobookshelf_select::{book_key, continue_listening_filter, on_continue_listening};
+use crate::audiobookshelf_select::{
+    book_key, continue_listening_filter, on_continue_listening, play_rows,
+};
 use reborn_core::AbsSort;
 
 fn loading() -> Page {
@@ -387,10 +389,10 @@ fn book_facts(page: &AbsBookPage) -> Page {
         })
 }
 
-/// What can be done with a book. Continue and Play, Start Over, Download, Bookmarks and Add to
-/// Playlist stand here once the streaming, download, bookmark and playlist steps have them.
+/// What can be done with a book. Download, Bookmarks and Add to Playlist stand here once the
+/// download, bookmark and playlist steps have them.
 fn book_actions(page: &AbsBookPage) -> Vec<Item> {
-    let mut rows = Vec::new();
+    let mut rows = play_rows(&page.book);
     if !page.chapters.is_empty() {
         let detail = crate::components::count(page.chapters.len(), "chapter", "chapters");
         rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));

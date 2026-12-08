@@ -37,7 +37,7 @@ pub(super) fn restored_job(
     // A streamed song has no file to read until it plays.
     let track = model
         .current()
-        .filter(|t| !t.is_radio() && !t.is_navidrome())?;
+        .filter(|t| !t.is_radio() && !t.is_streamed())?;
     if art || asked.is_some() || model.generation != 0 || model.playback != PlaybackState::Paused {
         return None;
     }

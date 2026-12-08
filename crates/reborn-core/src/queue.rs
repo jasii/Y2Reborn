@@ -581,7 +581,7 @@ impl AppModel {
 fn is_stub(track: &Track) -> bool {
     track.size == 0
         && !track.is_radio()
-        && !track.is_navidrome()
+        && !track.is_streamed()
         && !track.path.as_os_str().is_empty()
 }
 

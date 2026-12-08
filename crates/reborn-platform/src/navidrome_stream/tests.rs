@@ -3,10 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 
 /// The jobs, the protected songs and the network state are the process's: tests that use them
 /// take turns.
-static TURN: Mutex<()> = Mutex::new(());
-
 fn turn() -> std::sync::MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
+    TEST_TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn sandbox(name: &str) -> PathBuf {

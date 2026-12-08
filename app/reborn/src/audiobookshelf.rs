@@ -384,6 +384,7 @@ impl Runtime {
             }
             AudiobookshelfRequest::TestConnection => self.audiobookshelf_test(),
             AudiobookshelfRequest::SignOut => {
+                self.abs_signing_out();
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();

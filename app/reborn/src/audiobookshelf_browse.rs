@@ -919,7 +919,7 @@ impl Runtime {
     }
 
     /// Tokens a call refreshed are saved, for the account that is still signed in.
-    fn audiobookshelf_keep_tokens(&mut self, credentials: Credentials) {
+    pub(crate) fn audiobookshelf_keep_tokens(&mut self, credentials: Credentials) {
         let a = &mut self.audiobookshelf;
         let same =
             a.state.credentials.as_ref().is_some_and(|now| {

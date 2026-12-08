@@ -1,9 +1,9 @@
 //! What Select does on the Audiobookshelf browse pages, their menus, search and paging.
 use crate::audiobookshelf_browse::{
-    named, AbsBook, AbsData, AbsEntry, AbsProgress, AbsRead, CONTINUE_LISTENING,
+    named, AbsBook, AbsData, AbsEntry, AbsProgress, AbsRead, CONTINUE_LISTENING, OFFLINE,
 };
 use crate::*;
-use reborn_core::{AbsSort, AudiobookshelfRequest as Request};
+use reborn_core::{audiobookshelf_play, AbsSort, AudiobookshelfRequest as Request, BookStart};
 
 pub(crate) fn is_abs_screen(screen: Screen) -> bool {
     matches!(
@@ -110,7 +110,17 @@ impl Ui {
                 return self.abs_set_finished(m, None, key == "abs_finish")
             }
             "abs_hide" => return self.abs_hide(m, None),
-            _ => return self.abs_open_item(m, key),
+            "abs_play" => return self.abs_play(m, None, BookStart::Resume),
+            "abs_restart" => return self.abs_play(m, None, BookStart::Beginning),
+            _ => {
+                let chapter = key
+                    .strip_prefix("abs_chapter:")
+                    .and_then(|n| n.parse::<usize>().ok());
+                return match chapter {
+                    Some(n) => self.abs_play(m, None, BookStart::Chapter(n)),
+                    None => self.abs_open_item(m, key),
+                };
+            }
         }
         Effect::None
     }
@@ -144,6 +154,23 @@ impl Ui {
         Effect::Audiobookshelf(Request::SetFinished { item, finished })
     }
 
+    /// Play a book from the server: the player takes it from here (`Effect::PlayBook` with the
+    /// book's key). `row`: the book of a menu's row; else the book page on screen.
+    fn abs_play(&mut self, m: &mut AppModel, row: Option<&str>, start: BookStart) -> Effect {
+        let id = row
+            .and_then(book_id_of_key)
+            .or_else(|| book_id(&m.navigation.filter));
+        let Some(item) = id else {
+            return Effect::None;
+        };
+        if !self.online() {
+            self.flash(OFFLINE);
+            return Effect::None;
+        }
+        Self::go(m, Screen::NowPlaying, "");
+        Effect::PlayBook(audiobookshelf_play::book_key(&item), start)
+    }
+
     /// Take a book off Continue Listening.
     fn abs_hide(&mut self, m: &mut AppModel, row: Option<&str>) -> Effect {
         let id = row
@@ -160,13 +187,14 @@ impl Ui {
         Effect::Audiobookshelf(Request::HideFromContinue { progress })
     }
 
-    /// The menu of a book row: Mark Finished and Remove from Continue Listening. The actions
-    /// that play, download, bookmark and add to a playlist come with their own steps.
+    /// The menu of a book row: Continue or Play, Start Over, Mark Finished and Remove from
+    /// Continue Listening. The actions that download, bookmark and add to a playlist come with
+    /// their own steps.
     pub(crate) fn abs_context_rows(&self, key: &str) -> Vec<Item> {
         let Some(book) = book_id_of_key(key).and_then(|id| self.abs.find_book(&id)) else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
+        let mut rows = play_rows(book);
         let finished = book.progress.as_ref().is_some_and(|p| p.finished);
         rows.push(if finished {
             Item::new("Mark Not Finished", "abs_unfinish")
@@ -192,6 +220,8 @@ impl Ui {
                 self.abs_set_finished(m, Some(key), choice == "abs_finish")
             }
             "abs_hide" => self.abs_hide(m, Some(key)),
+            "abs_play" => self.abs_play(m, Some(key), BookStart::Resume),
+            "abs_restart" => self.abs_play(m, Some(key), BookStart::Beginning),
             _ => Effect::None,
         }
     }
@@ -301,6 +331,29 @@ fn letter_screen(filter: &str) -> Screen {
 /// The id of the book a row key names (`abs_book:book:ID\u{1f}Title`).
 fn book_id_of_key(key: &str) -> Option<String> {
     book_id(key.strip_prefix("abs_book:")?)
+}
+
+/// Play, or Continue for a book begun and not finished, and Start Over for a book begun. A
+/// podcast has its episodes to play instead.
+pub(crate) fn play_rows(book: &AbsBook) -> Vec<Item> {
+    if book.podcast {
+        return Vec::new();
+    }
+    let progress = book.progress.as_ref();
+    let begun = progress.is_some_and(|p| p.percent > 0 || p.seconds > 0 || p.finished);
+    let finished = progress.is_some_and(|p| p.finished);
+    let mut rows = vec![Item::new(
+        if begun && !finished {
+            "Continue"
+        } else {
+            "Play"
+        },
+        "abs_play",
+    )];
+    if begun {
+        rows.push(Item::new("Start Over", "abs_restart"));
+    }
+    rows
 }
 
 /// A book with progress that Continue Listening still shows.

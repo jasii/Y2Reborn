@@ -36,7 +36,7 @@ const FEED_POLL: Duration = Duration::from_millis(15);
 const WAIT_POLL: Duration = Duration::from_millis(50);
 /// Containers that need to seek to be read (the index sits at the end): they are
 /// downloaded whole before they play.
-const SEEKING_FORMATS: [&str; 6] = ["m4a", "m4b", "mp4", "alac", "mov", "m4r"];
+pub(crate) const SEEKING_FORMATS: [&str; 6] = ["m4a", "m4b", "mp4", "alac", "mov", "m4r"];
 
 // ------------------------------------------------------------ network state
 
@@ -116,7 +116,7 @@ impl Song {
 }
 
 /// An id as a file name: the id itself when it is plain, else its bytes in hex.
-fn file_stem(id: &str) -> String {
+pub(crate) fn file_stem(id: &str) -> String {
     let plain = !id.is_empty()
         && id.len() <= 64
         && id
@@ -135,7 +135,7 @@ fn stem_of(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }
 
-fn part_of(dest: &Path) -> PathBuf {
+pub(crate) fn part_of(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_os_string();
     name.push(".part");
     PathBuf::from(name)
@@ -243,7 +243,7 @@ static PROTECTED: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 pub struct Protect(String);
 
 impl Protect {
-    fn new(id: &str) -> Protect {
+    pub(crate) fn new(id: &str) -> Protect {
         let stem = file_stem(id);
         if let Ok(mut map) = PROTECTED.lock() {
             *map.get_or_insert_with(HashMap::new)
@@ -354,7 +354,7 @@ pub fn sweep(dir: &Path) {
     }
 }
 
-fn touch(path: &Path) {
+pub(crate) fn touch(path: &Path) {
     if let Ok(file) = fs::File::open(path) {
         let _ = file.set_modified(SystemTime::now());
     }
@@ -363,7 +363,7 @@ fn touch(path: &Path) {
 // ----------------------------------------------------------------- download jobs
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     Running,
     Done,
     Failed(String),
@@ -429,7 +429,7 @@ impl Drop for Lease {
 }
 
 impl Lease {
-    fn phase(&self) -> Phase {
+    pub(crate) fn phase(&self) -> Phase {
         self.job.phase()
     }
 }
@@ -456,18 +456,45 @@ pub fn network_lost() -> bool {
     any
 }
 
-impl Setup {
-    /// Join the download of the whole song, or start it. `offset`: seconds into the song a
-    /// transcoded stream starts at; such a stream is not kept.
-    fn attach(&self, song: &Song, offset: Option<u32>) -> Lease {
-        let cacheable = offset.is_none();
-        let dest = if cacheable {
-            self.cache_path(song)
-        } else {
-            let n = OFFSETS.fetch_add(1, Ordering::Relaxed);
-            self.cache_dir
-                .join(format!("{}.at{n}.tmp", file_stem(&song.id)))
-        };
+/// How a job fetches its file: write `dest` (as `<dest>.part`, renamed when whole), give the
+/// bytes so far to the closure, stop early when the flag is set.
+pub(crate) type Fetch =
+    Arc<dyn Fn(&Path, &AtomicBool, &mut dyn FnMut(u64)) -> Result<(), Fetched> + Send + Sync>;
+
+/// Why a fetch ended without the file.
+pub(crate) enum Fetched {
+    Cancelled,
+    Failed(String),
+}
+
+/// One file to fetch into the cache.
+pub(crate) struct Attach {
+    /// What the cache calls the file (its stem and what keeps it from eviction).
+    pub id: String,
+    pub dest: PathBuf,
+    /// A whole file that stays in the cache; a stream restarted at an offset does not.
+    pub cacheable: bool,
+    /// The fetch can resume where it stopped, so a drop is retried even after bytes arrived.
+    pub resumable: bool,
+    pub fetch: Fetch,
+    pub cache_dir: PathBuf,
+    pub cap_bytes: u64,
+    pub thread: &'static str,
+}
+
+impl Attach {
+    /// Join the download of the file, or start it.
+    pub(crate) fn run(self) -> Lease {
+        let Attach {
+            id,
+            dest,
+            cacheable,
+            resumable,
+            fetch,
+            cache_dir,
+            cap_bytes,
+            thread: name,
+        } = self;
         let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         let shared = jobs.iter().find(|j| {
             cacheable && j.cacheable && j.dest == dest && !matches!(j.phase(), Phase::Failed(_))
@@ -486,27 +513,21 @@ impl Setup {
             users: AtomicUsize::new(1),
             cacheable,
             exited: AtomicBool::new(false),
-            _protect: Protect::new(&song.id),
+            _protect: Protect::new(&id),
         });
         jobs.push(job.clone());
         drop(jobs);
-        let client = self.client.clone();
-        let url = client.stream_url(&song.id, &self.stream_options(offset));
-        let original = self.quality.transcode().is_none();
-        let (dir, cap) = (self.cache_dir.clone(), self.cap_bytes);
         let worker = job.clone();
-        let spawned = thread::Builder::new()
-            .name("navidrome-fetch".into())
-            .spawn(move || {
-                let started = Instant::now();
-                while before.iter().any(|j| !j.exited.load(Ordering::Acquire))
-                    && started.elapsed() < Duration::from_secs(5)
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                run_download(&worker, &client, &url, original, &dir, cap);
-                worker.exited.store(true, Ordering::Release);
-            });
+        let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+            let started = Instant::now();
+            while before.iter().any(|j| !j.exited.load(Ordering::Acquire))
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            run_download(&worker, &fetch, resumable, &cache_dir, cap_bytes);
+            worker.exited.store(true, Ordering::Release);
+        });
         if spawned.is_err() {
             job.finish(Phase::Failed("The download could not start".into()));
             job.exited.store(true, Ordering::Release);
@@ -515,9 +536,44 @@ impl Setup {
     }
 }
 
-/// Fetch the song, once more after a drop. The original resumes where it stopped; a
+impl Setup {
+    /// Join the download of the whole song, or start it. `offset`: seconds into the song a
+    /// transcoded stream starts at; such a stream is not kept.
+    fn attach(&self, song: &Song, offset: Option<u32>) -> Lease {
+        let cacheable = offset.is_none();
+        let dest = if cacheable {
+            self.cache_path(song)
+        } else {
+            let n = OFFSETS.fetch_add(1, Ordering::Relaxed);
+            self.cache_dir
+                .join(format!("{}.at{n}.tmp", file_stem(&song.id)))
+        };
+        let client = self.client.clone();
+        let url = client.stream_url(&song.id, &self.stream_options(offset));
+        let fetch: Fetch = Arc::new(move |dest, cancel, progress| {
+            match client.download_file(&url, dest, cancel, progress) {
+                Ok(_) => Ok(()),
+                Err(Error::Cancelled) => Err(Fetched::Cancelled),
+                Err(error) => Err(Fetched::Failed(error.to_string())),
+            }
+        });
+        Attach {
+            id: song.id.clone(),
+            dest,
+            cacheable,
+            resumable: self.quality.transcode().is_none(),
+            fetch,
+            cache_dir: self.cache_dir.clone(),
+            cap_bytes: self.cap_bytes,
+            thread: "navidrome-fetch",
+        }
+        .run()
+    }
+}
+
+/// Fetch the file, once more after a drop. A resumable fetch continues where it stopped; a
 /// transcoded stream can only start over, which a song already being heard cannot.
-fn run_download(job: &Job, client: &Client, url: &str, original: bool, dir: &Path, cap: u64) {
+fn run_download(job: &Job, fetch: &Fetch, resumable: bool, dir: &Path, cap: u64) {
     let part = part_of(&job.dest);
     if job.cancel.load(Ordering::Relaxed) {
         return;
@@ -528,26 +584,26 @@ fn run_download(job: &Job, client: &Client, url: &str, original: bool, dir: &Pat
     let _ = fs::remove_file(&part);
     let mut retried = false;
     loop {
-        let result = client.download_file(url, &job.dest, &job.cancel, &mut |n| {
+        let result = fetch(&job.dest, &job.cancel, &mut |n| {
             job.bytes.store(n, Ordering::Relaxed)
         });
         match result {
-            Ok(_) => {
+            Ok(()) => {
                 job.finish(Phase::Done);
                 if job.cacheable {
                     evict(dir, cap);
                 }
                 return;
             }
-            Err(Error::Cancelled) => break,
-            Err(error) => {
+            Err(Fetched::Cancelled) => break,
+            Err(Fetched::Failed(why)) => {
                 let seen = job.bytes.load(Ordering::Relaxed);
-                if !retried && (original || seen == 0) && !job.cancel.load(Ordering::Relaxed) {
+                if !retried && (resumable || seen == 0) && !job.cancel.load(Ordering::Relaxed) {
                     retried = true;
                     thread::sleep(Duration::from_secs(1));
                     continue;
                 }
-                job.finish(Phase::Failed(error.to_string()));
+                job.finish(Phase::Failed(why));
                 break;
             }
         }
@@ -569,7 +625,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    fn start(lease: Lease) -> io::Result<Stream> {
+    pub(crate) fn start(lease: Lease) -> io::Result<Stream> {
         let (read, write) = io::pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let (job, flag) = (lease.job.clone(), stop.clone());
@@ -660,6 +716,46 @@ impl std::fmt::Display for OpenError {
     }
 }
 
+/// Wait for the whole file, then open it as a file.
+pub(crate) fn whole(
+    path: PathBuf,
+    lease: &Lease,
+    keep: Protect,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Opened, OpenError> {
+    loop {
+        match lease.phase() {
+            Phase::Done => return Ok(Opened::File { path, keep }),
+            Phase::Failed(why) => return Err(OpenError(why)),
+            Phase::Running => {}
+        }
+        if cancelled() {
+            return Err(OpenError("cancelled".into()));
+        }
+        thread::sleep(WAIT_POLL);
+    }
+}
+
+/// Wait for Wi-Fi that is on its way back; refuse a start while it is off.
+pub(crate) fn await_network(cancelled: &dyn Fn() -> bool) -> Result<(), OpenError> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match network() {
+            Network::Online => return Ok(()),
+            Network::Offline => return Err(OpenError(WIFI_NEEDED.into())),
+            Network::Recovering if waited >= RECOVERY_WAIT => {
+                return Err(OpenError(WIFI_NEEDED.into()))
+            }
+            Network::Recovering => {}
+        }
+        if cancelled() {
+            return Err(OpenError("cancelled".into()));
+        }
+        thread::sleep(WAIT_POLL);
+        waited += WAIT_POLL;
+    }
+}
+
 impl Setup {
     /// Open `song` to play from `position_ms`. `cancelled` says the start was replaced.
     pub fn open(
@@ -677,7 +773,7 @@ impl Setup {
             touch(&path);
             return Ok(Opened::File { path, keep });
         }
-        self.await_network(cancelled)?;
+        await_network(cancelled)?;
         self.fetch_cover(song);
         let seconds = u32::try_from(position_ms / 1000).unwrap_or(u32::MAX);
         if position_ms >= 1000 && self.quality.transcode().is_some() {
@@ -690,55 +786,10 @@ impl Setup {
         }
         let lease = self.attach(song, None);
         if position_ms > 0 || self.needs_whole(song) {
-            return self.whole(song, &lease, keep, cancelled);
+            return whole(self.cache_path(song), &lease, keep, cancelled);
         }
         let stream = Stream::start(lease).map_err(|e| OpenError(e.to_string()))?;
         Ok(Opened::Pipe { stream, base_ms: 0 })
-    }
-
-    /// Wait for the whole song, then open it as a file.
-    fn whole(
-        &self,
-        song: &Song,
-        lease: &Lease,
-        keep: Protect,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Opened, OpenError> {
-        loop {
-            match lease.phase() {
-                Phase::Done => {
-                    return Ok(Opened::File {
-                        path: self.cache_path(song),
-                        keep,
-                    })
-                }
-                Phase::Failed(why) => return Err(OpenError(why)),
-                Phase::Running => {}
-            }
-            if cancelled() {
-                return Err(OpenError("cancelled".into()));
-            }
-            thread::sleep(WAIT_POLL);
-        }
-    }
-
-    fn await_network(&self, cancelled: &dyn Fn() -> bool) -> Result<(), OpenError> {
-        let mut waited = Duration::ZERO;
-        loop {
-            match network() {
-                Network::Online => return Ok(()),
-                Network::Offline => return Err(OpenError(WIFI_NEEDED.into())),
-                Network::Recovering if waited >= RECOVERY_WAIT => {
-                    return Err(OpenError(WIFI_NEEDED.into()))
-                }
-                Network::Recovering => {}
-            }
-            if cancelled() {
-                return Err(OpenError("cancelled".into()));
-            }
-            thread::sleep(WAIT_POLL);
-            waited += WAIT_POLL;
-        }
     }
 
     /// Fetch the cover for Now Playing in the background; the song's own tags are used when
@@ -781,6 +832,10 @@ pub struct Prefetch {
 }
 
 impl Prefetch {
+    pub(crate) fn new(id: String, lease: Lease) -> Prefetch {
+        Prefetch { id, lease }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -790,6 +845,11 @@ impl Prefetch {
         self.lease.phase() != Phase::Running
     }
 }
+
+/// The jobs, the protected files and the network state are the process's: the tests of every
+/// stream module that use them take turns.
+#[cfg(test)]
+pub(crate) static TEST_TURN: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests;

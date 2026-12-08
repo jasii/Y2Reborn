@@ -689,7 +689,55 @@ Library, switches (the pages of the old one are forgotten).
   offline, the library picker and a row menu).
 
 Hooks for the later steps: the book page's `book_actions` (`pages/abs_browse.rs`) and `abs_context_rows`
-(`audiobookshelf_select.rs`) are where Continue / Play and Start Over (streaming), Download, Bookmarks and Add
-to Playlist go; `AbsBook::downloaded` draws the Downloaded mark on rows, and the Downloaded row of the root
+(`audiobookshelf_select.rs`) are where Download, Bookmarks and Add to Playlist go (Play, Continue and Start Over
+are there, see below); `AbsBook::downloaded` draws the Downloaded mark on rows, and the Downloaded row of the root
 comes with the download step (nothing sets the flag yet); an episode row has no Select action until podcast
 playback exists. A playlist that holds episodes lists only its books for now.
+
+## Audiobookshelf streaming and progress sync
+
+Code: `crates/reborn-core/src/audiobookshelf_play.rs` (book keys, file tracks, chapter spans, where a book
+resumes; no network), `crates/reborn-platform/src/audiobookshelf_stream.rs` (the stream path),
+`audiobookshelf_progress.rs` (the listener's places on the player), `app/reborn/src/audiobookshelf_play.rs`
+(the session, the reports, the Wi-Fi needs), `audiobookshelf_play/worker.rs` (the thread that talks to the
+server) and `audiobookshelf_play/session.rs` (the accounting of one session).
+
+- Play, Continue and Start Over are on a book's page and on its row menu (Continue when it was begun and not
+  finished, Play otherwise; Start Over once begun; a podcast has none, its episodes wait for the podcast step).
+  A chapter row starts the book there. All of them are `Effect::PlayBook("abs:ITEM", start)`; `start_book`
+  hands such a key to `abs_play_request`, which opens a play session on the server (the worker, needs Wi-Fi:
+  the page says "Connect to Wi-Fi first" and stays) and queues the session's files as the parts of a book
+  (`Listening` with key `abs:ITEM`, chapters from the server). Each file is a `Track` with `source_id`
+  "audiobookshelf", `path` holding its address on the server (`/api/items/ID/file/INO`), a negative id made
+  from the address and `book` set, so it stays out of play counts, history and Recently Played. Playing the
+  book that is already loaded only moves within it.
+- Files play through the Navidrome stream path: a file in the cache opens as a file; one that is not is
+  downloaded to `<music directory>/<cache folder>/` (the Audiobookshelf cache, sized by Settings >
+  Audiobookshelf > Cache) and, when its container can be played while it arrives (MP3, AAC, Ogg, FLAC), also
+  piped to the decoder. MP4 audio (M4B, M4A) and any start part way into a file wait until the whole file is
+  there. The file after the one playing is fetched ahead into the cache. The cover comes from the server.
+  Now Playing shows STREAMING or CACHED as it does for Navidrome.
+- Chapters, speed, the sleep timer and Previous / Next Chapter are the player's own book features; a chapter
+  that runs across two files is two chapters of the player (the second starts at 0 of the next file), so the
+  index of a chapter in the player can differ from its place in the server's list for such a book. Resume
+  rewinds a little as a book on the card does (5 s after a short pause, 15 s after ten minutes, 30 s after a
+  day; none within 30 s), by the time since the place was written.
+- Progress: while a book plays the server hears from the player every 15 s (`POST /api/session/ID/sync` with
+  the seconds listened and the place in the whole book), when it is paused, when the chapter changes and when
+  the session ends (`close`). The last file ending closes the session at the book's end and marks the book
+  finished (`PATCH /api/me/progress/ID`). One report is on its way at a time; a failed report returns its
+  seconds to what is owed and is tried again every 5 s while the book plays; a paused book gives up after 3
+  failures. A report with no network waits for it. A session the server forgot (404) is opened again once the
+  book plays, and what was owed goes with it.
+- The listener's places are also written on the player (`state/audiobookshelf-progress.json`, at most once a
+  minute while playing, at once on a pause, a new book and the end of one; 500 books). A book resumes from the
+  newer of the server's place (`lastUpdate`) and the player's; the server's wins a tie, a place within a second
+  of the end starts over, and a book the server has finished starts from the beginning unless it was listened
+  to since. The speed of a book is kept with its place. Signing out clears them and ends the session.
+- Wi-Fi: streaming keeps Wi-Fi on exactly as Navidrome does (`idle.rs`: the power-down is skipped while the
+  file playing is not in the cache, a download runs or a report is on its way, and a dark start of a stream
+  brings the radio back first). A cached book plays with Wi-Fi off; its reports wait. No Y2Linux platform
+  change is needed.
+- Known limits: a pause of more than 30 s on a file that is still arriving restarts its download (as for
+  Navidrome); a seek in a file that is not whole is refused ("Seek works once the song has loaded"); episodes
+  of podcasts (Episode Select) come with the podcast step.

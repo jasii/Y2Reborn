@@ -109,6 +109,10 @@ impl Runtime {
     /// Shuffle, repeat and crossfade never apply to it; the music settings
     /// stay as they are.
     pub(crate) fn start_book(&mut self, key: &str, start: BookStart) -> Result<(), String> {
+        if let Some(item) = reborn_core::audiobookshelf_play::item_of_key(key) {
+            // A book of the Audiobookshelf server: the server opens it first.
+            return self.abs_play_request(item, start);
+        }
         self.save_book();
         let book = self.book_by_key(key).ok_or("This book is not available")?;
         let marks = self.marks(&book);
@@ -230,6 +234,7 @@ impl Runtime {
         }
         let key = listening.key.clone();
         let first = listening.parts.first().cloned();
+        self.abs_book_ended(&key);
         if let Some(book) = self.book_by_key(&key) {
             let library = &mut self.model.library;
             library

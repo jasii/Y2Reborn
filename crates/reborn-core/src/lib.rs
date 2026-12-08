@@ -2,6 +2,8 @@
 pub mod albums;
 pub mod audiobookshelf;
 pub use audiobookshelf::{AbsRead, AbsSort, ABS_BATCH};
+pub mod audiobookshelf_play;
+pub use audiobookshelf_play::{AbsChapter, AbsPart, Stamped, ABS_SOURCE};
 pub use buttons::{NowPlayingWheel, ScreenOffButtons};
 pub mod books;
 pub mod buttons;
@@ -2315,7 +2317,7 @@ impl AppModel {
                 self.sources = sources;
                 if self.current().is_some_and(|t| {
                     !t.is_radio()
-                        && !t.is_navidrome()
+                        && !t.is_streamed()
                         && !self.sources.iter().any(|s| s.online && s.id == t.source_id)
                 }) {
                     self.playback = PlaybackState::Paused;
