@@ -144,8 +144,8 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | id | step | depends on | status | branch |
 |----|------|------------|--------|--------|
 | s1 | API client | - | merged | audiobookshelf-s1 |
-| s2 | Account and settings | s1 | building | audiobookshelf-s2 |
-| s3 | Browse UI | s2 | todo | |
+| s2 | Account and settings | s1 | merged | audiobookshelf-s2 |
+| s3 | Browse UI | s2 | building | audiobookshelf-s3 |
 | s4 | Streaming + progress sync | s3 | todo | |
 | s5 | Downloads + offline progress | s4 | todo | |
 | s6 | Bookmarks | s4 | todo | |
@@ -160,3 +160,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 
 - 2026-12-08 plan approved; scanner and old-server questions answered.
 - 2026-12-08 s1 merged (API client; checker FAIL on one test-only expect, fixed). Builds/tests run in Docker via tools/dev/check-docker.sh volumes; Mac lacks dbus.
+- 2026-12-08 s2 merged (one 102-col line fixed). Length ratchet warnings accepted (warn only): context_menus `entry`, selects `setting`, pages.rs, reborn-core lib.rs grew; later steps should put new arms in helpers.
