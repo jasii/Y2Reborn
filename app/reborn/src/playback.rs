@@ -7,6 +7,7 @@ use reborn_media::{
     DspConfig, OutputSpec, Pcm,
 };
 use reborn_observability::{HealthState, Level, Observer};
+use reborn_platform::navidrome_stream;
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -71,10 +72,17 @@ enum Source {
     /// Held only so dropping the decoder also stops what feeds it: a station's network transfer
     /// or the FM tuner's capture.
     Radio(#[allow(dead_code)] Box<dyn std::any::Any + Send>),
+    /// A Navidrome song arriving over the network: dropping it lets go of the download.
+    Streaming(#[allow(dead_code)] navidrome_stream::Stream),
+    /// A Navidrome song in the stream cache, kept from eviction while it plays.
+    Cached(#[allow(dead_code)] navidrome_stream::Protect),
 }
 struct BoundDecoder {
     decoder: Decoder,
     _source: Source,
+    /// Where in the song the decoder's own position 0 is: a transcoded stream that was
+    /// restarted at a seek starts there.
+    base_ms: u64,
 }
 impl BoundDecoder {
     fn open(
@@ -84,6 +92,21 @@ impl BoundDecoder {
         dsp: DspConfig,
         cancel: Cancel,
     ) -> Result<Self, String> {
+        Self::open_at(track, 0, music, spec, dsp, cancel)
+    }
+    /// `position`: where the song is going to start playing; a Navidrome song that is not on
+    /// the player yet opens in the way that suits it (`navidrome_stream::Setup::open`).
+    fn open_at(
+        track: &Track,
+        position: u64,
+        music: &std::path::Path,
+        spec: OutputSpec,
+        dsp: DspConfig,
+        cancel: Cancel,
+    ) -> Result<Self, String> {
+        if track.is_navidrome() {
+            return Self::open_navidrome(track, position, spec, dsp, cancel);
+        }
         if track.is_radio() && reborn_platform::fm::is_fm(&track.path.to_string_lossy()) {
             // The tuner's sound as a WAV stream through the same decoder.
             let url = track.path.to_string_lossy();
@@ -94,6 +117,7 @@ impl BoundDecoder {
             return Ok(Self {
                 decoder,
                 _source: Source::Radio(Box::new(stream)),
+                base_ms: 0,
             });
         }
         if track.is_radio() {
@@ -109,6 +133,7 @@ impl BoundDecoder {
             return Ok(Self {
                 decoder,
                 _source: Source::Radio(Box::new(stream)),
+                base_ms: 0,
             });
         }
         let source = reborn_platform::storage::pin_track(track, music)?;
@@ -116,7 +141,54 @@ impl BoundDecoder {
         Ok(Self {
             decoder,
             _source: Source::File(Box::new(source)),
+            base_ms: 0,
         })
+    }
+    fn open_navidrome(
+        track: &Track,
+        position: u64,
+        spec: OutputSpec,
+        dsp: DspConfig,
+        cancel: Cancel,
+    ) -> Result<Self, String> {
+        let setup = navidrome_stream::setup().ok_or("Sign in to Navidrome to play this song")?;
+        let song = navidrome_stream::Song::of(track).ok_or("not a Navidrome song")?;
+        let opened = setup
+            .open(&song, position, &|| cancel.is_cancelled())
+            .map_err(|e| e.0)?;
+        match opened {
+            navidrome_stream::Opened::File { path, keep } => {
+                let opened = Decoder::open_with(&path, spec, dsp, cancel.clone());
+                let decoder = opened.inspect_err(|_| {
+                    // A damaged file in the cache would fail every time: fetch it again.
+                    if !cancel.is_cancelled() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                })?;
+                Ok(Self {
+                    decoder,
+                    _source: Source::Cached(keep),
+                    base_ms: 0,
+                })
+            }
+            navidrome_stream::Opened::Pipe { stream, base_ms } => {
+                let reader = stream.reader().ok_or("the stream is closed")?;
+                let decoder = Decoder::open_stream(reader, spec, dsp, cancel).map_err(|e| {
+                    stream
+                        .failure()
+                        .unwrap_or_else(|| format!("The song could not be played: {e}"))
+                })?;
+                Ok(Self {
+                    decoder,
+                    _source: Source::Streaming(stream),
+                    base_ms,
+                })
+            }
+        }
+    }
+    /// A song in a pipe cannot be sought in; a file can.
+    fn seekable(&self) -> bool {
+        !matches!(self._source, Source::Streaming(_))
     }
 }
 impl std::ops::Deref for BoundDecoder {

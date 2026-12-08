@@ -42,10 +42,15 @@ impl Runtime {
         self.reconfiguration_attempted = true;
         let track = self.model.current().cloned().ok_or("queue is empty")?;
         let radio = track.is_radio();
-        if !radio && !track.path.is_file() {
+        // A Navidrome song is a server id: it plays from the cache or the stream, and needs
+        // Wi-Fi unless it is cached.
+        let streamed = track.is_navidrome();
+        if streamed {
+            self.navidrome_ready(&track)?;
+        } else if !radio && !track.path.is_file() {
             return Err("track source unavailable".into());
         }
-        let _source = if radio {
+        let _source = if radio || streamed {
             None
         } else {
             Some(storage::pin_track(
@@ -184,6 +189,9 @@ impl Runtime {
         let Some(length) = self.model.current().map(|t| t.duration_ms) else {
             return;
         };
+        if self.navidrome_seek_refused() {
+            return;
+        }
         self.model.position_ms = self
             .model
             .position_ms

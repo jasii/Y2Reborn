@@ -34,7 +34,10 @@ pub(super) fn restored_job(
     asked: &mut Option<u64>,
     cache: &Path,
 ) -> Option<artwork::Job> {
-    let track = model.current().filter(|t| !t.is_radio())?;
+    // A streamed song has no file to read until it plays.
+    let track = model
+        .current()
+        .filter(|t| !t.is_radio() && !t.is_navidrome())?;
     if art || asked.is_some() || model.generation != 0 || model.playback != PlaybackState::Paused {
         return None;
     }

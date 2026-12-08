@@ -28,6 +28,7 @@ fn signed_in_navidrome() -> reborn_ui::NavidromeView {
         cache_size: "1 GB".into(),
         status: None,
         busy: false,
+        cached: false,
     }
 }
 
@@ -56,8 +57,9 @@ fn navidrome_library() -> reborn_ui::navidrome_browse::NdBrowse {
         artist: who.into(),
         track: Some(track),
         seconds,
+        ..NdSong::default()
     };
-    let albums = vec![
+    let albums = [
         album("al1", "Night Drive", "Northark", 2021),
         album("al2", "Echoes of a Higher Place", "Northark", 2019),
         album("al3", "Low Tide", "Quiet Harbour", 2022),
@@ -2160,6 +2162,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &reborn_ui::navidrome_browse::named("offline", "Northark")
         ),
         nd_on
+    );
+    // Streaming playback: Now Playing says where the song comes from, and the menus play.
+    fn nd_playing(cached: bool) -> impl Fn(&mut Ui, &mut AppModel) {
+        move |ui, m| {
+            nd_on(ui, m);
+            ui.navidrome.cached = cached;
+            let song = reborn_core::NavidromeSong {
+                id: "so1".into(),
+                title: "Neon Skyline".into(),
+                artist: "Northark".into(),
+                album: "Night Drive".into(),
+                album_artist: "Northark".into(),
+                track: Some(3),
+                year: Some(2021),
+                suffix: "flac".into(),
+                size: 31_000_000,
+                bit_rate: 900,
+                seconds: 215,
+                ..Default::default()
+            };
+            let next = reborn_core::NavidromeSong {
+                id: "so2".into(),
+                title: "Afterglow".into(),
+                track: Some(4),
+                ..song.clone()
+            };
+            let queue = vec![Track::navidrome(&song), Track::navidrome(&next)];
+            m.replace_queue(queue, 0).unwrap();
+            m.set_source("Night Drive", None);
+            m.position_ms = 61_000;
+        }
+    }
+    case!(
+        "98a-navidrome-now-playing-streaming",
+        at(Screen::NowPlaying, ""),
+        nd_playing(false)
+    );
+    case!(
+        "98b-navidrome-now-playing-cached",
+        at(Screen::NowPlaying, ""),
+        nd_playing(true)
+    );
+    case!(
+        "98c-navidrome-song-menu",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("al1", "Night Drive")
+        ),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "98d-navidrome-album-menu",
+        at(Screen::NavidromeAlbumList, "newest"),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "98e-navidrome-wifi-needed",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("al1", "Night Drive")
+        ),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+            ui.flash("Connect to Wi-Fi to stream");
+        }
     );
     case!(
         "96d-settings-with-lastfm",

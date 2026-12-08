@@ -358,6 +358,8 @@ pub struct NavidromeView {
     pub status: Option<String>,
     /// A connection test is running.
     pub busy: bool,
+    /// The Navidrome song playing is in the cache (`true`) or arrives over Wi-Fi (`false`).
+    pub cached: bool,
 }
 
 /// FM radio as the Radio screens show it. Hidden without a tuner and when the listener switched it

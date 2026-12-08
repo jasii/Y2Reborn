@@ -84,6 +84,9 @@ pub(crate) fn publish_artwork(
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    if track.is_navidrome() {
+        return navidrome_artwork(track, decoder);
+    }
     // The folder's cover first, the embedded picture only when the folder has
     // none (same order as the thumbnail worker). Only embedded pictures are
     // cached here: a folder image can change without the track changing.
@@ -116,6 +119,23 @@ pub(crate) fn publish_artwork(
         }
     }
     embedded
+}
+
+/// A Navidrome song's picture: the server's cover when it has arrived, else the song's own
+/// (a file in the stream cache; a song still in a pipe has no tags to read twice).
+fn navidrome_artwork(track: &Track, decoder: &mut BoundDecoder) -> Option<Vec<u8>> {
+    let setup = reborn_platform::navidrome_stream::setup()?;
+    let song = reborn_platform::navidrome_stream::Song::of(track)?;
+    if let Some(cover) = setup.cover_path(&song) {
+        if let Ok(pixels) = external_artwork(&cover, ART_SIZE as u32) {
+            return Some(pixels);
+        }
+    }
+    decoder
+        .metadata
+        .artwork
+        .then(|| decoder.artwork(ART_SIZE as u32))
+        .and_then(Result::ok)
 }
 
 pub(crate) fn pinned_folder_artwork(

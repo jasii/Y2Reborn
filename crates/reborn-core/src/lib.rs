@@ -497,7 +497,43 @@ pub const MAX_BALANCE: i8 = 10;
 
 /// `Track::source_id` of an internet radio station in the queue.
 pub const RADIO_SOURCE: &str = "radio";
+/// `Track::source_id` of a song on the Navidrome server.
+pub const NAVIDROME_SOURCE: &str = "navidrome";
 impl Track {
+    /// A Navidrome song: `path` holds the server's song id, `codec` the original's extension.
+    /// The id is negative and made from the song's, so it never meets a library row's and two
+    /// songs seldom share one; the queue keeps such a song whole (`queue::stored`).
+    pub fn navidrome(song: &NavidromeSong) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in song.id.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            id: -(((hash >> 1) | 2) as i64),
+            source_id: NAVIDROME_SOURCE.into(),
+            path: PathBuf::from(&song.id),
+            filename: format!("{}.{}", song.id, song.suffix),
+            size: song.size.max(1),
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            album_artist: song.album_artist.clone(),
+            track: song.track.unwrap_or(0),
+            disc: song.disc.unwrap_or(0),
+            duration_ms: u64::from(song.seconds) * 1000,
+            codec: song.suffix.to_ascii_lowercase(),
+            bitrate: u64::from(song.bit_rate) * 1000,
+            online: true,
+            genre: song.genre.clone(),
+            year: song.year.and_then(|y| u16::try_from(y).ok()).unwrap_or(0),
+            ..Default::default()
+        }
+    }
+    /// A song on the Navidrome server, played over Wi-Fi or from the stream cache.
+    pub fn is_navidrome(&self) -> bool {
+        self.source_id == NAVIDROME_SOURCE
+    }
     /// An internet radio station: `path` holds the stream address, `filename`
     /// the directory id (if any), `album` a short description.
     pub fn is_radio(&self) -> bool {
@@ -654,6 +690,63 @@ pub enum NavidromeRequest {
     ClearCache,
     /// Read a page of the library from the server.
     Browse(Browse),
+    /// Play songs, or put them in the queue.
+    Play(NavidromePlay),
+}
+
+/// Where the songs of a Play request come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavidromeWhat {
+    /// Songs the page already has; `start` is the one that plays first.
+    Songs {
+        songs: Vec<NavidromeSong>,
+        start: usize,
+    },
+    /// An album or playlist not read yet: the application reads it first.
+    Album(String),
+    Playlist(String),
+}
+
+/// What a Play request does with its songs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueHow {
+    /// Start them now, in place of the queue.
+    Replace,
+    /// Right after the song playing (Play Next).
+    Next,
+    /// At the end of the queue.
+    Last,
+}
+
+/// Play, Play Next, Add to Queue and Shuffle on Navidrome songs, albums and playlists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavidromePlay {
+    pub what: NavidromeWhat,
+    pub how: QueueHow,
+    /// Any song may come first (a Shuffle row); otherwise the Shuffle setting decides.
+    pub shuffle: bool,
+    /// What Up Next calls the source ("Night Drive").
+    pub label: String,
+}
+
+/// One Navidrome song as the pages know it: enough to make a queue entry (`Track::navidrome`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NavidromeSong {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub track: Option<u32>,
+    pub disc: Option<u32>,
+    pub year: Option<i32>,
+    pub genre: String,
+    /// The original's file extension ("flac"); the cache names the file by it.
+    pub suffix: String,
+    pub size: u64,
+    /// Kilobits per second of the original.
+    pub bit_rate: u32,
+    pub seconds: u32,
 }
 
 /// The lists Navidrome's Albums page offers (`getAlbumList2` types).
@@ -725,6 +818,7 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::NextCacheSize => f.write_str("NextCacheSize"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse(browse) => write!(f, "Browse({browse:?})"),
+            Self::Play(play) => write!(f, "Play({:?}, {:?})", play.how, play.label),
         }
     }
 }
@@ -2102,7 +2196,9 @@ impl AppModel {
             Event::SourceChanged(sources) => {
                 self.sources = sources;
                 if self.current().is_some_and(|t| {
-                    !t.is_radio() && !self.sources.iter().any(|s| s.online && s.id == t.source_id)
+                    !t.is_radio()
+                        && !t.is_navidrome()
+                        && !self.sources.iter().any(|s| s.online && s.id == t.source_id)
                 }) {
                     self.playback = PlaybackState::Paused;
                     self.invalidate();
@@ -2420,6 +2516,86 @@ mod tests {
         assert_eq!(value["schema"], SESSION_SCHEMA_VERSION);
         assert!(fs::metadata(&path).unwrap().len() <= SESSION_MAX_BYTES as u64);
         assert!(AppModel::restore(&path).unwrap().current().is_some());
+        fs::remove_file(path).unwrap();
+    }
+    fn nd_song(id: &str) -> NavidromeSong {
+        NavidromeSong {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Northark".into(),
+            album: "Night Drive".into(),
+            album_artist: "Northark".into(),
+            track: Some(3),
+            disc: Some(1),
+            year: Some(2021),
+            genre: "Synthwave".into(),
+            suffix: "FLAC".into(),
+            size: 31_000_000,
+            bit_rate: 900,
+            seconds: 215,
+        }
+    }
+    #[test]
+    fn a_navidrome_track_carries_the_server_id_and_is_not_a_file() {
+        let track = Track::navidrome(&nd_song("al-77_x"));
+        assert_eq!(track.source_id, NAVIDROME_SOURCE);
+        assert!(track.is_navidrome() && !track.is_radio());
+        assert_eq!(track.path, PathBuf::from("al-77_x"));
+        assert!(track.id < 0, "never meets a library row's id");
+        assert_eq!(track.id, Track::navidrome(&nd_song("al-77_x")).id);
+        assert_ne!(track.id, Track::navidrome(&nd_song("al-78_x")).id);
+        assert_eq!(track.codec, "flac");
+        assert_eq!((track.duration_ms, track.bitrate), (215_000, 900_000));
+        assert_eq!((track.album.as_str(), track.year), ("Night Drive", 2021));
+    }
+    #[test]
+    fn a_navidrome_song_scrobbles_with_its_tags_but_is_not_a_local_play() {
+        let track = Track::navidrome(&nd_song("a1"));
+        let play = scrobble::play_of(&track).expect("complete tags scrobble");
+        assert_eq!(
+            (play.artist.as_str(), play.title.as_str()),
+            ("Northark", "Song a1")
+        );
+        assert_eq!((play.album.as_str(), play.duration_s), ("Night Drive", 215));
+        assert!(
+            !play_stats::counts(&track),
+            "no library row to show a count on"
+        );
+        let mut stats = play_stats::PlayStats::default();
+        stats.record(&track);
+        assert_eq!(stats.plays(&track), 0);
+    }
+    #[test]
+    fn a_navidrome_song_survives_the_session_whole() {
+        let path =
+            std::env::temp_dir().join(format!("reborn-nd-session-{}.json", std::process::id()));
+        let mut model = AppModel::default();
+        let tracks = vec![
+            Track::navidrome(&nd_song("a1")),
+            Track::navidrome(&nd_song("b2")),
+        ];
+        model.replace_queue(tracks.clone(), 1).expect("valid queue");
+        model.set_source("Night Drive", None);
+        model.position_ms = 42_000;
+        model.checkpoint(&path).unwrap();
+        let mut restored = AppModel::restore(&path).unwrap();
+        // The library is empty or has nothing of it: the songs are still whole.
+        restored.rehydrate_queue();
+        let kept: Vec<_> = restored
+            .queue
+            .iter()
+            .map(|t| (t.id, &t.path, &t.title, &t.album))
+            .collect();
+        let sent: Vec<_> = tracks
+            .iter()
+            .map(|t| (t.id, &t.path, &t.title, &t.album))
+            .collect();
+        assert_eq!(kept, sent);
+        assert_eq!(restored.queue[0].duration_ms, 215_000);
+        assert_eq!(restored.queue[0].codec, "flac");
+        assert_eq!(restored.queue_position, 1);
+        assert_eq!(restored.position_ms, 42_000);
+        assert!(restored.current().is_some_and(Track::is_navidrome));
         fs::remove_file(path).unwrap();
     }
     /// The output at the chip (dBV) for a level and volume, full-scale signal.

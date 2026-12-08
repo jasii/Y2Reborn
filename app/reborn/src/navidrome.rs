@@ -2,8 +2,12 @@
 //! the `Navidrome.json` import, what Settings > Navidrome shows and what the library pages
 //! are told.
 use crate::*;
-use reborn_core::{AlbumKind, Browse, NavidromeRequest, NAVIDROME_BATCH};
-use reborn_platform::navidrome::{self as account, Imported, State};
+use reborn_core::{
+    AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeSong, NavidromeWhat, QueueHow,
+    Track, NAVIDROME_BATCH,
+};
+use reborn_platform::navidrome::{self as account, Imported, State, StreamQuality};
+use reborn_platform::navidrome_stream::{self, Network, Prefetch, Setup};
 use reborn_platform::subsonic::{
     self, AlbumList, Client, Credentials, Error, SearchLimits, ServerInfo,
 };
@@ -25,6 +29,8 @@ const COVER_DIR: &str = "navidrome-covers";
 pub enum Call {
     Ping,
     Browse(Browse),
+    /// Read the songs of an album or playlist a Play asked for.
+    Songs(NavidromePlay),
     /// Save a cover to `dest`; `key` is the thumbnail it becomes.
     Cover {
         key: u64,
@@ -39,6 +45,8 @@ pub enum Key {
     Ping,
     Browse(Browse),
     Cover(u64),
+    /// Only the newest Play is carried out.
+    Songs,
 }
 
 impl Call {
@@ -47,6 +55,7 @@ impl Call {
             Call::Ping => Key::Ping,
             Call::Browse(browse) => Key::Browse(browse.clone()),
             Call::Cover { key, .. } => Key::Cover(*key),
+            Call::Songs(_) => Key::Songs,
         }
     }
 }
@@ -55,6 +64,8 @@ impl Call {
 pub enum Answer {
     Pong(ServerInfo),
     Browsed(Delivered),
+    /// The Play with its songs read.
+    Songs(NavidromePlay),
     /// The cover is on disk (`true`) or could not be fetched.
     Cover(bool),
 }
@@ -129,6 +140,7 @@ impl Worker {
         match &job.call {
             Call::Ping => client.ping().map(Answer::Pong),
             Call::Browse(browse) => read(&client, browse).map(Answer::Browsed),
+            Call::Songs(play) => songs_of(&client, play).map(Answer::Songs),
             Call::Cover { id, dest, .. } => {
                 if let Some(dir) = dest.parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -166,9 +178,36 @@ fn song(s: &subsonic::Song) -> NdSong {
         id: s.id.clone(),
         title: s.title.clone(),
         artist: s.artist.clone(),
+        album: s.album.clone(),
+        album_artist: s.artist.clone(),
         track: s.track,
+        disc: s.disc_number,
+        year: s.year,
+        genre: s.genre.clone().unwrap_or_default(),
+        suffix: s.suffix.clone().unwrap_or_default(),
+        size: s.size,
+        bit_rate: s.bit_rate.unwrap_or(0),
         seconds: s.duration,
     }
+}
+
+/// A Play of an album or a playlist, with its songs read from the server.
+fn songs_of(client: &Client, play: &NavidromePlay) -> Result<NavidromePlay, Error> {
+    let songs: Vec<NavidromeSong> = match &play.what {
+        NavidromeWhat::Songs { songs, .. } => songs.clone(),
+        NavidromeWhat::Album(id) => client.album(id)?.song.iter().map(song).collect(),
+        NavidromeWhat::Playlist(id) => client.playlist(id)?.entry.iter().map(song).collect(),
+    };
+    let start = match &play.what {
+        NavidromeWhat::Songs { start, .. } => *start,
+        NavidromeWhat::Album(_) | NavidromeWhat::Playlist(_) => 0,
+    };
+    Ok(NavidromePlay {
+        what: NavidromeWhat::Songs { songs, start },
+        how: play.how,
+        shuffle: play.shuffle,
+        label: play.label.clone(),
+    })
 }
 
 /// One read of the library, as the pages show it.
@@ -269,6 +308,21 @@ pub struct Navidrome {
     /// Covers being fetched, and those that could not be (not asked for again this session).
     fetching: HashSet<u64>,
     settled: HashSet<u64>,
+    /// What the player was last told about how songs play (`None`: never).
+    configured: Option<Configured>,
+    /// The next song being fetched into the cache, and what it was started for.
+    prefetch: Option<Prefetch>,
+    prefetch_for: Option<(String, Network)>,
+    network: Option<Network>,
+}
+
+/// The settings that decide how a song plays: a change tells the player again.
+#[derive(Clone, PartialEq)]
+struct Configured {
+    credentials: Option<Credentials>,
+    quality: StreamQuality,
+    cache_mb: u32,
+    directory: PathBuf,
 }
 
 impl Navidrome {
@@ -340,8 +394,62 @@ impl Navidrome {
             check: Check::Untested,
             fetching: HashSet::new(),
             settled: HashSet::new(),
+            configured: None,
+            prefetch: None,
+            prefetch_for: None,
+            network: None,
         }
     }
+}
+
+/// Wi-Fi as streaming sees it. An idle power-down is a radio that is about to come back.
+fn network_for(status: &WifiStatus, idle_off: bool) -> Network {
+    match status {
+        WifiStatus::Connected(_) | WifiStatus::NoInternet(_) => Network::Online,
+        WifiStatus::Connecting(_) | WifiStatus::GettingAddress(_) => Network::Recovering,
+        WifiStatus::Disconnected if idle_off => Network::Recovering,
+        WifiStatus::Disconnected => Network::Offline,
+    }
+}
+
+/// What starting a Navidrome song needs from Wi-Fi.
+#[derive(Debug, PartialEq, Eq)]
+enum Start {
+    Ready,
+    /// The idle power-down switched Wi-Fi off: it has to come back first.
+    WifiBack,
+}
+
+/// A song in the cache starts anywhere; one that has to stream needs Wi-Fi.
+fn start_needs(cached: bool, status: &WifiStatus, idle_off: bool) -> Result<Start, String> {
+    if cached {
+        Ok(Start::Ready)
+    } else if idle_off {
+        Ok(Start::WifiBack)
+    } else if *status == WifiStatus::Disconnected {
+        Err(navidrome_stream::WIFI_NEEDED.into())
+    } else {
+        Ok(Start::Ready)
+    }
+}
+
+/// The song to fetch ahead: the one after the song playing, unless that one is still arriving
+/// (two downloads would share the Wi-Fi) or is a song in the cache already.
+fn prefetch_wanted(
+    setup: &Setup,
+    current: Option<&Track>,
+    upcoming: &[Track],
+) -> Option<navidrome_stream::Song> {
+    let waiting = current
+        .and_then(navidrome_stream::Song::of)
+        .is_some_and(|song| !setup.is_cached(&song));
+    if waiting {
+        return None;
+    }
+    upcoming
+        .first()
+        .and_then(navidrome_stream::Song::of)
+        .filter(|song| !setup.is_cached(song))
 }
 
 /// "OK, Navidrome 0.54.1" for a server that said so.
@@ -389,6 +497,7 @@ impl Runtime {
                 Check::Untested | Check::Running => None,
             },
             busy: n.check == Check::Running,
+            cached: self.ui.navidrome.cached,
         };
         if view != self.ui.navidrome {
             self.ui.navidrome = view;
@@ -437,9 +546,209 @@ impl Runtime {
                 (Key::Cover(thumb), _) => {
                     self.navidrome.settled.insert(thumb);
                 }
-                (Key::Browse(_), Ok(_)) => {}
+                (Key::Songs, Ok(Answer::Songs(play))) => {
+                    if let Err(error) = self.navidrome_enqueue(play) {
+                        self.fail("navidrome", error);
+                    }
+                }
+                (Key::Songs, Err(error)) => {
+                    self.fail("navidrome", error.to_string());
+                }
+                (Key::Songs, Ok(_)) | (Key::Browse(_), Ok(_)) => {}
             }
         }
+        self.navidrome_follow();
+    }
+
+    /// Once per tick: the setup the player streams with, Wi-Fi as streaming sees it, the next
+    /// song fetched ahead, and what Now Playing says about the song.
+    fn navidrome_follow(&mut self) {
+        self.navidrome_configure();
+        self.navidrome_network();
+        self.navidrome_prefetch();
+        let cached = self.model.current().is_some_and(|track| {
+            navidrome_stream::Song::of(track)
+                .zip(navidrome_stream::setup())
+                .is_some_and(|(song, setup)| setup.is_cached(&song))
+        });
+        if cached != self.ui.navidrome.cached {
+            self.ui.navidrome.cached = cached;
+            self.dirty.mark_render();
+        }
+    }
+
+    /// Tell the player about the account, the quality and the cache when any changed.
+    fn navidrome_configure(&mut self) {
+        let state = &self.navidrome.state;
+        let now = Configured {
+            credentials: state.credentials.clone(),
+            quality: state.settings.stream_quality,
+            cache_mb: state.settings.cache_mb,
+            directory: self.model.settings.music_directory.join(account::CACHE_DIR),
+        };
+        if self.navidrome.configured.as_ref() == Some(&now) {
+            return;
+        }
+        let first = self.navidrome.configured.is_none();
+        let setup = now
+            .credentials
+            .as_ref()
+            .and_then(|credentials| Client::from_credentials(credentials).ok())
+            .map(|client| Setup {
+                client,
+                quality: now.quality,
+                cache_dir: now.directory.clone(),
+                cap_bytes: u64::from(now.cache_mb) * 1_000_000,
+            });
+        if first {
+            // What an earlier run left half-written.
+            navidrome_stream::sweep(&now.directory);
+        }
+        let sized = setup.clone();
+        navidrome_stream::configure(setup);
+        if let Some(setup) = sized {
+            setup.trim();
+        }
+        self.navidrome.prefetch = None;
+        self.navidrome.prefetch_for = None;
+        self.navidrome.configured = Some(now);
+    }
+
+    /// Wi-Fi as a start and a running download need it. A drop while a song streams ends it.
+    fn navidrome_network(&mut self) {
+        let net = network_for(&self.ui.wifi.status, self.wifi_idle_off);
+        let before = self.navidrome.network.replace(net);
+        navidrome_stream::set_network(net);
+        if net == Network::Offline
+            && before != Some(Network::Offline)
+            && navidrome_stream::network_lost()
+        {
+            self.ui.flash(navidrome_stream::WIFI_LOST);
+            self.dirty.mark_render();
+        }
+    }
+
+    /// The song after the one playing is fetched into the cache while it is not there yet; a
+    /// change of the queue drops the fetch (which ends it) and starts the new one.
+    fn navidrome_prefetch(&mut self) {
+        let Some(setup) = navidrome_stream::setup() else {
+            self.navidrome.prefetch = None;
+            self.navidrome.prefetch_for = None;
+            return;
+        };
+        let want = prefetch_wanted(&setup, self.model.current(), &self.model.upcoming(1).0);
+        let net = self.navidrome.network.unwrap_or(Network::Offline);
+        let key = want.as_ref().map(|song| (song.id.clone(), net));
+        if key == self.navidrome.prefetch_for {
+            return;
+        }
+        self.navidrome.prefetch_for = key;
+        self.navidrome.prefetch = want.and_then(|song| setup.prefetch(&song));
+    }
+
+    /// Whether the song playing or a download needs Wi-Fi: Wi-Fi stays on while it does.
+    pub(crate) fn navidrome_needs_wifi(&self) -> bool {
+        if navidrome_stream::busy() {
+            return true;
+        }
+        let Some(song) = self.model.current().and_then(navidrome_stream::Song::of) else {
+            return false;
+        };
+        navidrome_stream::setup().is_some_and(|setup| !setup.is_cached(&song))
+    }
+
+    /// Before a Navidrome song loads: signed in, and Wi-Fi when the song is not cached.
+    pub(crate) fn navidrome_ready(&mut self, track: &Track) -> Result<(), String> {
+        let setup = navidrome_stream::setup().ok_or("Sign in to Navidrome to play this song")?;
+        let song = navidrome_stream::Song::of(track).ok_or("track source unavailable")?;
+        match start_needs(
+            setup.is_cached(&song),
+            &self.ui.wifi.status,
+            self.wifi_idle_off,
+        )? {
+            Start::Ready => {}
+            Start::WifiBack => {
+                // Dark playback of a stream: the radio comes back and the start waits for it.
+                self.wifi_idle_restore();
+                navidrome_stream::set_network(Network::Recovering);
+                self.navidrome.network = Some(Network::Recovering);
+            }
+        }
+        Ok(())
+    }
+
+    /// A seek the song cannot do yet: said, and the song plays on.
+    pub(crate) fn navidrome_seek_refused(&mut self) -> bool {
+        let refused = self
+            .model
+            .current()
+            .and_then(navidrome_stream::Song::of)
+            .zip(navidrome_stream::setup())
+            .is_some_and(|(song, setup)| {
+                setup.seek_policy(&song) == navidrome_stream::Seek::Refuse
+            });
+        if refused {
+            self.ui.flash(navidrome_stream::SEEK_REFUSED);
+            self.dirty.mark_render();
+        }
+        refused
+    }
+
+    /// Play, Play Next or Add to Queue with songs in hand.
+    fn navidrome_enqueue(&mut self, play: NavidromePlay) -> Result<(), String> {
+        let NavidromeWhat::Songs { songs, start } = play.what else {
+            return Err("Couldn't read the songs".into());
+        };
+        if songs.is_empty() {
+            return Err("There are no songs to play".into());
+        }
+        let mut tracks: Vec<Track> = songs.iter().map(Track::navidrome).collect();
+        if play.how != QueueHow::Replace {
+            return self.navidrome_queue(tracks, play.how == QueueHow::Next);
+        }
+        let mut start = start.min(tracks.len() - 1);
+        if play.shuffle || self.model.settings.shuffle_mode() != ShuffleMode::Off {
+            // The picked song first, the rest mixed; Shuffle mixes all of them.
+            let first = usize::from(!play.shuffle);
+            if first == 1 {
+                let picked = tracks.remove(start);
+                tracks.insert(0, picked);
+            }
+            shuffle_from(&mut tracks, first, shuffle_seed());
+            start = 0;
+        }
+        let natural: Vec<usize> = (0..tracks.len()).collect();
+        let tracks: Vec<Track> = tracks.into_iter().take(reborn_core::MAX_QUEUE).collect();
+        self.save_book();
+        self.model.replace_queue(tracks, start)?;
+        self.model.set_source(play.label, Some(&natural));
+        self.model.queue_origin = None;
+        self.load()
+    }
+
+    /// Play Next (`next`) or Add to Queue of Navidrome songs.
+    fn navidrome_queue(&mut self, tracks: Vec<Track>, next: bool) -> Result<(), String> {
+        let count = tracks.len();
+        let fresh = if next {
+            self.model.queue_next(tracks)?
+        } else {
+            self.model.queue_last(tracks)?
+        };
+        if fresh && next {
+            self.load()?;
+        } else if fresh {
+            self.model.playback = PlaybackState::Paused;
+        } else {
+            self.upcoming_changed();
+        }
+        self.ui.flash(match (next, count) {
+            (true, 1) => "Plays next".to_owned(),
+            (true, n) => format!("{n} songs play next"),
+            (false, 1) => "Added to queue".to_owned(),
+            (false, n) => format!("{n} songs added to queue"),
+        });
+        self.checkpoint();
+        Ok(())
     }
 
     /// A library page asks for a read.
@@ -460,6 +769,26 @@ impl Runtime {
                 .nd
                 .fail(&browse, "The network worker isn't running".into());
         }
+    }
+
+    /// A Play, Play Next or Add to Queue. An album or a playlist is read first.
+    fn navidrome_play(&mut self, play: NavidromePlay) -> Result<(), String> {
+        if matches!(play.what, NavidromeWhat::Songs { .. }) {
+            return self.navidrome_enqueue(play);
+        }
+        let credentials = self
+            .navidrome
+            .state
+            .credentials
+            .clone()
+            .ok_or("Sign in to Navidrome first")?;
+        if self.ui.wifi.status == WifiStatus::Disconnected {
+            return Err(nd::OFFLINE.into());
+        }
+        if !self.navidrome.send(credentials, Call::Songs(play)) {
+            return Err("The network worker isn't running".into());
+        }
+        Ok(())
     }
 
     /// The account changed: what was read and fetched for the old one is gone.
@@ -530,6 +859,7 @@ impl Runtime {
             }
             NavidromeRequest::ClearCache => self.navidrome_clear_cache()?,
             NavidromeRequest::Browse(browse) => self.navidrome_browse(browse),
+            NavidromeRequest::Play(play) => self.navidrome_play(play)?,
         }
         self.navidrome_view();
         self.dirty.mark_render();
@@ -567,8 +897,8 @@ impl Runtime {
             self.ui.flash("Cache is empty");
             return Ok(());
         }
-        let freed =
-            account::clear_cache(&dir).map_err(|e| format!("Couldn't clear the cache: {e}"))?;
+        // The song playing and the one arriving stay.
+        let freed = navidrome_stream::clear(&dir);
         self.ui.flash(if freed == 0 {
             "Cache is empty".to_owned()
         } else {
@@ -692,5 +1022,94 @@ mod tests {
         };
         assert_eq!(said_ok(&info), "OK, Navidrome 0.54.1");
         assert_eq!(said_ok(&ServerInfo::default()), "OK, Server");
+    }
+
+    fn setup_in(dir: &Path) -> Setup {
+        Setup {
+            client: Client::new("https://music.example/", "joe", "slt", "tok").expect("client"),
+            quality: StreamQuality::Original,
+            cache_dir: dir.to_path_buf(),
+            cap_bytes: 1 << 30,
+        }
+    }
+
+    fn song(id: &str) -> Track {
+        Track::navidrome(&NavidromeSong {
+            id: id.into(),
+            suffix: "flac".into(),
+            ..NavidromeSong::default()
+        })
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reborn-nd-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        dir
+    }
+
+    #[test]
+    fn a_song_that_has_to_stream_is_refused_without_wi_fi_and_a_cached_one_is_not() {
+        let off = WifiStatus::Disconnected;
+        let on = WifiStatus::Connected("home".into());
+        assert_eq!(
+            start_needs(false, &off, false),
+            Err(navidrome_stream::WIFI_NEEDED.to_owned())
+        );
+        assert_eq!(start_needs(true, &off, false), Ok(Start::Ready));
+        assert_eq!(start_needs(false, &on, false), Ok(Start::Ready));
+        // Dark playback: the idle power-down is undone, not refused.
+        assert_eq!(start_needs(false, &off, true), Ok(Start::WifiBack));
+        assert_eq!(navidrome_stream::WIFI_NEEDED, "Connect to Wi-Fi to stream");
+    }
+
+    #[test]
+    fn wi_fi_reads_as_online_recovering_or_offline() {
+        let name = || "home".to_owned();
+        assert_eq!(
+            network_for(&WifiStatus::Connected(name()), false),
+            Network::Online
+        );
+        assert_eq!(
+            network_for(&WifiStatus::Connecting(name()), false),
+            Network::Recovering
+        );
+        assert_eq!(
+            network_for(&WifiStatus::Disconnected, true),
+            Network::Recovering
+        );
+        assert_eq!(
+            network_for(&WifiStatus::Disconnected, false),
+            Network::Offline
+        );
+    }
+
+    #[test]
+    fn the_next_song_is_fetched_once_the_one_playing_is_whole_and_follows_the_queue() {
+        let dir = scratch("prefetch");
+        let setup = setup_in(&dir);
+        let (playing, next, later) = (song("p1"), song("n1"), song("n2"));
+        // The song playing still arrives: nothing else is fetched.
+        assert!(prefetch_wanted(&setup, Some(&playing), std::slice::from_ref(&next)).is_none());
+        std::fs::write(
+            setup.cache_path(&navidrome_stream::Song::of(&playing).unwrap()),
+            b"x",
+        )
+        .expect("cached");
+        let wanted = prefetch_wanted(&setup, Some(&playing), &[next.clone(), later.clone()]);
+        assert_eq!(wanted.map(|s| s.id), Some("n1".to_owned()));
+        // The queue changed: the one wanted changes with it, which drops the old fetch.
+        let wanted = prefetch_wanted(&setup, Some(&playing), std::slice::from_ref(&later));
+        assert_eq!(wanted.map(|s| s.id), Some("n2".to_owned()));
+        // A song in the cache already, a file on the card and an empty queue need nothing.
+        std::fs::write(
+            setup.cache_path(&navidrome_stream::Song::of(&later).unwrap()),
+            b"x",
+        )
+        .expect("cached");
+        assert!(prefetch_wanted(&setup, Some(&playing), &[later]).is_none());
+        assert!(prefetch_wanted(&setup, Some(&playing), &[Track::default()]).is_none());
+        assert!(prefetch_wanted(&setup, Some(&playing), &[]).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
