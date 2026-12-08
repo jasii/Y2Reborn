@@ -230,6 +230,7 @@ impl Runtime {
     pub(crate) fn subwave_screen_reset(&mut self) {
         self.subwave.likes.reset();
         self.subwave_station_reset();
+        self.subwave_request_reset();
         if self.ui.subwave != reborn_ui::SubWaveView::default() {
             self.ui.subwave = reborn_ui::SubWaveView::default();
             self.dirty.mark_render();

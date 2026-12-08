@@ -138,6 +138,10 @@ pub enum RadioRequest {
     RemoveStation(usize),
     /// Like the song the SUB/WAVE station on air has now (the SubWave screen's Like row).
     SubWaveLike,
+    /// Ask the SUB/WAVE station on air for a song (the SubWave screen's Request row).
+    SubWaveRequest(String),
+    /// Save the name a request is sent under (empty: none).
+    SubWaveName(String),
     /// Play, or add or remove, the station Station Info shows.
     PlayStation(Box<RadioStation>),
     ToggleFavoriteStation(Box<RadioStation>),

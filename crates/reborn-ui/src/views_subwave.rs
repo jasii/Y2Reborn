@@ -44,6 +44,8 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
     let page = pages::page(ui, m, tracks);
     let focus = m.navigation.focus.min(page.rows.len().saturating_sub(1));
     let top = (cy + COVER + 16.).max(HEIGHT - 6. - 3. * ROW_H);
+    // Four rows (Like, Lyrics, Request and the name) are a little closer together.
+    let row_h = ROW_H.min((HEIGHT - 6. - top) / page.rows.len().max(1) as f32);
     for (i, row) in page.rows.iter().enumerate() {
         let (tint, icon) = match row.key.as_str() {
             "subwave_like" if matches!(ui.subwave.like, crate::LikeView::Liked { .. }) => {
@@ -51,9 +53,10 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
             }
             "subwave_like" => (0xFF5A7AFF, Icon::Heart),
             "subwave_lyrics" => (0xA07BFFFF, Icon::Note),
+            "subwave_name" => (0x8FD6A8FF, Icon::Person),
             _ => (0x6EA0FFFF, Icon::Search),
         };
-        let y = top + i as f32 * ROW_H;
-        components::menu_entry(c, row, y, ROW_H, tint, icon, interactive && i == focus);
+        let y = top + i as f32 * row_h;
+        components::menu_entry(c, row, y, row_h, tint, icon, interactive && i == focus);
     }
 }

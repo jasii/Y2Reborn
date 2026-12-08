@@ -73,6 +73,8 @@ pub(crate) struct SubWave {
     pub(crate) likes: crate::subwave_like::Likes,
     /// The station's switches and the song's lyrics.
     pub(crate) lyricist: crate::subwave_lyrics::Lyricist,
+    /// A song request and its progress.
+    pub(crate) asks: crate::subwave_request::Requests,
     /// The song the feed names, with when it started: what the lyrics follow.
     pub(crate) song: Option<crate::subwave_lyrics::SongClock>,
     song_serial: u64,
@@ -106,9 +108,27 @@ impl SubWave {
             driving: false,
             likes: crate::subwave_like::Likes::new(),
             lyricist: crate::subwave_lyrics::Lyricist::new(),
+            asks: crate::subwave_request::Requests::new(),
             song: None,
             song_serial: 0,
         }
+    }
+
+    /// The name requests go under.
+    pub(crate) fn requester(&self) -> &str {
+        &self.state.requester
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub(crate) fn set_state(&mut self, state: State) {
+        self.state = state;
     }
 
     /// The feed names this song: a new clock when it is another one.

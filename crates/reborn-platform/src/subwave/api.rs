@@ -72,6 +72,15 @@ impl std::error::Error for Error {}
 pub struct StationState {
     pub privacy: Privacy,
     pub lyrics: LyricsSwitch,
+    pub requests: RequestsSwitch,
+}
+
+impl StationState {
+    /// Listener requests are open. A station from before the field publishes none, which means
+    /// open; its own `POST /request` then answers for itself.
+    pub fn requests_open(&self) -> bool {
+        self.requests.open.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -87,6 +96,17 @@ pub struct Privacy {
 #[serde(default)]
 pub struct LyricsSwitch {
     pub enabled: bool,
+}
+
+/// `/state` `requests`: `{ open: false, reason, message }` while requests are closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RequestsSwitch {
+    #[serde(deserialize_with = "tolerant")]
+    pub open: Option<bool>,
+    /// The line to show in place of the request form while closed.
+    #[serde(deserialize_with = "text")]
+    pub message: Option<String>,
 }
 
 /// `GET /api/like`: whether likes are on, and the state of the song on air.

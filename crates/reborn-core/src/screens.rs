@@ -92,6 +92,8 @@ pub enum Screen {
     SubWave,
     /// The lyrics of the song the SUB/WAVE station has on air, timed by the station's clock.
     SubWaveLyrics,
+    /// Where the song requested from a SUB/WAVE station stands.
+    SubWaveRequest,
     /// Every playlist file, Favorites first.
     Playlists,
     /// Settings > Last.fm: sign-in, scrobbling and the scrobbler log.

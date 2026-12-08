@@ -2478,6 +2478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             like,
             lyrics: true,
             request: true,
+            ..reborn_ui::SubWaveView::default()
         };
         m.playback = reborn_core::PlaybackState::Playing;
     };
@@ -2539,6 +2540,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             ui.station_lyrics.position_ms = 25_000;
         }
+    );
+    // Asking the station for a song: the keyboard, then where the request stands.
+    case!(
+        "98zc-subwave-request-keyboard",
+        at(Screen::SubWave, ""),
+        move |ui, m| {
+            subwave_screen(ui, m, reborn_ui::LikeView::Open { count: 12 }, false);
+            ui.keyboard = Some(reborn_ui::keyboard::Keyboard::new(
+                reborn_ui::keyboard::Purpose::SubWaveRequest,
+                "Something calm with piano, like Nils Frahm",
+            ));
+        }
+    );
+    let request_page = move |ui: &mut Ui, m: &mut AppModel, sent: reborn_ui::RequestView| {
+        subwave_screen(ui, m, reborn_ui::LikeView::Open { count: 12 }, false);
+        ui.subwave.name = "Joe".into();
+        ui.subwave.sent = sent;
+    };
+    let asked = "Something calm with piano, like Nils Frahm";
+    case!(
+        "98zd-subwave-request-waiting",
+        at(Screen::SubWaveRequest, ""),
+        move |ui, m| request_page(
+            ui,
+            m,
+            reborn_ui::RequestView {
+                phase: reborn_ui::RequestPhase::Waiting,
+                text: asked.into(),
+                ack: "On it. Let me dig through the crates.".into(),
+                ..Default::default()
+            }
+        )
+    );
+    case!(
+        "98ze-subwave-request-queued",
+        at(Screen::SubWaveRequest, ""),
+        move |ui, m| request_page(
+            ui,
+            m,
+            reborn_ui::RequestView {
+                phase: reborn_ui::RequestPhase::Accepted,
+                text: asked.into(),
+                ack: "Found one. It is coming up.".into(),
+                song: "Says · Nils Frahm".into(),
+                position: Some(2),
+                ..Default::default()
+            }
+        )
+    );
+    case!(
+        "98zf-subwave-request-closed",
+        at(Screen::SubWaveRequest, ""),
+        move |ui, m| request_page(
+            ui,
+            m,
+            reborn_ui::RequestView {
+                phase: reborn_ui::RequestPhase::Refused,
+                text: asked.into(),
+                message:
+                    "Requests are closed during Harbour Session. They reopen when the show ends."
+                        .into(),
+                ..Default::default()
+            }
+        )
     );
     // Casting: the Quick Menu's Cast row and the Cast page in its states.
     let cast_device = |id: &str, name: &str, kind| reborn_ui::CastEntry {

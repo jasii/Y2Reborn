@@ -5712,7 +5712,10 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     );
     ui.subwave.like = LikeView::Liked { count: 13 };
     ui.subwave.request = true;
-    assert_eq!(labels(&ui, &m), ["Liked · 13", "Lyrics", "Request"]);
+    assert_eq!(
+        labels(&ui, &m),
+        ["Liked · 13", "Lyrics", "Request", "Your name"]
+    );
     // Drawn: the song, its artist and the rows.
     let text = drawn_text(&ui.draw(&m, &m.library.tracks.clone(), false));
     assert!(
@@ -5721,7 +5724,7 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     );
     // Likes off at the station: the row is gone.
     ui.subwave.like = LikeView::Hidden;
-    assert_eq!(labels(&ui, &m), ["Lyrics", "Request"]);
+    assert_eq!(labels(&ui, &m), ["Lyrics", "Request", "Your name"]);
     // Without a SUB/WAVE station on air the screen says so and goes back.
     ui.radio.now = None;
     assert_eq!(labels(&ui, &m), ["Back to Radio"]);
@@ -5804,6 +5807,115 @@ fn station_lyrics_say_what_is_missing() {
         let shown = drawn_text(&ui.draw(&m, &[], false));
         assert!(shown.contains(words), "{words}: {shown}");
     }
+}
+
+#[test]
+fn the_request_row_opens_the_keyboard_and_sends_what_was_typed() {
+    use crate::keyboard::Purpose;
+    use reborn_core::RadioRequest;
+    let (mut ui, mut m) = subwave_with_everything();
+    m.navigation.focus = 1;
+    select_key(&mut ui, &mut m, "subwave_request");
+    let k = ui.keyboard.as_mut().expect("the keyboard opens");
+    assert_eq!(k.purpose, Purpose::SubWaveRequest);
+    // Done with nothing typed stays.
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    assert!(ui.keyboard.is_some());
+    ui.keyboard.as_mut().expect("keyboard").text = "  something calm ".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Radio(RadioRequest::SubWaveRequest("something calm".into()))
+    );
+    assert!(ui.keyboard.is_none());
+    assert_eq!(m.screen, Screen::SubWaveRequest);
+    assert_eq!(ui.subwave.sent.text, "something calm");
+    assert_eq!(ui.subwave.sent.phase, crate::RequestPhase::Sending);
+}
+
+#[test]
+fn the_request_keyboard_takes_280_characters_and_the_name_keyboard_40() {
+    use crate::keyboard::{Keyboard, Purpose};
+    let mut long = Keyboard::new(Purpose::SubWaveRequest, "x".repeat(279));
+    assert_eq!(long.purpose.title(), "Request a Song");
+    // The 280th character is typed, the 281st is not.
+    for _ in 0..3 {
+        long.action(Action::Select);
+    }
+    assert_eq!(long.text.chars().count(), 280);
+    let mut name = Keyboard::new(Purpose::SubWaveName, "n".repeat(40));
+    name.action(Action::Select);
+    assert_eq!(name.text.chars().count(), 40);
+}
+
+#[test]
+fn the_name_row_saves_the_name_requests_go_under() {
+    use crate::keyboard::Purpose;
+    use reborn_core::RadioRequest;
+    let (mut ui, mut m) = subwave_with_everything();
+    ui.subwave.name = "Joe".into();
+    assert_eq!(
+        ui.rows(&m, &[]).last().map(|r| r.secondary.clone()),
+        Some("Joe".to_owned())
+    );
+    select_key(&mut ui, &mut m, "subwave_name");
+    let k = ui.keyboard.as_mut().expect("the keyboard opens");
+    assert_eq!(
+        (&k.purpose, k.text.as_str()),
+        (&Purpose::SubWaveName, "Joe")
+    );
+    k.text = "Joey".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Radio(RadioRequest::SubWaveName("Joey".into()))
+    );
+    // An empty name is allowed: requests go without one.
+    select_key(&mut ui, &mut m, "subwave_name");
+    ui.keyboard.as_mut().expect("keyboard").text.clear();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Radio(RadioRequest::SubWaveName(String::new()))
+    );
+}
+
+#[test]
+fn the_request_page_tells_where_the_request_stands() {
+    use crate::{RequestPhase::*, RequestView};
+    let (mut ui, mut m) = subwave_with_everything();
+    m.screen = Screen::SubWaveRequest;
+    let said = |ui: &Ui, m: &AppModel| drawn_text(&ui.draw(m, &[], false));
+    let sent = |phase, ack: &str, position, message: &str| RequestView {
+        phase,
+        text: "something calm".into(),
+        ack: ack.into(),
+        song: "Springtime · Hannes".into(),
+        position,
+        message: message.into(),
+    };
+    for (view, words) in [
+        (sent(Sending, "", None, ""), "Sending"),
+        (sent(Waiting, "On it.", None, ""), "On it."),
+        (
+            sent(Accepted, "Coming up.", Some(3), ""),
+            "In the queue · 3",
+        ),
+        (
+            sent(Declined, "", None, "Nothing like that."),
+            "Nothing like that.",
+        ),
+        (
+            sent(Refused, "", None, "Requests are closed."),
+            "Requests are closed.",
+        ),
+        (sent(Unknown, "", None, ""), "no longer knows"),
+        (sent(TimedOut, "", None, ""), "Still waiting"),
+    ] {
+        ui.subwave.sent = view;
+        let shown = said(&ui, &m);
+        assert!(shown.contains(words), "{words}: {shown}");
+    }
+    // Request another opens the keyboard again.
+    select_key(&mut ui, &mut m, "subwave_request");
+    assert!(ui.keyboard.is_some());
 }
 
 #[test]

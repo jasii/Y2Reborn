@@ -213,12 +213,24 @@ fn each_refusal_is_answered_in_its_own_way() {
 }
 
 #[test]
-fn the_stations_lyrics_switch_sets_the_row() {
-    let on = StationState {
+fn the_stations_switches_set_the_rows() {
+    let state = StationState {
         lyrics: api::LyricsSwitch { enabled: true },
         ..StationState::default()
     };
-    assert_eq!(outcome(Ok(Answer::Switches(on))).switches, Some(true));
-    let off = StationState::default();
-    assert_eq!(outcome(Ok(Answer::Switches(off))).switches, Some(false));
+    assert_eq!(
+        outcome(Ok(Answer::Switches(state))).switches,
+        Some((true, true))
+    );
+    let closed = StationState {
+        requests: api::RequestsSwitch {
+            open: Some(false),
+            message: None,
+        },
+        ..StationState::default()
+    };
+    assert_eq!(
+        outcome(Ok(Answer::Switches(closed))).switches,
+        Some((false, false))
+    );
 }

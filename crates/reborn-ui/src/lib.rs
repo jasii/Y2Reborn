@@ -534,9 +534,50 @@ pub struct SubWaveView {
     pub like: LikeView,
     /// The station has lyrics on: a Lyrics row.
     pub lyrics: bool,
-    /// The station takes requests: a Request row.
+    /// The station takes requests: a Request row (and the name the requests go under).
     pub request: bool,
+    /// The name sent with a request; empty sends none.
+    pub name: String,
+    /// The last request sent, for its status page.
+    pub sent: RequestView,
 }
+
+/// Where a song request stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestPhase {
+    /// Being sent to the station.
+    #[default]
+    Sending,
+    /// The station has it and is working on it.
+    Waiting,
+    /// Taken: queued, already queued, or answered by the DJ.
+    Accepted,
+    /// The station will not play it.
+    Declined,
+    /// The station refused it at once (closed, too fast, bad text, no connection).
+    Refused,
+    /// The station no longer knows the request (restarted, or it forgot it).
+    Unknown,
+    /// No answer within the time the player waits.
+    TimedOut,
+}
+
+/// What the request status page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestView {
+    pub phase: RequestPhase,
+    /// What was asked for.
+    pub text: String,
+    /// The DJ's own line about it.
+    pub ack: String,
+    /// The song it matched, "Title · Artist".
+    pub song: String,
+    /// How many songs play before it.
+    pub position: Option<u32>,
+    /// The station's text for a refusal.
+    pub message: String,
+}
+
 /// Stations A to Z by name, as library lists sort.
 pub fn sort_stations(stations: &mut [reborn_core::RadioStation]) {
     stations.sort_by_cached_key(|s| {

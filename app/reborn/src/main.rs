@@ -29,6 +29,7 @@ mod sleep_timer;
 mod subwave;
 mod subwave_like;
 mod subwave_lyrics;
+mod subwave_request;
 mod video;
 mod views;
 mod volume;

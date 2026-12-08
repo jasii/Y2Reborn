@@ -127,6 +127,10 @@ impl Saved {
 #[serde(default)]
 pub struct State {
     pub stations: Vec<Saved>,
+    /// The name sent with a song request (at most [`api::REQUEST_NAME_MAX`] characters); empty
+    /// asks anonymously. Files from before it was added have none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub requester: String,
 }
 
 impl State {
@@ -160,6 +164,18 @@ impl State {
     /// The saved station whose plain stream address this is.
     pub fn find(&self, stream_url: &str) -> Option<&Saved> {
         self.stations.iter().find(|s| s.stream_url() == stream_url)
+    }
+
+    /// Set the requester name: trimmed, control characters dropped, cut at the station's limit.
+    pub fn set_requester(&mut self, name: &str) {
+        self.requester = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(api::REQUEST_NAME_MAX)
+            .collect();
     }
 
     /// The stations as My Stations lists them.
@@ -801,6 +817,27 @@ mod tests {
         assert_eq!(at("null"), None);
         assert_eq!(at("-5"), None);
         assert_eq!(at("[1]"), None);
+    }
+
+    #[test]
+    fn the_requester_name_is_trimmed_cut_and_kept_in_the_file() {
+        let root = scratch("requester");
+        let path = root.join("state/subwave.json");
+        let mut state = State::default();
+        state.set_requester("  Joe\u{7}  ");
+        assert_eq!(state.requester, "Joe");
+        state.set_requester(&"é".repeat(60));
+        assert_eq!(state.requester.chars().count(), api::REQUEST_NAME_MAX);
+        state.set_requester("Joe");
+        state.save(&path).expect("save");
+        assert_eq!(State::load(&path).requester, "Joe");
+        // A file from before the name existed still loads, and an empty name is not written.
+        fs::write(&path, br#"{"stations":[]}"#).expect("old file");
+        assert_eq!(State::load(&path), State::default());
+        assert!(
+            !String::from_utf8_lossy(&serde_json::to_vec(&State::default()).expect("json"))
+                .contains("requester")
+        );
     }
 
     #[test]

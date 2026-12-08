@@ -1,4 +1,4 @@
-//! The SubWave screen's Lyrics row: whether the station offers lyrics, and
+//! The SubWave screen's Lyrics row: whether the station offers lyrics (and takes requests), and
 //! the lyrics of the song on air, shown on the lyrics page with the station's own clock.
 //!
 //! The calls run on a worker thread; every question carries a sequence number and an answer to
@@ -227,8 +227,8 @@ struct Outcome {
     retry: Option<Retry>,
     /// The station has lyrics off.
     off: bool,
-    /// Whether the station has lyrics on.
-    switches: Option<bool>,
+    /// The switches the station published.
+    switches: Option<(bool, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,7 +253,7 @@ fn outcome(result: Result<Answer, Error>) -> Outcome {
     };
     match result {
         Ok(Answer::Switches(state)) => {
-            out.switches = Some(state.lyrics.enabled);
+            out.switches = Some((state.lyrics.enabled, state.requests_open()));
         }
         Ok(Answer::Lyrics {
             shown,
@@ -407,7 +407,10 @@ impl Runtime {
 
     /// Keep the switches, and while the lyrics page is open the lyrics, current.
     pub(crate) fn subwave_station_tick(&mut self) {
-        let on_screen = matches!(self.model.screen, Screen::SubWave | Screen::SubWaveLyrics);
+        let on_screen = matches!(
+            self.model.screen,
+            Screen::SubWave | Screen::SubWaveLyrics | Screen::SubWaveRequest
+        );
         let Some(saved) = self
             .subwave
             .following
@@ -416,6 +419,10 @@ impl Runtime {
         else {
             return;
         };
+        if self.ui.subwave.name != self.subwave.requester() {
+            self.ui.subwave.name = self.subwave.requester().to_owned();
+            self.dirty.mark_render();
+        }
         self.collect_station();
         let now = Instant::now();
         let online = self.ui.wifi.status != WifiStatus::Disconnected;
@@ -494,8 +501,9 @@ impl Runtime {
             lyricist.in_flight = None;
             let lyrics_call = matches!(reply.call, Call::Lyrics(_));
             let out = outcome(reply.result);
-            if let Some(lyrics) = out.switches {
+            if let Some((lyrics, request)) = out.switches {
                 self.ui.subwave.lyrics = lyrics;
+                self.ui.subwave.request = request;
             }
             if out.off {
                 self.ui.subwave.lyrics = false;

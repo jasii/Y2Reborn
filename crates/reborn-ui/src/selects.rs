@@ -208,7 +208,17 @@ impl Ui {
                 Effect::None
             }
             "subwave_request" => {
-                self.flash("Coming in the next update");
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::SubWaveRequest,
+                    "",
+                ));
+                Effect::None
+            }
+            "subwave_name" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::SubWaveName,
+                    self.subwave.name.clone(),
+                ));
                 Effect::None
             }
             "radio_back" => {
