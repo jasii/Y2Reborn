@@ -143,7 +143,7 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 
 | id | step | depends on | status | branch |
 |----|------|------------|--------|--------|
-| s1 | API client | - | todo | |
+| s1 | API client | - | building | audiobookshelf-s1 |
 | s2 | Account and settings | s1 | todo | |
 | s3 | Browse UI | s2 | todo | |
 | s4 | Streaming + progress sync | s3 | todo | |
