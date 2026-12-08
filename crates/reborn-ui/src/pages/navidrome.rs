@@ -23,10 +23,16 @@ fn albums_word(n: u32) -> String {
     crate::components::count(n as usize, "album", "albums")
 }
 
-fn album_row(a: &NdAlbum) -> Item {
+/// Said under what is on the player already.
+const ON_PLAYER: &str = "On this player";
+
+fn album_row(ui: &Ui, a: &NdAlbum) -> Item {
     let mut detail = vec![a.artist.clone()];
     if let Some(year) = a.year.filter(|y| *y > 0) {
         detail.push(year.to_string());
+    }
+    if ui.nd.sync.album(&a.id) {
+        detail.push(ON_PLAYER.to_owned());
     }
     row(&a.title, &format!("nd_album:{}", a.id), detail.join(" · "))
 }
@@ -83,7 +89,7 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
             if albums.is_empty() {
                 return Page::hero("No Albums", "This artist has no albums here.");
             }
-            Page::rows(albums.iter().map(album_row).collect())
+            Page::rows(albums.iter().map(|a| album_row(ui, a)).collect())
         }),
         Screen::NavidromeAlbumList => album_list(ui, &m.navigation.filter),
         Screen::NavidromeAlbum => loaded(ui.nd.album(id), |album| songs(album, false)),
@@ -95,11 +101,15 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
                 lists
                     .iter()
                     .map(|p| {
-                        let detail = format!(
+                        let mut detail = format!(
                             "{} · {}",
                             crate::components::count(p.songs as usize, "song", "songs"),
                             clock(p.seconds)
                         );
+                        if ui.nd.sync.playlist(&p.id) {
+                            detail.push_str(" · ");
+                            detail.push_str(ON_PLAYER);
+                        }
                         row(&p.name, &format!("nd_playlist:{}", p.id), detail)
                     })
                     .collect(),
@@ -107,6 +117,7 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
         }),
         Screen::NavidromePlaylist => loaded(ui.nd.playlist(id), |list| songs(list, true)),
         Screen::NavidromeSearch => search(ui, &m.navigation.filter),
+        Screen::NavidromeSynced => synced(ui),
         _ => Page::default(),
     }
 }
@@ -120,12 +131,71 @@ fn root(ui: &Ui) -> Page {
         )
         .with_rows(vec![row("Open Navidrome Settings", "nd_settings", "")]);
     }
-    Page::rows(vec![
+    let sync = &ui.nd.sync;
+    let mut rows = vec![
         row("Artists", "nd_artists", "").with_kind(RowKind::Chevron),
         row("Albums", "nd_albums", "").with_kind(RowKind::Chevron),
         row("Playlists", "nd_playlists", "").with_kind(RowKind::Chevron),
         row("Search", "nd_search", ui.nd.query.clone()).with_kind(RowKind::Chevron),
-    ])
+        row("On This Player", "nd_synced", on_player_count(ui)).with_kind(RowKind::Chevron),
+    ];
+    if let Some(line) = &sync.line {
+        let mut progress = row(line, "nd_sync_line", "");
+        progress.enabled = false;
+        rows.push(progress);
+    }
+    if sync.active {
+        rows.push(row("Cancel Sync", "nd_cancel_sync", ""));
+    }
+    Page::rows(rows)
+}
+
+/// "3 albums, 1 playlist" of what is on the player; nothing when nothing is.
+fn on_player_count(ui: &Ui) -> String {
+    let items = &ui.nd.sync.items;
+    let playlists = items.iter().filter(|i| i.playlist).count();
+    let albums = items.len() - playlists;
+    let mut parts = Vec::new();
+    if albums > 0 {
+        parts.push(albums_word(albums as u32));
+    }
+    if playlists > 0 {
+        parts.push(crate::components::count(playlists, "playlist", "playlists"));
+    }
+    parts.join(", ")
+}
+
+/// The albums and playlists on the player; hold Select on one for Remove from Player.
+fn synced(ui: &Ui) -> Page {
+    let items = &ui.nd.sync.items;
+    if items.is_empty() {
+        return Page::hero(
+            "Nothing Synced",
+            "Hold Select on an album or playlist, then choose Sync to Player.",
+        );
+    }
+    Page::rows(
+        items
+            .iter()
+            .map(|i| {
+                let mut detail = Vec::new();
+                if i.playlist {
+                    detail.push("Playlist".to_owned());
+                } else if !i.artist.is_empty() {
+                    detail.push(i.artist.clone());
+                }
+                detail.push(crate::components::count(i.songs, "song", "songs"));
+                if !i.complete {
+                    detail.push("Incomplete".to_owned());
+                }
+                row(
+                    &i.name,
+                    &format!("nd_synced:{}", i.key),
+                    detail.join(" \u{b7} "),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn album_list(ui: &Ui, filter: &str) -> Page {
@@ -144,7 +214,7 @@ fn album_list(ui: &Ui, filter: &str) -> Page {
     if list.albums.is_empty() {
         return Page::hero("No Albums", "This server has no albums yet.");
     }
-    let mut rows: Vec<Item> = list.albums.iter().map(album_row).collect();
+    let mut rows: Vec<Item> = list.albums.iter().map(|a| album_row(ui, a)).collect();
     if let Some(why) = &list.error {
         rows.push(row("Couldn't load more. Try Again", "nd_more_retry", why));
     } else if list.asking {
@@ -196,7 +266,7 @@ fn search(ui: &Ui, query: &str) -> Page {
             }
             if !found.albums.is_empty() {
                 rows.push(header("Albums"));
-                rows.extend(found.albums.iter().map(album_row));
+                rows.extend(found.albums.iter().map(|a| album_row(ui, a)));
             }
             if !found.songs.is_empty() {
                 rows.push(header("Songs"));

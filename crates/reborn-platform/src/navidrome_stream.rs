@@ -178,8 +178,15 @@ impl Setup {
             .join(format!("{}.{}", file_stem(&song.id), self.extension(song)))
     }
 
+    /// The song is whole on the player: synced to Internal Storage, or in the cache.
     pub fn is_cached(&self, song: &Song) -> bool {
-        fs::metadata(self.cache_path(song)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        self.synced_file(song).is_some()
+            || fs::metadata(self.cache_path(song)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    }
+
+    /// The song's file when it was synced to the player (faster than any stream, and offline).
+    pub fn synced_file(&self, song: &Song) -> Option<PathBuf> {
+        crate::navidrome_sync::local_path(&song.id)
     }
 
     /// The Now Playing picture of the song, once it has been fetched.
@@ -662,6 +669,9 @@ impl Setup {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Opened, OpenError> {
         let keep = Protect::new(&song.id);
+        if let Some(path) = self.synced_file(song) {
+            return Ok(Opened::File { path, keep });
+        }
         if self.is_cached(song) {
             let path = self.cache_path(song);
             touch(&path);

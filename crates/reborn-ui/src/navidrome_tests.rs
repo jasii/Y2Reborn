@@ -1,11 +1,12 @@
 //! The Navidrome library pages: opening them, drilling down and back, loading and error
 //! states, paging, and Home's entry.
 use crate::navidrome_browse::{
-    named, Delivered, Load, NdAlbum, NdArtist, NdSong, NdSongs, OFFLINE,
+    named, Delivered, Load, NdAlbum, NdArtist, NdPlaylist, NdSong, NdSongs, SyncedItem, OFFLINE,
 };
 use crate::*;
 use reborn_core::{
-    AlbumKind, Browse, NavidromeRequest, NavidromeWhat, QueueHow, NAVIDROME_BATCH, NAVIDROME_PLACE,
+    AlbumKind, Browse, NavidromeRequest, NavidromeSyncItem, NavidromeWhat, QueueHow,
+    NAVIDROME_BATCH, NAVIDROME_PLACE,
 };
 
 fn signed_in() -> Ui {
@@ -156,7 +157,13 @@ fn home_opens_navidrome_and_the_root_leads_on_when_signed_in() {
     assert_eq!(m.screen, Screen::NavidromeRoot);
     assert_eq!(
         keys(&ui, &m),
-        ["nd_artists", "nd_albums", "nd_playlists", "nd_search"]
+        [
+            "nd_artists",
+            "nd_albums",
+            "nd_playlists",
+            "nd_search",
+            "nd_synced"
+        ]
     );
     // Without an account the root says so and leads to the settings.
     let ui = Ui::default();
@@ -527,7 +534,13 @@ fn a_songs_menu_plays_or_queues_it_and_an_album_page_adds_shuffle() {
     let mut m = album_page(&mut ui);
     assert_eq!(
         menu(&mut ui, &mut m, "nd_song:s2"),
-        ["Play", "Shuffle", "Play Next", "Add to Queue"]
+        [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Add to Queue",
+            "Sync to Player"
+        ]
     );
     let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_next") else {
         unreachable!("Play Next asks the player");
@@ -576,7 +589,13 @@ fn an_album_and_a_playlist_play_whole_from_their_rows() {
     let key = format!("nd_album:{}", album(1).id);
     assert_eq!(
         menu(&mut ui, &mut m, &key),
-        ["Play", "Shuffle", "Play Next", "Add to Queue"]
+        [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Add to Queue",
+            "Sync to Player"
+        ]
     );
     let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_shuffle")
     else {
@@ -585,4 +604,205 @@ fn an_album_and_a_playlist_play_whole_from_their_rows() {
     assert_eq!(play.what, NavidromeWhat::Album(album(1).id));
     assert_eq!(play.label, album(1).title);
     assert!(play.shuffle);
+}
+
+fn on_player(playlist: bool, id: &str, name: &str, artist: &str, complete: bool) -> SyncedItem {
+    SyncedItem {
+        key: format!("{}:{id}", if playlist { "playlist" } else { "album" }),
+        playlist,
+        id: id.into(),
+        name: name.into(),
+        artist: artist.into(),
+        songs: 10,
+        complete,
+    }
+}
+
+#[test]
+fn sync_to_player_is_on_album_and_playlist_menus_and_remove_replaces_it_once_synced() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeAlbumList, "newest");
+    ui.nd.apply(Delivered::AlbumList {
+        kind: AlbumKind::Newest,
+        offset: 0,
+        albums: vec![album(1), album(2)],
+        more: false,
+    });
+    let first = format!("nd_album:{}", album(1).id);
+    menu(&mut ui, &mut m, &first);
+    let Effect::Navidrome(NavidromeRequest::Sync(items)) = choose(&mut ui, &mut m, "nd_sync")
+    else {
+        unreachable!("Sync asks the player");
+    };
+    assert_eq!(
+        items,
+        vec![NavidromeSyncItem {
+            playlist: false,
+            id: "al1".into(),
+            name: "Album 1".into(),
+        }]
+    );
+    assert!(m.navigation.modal.is_none(), "the menu closed");
+
+    ui.nd.sync.items = vec![on_player(false, "al1", "Album 1", "Northark", true)];
+    let labels = menu(&mut ui, &mut m, &first);
+    assert_eq!(
+        labels.last().map(String::as_str),
+        Some("Remove from Player")
+    );
+    let Effect::Navidrome(NavidromeRequest::Unsync(keys)) = choose(&mut ui, &mut m, "nd_unsync")
+    else {
+        unreachable!("Remove asks the player");
+    };
+    assert_eq!(keys, ["album:al1"]);
+    let second = format!("nd_album:{}", album(2).id);
+    let labels = menu(&mut ui, &mut m, &second);
+    assert_eq!(labels.last().map(String::as_str), Some("Sync to Player"));
+}
+
+#[test]
+fn a_playlist_and_an_album_pages_song_menu_syncs_the_whole_page() {
+    let mut ui = signed_in();
+    let mut m = album_page(&mut ui);
+    menu(&mut ui, &mut m, "nd_song:s1");
+    let Effect::Navidrome(NavidromeRequest::Sync(items)) = choose(&mut ui, &mut m, "nd_sync")
+    else {
+        unreachable!("Sync asks the player");
+    };
+    assert_eq!(
+        (items[0].id.as_str(), items[0].name.as_str()),
+        ("al2", "Album 2")
+    );
+    let mut m = at(Screen::NavidromePlaylists, "");
+    ui.nd.apply(Delivered::Playlists(vec![NdPlaylist {
+        id: "pl1".into(),
+        name: "Morning Run".into(),
+        songs: 12,
+        seconds: 2400,
+    }]));
+    menu(&mut ui, &mut m, "nd_playlist:pl1");
+    let Effect::Navidrome(NavidromeRequest::Sync(items)) = choose(&mut ui, &mut m, "nd_sync")
+    else {
+        unreachable!("Sync asks the player");
+    };
+    assert_eq!(items[0].key(), "playlist:pl1");
+}
+
+#[test]
+fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeArtists, "");
+    ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        id: "ar1".into(),
+        name: "Northark".into(),
+        albums: 2,
+    }]));
+    assert_eq!(menu(&mut ui, &mut m, "nd_artist:ar1"), ["Sync to Player"]);
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_sync"),
+        Effect::Navidrome(NavidromeRequest::SyncArtist {
+            id: "ar1".into(),
+            name: "Northark".into(),
+        })
+    );
+    ui.nd.sync.items = vec![
+        on_player(false, "al1", "Album 1", "Northark", true),
+        on_player(false, "al9", "Other", "Vela", true),
+    ];
+    assert_eq!(
+        menu(&mut ui, &mut m, "nd_artist:ar1"),
+        ["Sync to Player", "Remove from Player"]
+    );
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_unsync"),
+        Effect::Navidrome(NavidromeRequest::Unsync(vec!["album:al1".into()]))
+    );
+}
+
+#[test]
+fn the_root_shows_what_is_on_the_player_and_the_sync_progress() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeRoot, "");
+    let on_player_row = |ui: &Ui| rows(ui, &m).into_iter().find(|r| r.key == "nd_synced");
+    assert_eq!(on_player_row(&ui).map(|r| r.secondary), Some(String::new()));
+    ui.nd.sync.items = vec![
+        on_player(false, "al1", "Album 1", "Northark", true),
+        on_player(false, "al2", "Album 2", "Northark", true),
+        on_player(true, "pl1", "Morning Run", "", true),
+    ];
+    assert_eq!(
+        on_player_row(&ui).map(|r| (r.label, r.secondary)),
+        Some(("On This Player".into(), "2 albums, 1 playlist".into()))
+    );
+    ui.nd.sync.line = Some("Syncing 3 of 12 \u{b7} Night Drive".into());
+    ui.nd.sync.active = true;
+    let all = rows(&ui, &m);
+    let line = all
+        .iter()
+        .find(|r| r.key == "nd_sync_line")
+        .expect("progress row");
+    assert_eq!(line.label, "Syncing 3 of 12 \u{b7} Night Drive");
+    assert!(!line.enabled, "a line to read, not a row to press");
+    assert_eq!(
+        select(&mut ui, &mut m, "nd_cancel_sync"),
+        Effect::Navidrome(NavidromeRequest::CancelSync)
+    );
+}
+
+#[test]
+fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeSynced, "");
+    assert_eq!(hero(&ui, &m).as_deref(), Some("Nothing Synced"));
+    ui.nd.sync.items = vec![
+        on_player(false, "al1", "Album 1", "Northark", true),
+        on_player(true, "pl1", "Morning Run", "", false),
+    ];
+    let all = rows(&ui, &m);
+    assert_eq!(all[0].secondary, "Northark \u{b7} 10 songs");
+    assert_eq!(
+        all[1].secondary,
+        "Playlist \u{b7} 10 songs \u{b7} Incomplete"
+    );
+    assert_eq!(screens::screen_title(&m), "On This Player");
+    assert_eq!(
+        menu(&mut ui, &mut m, "nd_synced:album:al1"),
+        ["Remove from Player"]
+    );
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_unsync"),
+        Effect::Navidrome(NavidromeRequest::Unsync(vec!["album:al1".into()]))
+    );
+    // Select opens the album page.
+    let effect = select(&mut ui, &mut m, "nd_synced:album:al1");
+    assert_eq!(browse(effect), Browse::Album("al1".into()));
+    assert_eq!(m.screen, Screen::NavidromeAlbum);
+
+    // A synced album says so in the lists, and a synced playlist too.
+    let mut m = at(Screen::NavidromeAlbumList, "newest");
+    ui.nd.apply(Delivered::AlbumList {
+        kind: AlbumKind::Newest,
+        offset: 0,
+        albums: vec![album(1), album(2)],
+        more: false,
+    });
+    let secondary: Vec<String> = rows(&ui, &m).into_iter().map(|r| r.secondary).collect();
+    assert_eq!(secondary[0], "Northark \u{b7} 2020 \u{b7} On this player");
+    assert_eq!(secondary[1], "Northark \u{b7} 2020");
+    m.screen = Screen::NavidromePlaylists;
+    ui.nd.apply(Delivered::Playlists(vec![NdPlaylist {
+        id: "pl1".into(),
+        name: "Morning Run".into(),
+        songs: 12,
+        seconds: 2400,
+    }]));
+    assert!(rows(&ui, &m)[0].secondary.ends_with("On this player"));
+}
+
+#[test]
+fn what_is_on_the_player_survives_clearing_the_pages() {
+    let mut ui = signed_in();
+    ui.nd.sync.items = vec![on_player(false, "al1", "Album 1", "Northark", true)];
+    ui.nd.clear();
+    assert_eq!(ui.nd.sync.items.len(), 1);
 }

@@ -27,6 +27,7 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
         | Screen::NavidromeArtist
         | Screen::NavidromeAlbumList
         | Screen::NavidromePlaylists
+        | Screen::NavidromeSynced
         | Screen::NavidromeSearch => list(c, ui, m, &page.rows, interactive),
         _ => views_system::page(c, ui, m, tracks, interactive),
     }
@@ -72,7 +73,18 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
             y,
             38.,
         );
-    } else if row.key.starts_with("nd_playlist:") {
+    } else if let Some(id) = row.key.strip_prefix("nd_synced:album:") {
+        let found = ui.nd.find_album(id);
+        cover(
+            c,
+            ui,
+            found.and_then(|a| a.cover.as_deref()),
+            &row.label,
+            x,
+            y,
+            38.,
+        );
+    } else if row.key.starts_with("nd_playlist:") || row.key.starts_with("nd_synced:playlist:") {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Note, 20.);
     } else if row.key.starts_with("nd_song:") {
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 18.);
@@ -112,9 +124,25 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
             c.text_mid(72., y + 18., 320., &row.label, face, tint);
             c.text_mid(72., y + 36., 320., &row.secondary, Face::R11, color::MUTED);
         }
+        let synced = [
+            row.key
+                .strip_prefix("nd_album:")
+                .map(|id| format!("album:{id}")),
+            row.key
+                .strip_prefix("nd_playlist:")
+                .map(|id| format!("playlist:{id}")),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|key| ui.nd.sync.has(&key));
+        if synced {
+            // On this player: a check beside the chevron.
+            c.icon(Icon::Check, WIDTH - 60., y + ROW_H / 2., 16., accent);
+        }
         if row.key.starts_with("nd_artist:")
             || row.key.starts_with("nd_album:")
             || row.key.starts_with("nd_playlist:")
+            || row.key.starts_with("nd_synced:")
         {
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
         }
@@ -203,6 +231,13 @@ fn songs(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool
     }
     if m.screen == Screen::NavidromePlaylist {
         byline.insert(0, "Playlist".to_owned());
+    }
+    let key = match m.screen {
+        Screen::NavidromeAlbum => format!("album:{id}"),
+        _ => format!("playlist:{id}"),
+    };
+    if ui.nd.sync.has(&key) {
+        byline.push("On this player".to_owned());
     }
     c.text_mid(
         144.,

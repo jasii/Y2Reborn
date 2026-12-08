@@ -183,6 +183,7 @@ impl Ui {
                     | Screen::NavidromePlaylist
                     | Screen::NavidromeAlbum
                     | Screen::NavidromeSearch
+                    | Screen::NavidromeSynced
                     | Screen::TimeZone
                     | Screen::Audiobooks
                     | Screen::Book

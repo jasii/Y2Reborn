@@ -2237,6 +2237,132 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.flash("Connect to Wi-Fi to stream");
         }
     );
+    // Sync to the player: progress, On This Player, the marks in the lists and the menus.
+    fn nd_synced_item(
+        playlist: bool,
+        id: &str,
+        name: &str,
+        artist: &str,
+        songs: usize,
+        complete: bool,
+    ) -> reborn_ui::navidrome_browse::SyncedItem {
+        reborn_ui::navidrome_browse::SyncedItem {
+            key: format!("{}:{id}", if playlist { "playlist" } else { "album" }),
+            playlist,
+            id: id.into(),
+            name: name.into(),
+            artist: artist.into(),
+            songs,
+            complete,
+        }
+    }
+    fn nd_with_synced(ui: &mut Ui, m: &mut AppModel) {
+        nd_on(ui, m);
+        ui.nd.sync.items = vec![
+            nd_synced_item(false, "al1", "Night Drive", "Northark", 6, true),
+            nd_synced_item(false, "al3", "Low Tide", "Quiet Harbour", 9, true),
+            nd_synced_item(true, "pl1", "Morning Run", "", 24, false),
+        ];
+    }
+    case!(
+        "99a-navidrome-sync-progress",
+        at(Screen::NavidromeRoot, ""),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            ui.nd.sync.line = Some("Syncing 3 of 12 \u{b7} Night Drive".into());
+            ui.nd.sync.active = true;
+        }
+    );
+    case!(
+        "99b-navidrome-sync-waiting-for-wifi",
+        at(Screen::NavidromeRoot, ""),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            ui.nd.sync.line = Some("Waiting for Wi-Fi \u{b7} Night Drive".into());
+            ui.nd.sync.active = true;
+        }
+    );
+    case!(
+        "99c-navidrome-on-this-player",
+        at(Screen::NavidromeSynced, ""),
+        nd_with_synced
+    );
+    case!(
+        "99d-navidrome-on-this-player-empty",
+        at(Screen::NavidromeSynced, ""),
+        nd_on
+    );
+    case!(
+        "99e-navidrome-synced-badge-albums",
+        at(Screen::NavidromeAlbumList, "newest"),
+        nd_with_synced
+    );
+    case!(
+        "99f-navidrome-synced-badge-playlists",
+        at(Screen::NavidromePlaylists, ""),
+        nd_with_synced
+    );
+    case!(
+        "99g-navidrome-synced-album-page",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("al1", "Night Drive")
+        ),
+        nd_with_synced
+    );
+    case!(
+        "99h-navidrome-album-menu-sync",
+        at(Screen::NavidromeAlbumList, "newest"),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            m.navigation.focus = 1;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "99i-navidrome-album-menu-remove",
+        at(Screen::NavidromeAlbumList, "newest"),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            m.navigation.focus = 0;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "99j-navidrome-playlist-menu-sync",
+        at(Screen::NavidromePlaylists, ""),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "99k-navidrome-artist-menu-sync",
+        at(Screen::NavidromeArtists, ""),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            m.navigation.focus = 3;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "99l-navidrome-on-this-player-menu",
+        at(Screen::NavidromeSynced, ""),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            m.navigation.focus = 0;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
+    case!(
+        "99m-navidrome-sync-storage-full",
+        at(Screen::NavidromeRoot, ""),
+        |ui, m| {
+            nd_with_synced(ui, m);
+            ui.nd.sync.line = Some("Storage is full. Sync stopped".into());
+        }
+    );
     case!(
         "96d-settings-with-lastfm",
         at(Screen::Settings, ""),

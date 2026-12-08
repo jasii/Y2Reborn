@@ -229,6 +229,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::NavidromeAlbum
         | Screen::NavidromePlaylists
         | Screen::NavidromePlaylist
+        | Screen::NavidromeSynced
         | Screen::NavidromeSearch => navidrome::page(ui, m),
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),

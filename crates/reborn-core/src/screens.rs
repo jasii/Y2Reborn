@@ -109,6 +109,8 @@ pub enum Screen {
     NavidromePlaylist,
     /// Searching Navidrome: the field, then artists, albums and songs.
     NavidromeSearch,
+    /// The albums and playlists synced to the player, with Remove from Player.
+    NavidromeSynced,
     /// One playlist; the navigation filter holds its file's path.
     Playlist,
     /// About & Updates > Error Reports; filter "info": what is sent, "save":

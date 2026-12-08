@@ -692,6 +692,36 @@ pub enum NavidromeRequest {
     Browse(Browse),
     /// Play songs, or put them in the queue.
     Play(NavidromePlay),
+    /// Copy albums and playlists to Internal Storage.
+    Sync(Vec<NavidromeSyncItem>),
+    /// Copy every album of an artist (the albums are read from the server first).
+    SyncArtist {
+        id: String,
+        name: String,
+    },
+    /// Take albums and playlists off the player (their keys, "album:ID" or "playlist:ID").
+    Unsync(Vec<String>),
+    /// Stop the sync and drop what waits.
+    CancelSync,
+}
+
+/// An album or a playlist to copy to the player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavidromeSyncItem {
+    pub playlist: bool,
+    pub id: String,
+    pub name: String,
+}
+
+impl NavidromeSyncItem {
+    /// The sync manifest's key of it ("album:ID", "playlist:ID").
+    pub fn key(&self) -> String {
+        format!(
+            "{}:{}",
+            if self.playlist { "playlist" } else { "album" },
+            self.id
+        )
+    }
 }
 
 /// Where the songs of a Play request come from.
@@ -819,6 +849,10 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse(browse) => write!(f, "Browse({browse:?})"),
             Self::Play(play) => write!(f, "Play({:?}, {:?})", play.how, play.label),
+            Self::Sync(items) => write!(f, "Sync({} items)", items.len()),
+            Self::SyncArtist { name, .. } => write!(f, "SyncArtist({name:?})"),
+            Self::Unsync(keys) => write!(f, "Unsync({} items)", keys.len()),
+            Self::CancelSync => f.write_str("CancelSync"),
         }
     }
 }
