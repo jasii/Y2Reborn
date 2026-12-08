@@ -18,6 +18,9 @@ mod preview_radio;
 #[path = "../skins.rs"]
 mod skins;
 
+/// The cover address of the song on air in the SubWave previews (painted from its key).
+const SUBWAVE_COVER: &str = "https://radio.example.com/api/cover/song-1";
+
 fn signed_in_navidrome() -> reborn_ui::NavidromeView {
     reborn_ui::NavidromeView {
         signed_in: true,
@@ -2453,6 +2456,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.model_action(m, Action::ContextMenu);
         }
     );
+    // The SubWave screen: the song with its cover and a row each for Like, Lyrics and Request,
+    // as the station offers them (Like unliked, liked, and off; the DJ talking; the menu entry).
+    let subwave_screen = move |ui: &mut Ui, m: &mut AppModel, like, dj: bool| {
+        ui.accent = teal;
+        let mut station = preview_radio::subwave_station();
+        station.favicon = SUBWAVE_COVER.into();
+        let _ = m.replace_queue(vec![reborn_core::Track::radio(&station)], 0);
+        m.queue[0].artist = "Live".into();
+        ui.radio.now = Some(station);
+        if dj {
+            ui.radio.segment = Some(reborn_ui::RadioSegment {
+                dj: "Indigo".into(),
+                show: "Deep Field".into(),
+            });
+        } else {
+            ui.radio.song = Some(("Springtime Meditation".into(), "Hannes Hofkind".into()));
+            ui.radio.album = "Music for Meditation".into();
+        }
+        ui.subwave = reborn_ui::SubWaveView {
+            like,
+            lyrics: true,
+            request: true,
+        };
+        m.playback = reborn_core::PlaybackState::Playing;
+    };
+    case!(
+        "98w-subwave-screen-unliked",
+        at(Screen::SubWave, ""),
+        move |ui, m| subwave_screen(ui, m, reborn_ui::LikeView::Open { count: 12 }, false)
+    );
+    case!(
+        "98x-subwave-screen-liked",
+        at(Screen::SubWave, ""),
+        move |ui, m| {
+            subwave_screen(ui, m, reborn_ui::LikeView::Liked { count: 13 }, false);
+            m.navigation.focus = 1;
+        }
+    );
+    case!(
+        "98y-subwave-screen-likes-off",
+        at(Screen::SubWave, ""),
+        move |ui, m| subwave_screen(ui, m, reborn_ui::LikeView::Hidden, false)
+    );
+    case!(
+        "98z-subwave-screen-dj",
+        at(Screen::SubWave, ""),
+        move |ui, m| subwave_screen(ui, m, reborn_ui::LikeView::Hidden, true)
+    );
+    case!(
+        "98za-subwave-now-playing-menu",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            subwave_screen(ui, m, reborn_ui::LikeView::Open { count: 12 }, false);
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
     // Casting: the Quick Menu's Cast row and the Cast page in its states.
     let cast_device = |id: &str, name: &str, kind| reborn_ui::CastEntry {
         device: reborn_core::CastDevice {
@@ -3165,6 +3224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut keys: Vec<u64> = tracks().iter().map(reborn_ui::art_key).collect();
     keys.extend(navidrome_cover_keys());
+    keys.push(reborn_core::logo_key(SUBWAVE_COVER));
     let mut home = vec![];
     for (name, mut m, setup) in cases {
         let mut ui = ui();

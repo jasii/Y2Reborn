@@ -61,7 +61,7 @@ pub(crate) struct SubWave {
     requests: Option<Sender<Request>>,
     replies: Receiver<Reply>,
     /// The station being followed (its saved entry) and the number of the current question.
-    following: Option<Saved>,
+    pub(crate) following: Option<Saved>,
     sequence: u64,
     asked: Option<Instant>,
     in_flight: bool,
@@ -69,6 +69,8 @@ pub(crate) struct SubWave {
     answer: Option<(Instant, Option<OnAir>)>,
     /// The feed is what Now Playing shows.
     driving: bool,
+    /// The SubWave screen's Like row.
+    pub(crate) likes: crate::subwave_like::Likes,
 }
 
 impl SubWave {
@@ -97,6 +99,7 @@ impl SubWave {
             in_flight: false,
             answer: None,
             driving: false,
+            likes: crate::subwave_like::Likes::new(),
         }
     }
 
@@ -258,6 +261,7 @@ impl Runtime {
     /// Nothing the feed said belongs to a station that just started.
     pub(crate) fn subwave_started(&mut self) {
         self.subwave.reset();
+        self.subwave_screen_reset();
         self.subwave_clear();
     }
 
@@ -304,12 +308,14 @@ impl Runtime {
         let Some(saved) = saved else {
             if self.subwave.following.is_some() || self.subwave.driving {
                 self.subwave.reset();
+                self.subwave_screen_reset();
                 self.subwave_clear();
             }
             return false;
         };
         if self.subwave.following.as_ref() != Some(&saved) {
             self.subwave.reset();
+            self.subwave_screen_reset();
             self.subwave.following = Some(saved.clone());
         }
         self.subwave.collect();

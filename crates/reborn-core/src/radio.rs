@@ -136,6 +136,8 @@ pub enum RadioRequest {
     ToggleFavoriteCurrent,
     /// Remove the saved SUB/WAVE station at this index of the list on screen, with its password.
     RemoveStation(usize),
+    /// Like the song the SUB/WAVE station on air has now (the SubWave screen's Like row).
+    SubWaveLike,
     /// Play, or add or remove, the station Station Info shows.
     PlayStation(Box<RadioStation>),
     ToggleFavoriteStation(Box<RadioStation>),

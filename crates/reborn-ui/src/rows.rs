@@ -27,6 +27,9 @@ impl Ui {
             if self.radio.now.is_some() {
                 rows.insert(1, Item::new("Station Info", "radio_info_current"));
             }
+            if self.radio.now.as_ref().is_some_and(|now| now.subwave) {
+                rows.insert(1, Item::new("SubWave", "subwave_open_current"));
+            }
             return rows;
         }
         // A book: its chapters; shuffle and repeat do not apply to it.
@@ -418,6 +421,7 @@ impl Ui {
                     Item::new("Station Info", "radio_info"),
                 ];
                 if station.subwave {
+                    items.insert(2, Item::new("SubWave", "subwave_open"));
                     items.push(Item::new("Remove", "radio_remove"));
                 }
                 items

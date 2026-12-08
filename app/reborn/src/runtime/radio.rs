@@ -22,6 +22,7 @@ impl Runtime {
                 local(&mut self.ui, stations);
             }
             RadioRequest::RemoveStation(index) => self.subwave_remove(index)?,
+            RadioRequest::SubWaveLike => self.subwave_like()?,
             RadioRequest::Play(index) => {
                 let station = self
                     .ui
@@ -272,7 +273,9 @@ impl Runtime {
             return;
         }
         // A SUB/WAVE station's own feed names the song, or the DJ, better than the stream does.
-        if self.subwave_tick() {
+        let driving = self.subwave_tick();
+        self.subwave_screen_tick();
+        if driving {
             if self.radio_live.as_deref() != Some("Live") {
                 self.radio_live = Some("Live".into());
                 let position = self.model.queue_position;

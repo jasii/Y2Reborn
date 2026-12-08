@@ -255,3 +255,47 @@ pub(super) fn radio_categories(ui: &Ui) -> Page {
             .collect(),
     )
 }
+
+/// The SUB/WAVE station playing: the song (or the DJ) as the page, and one row for each of Like,
+/// Lyrics and Request that the station offers. Reborn's own screen draws the song itself; skins
+/// show the page.
+pub(super) fn subwave(ui: &Ui) -> Page {
+    let r = &ui.radio;
+    if r.now.as_ref().is_none_or(|now| !now.subwave) {
+        return Page::hero("No SUB/WAVE Station", "Play a SUB/WAVE station first.")
+            .with_rows(radio_back());
+    }
+    let (title, body) = match (&r.song, &r.segment) {
+        (Some((title, artist)), _) => (
+            title.clone(),
+            [artist.as_str(), r.album.as_str()]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
+        (None, Some(segment)) => (segment.dj.clone(), segment.show.clone()),
+        (None, None) => ("On Air".to_owned(), String::new()),
+    };
+    let mut rows = vec![];
+    match ui.subwave.like {
+        crate::LikeView::Hidden => {}
+        crate::LikeView::Open { count } => {
+            rows.push(row(&format!("Like · {count}"), "subwave_like", ""));
+        }
+        crate::LikeView::Liked { count } => {
+            rows.push(row(&format!("Liked · {count}"), "subwave_like", ""));
+        }
+    }
+    if ui.subwave.lyrics {
+        rows.push(row("Lyrics", "subwave_lyrics", ""));
+    }
+    if ui.subwave.request {
+        rows.push(row("Request", "subwave_request", ""));
+    }
+    Page {
+        hero: Some(Hero { title, body }),
+        ..Page::rows(rows)
+    }
+}

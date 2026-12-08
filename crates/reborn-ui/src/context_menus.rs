@@ -362,6 +362,23 @@ impl Ui {
                 Self::close_modal(m);
                 return Effect::Radio(RadioRequest::ToggleFavoriteCurrent);
             }
+            "subwave_open_current" => {
+                Self::close_modal(m);
+                Self::go(m, Screen::SubWave, "");
+                return Effect::None;
+            }
+            "subwave_open" if station.is_some() => {
+                // The screen is about the station on air: start it unless it already is.
+                let chosen = station.and_then(|i| self.radio.stations.get(i)).cloned();
+                let on_air = chosen.as_ref().zip(self.radio.now.as_ref());
+                let playing = on_air.is_some_and(|(chosen, now)| chosen.key() == now.key());
+                Self::close_modal(m);
+                Self::go(m, Screen::SubWave, "");
+                return match (playing, station) {
+                    (false, Some(i)) => Effect::Radio(RadioRequest::Play(i)),
+                    _ => Effect::None,
+                };
+            }
             "radio_info" | "radio_info_current" => {
                 let shown = if menu_key == "radio_info" {
                     station.and_then(|i| self.radio.stations.get(i)).cloned()

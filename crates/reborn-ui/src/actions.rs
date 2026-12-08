@@ -859,9 +859,11 @@ impl Ui {
             }
             Screen::Bluetooth => return self.bluetooth_select(m, key),
             Screen::Wifi => return self.wifi_select(m, key),
-            Screen::Radio | Screen::RadioStations | Screen::RadioCategories | Screen::RadioInfo => {
-                return self.radio_select(m, key)
-            }
+            Screen::Radio
+            | Screen::RadioStations
+            | Screen::RadioCategories
+            | Screen::RadioInfo
+            | Screen::SubWave => return self.radio_select(m, key),
             _ => {}
         }
         Effect::None

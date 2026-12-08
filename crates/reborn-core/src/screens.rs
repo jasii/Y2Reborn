@@ -87,6 +87,9 @@ pub enum Screen {
     Search,
     /// One station's details (logo, country, language, genres, format).
     RadioInfo,
+    /// The SUB/WAVE station playing: its song, a Like row and (when the station has them on)
+    /// Lyrics and Request.
+    SubWave,
     /// Every playlist file, Favorites first.
     Playlists,
     /// Settings > Last.fm: sign-in, scrobbling and the scrobbler log.
