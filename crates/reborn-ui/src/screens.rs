@@ -73,6 +73,7 @@ fn native_screen(
 ) {
     match m.screen {
         Screen::Lyrics => crate::lyrics::draw(c, ui, m),
+        Screen::SubWaveLyrics => crate::lyrics::draw_station(c, ui, m),
         Screen::WhatsNew => crate::whats_new::draw(c, ui),
         Screen::NowPlaying if m.current().is_some_and(Track::is_video) => {
             if let Some(film) = m.current() {
@@ -157,7 +158,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         };
     }
     match m.screen {
-        Screen::Lyrics | Screen::WhatsNew => &[],
+        Screen::Lyrics | Screen::SubWaveLyrics | Screen::WhatsNew => &[],
         Screen::NowPlaying if m.current().is_some() => &["now_playing"],
         Screen::Home => &["home", "list"],
         // Customize > Cover Flow: albums and audiobooks alike (8.36).
@@ -837,6 +838,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::RadioCategories => "Radio".into(),
         Screen::RadioInfo => "Station Info".into(),
         Screen::SubWave => "SubWave".into(),
+        Screen::SubWaveLyrics => "Lyrics".into(),
         Screen::Playlists => "Playlists".into(),
         Screen::Playlist => std::path::Path::new(filter)
             .file_stem()

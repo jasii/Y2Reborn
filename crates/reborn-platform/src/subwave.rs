@@ -384,6 +384,78 @@ where
     })
 }
 
+/// A moment as a number of epoch milliseconds: a number (milliseconds, or seconds when it is
+/// too small to be milliseconds) or an RFC 3339 text; anything else is no moment.
+fn started<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Moment {
+        Number(f64),
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Moment>::deserialize(d)? {
+        Some(Moment::Number(n)) => epoch_ms(n),
+        Some(Moment::Text(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(epoch_ms)
+            .or_else(|| rfc3339_ms(text.trim())),
+        _ => None,
+    })
+}
+
+/// Seconds below 100 billion are taken for seconds (that is year 5138 in milliseconds).
+fn epoch_ms(n: f64) -> Option<u64> {
+    if !n.is_finite() || n <= 0. {
+        return None;
+    }
+    let ms = if n < 1e11 { n * 1000. } else { n };
+    Some(ms as u64)
+}
+
+/// `2026-12-08T10:15:30.250Z` (or with a `+hh:mm` zone) as epoch milliseconds.
+fn rfc3339_ms(text: &str) -> Option<u64> {
+    let (date, time) = text.split_once(['T', 't', ' '])?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (year, month, day) = (d.next()??, d.next()??, d.next()??);
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let zone_at = time.find(['Z', 'z', '+', '-']);
+    let (clock, zone) = zone_at.map_or((time, ""), |at| time.split_at(at));
+    let mut t = clock.split(':');
+    let hours: i64 = t.next()?.parse().ok()?;
+    let minutes: i64 = t.next()?.parse().ok()?;
+    let seconds: f64 = t.next().unwrap_or("0").parse().ok()?;
+    if t.next().is_some() || hours > 23 || minutes > 59 || !(0. ..61.).contains(&seconds) {
+        return None;
+    }
+    let offset_minutes = match zone.as_bytes().first() {
+        None | Some(b'Z' | b'z') => 0,
+        Some(sign) => {
+            let (h, m) = zone[1..].split_once(':').unwrap_or((&zone[1..], "0"));
+            let minutes = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+            if *sign == b'-' {
+                -minutes
+            } else {
+                minutes
+            }
+        }
+    };
+    // Days from 1970-01-01 (Howard Hinnant's civil-date algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hours * 3600 + (minutes - offset_minutes) * 60;
+    let ms = secs as f64 * 1000. + seconds * 1000.;
+    (ms > 0.).then_some(ms as u64)
+}
+
 /// `/api/now-playing`: every field is optional and unknown fields are ignored.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -408,6 +480,9 @@ struct FeedSong {
     /// The id the station's cover proxy (`/api/cover/<id>`) answers to; jingles have none.
     #[serde(deserialize_with = "text")]
     subsonic_id: Option<String>,
+    /// When the song went on air (epoch milliseconds, seconds or an RFC 3339 text).
+    #[serde(rename = "startedAt", deserialize_with = "started")]
+    started_at: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -426,6 +501,10 @@ pub enum OnAir {
         album: String,
         /// The cover's address on the station.
         cover: Option<String>,
+        /// The id the lyrics and the cover are asked by; jingles have none.
+        song_id: Option<String>,
+        /// When the song went on air, in milliseconds since 1970, when the feed says.
+        started_at_ms: Option<u64>,
     },
     /// The DJ talks (a segment, a jingle): there is no song.
     Segment { dj: String, show: String },
@@ -451,7 +530,9 @@ pub fn parse_feed(station: &Saved, body: &[u8]) -> Result<Option<OnAir>, String>
             title,
             artist,
             album: song.album.unwrap_or_default(),
-            cover: song.subsonic_id.map(|id| station.cover_url(&id)),
+            cover: song.subsonic_id.as_deref().map(|id| station.cover_url(id)),
+            song_id: song.subsonic_id,
+            started_at_ms: song.started_at,
         })
     } else if !dj.is_empty() {
         Some(OnAir::Segment { dj, show })
@@ -667,7 +748,8 @@ mod tests {
     #[test]
     fn the_feed_gives_the_song_the_cover_and_the_dj() {
         let body = br#"{"nowPlaying":{"title":"Springtime","artist":"Hannes","album":"Spring",
-            "subsonic_id":"0cT Z","duration":170,"bpm":89.1,"genres":["ambient"]},
+            "subsonic_id":"0cT Z","duration":170,"bpm":89.1,"genres":["ambient"],
+            "startedAt":1720000000000},
             "dj":{"name":"Indigo"},"activeShow":{"name":"Deep Field"},"context":{"x":1}}"#;
         let on_air = parse_feed(&station(), body).expect("feed");
         assert_eq!(
@@ -677,6 +759,8 @@ mod tests {
                 artist: "Hannes".into(),
                 album: "Spring".into(),
                 cover: Some("https://radio.example.com/api/cover/0cT%20Z".into()),
+                song_id: Some("0cT Z".into()),
+                started_at_ms: Some(1_720_000_000_000),
             })
         );
         let jingle = br#"{"nowPlaying":{"title":"station id"},"dj":{"name":"Indigo"},
@@ -693,6 +777,30 @@ mod tests {
             parse_feed(&station(), talk),
             Ok(Some(OnAir::Segment { .. }))
         ));
+    }
+
+    #[test]
+    fn the_start_of_a_song_is_read_as_milliseconds_seconds_or_a_date() {
+        let at = |started: &str| {
+            let body =
+                format!(r#"{{"nowPlaying":{{"title":"T","artist":"A","startedAt":{started}}}}}"#);
+            match parse_feed(&station(), body.as_bytes()) {
+                Ok(Some(OnAir::Song { started_at_ms, .. })) => started_at_ms,
+                _ => None,
+            }
+        };
+        assert_eq!(at("1720000000000"), Some(1_720_000_000_000));
+        assert_eq!(at("1720000000"), Some(1_720_000_000_000));
+        assert_eq!(at("\"1720000000123\""), Some(1_720_000_000_123));
+        assert_eq!(at("\"2024-07-03T09:46:40.000Z\""), Some(1_720_000_000_000));
+        assert_eq!(
+            at("\"2024-07-03T11:46:40.5+02:00\""),
+            Some(1_720_000_000_500)
+        );
+        assert_eq!(at("\"yesterday\""), None);
+        assert_eq!(at("null"), None);
+        assert_eq!(at("-5"), None);
+        assert_eq!(at("[1]"), None);
     }
 
     #[test]

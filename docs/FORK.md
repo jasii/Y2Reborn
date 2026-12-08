@@ -281,13 +281,38 @@ Stations, a station's menu with Remove).
   Stations' station menu (starts the station unless it is on air, then opens the screen).
 - **Rows:** cover (the song's cover, `RadioStation::favicon`), title, artist and album, or the DJ and show; then
   `Like · N` / `Liked · N` (heart icon), `Lyrics`, `Request`. `ui.subwave` (`SubWaveView`) decides which rows
-  exist: Like is hidden when `GET /like` says disabled or no song is likeable. Lyrics and Request are in the row
-  model but the runtime leaves them off until steps 3 and 4 (their Select flashes "Coming in the next update").
+  exist: Like is hidden when `GET /like` says disabled or no song is likeable. Lyrics shows when the station's
+  `GET /state` says `lyrics.enabled` (asked on entry and then every 60 s while the SubWave screens are open);
+  Request is in the row model but stays off until step 4 (its Select flashes "Coming in the next update").
 - **Worker:** `app/reborn/src/subwave_like.rs` (`Likes`, own thread, `move || worker.run()`), request/reply with a
   sequence number, stale replies dropped. While the screen is open `GET /like` is asked on entry, when the song
   changes (never faster than every 10 s) and every 60 s. Select on Like sends `POST /like` with the song id the
   status named; 409 refreshes at once, 429 flashes "Try again in Ns", other refusals show the station's text.
 - Previews: `target-previews/subwave-app/{native,classic}/98w..98za` (unliked, liked, likes off, DJ, the menu).
+
+#### SubWave lyrics (`Screen::SubWaveLyrics`, plan step 3)
+
+- **Row and page:** the Lyrics row opens the lyrics page of the song on air. It is the existing lyrics view
+  (`reborn_ui::lyrics`: the same layout, wheel browsing, Centre to follow, the screen kept on while it plays), fed
+  by `ui.station_lyrics` (`StationLyrics`: the view, the position and a song serial) instead of a local track.
+- **Source:** `api::Client::lyrics(song_id)`, `song_id` being the feed's `subsonic_id` for the song shown (the
+  station answers for the on-air song or one of the three before it, which covers the stream's buffer).
+  `app/reborn/src/subwave_lyrics.rs` (`Lyricist`, own thread, `move || worker.run()`, sequence number, stale
+  answers dropped; the layout is built on the worker). Nothing is asked on the main loop, and nothing until the
+  lyrics page is open.
+- **Timing:** `position = now - song start + offsetMs`. The start is the feed's `nowPlaying.startedAt` (epoch
+  milliseconds, seconds, or an RFC 3339 text), compared with the player's clock; when the feed has none, or it is in
+  the far future or more than 3 h back (a wrong clock), the time since the player first saw the song counts. Lines
+  are `startMs` on the played timeline (the station has applied the dead-air trim); the offset is not folded in by
+  the station, so the player adds it. Untimed lyrics are plain lines (no active line, browsed with the wheel).
+  `SongClock::position_ms` is unit tested. The player does not know the stream's own buffer: lyrics can run ahead
+  by what the stream buffers.
+- **Answers:** `403` hides the Lyrics row; `409` (the song is not among the recent plays) asks again for whatever the
+  feed names next, every 5 s up to 6 times; `503` / `429` ask again after `Retry-After` (1 to 60 s); `pending`
+  (the station is still looking the song up) asks again every 5 s up to 6 times unless timed lyrics are there; a
+  wrong password or no connection is said on the page (no connection is retried every 20 s). A new song starts
+  the page from the top and asks for its lyrics.
+- Preview: `target-previews/subwave-app/{native,classic}/98zb` (synced lyrics, the fourth line active).
 
 ## Casting (Quick Menu > Cast)
 

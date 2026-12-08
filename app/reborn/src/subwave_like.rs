@@ -229,6 +229,7 @@ impl Runtime {
     /// Forget the Like row: another station starts, or this one stops.
     pub(crate) fn subwave_screen_reset(&mut self) {
         self.subwave.likes.reset();
+        self.subwave_station_reset();
         if self.ui.subwave != reborn_ui::SubWaveView::default() {
             self.ui.subwave = reborn_ui::SubWaveView::default();
             self.dirty.mark_render();
