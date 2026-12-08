@@ -1,7 +1,9 @@
 //! Browsing a Navidrome library: what the server answered for each page, the page's state
 //! while it is on the way, and what Select does on the Navidrome screens.
 use crate::*;
-use reborn_core::{AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeWhat, QueueHow};
+use reborn_core::{
+    AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeSyncItem, NavidromeWhat, QueueHow,
+};
 use std::collections::HashMap;
 
 /// What a page says when Wi-Fi is off.
@@ -116,6 +118,50 @@ pub struct NdAlbumList {
     pub next: u32,
 }
 
+/// An album or playlist on the player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncedItem {
+    /// The sync manifest's key ("album:ID", "playlist:ID").
+    pub key: String,
+    pub playlist: bool,
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub songs: usize,
+    /// Every song arrived.
+    pub complete: bool,
+}
+
+/// What is on the player from Navidrome, and what the sync is doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NdSync {
+    pub items: Vec<SyncedItem>,
+    /// "Syncing 3 of 12 \u{b7} Night Drive", "Waiting for Wi-Fi", why it stopped; `None` when idle.
+    pub line: Option<String>,
+    /// A job runs or waits (Cancel Sync is offered).
+    pub active: bool,
+}
+
+impl NdSync {
+    pub fn has(&self, key: &str) -> bool {
+        self.items.iter().any(|i| i.key == key)
+    }
+    pub fn album(&self, id: &str) -> bool {
+        self.has(&format!("album:{id}"))
+    }
+    pub fn playlist(&self, id: &str) -> bool {
+        self.has(&format!("playlist:{id}"))
+    }
+    /// The keys of the albums of `artist` on the player.
+    pub fn albums_of(&self, artist: &str) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| !i.playlist && i.artist == artist)
+            .map(|i| i.key.clone())
+            .collect()
+    }
+}
+
 /// The most pages of one kind kept; a longer browse drops the others.
 const KEPT: usize = 24;
 
@@ -130,6 +176,8 @@ pub struct NdBrowse {
     search: HashMap<String, Load<NdFound>>,
     /// The words last typed in Search.
     pub query: String,
+    /// Albums and playlists on the player; kept when the pages are cleared.
+    pub sync: NdSync,
 }
 
 fn put<T>(map: &mut HashMap<String, T>, key: &str, value: T) {
@@ -150,7 +198,10 @@ fn waiting<T>(old: Option<&Load<T>>) -> Option<Load<T>> {
 impl NdBrowse {
     /// Everything forgotten (sign out).
     pub fn clear(&mut self) {
-        *self = NdBrowse::default();
+        *self = NdBrowse {
+            sync: std::mem::take(&mut self.sync),
+            ..NdBrowse::default()
+        };
     }
 
     /// A request goes out: show Loading where nothing is shown yet.
@@ -326,6 +377,7 @@ pub(crate) fn is_navidrome_screen(screen: Screen) -> bool {
             | Screen::NavidromePlaylists
             | Screen::NavidromePlaylist
             | Screen::NavidromeSearch
+            | Screen::NavidromeSynced
     )
 }
 
@@ -400,6 +452,8 @@ impl Ui {
                     return self.navidrome_ask(browse);
                 }
             }
+            "nd_synced" => Self::go(m, Screen::NavidromeSynced, ""),
+            "nd_cancel_sync" => return Effect::Navidrome(NavidromeRequest::CancelSync),
             "nd_wifi" => Self::go(m, Screen::Wifi, ""),
             "nd_settings" => Self::go(m, Screen::Navidrome, ""),
             _ if key.starts_with("nd_song:") => {
@@ -412,6 +466,16 @@ impl Ui {
 
     /// Select on a list or album row: open what it names.
     fn navidrome_open_item(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        // A row of On This Player opens the album or playlist it names.
+        if let Some(synced) = key.strip_prefix("nd_synced:") {
+            let (kind, id) = synced.split_once(':').unwrap_or(("", synced));
+            let opened = format!("nd_{kind}:{id}");
+            return if kind == "album" || kind == "playlist" {
+                self.navidrome_open_item(m, &opened)
+            } else {
+                Effect::None
+            };
+        }
         if let Some(kind) = key.strip_prefix("nd_list:").and_then(AlbumKind::from_key) {
             return self.navidrome_open(m, Screen::NavidromeAlbumList, kind.key());
         }
@@ -503,14 +567,101 @@ impl Ui {
             rows.push(Item::new("Add to Queue", "nd_queue"));
             rows
         };
+        let with_sync = |mut rows: Vec<Item>, subject: Option<NavidromeSyncItem>| {
+            if let Some(subject) = subject {
+                rows.push(self.sync_row(&subject.key()));
+            }
+            rows
+        };
         if key.starts_with("nd_song:") {
             let in_list = matches!(m.screen, Screen::NavidromeAlbum | Screen::NavidromePlaylist);
-            return whole(in_list);
+            return with_sync(
+                whole(in_list),
+                self.sync_subject(m, key).filter(|_| in_list),
+            );
         }
         if key.starts_with("nd_album:") || key.starts_with("nd_playlist:") {
-            return whole(true);
+            return with_sync(whole(true), self.sync_subject(m, key));
+        }
+        if let Some(id) = key.strip_prefix("nd_artist:") {
+            let name = self.nd.find_artist(id).map(|a| a.name.clone());
+            let mut rows = vec![Item::new("Sync to Player", "nd_sync")];
+            if name.is_some_and(|n| !self.nd.sync.albums_of(&n).is_empty()) {
+                rows.push(Item::new("Remove from Player", "nd_unsync"));
+            }
+            return rows;
+        }
+        if key.starts_with("nd_synced:") {
+            return vec![Item::new("Remove from Player", "nd_unsync")];
         }
         Vec::new()
+    }
+
+    /// "Sync to Player", or "Remove from Player" for what is on the player already.
+    fn sync_row(&self, key: &str) -> Item {
+        if self.nd.sync.has(key) {
+            Item::new("Remove from Player", "nd_unsync")
+        } else {
+            Item::new("Sync to Player", "nd_sync")
+        }
+    }
+
+    /// The album or playlist a row (or the page a song is on) stands for.
+    fn sync_subject(&self, m: &AppModel, key: &str) -> Option<NavidromeSyncItem> {
+        let item = |playlist: bool, id: &str, name: Option<String>| NavidromeSyncItem {
+            playlist,
+            id: id.to_owned(),
+            name: name.unwrap_or_default(),
+        };
+        if let Some(id) = key.strip_prefix("nd_album:") {
+            return Some(item(
+                false,
+                id,
+                self.nd.find_album(id).map(|a| a.title.clone()),
+            ));
+        }
+        if let Some(id) = key.strip_prefix("nd_playlist:") {
+            return Some(item(
+                true,
+                id,
+                self.nd.find_playlist(id).map(|p| p.name.clone()),
+            ));
+        }
+        if let Some(synced) = key.strip_prefix("nd_synced:") {
+            let found = self.nd.sync.items.iter().find(|i| i.key == synced)?;
+            return Some(item(found.playlist, &found.id, Some(found.name.clone())));
+        }
+        let (id, name) = id_and_name(&m.navigation.filter);
+        match m.screen {
+            Screen::NavidromeAlbum => Some(item(false, id, Some(name.to_owned()))),
+            Screen::NavidromePlaylist => Some(item(true, id, Some(name.to_owned()))),
+            _ => None,
+        }
+    }
+
+    /// Sync to Player and Remove from Player.
+    fn navidrome_sync_action(&mut self, m: &mut AppModel, key: &str, remove: bool) -> Effect {
+        Self::close_modal(m);
+        if let Some(id) = key.strip_prefix("nd_artist:") {
+            let name = self.nd.find_artist(id).map(|a| a.name.clone());
+            let name = name.unwrap_or_default();
+            return Effect::Navidrome(if remove {
+                NavidromeRequest::Unsync(self.nd.sync.albums_of(&name))
+            } else {
+                NavidromeRequest::SyncArtist {
+                    id: id.to_owned(),
+                    name,
+                }
+            });
+        }
+        let Some(subject) = self.sync_subject(m, key) else {
+            return Effect::None;
+        };
+        Effect::Navidrome(if remove {
+            NavidromeRequest::Unsync(vec![subject.key()])
+        } else {
+            NavidromeRequest::Sync(vec![subject])
+        })
     }
 
     /// A choice of a Navidrome row's menu.
@@ -521,6 +672,8 @@ impl Ui {
         choice: &str,
     ) -> Effect {
         let (how, shuffle) = match choice {
+            "nd_sync" => return self.navidrome_sync_action(m, key, false),
+            "nd_unsync" => return self.navidrome_sync_action(m, key, true),
             "nd_play" => (QueueHow::Replace, false),
             "nd_shuffle" => (QueueHow::Replace, true),
             "nd_next" => (QueueHow::Next, false),

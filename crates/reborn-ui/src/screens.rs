@@ -132,6 +132,7 @@ fn native_screen(
         | Screen::NavidromeAlbum
         | Screen::NavidromePlaylists
         | Screen::NavidromePlaylist
+        | Screen::NavidromeSynced
         | Screen::NavidromeSearch => crate::views_navidrome::screen(c, ui, m, tracks, interactive),
         // Wi-Fi Share's address and code: a page with a QR code, like the Last.fm sign-in.
         Screen::SettingsLibrary if !ui.share.address.is_empty() => {
@@ -196,6 +197,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::NavidromePlaylists => keys!("navidrome_playlists"),
         Screen::NavidromePlaylist => keys!("navidrome_playlist"),
         Screen::NavidromeSearch => keys!("navidrome_search"),
+        Screen::NavidromeSynced => keys!("navidrome_synced"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -844,6 +846,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::NavidromeArtists => "Artists".into(),
         Screen::NavidromeAlbums => "Albums".into(),
         Screen::NavidromePlaylists => "Playlists".into(),
+        Screen::NavidromeSynced => "On This Player".into(),
         Screen::NavidromeArtist | Screen::NavidromeAlbum | Screen::NavidromePlaylist => {
             let name = crate::navidrome_browse::id_and_name(filter).1;
             if name.is_empty() {

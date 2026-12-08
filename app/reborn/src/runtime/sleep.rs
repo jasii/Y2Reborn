@@ -48,6 +48,7 @@ impl Runtime {
         if self.playback.has_pending_start()
             || self.pending_reconfiguration.is_some()
             || self.model.library.scanning
+            || self.navidrome_syncing()
             || self.query.is_some()
         {
             return Err("sleep_preparation_busy".into());

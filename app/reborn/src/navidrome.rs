@@ -3,11 +3,12 @@
 //! are told.
 use crate::*;
 use reborn_core::{
-    AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeSong, NavidromeWhat, QueueHow,
-    Track, NAVIDROME_BATCH,
+    AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeSong, NavidromeSyncItem,
+    NavidromeWhat, QueueHow, Track, NAVIDROME_BATCH,
 };
-use reborn_platform::navidrome::{self as account, Imported, State, StreamQuality};
+use reborn_platform::navidrome::{self as account, Imported, State, StreamQuality, SyncFormat};
 use reborn_platform::navidrome_stream::{self, Network, Prefetch, Setup};
+use reborn_platform::navidrome_sync as sync;
 use reborn_platform::subsonic::{
     self, AlbumList, Client, Credentials, Error, SearchLimits, ServerInfo,
 };
@@ -31,6 +32,8 @@ pub enum Call {
     Browse(Browse),
     /// Read the songs of an album or playlist a Play asked for.
     Songs(NavidromePlay),
+    /// Read an artist's albums to sync them.
+    ArtistAlbums(String),
     /// Save a cover to `dest`; `key` is the thumbnail it becomes.
     Cover {
         key: u64,
@@ -47,6 +50,7 @@ pub enum Key {
     Cover(u64),
     /// Only the newest Play is carried out.
     Songs,
+    SyncArtist,
 }
 
 impl Call {
@@ -56,6 +60,7 @@ impl Call {
             Call::Browse(browse) => Key::Browse(browse.clone()),
             Call::Cover { key, .. } => Key::Cover(*key),
             Call::Songs(_) => Key::Songs,
+            Call::ArtistAlbums(_) => Key::SyncArtist,
         }
     }
 }
@@ -68,6 +73,8 @@ pub enum Answer {
     Songs(NavidromePlay),
     /// The cover is on disk (`true`) or could not be fetched.
     Cover(bool),
+    /// An artist's albums, as sync items.
+    SyncAlbums(Vec<NavidromeSyncItem>),
 }
 
 /// A request for the worker. `sequence` comes back in the [`Reply`]: an answer to an
@@ -141,6 +148,19 @@ impl Worker {
             Call::Ping => client.ping().map(Answer::Pong),
             Call::Browse(browse) => read(&client, browse).map(Answer::Browsed),
             Call::Songs(play) => songs_of(&client, play).map(Answer::Songs),
+            Call::ArtistAlbums(id) => client.artist(id).map(|artist| {
+                Answer::SyncAlbums(
+                    artist
+                        .album
+                        .iter()
+                        .map(|a| NavidromeSyncItem {
+                            playlist: false,
+                            id: a.id.clone(),
+                            name: a.name.clone(),
+                        })
+                        .collect(),
+                )
+            }),
             Call::Cover { id, dest, .. } => {
                 if let Some(dir) = dest.parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -314,6 +334,11 @@ pub struct Navidrome {
     prefetch: Option<Prefetch>,
     prefetch_for: Option<(String, Network)>,
     network: Option<Network>,
+    /// The sync worker, and what it last said it was doing.
+    sync: Option<sync::Handle>,
+    sync_status: sync::Status,
+    /// Songs or playlists changed: the library is to be scanned again.
+    rescan_wanted: bool,
 }
 
 /// The settings that decide how a song plays: a change tells the player again.
@@ -321,8 +346,10 @@ pub struct Navidrome {
 struct Configured {
     credentials: Option<Credentials>,
     quality: StreamQuality,
+    sync_format: SyncFormat,
     cache_mb: u32,
     directory: PathBuf,
+    music: PathBuf,
 }
 
 impl Navidrome {
@@ -398,7 +425,22 @@ impl Navidrome {
             prefetch: None,
             prefetch_for: None,
             network: None,
+            sync: sync::Handle::spawn(),
+            sync_status: sync::Status::default(),
+            rescan_wanted: false,
         }
+    }
+}
+
+fn synced_item(item: sync::Synced) -> nd::SyncedItem {
+    nd::SyncedItem {
+        key: item.key,
+        playlist: item.kind == sync::Kind::Playlist,
+        id: item.id,
+        name: item.name,
+        artist: item.artist,
+        songs: item.songs,
+        complete: item.complete,
     }
 }
 
@@ -554,7 +596,15 @@ impl Runtime {
                 (Key::Songs, Err(error)) => {
                     self.fail("navidrome", error.to_string());
                 }
-                (Key::Songs, Ok(_)) | (Key::Browse(_), Ok(_)) => {}
+                (Key::SyncArtist, Ok(Answer::SyncAlbums(items))) => {
+                    if let Err(error) = self.navidrome_sync_request(items) {
+                        self.fail("navidrome", error);
+                    }
+                }
+                (Key::SyncArtist, Err(error)) => {
+                    self.fail("navidrome", error.to_string());
+                }
+                (Key::SyncArtist, Ok(_)) | (Key::Songs, Ok(_)) | (Key::Browse(_), Ok(_)) => {}
             }
         }
         self.navidrome_follow();
@@ -566,6 +616,7 @@ impl Runtime {
         self.navidrome_configure();
         self.navidrome_network();
         self.navidrome_prefetch();
+        self.navidrome_sync_tick();
         let cached = self.model.current().is_some_and(|track| {
             navidrome_stream::Song::of(track)
                 .zip(navidrome_stream::setup())
@@ -583,8 +634,10 @@ impl Runtime {
         let now = Configured {
             credentials: state.credentials.clone(),
             quality: state.settings.stream_quality,
+            sync_format: state.settings.sync_format,
             cache_mb: state.settings.cache_mb,
             directory: self.model.settings.music_directory.join(account::CACHE_DIR),
+            music: self.model.settings.music_directory.clone(),
         };
         if self.navidrome.configured.as_ref() == Some(&now) {
             return;
@@ -605,6 +658,21 @@ impl Runtime {
             navidrome_stream::sweep(&now.directory);
         }
         let sized = setup.clone();
+        if let Some(handle) = &self.navidrome.sync {
+            let config = setup.clone().map(|setup| {
+                Box::new(sync::Config {
+                    client: setup.client.clone(),
+                    format: now.sync_format,
+                    setup: Some(setup),
+                    music: now.music.clone(),
+                    manifest: self.root.join(sync::MANIFEST),
+                })
+            });
+            if config.is_none() {
+                self.ui.nd.sync = Default::default();
+            }
+            handle.send(sync::Command::Configure(config));
+        }
         navidrome_stream::configure(setup);
         if let Some(setup) = sized {
             setup.trim();
@@ -646,9 +714,138 @@ impl Runtime {
         self.navidrome.prefetch = want.and_then(|song| setup.prefetch(&song));
     }
 
+    /// A sync job runs or waits: Wi-Fi and the player stay awake for it.
+    pub(crate) fn navidrome_syncing(&self) -> bool {
+        self.navidrome
+            .sync
+            .as_ref()
+            .is_some_and(sync::Handle::active)
+    }
+
+    /// What the sync worker said: the progress line, what is on the player, notices and the
+    /// rescan its changes call for.
+    fn navidrome_sync_tick(&mut self) {
+        let Some(handle) = &self.navidrome.sync else {
+            return;
+        };
+        let events: Vec<sync::Event> = handle.events.try_iter().collect();
+        let active = handle.active();
+        let mut changed = active != self.ui.nd.sync.active;
+        self.ui.nd.sync.active = active;
+        for event in events {
+            changed = true;
+            match event {
+                sync::Event::Status(status) => {
+                    self.ui.nd.sync.line = status.line();
+                    self.navidrome.sync_status = status;
+                }
+                sync::Event::Index(list) => {
+                    self.ui.nd.sync.items = list.into_iter().map(synced_item).collect();
+                }
+                sync::Event::Changed => self.navidrome.rescan_wanted = true,
+                sync::Event::Notice(text) => self.ui.flash(text),
+            }
+        }
+        if self.navidrome.rescan_wanted {
+            self.navidrome_rescan();
+        }
+        if changed {
+            self.dirty.mark_render();
+        }
+    }
+
+    /// The files under Navidrome or the playlists changed: scan the library again, the way a
+    /// finished USB copy does. It waits while a scan or the sleep preparation is under way.
+    pub(crate) fn navidrome_rescan(&mut self) {
+        if self.model.library.scanning || self.sleep_prepared || self.model.sources.is_empty() {
+            return;
+        }
+        self.navidrome.rescan_wanted = false;
+        self.model.apply(Event::LibraryScanStarted);
+        if let Err(error) = self.scanner.scan(self.model.sources.clone()) {
+            self.model.apply(Event::LibraryScanFailed(error.clone()));
+            self.fail("scanner", error);
+        }
+        self.dirty.mark_render();
+    }
+
+    /// Sync albums and playlists to the player.
+    fn navidrome_sync_request(&mut self, items: Vec<NavidromeSyncItem>) -> Result<(), String> {
+        if self.navidrome.state.credentials.is_none() {
+            return Err("Sign in to Navidrome first".into());
+        }
+        if items.is_empty() {
+            return Err("There is nothing to sync".into());
+        }
+        let handle = self
+            .navidrome
+            .sync
+            .as_ref()
+            .ok_or("The sync worker isn't running")?;
+        let words = match items.as_slice() {
+            [one] if !one.name.is_empty() => format!("Syncing {}", one.name),
+            [one] if one.playlist => "Syncing playlist".to_owned(),
+            [_] => "Syncing album".to_owned(),
+            many => format!("Syncing {} items", many.len()),
+        };
+        let targets = items
+            .into_iter()
+            .map(|item| sync::Target {
+                kind: if item.playlist {
+                    sync::Kind::Playlist
+                } else {
+                    sync::Kind::Album
+                },
+                id: item.id,
+                name: item.name,
+            })
+            .collect();
+        if !handle.send(sync::Command::Enqueue(targets)) {
+            return Err("The sync worker isn't running".into());
+        }
+        // A radio the idle power-down switched off comes back for the downloads.
+        self.wifi_idle_restore();
+        self.ui.flash(words);
+        Ok(())
+    }
+
+    /// Take albums and playlists off the player.
+    fn navidrome_unsync(&mut self, keys: Vec<String>) -> Result<(), String> {
+        let handle = self
+            .navidrome
+            .sync
+            .as_ref()
+            .ok_or("The sync worker isn't running")?;
+        let running = keys.contains(&self.navidrome.sync_status.key);
+        for key in keys {
+            if !handle.send(sync::Command::Remove(key)) {
+                return Err("The sync worker isn't running".into());
+            }
+        }
+        if running {
+            handle.abort();
+        }
+        self.ui.flash("Removed from this player");
+        Ok(())
+    }
+
+    fn navidrome_cancel_sync(&mut self) -> Result<(), String> {
+        let handle = self
+            .navidrome
+            .sync
+            .as_ref()
+            .ok_or("The sync worker isn't running")?;
+        if !handle.send(sync::Command::CancelAll) {
+            return Err("The sync worker isn't running".into());
+        }
+        handle.abort();
+        self.ui.flash("Sync cancelled");
+        Ok(())
+    }
+
     /// Whether the song playing or a download needs Wi-Fi: Wi-Fi stays on while it does.
     pub(crate) fn navidrome_needs_wifi(&self) -> bool {
-        if navidrome_stream::busy() {
+        if navidrome_stream::busy() || self.navidrome_syncing() {
             return true;
         }
         let Some(song) = self.model.current().and_then(navidrome_stream::Song::of) else {
@@ -860,6 +1057,24 @@ impl Runtime {
             NavidromeRequest::ClearCache => self.navidrome_clear_cache()?,
             NavidromeRequest::Browse(browse) => self.navidrome_browse(browse),
             NavidromeRequest::Play(play) => self.navidrome_play(play)?,
+            NavidromeRequest::Sync(items) => self.navidrome_sync_request(items)?,
+            NavidromeRequest::SyncArtist { id, name } => {
+                let credentials = self
+                    .navidrome
+                    .state
+                    .credentials
+                    .clone()
+                    .ok_or("Sign in to Navidrome first")?;
+                if self.ui.wifi.status == WifiStatus::Disconnected {
+                    return Err(nd::OFFLINE.into());
+                }
+                if !self.navidrome.send(credentials, Call::ArtistAlbums(id)) {
+                    return Err("The network worker isn't running".into());
+                }
+                self.ui.flash(format!("Reading {name}"));
+            }
+            NavidromeRequest::Unsync(keys) => self.navidrome_unsync(keys)?,
+            NavidromeRequest::CancelSync => self.navidrome_cancel_sync()?,
         }
         self.navidrome_view();
         self.dirty.mark_render();

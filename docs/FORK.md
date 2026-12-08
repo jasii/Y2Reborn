@@ -179,3 +179,29 @@ a dot, so `<music_dir>/.navidrome-cache` is never scanned. Test: `navidrome::tes
 - Not signed in: "Sign in to Navidrome to play this song".
 
 Previews: `target-previews/navidrome/native/98a..98e`.
+
+## Sync to the player
+
+Hold Select on an album, playlist or artist (all its albums) and pick "Sync to Player"; "Remove from Player"
+undoes it. Song rows on an album or playlist page sync the whole page. The root has "On This Player" (what is
+synced, with Remove in its menu), a progress line such as "Syncing 3 of 12 · Night Drive", and "Cancel Sync".
+Synced albums and playlists carry a check mark and "On this player" in browse lists.
+
+- Code: `reborn_platform::navidrome_sync` (`engine.rs` the job engine, `manifest.rs` names, manifest and index),
+  a worker thread driven from `app/reborn/src/navidrome.rs`.
+- Layout: `<Internal Storage>/Navidrome/<Artist>/<Album>/<NN Title>.<ext>` (disc 2+ is `2-03 Title`) and
+  `cover.jpg`. Names are sanitized (`/\:*?"<>|`, control characters, trailing dots, 120 bytes).
+- One job at a time, cancellable. Files download to `<name>.part` and resume. A song already on disk is skipped;
+  a complete streaming-cache file in the same format is copied instead of downloaded.
+- Manifest `<root>/state/navidrome-sync.json`: song id -> path, group membership, pending queue (so the queue
+  survives a restart and resumes). Removal is refcounted: a song shared by two groups stays until both go. Empty
+  folders (and a lone `cover.jpg`) are pruned.
+- Playlists also write `Playlists/<name>.m3u8` with relative `../Navidrome/...` entries. A playlist file the user
+  made is never overwritten; the sync writes `<name> (Navidrome).m3u8` instead.
+- 200 MB stays free. When the card is that full the job stops with "Storage is full. Sync stopped".
+- The library is rescanned after a job that changed files and after Remove.
+- Wi-Fi: syncing keeps it up (idle power-down and sleep preparation count it as busy). Without Wi-Fi the job
+  shows "Waiting for Wi-Fi" and carries on when it returns.
+- Playing a synced song uses the local file (`Setup::synced_file`), so it needs no network.
+
+Previews: `target-previews/navidrome/{native,classic}/99a..99m`.

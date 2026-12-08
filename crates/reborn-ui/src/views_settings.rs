@@ -433,6 +433,7 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::NavidromeAlbum
         | Screen::NavidromePlaylists
         | Screen::NavidromePlaylist
+        | Screen::NavidromeSynced
         | Screen::NavidromeSearch => Mark::Icon(Icon::Note),
         _ => Mark::Icon(Icon::Info),
     }

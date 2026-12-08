@@ -15,8 +15,9 @@ impl Runtime {
         );
         // A station started while dark (a headphone button, the queue) needs the radio back.
         // So does a Navidrome song that is not in the cache yet, and a download in flight.
-        let streaming = playing
-            && (self.model.current().is_some_and(|t| t.is_radio()) || self.navidrome_needs_wifi());
+        let streaming = (playing
+            && (self.model.current().is_some_and(|t| t.is_radio()) || self.navidrome_needs_wifi()))
+            || self.navidrome_syncing();
         if streaming && self.wifi_idle_off {
             return self.wifi_idle_restore();
         }
@@ -172,6 +173,7 @@ impl Runtime {
             || self.playback.has_pending_start()
             || self.pending_reconfiguration.is_some()
             || self.model.library.scanning
+            || self.navidrome_syncing()
             || self.query.is_some();
         // Headphones connected: a pause stays awake a while, so their own
         // play button can continue (asleep, the radio is off). The hold
@@ -292,6 +294,7 @@ impl Runtime {
                 PlaybackState::Playing | PlaybackState::Buffering
             )
             && !self.model.library.scanning
+            && !self.navidrome_syncing()
             && self.query.is_none()
             && self.pending_reconfiguration.is_none()
             && self.model.platform.busy.is_none()
