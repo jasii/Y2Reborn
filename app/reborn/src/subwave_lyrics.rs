@@ -8,7 +8,7 @@
 //! `offsetMs` for the song.
 //!
 //! * `403` hides the Lyrics row. `409` (the song is no longer among the plays a listener can
-//!   be hearing) asks again for whatever the feed names next. `503` asks again after the
+//!   be hearing) asks again for the song the station names (or, if it names none, the feed's). `503` asks again after the
 //!   station's `Retry-After`. A wrong password or no connection is said on the page.
 //! * `pending` (the station is still looking the song up) asks again in a few seconds.
 use crate::*;
@@ -225,6 +225,8 @@ struct Outcome {
     offset_ms: Option<i64>,
     /// Ask for the lyrics again after this long.
     retry: Option<Retry>,
+    /// The song the station says is on air, when it answered `409` with one.
+    on_air: Option<String>,
     /// The station has lyrics off.
     off: bool,
     /// The switches the station published.
@@ -237,7 +239,7 @@ enum Retry {
     Later(Duration),
     /// Still being looked up.
     Pending,
-    /// The song is not on air: wait for the feed's next one.
+    /// The song is not on air: ask again (for the song the station named, if it did).
     Gone,
     /// No connection.
     Network,
@@ -248,6 +250,7 @@ fn outcome(result: Result<Answer, Error>) -> Outcome {
         shown: None,
         offset_ms: None,
         retry: None,
+        on_air: None,
         off: false,
         switches: None,
     };
@@ -275,7 +278,10 @@ fn outcome(result: Result<Answer, Error>) -> Outcome {
             out.off = true;
             out.shown = Some(State::Missing);
         }
-        Err(Error::Gone { .. }) => out.retry = Some(Retry::Gone),
+        Err(Error::Gone { song_id }) => {
+            out.retry = Some(Retry::Gone);
+            out.on_air = song_id;
+        }
         Err(Error::RetryAfter { secs, .. }) => {
             let secs = secs.clamp(RETRY_MIN, RETRY_MAX);
             out.retry = Some(Retry::Later(Duration::from_secs(secs)));
@@ -313,6 +319,8 @@ pub(crate) struct Lyricist {
     retry_at: Option<Instant>,
     pending_tries: u8,
     gone_tries: u8,
+    /// The song the station named when it said the feed's was over: lyrics are asked for it.
+    station_song: Option<String>,
 }
 
 impl Lyricist {
@@ -341,6 +349,7 @@ impl Lyricist {
             retry_at: None,
             pending_tries: 0,
             gone_tries: 0,
+            station_song: None,
         }
     }
 
@@ -359,6 +368,7 @@ impl Lyricist {
         self.retry_at = None;
         self.pending_tries = 0;
         self.gone_tries = 0;
+        self.station_song = None;
     }
 
     /// Can another question go out? One at a time; one lost for long enough is given up.
@@ -370,7 +380,8 @@ impl Lyricist {
         }
     }
 
-    fn send(&mut self, station: &Saved, call: Call, now: Instant) {
+    /// Hand the question to the worker; `false` when there is no worker to take it.
+    fn send(&mut self, station: &Saved, call: Call, now: Instant) -> bool {
         self.sequence += 1;
         self.asked = Some(now);
         self.in_flight = Some(call.clone());
@@ -379,14 +390,15 @@ impl Lyricist {
             station: station.clone(),
             call,
         };
-        if self
+        let sent = self
             .requests
             .as_ref()
-            .is_some_and(|requests| requests.send(request).is_err())
-        {
+            .is_some_and(|requests| requests.send(request).is_ok());
+        if !sent {
             self.requests = None;
             self.in_flight = None;
         }
+        sent
     }
 }
 
@@ -436,7 +448,7 @@ impl Runtime {
             .is_none_or(|at| now.saturating_duration_since(at) >= STATE_EVERY);
         if due {
             self.subwave.lyricist.switches_at = Some(now);
-            self.subwave.lyricist.send(&saved, Call::Switches, now);
+            let _ = self.subwave.lyricist.send(&saved, Call::Switches, now);
             return;
         }
         if self.model.screen == Screen::SubWaveLyrics {
@@ -464,7 +476,12 @@ impl Runtime {
         if waiting && retry_due && lyricist.free(now) {
             lyricist.retry_at = None;
             lyricist.asked_for = Some(clock.serial);
-            lyricist.send(saved, Call::Lyrics(clock.id.clone()), now);
+            let id = lyricist.station_song.clone().or_else(|| clock.id.clone());
+            if !lyricist.send(saved, Call::Lyrics(id), now) {
+                let failed = State::Failed("Couldn't ask the station".into());
+                self.ui.station_lyrics.view.publish(None, failed);
+                self.dirty.mark_render();
+            }
         }
     }
 
@@ -530,7 +547,10 @@ impl Runtime {
                     lyricist.retry_at = Some(now + PENDING_AFTER);
                 }
                 Some(Retry::Gone) if lyricist.gone_tries < GONE_TRIES => {
-                    // The feed names the next song soon: the page asks for that one.
+                    // The station named the song on air, or the feed names it soon.
+                    if out.on_air.is_some() {
+                        lyricist.station_song = out.on_air;
+                    }
                     lyricist.gone_tries += 1;
                     lyricist.retry_at = Some(now + GONE_AFTER);
                 }

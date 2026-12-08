@@ -798,15 +798,21 @@ impl Client {
 
 /// The player's curl for http(s) only: redirects (at most five), no other protocol.
 pub(crate) fn curl_command(program: &str) -> Command {
+    let mut command = curl_base(program);
+    command.args(["--location", "--max-redirs", "5"]);
+    command
+}
+
+/// The player's curl for http(s) only, following no redirect: for a call that carries a
+/// credential header which must not leave the host it was meant for.
+pub(crate) fn curl_command_no_redirects(program: &str) -> Command {
+    curl_base(program)
+}
+
+fn curl_base(program: &str) -> Command {
     let mut command = Command::new(program);
     command
-        .args([
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-        ])
+        .args(["--silent", "--show-error"])
         .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
         .args(["--user-agent", USER_AGENT, "--connect-timeout", "10"]);
     command

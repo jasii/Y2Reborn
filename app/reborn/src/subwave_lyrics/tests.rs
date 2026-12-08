@@ -234,3 +234,41 @@ fn the_stations_switches_set_the_rows() {
         Some((false, false))
     );
 }
+
+#[test]
+fn a_gone_song_keeps_the_song_the_station_names() {
+    let named = outcome(Err(Error::Gone {
+        song_id: Some("s2".into()),
+    }));
+    assert_eq!(named.retry, Some(Retry::Gone));
+    assert_eq!(named.on_air.as_deref(), Some("s2"));
+    assert_eq!(outcome(Err(Error::Gone { song_id: None })).on_air, None);
+}
+
+#[test]
+fn a_question_with_no_worker_is_not_left_in_flight() {
+    let (_, replies) = channel();
+    let mut lyricist = Lyricist {
+        requests: None,
+        replies,
+        sequence: 0,
+        in_flight: None,
+        asked: None,
+        switches_at: None,
+        song: None,
+        asked_for: None,
+        offset_ms: 0,
+        retry_at: None,
+        pending_tries: 0,
+        gone_tries: 0,
+        station_song: None,
+    };
+    let station = Saved {
+        url: "https://radio.example.com".into(),
+        password: "pw".into(),
+        name: "radio.example.com".into(),
+        format: reborn_platform::subwave::Format::Mp3,
+    };
+    assert!(!lyricist.send(&station, Call::Switches, Instant::now()));
+    assert_eq!(lyricist.in_flight, None);
+}

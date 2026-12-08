@@ -169,3 +169,45 @@ fn the_station_is_asked_every_three_seconds_for_two_minutes() {
         Due::GiveUp
     );
 }
+
+fn without_worker() -> Requests {
+    let (_, replies) = channel();
+    Requests {
+        requests: None,
+        replies,
+        sequence: 0,
+        in_flight: None,
+        following: None,
+    }
+}
+
+fn station() -> Saved {
+    Saved {
+        url: "https://radio.example.com".into(),
+        password: "pw".into(),
+        name: "radio.example.com".into(),
+        format: reborn_platform::subwave::Format::Mp3,
+    }
+}
+
+#[test]
+fn a_question_with_no_worker_is_not_left_in_flight() {
+    let mut requests = without_worker();
+    assert!(!requests.send(&station(), Call::Poll("r-1".into()), Instant::now()));
+    assert_eq!(requests.in_flight, None);
+}
+
+#[test]
+fn a_submit_in_flight_blocks_another_until_it_is_given_up() {
+    let start = Instant::now();
+    let mut requests = without_worker();
+    let submit = Call::Submit {
+        text: "calm".into(),
+        name: String::new(),
+    };
+    requests.in_flight = Some((submit, start));
+    assert!(requests.submitting(start + Duration::from_secs(29)));
+    assert!(!requests.submitting(start + GIVE_UP));
+    requests.in_flight = Some((Call::Poll("r-1".into()), start));
+    assert!(!requests.submitting(start));
+}

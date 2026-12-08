@@ -345,7 +345,7 @@ impl Client {
     /// Run curl; the HTTP status and the body. Any status is a reply: only a curl failure is an
     /// error here.
     fn exchange(&self, config: &str) -> Result<(u16, Vec<u8>), Error> {
-        let mut command = subsonic::curl_command(&self.curl);
+        let mut command = subsonic::curl_command_no_redirects(&self.curl);
         command
             .args(["--max-time", "20", "--max-filesize", &MAX_BYTES.to_string()])
             .args(["--write-out", "\n%{http_code}"])

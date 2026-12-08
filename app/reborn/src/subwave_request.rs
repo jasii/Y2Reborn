@@ -269,7 +269,8 @@ impl Requests {
         self.following = None;
     }
 
-    fn send(&mut self, station: &Saved, call: Call, now: Instant) {
+    /// Hand the question to the worker; `false` when there is no worker to take it.
+    fn send(&mut self, station: &Saved, call: Call, now: Instant) -> bool {
         self.sequence += 1;
         self.in_flight = Some((call.clone(), now));
         let request = Request {
@@ -277,14 +278,22 @@ impl Requests {
             station: station.clone(),
             call,
         };
-        if self
+        let sent = self
             .requests
             .as_ref()
-            .is_some_and(|requests| requests.send(request).is_err())
-        {
+            .is_some_and(|requests| requests.send(request).is_ok());
+        if !sent {
             self.requests = None;
             self.in_flight = None;
         }
+        sent
+    }
+
+    /// Is a request being sent (not yet answered, and not given up on)?
+    fn submitting(&self, now: Instant) -> bool {
+        self.in_flight.as_ref().is_some_and(|(call, at)| {
+            matches!(call, Call::Submit { .. }) && now.saturating_duration_since(*at) < GIVE_UP
+        })
     }
 
     fn busy(&self, now: Instant) -> bool {
@@ -309,9 +318,15 @@ impl Runtime {
             .ok_or("no SUB/WAVE station is playing")?;
         let name = self.subwave.requester().to_owned();
         let requests = &mut self.subwave.asks;
+        let now = Instant::now();
+        if requests.submitting(now) {
+            return Err("Already sending a request".into());
+        }
         // A request still being followed gives way to the new one.
         requests.following = None;
-        requests.send(&saved, Call::Submit { text, name }, Instant::now());
+        if !requests.send(&saved, Call::Submit { text, name }, now) {
+            return Err("Couldn't send the request".into());
+        }
         self.dirty.mark_render();
         Ok(())
     }
@@ -380,13 +395,16 @@ impl Runtime {
         match due(following.since, following.next_poll, now) {
             Due::Wait => {}
             Due::GiveUp => {
+                // A poll still out is forgotten: its late reply must not undo the timeout.
+                requests.sequence += 1;
+                requests.in_flight = None;
                 requests.following = None;
                 self.ui.subwave.sent.phase = RequestPhase::TimedOut;
                 self.dirty.mark_render();
             }
             Due::Ask => {
                 if !requests.busy(now) {
-                    requests.send(&saved, Call::Poll(following.id), now);
+                    let _ = requests.send(&saved, Call::Poll(following.id), now);
                 }
             }
         }

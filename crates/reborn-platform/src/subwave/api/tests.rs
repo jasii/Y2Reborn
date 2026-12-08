@@ -108,6 +108,15 @@ fn the_password_is_in_the_config_and_nowhere_on_the_command_line() {
 }
 
 #[test]
+fn a_redirect_is_not_followed_so_the_header_stays_with_the_station() {
+    let dir = sandbox("redirects");
+    client(&dir, 200, "{}").like_status().expect("like");
+    let argv = fs::read_to_string(dir.join("argv")).expect("argv");
+    assert!(!argv.contains("--location"), "{argv}");
+    assert!(!argv.contains("--max-redirs\n5"), "{argv}");
+}
+
+#[test]
 fn a_like_status_is_off_or_on_with_the_song_and_count() {
     let dir = sandbox("like-get");
     let off = client(&dir, 200, r#"{"enabled":false}"#)

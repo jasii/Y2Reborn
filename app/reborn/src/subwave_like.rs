@@ -130,7 +130,8 @@ impl Likes {
     fn status_due(&self, changed: bool, now: Instant) -> bool {
         let since = self.asked.map(|at| now.saturating_duration_since(at));
         match (&self.in_flight, since) {
-            (Some(Call::Like(_)), _) => false,
+            (Some(Call::Like(_)), Some(since)) => since >= GIVE_UP,
+            (Some(Call::Like(_)), None) => false,
             (Some(Call::Status), Some(since)) => since >= GIVE_UP,
             (Some(Call::Status), None) => false,
             (None, None) => true,
@@ -140,7 +141,8 @@ impl Likes {
         }
     }
 
-    fn send(&mut self, station: &Saved, call: Call) {
+    /// Hand the question to the worker; `false` when there is no worker to take it.
+    fn send(&mut self, station: &Saved, call: Call) -> bool {
         self.sequence += 1;
         self.asked = Some(Instant::now());
         self.in_flight = Some(call.clone());
@@ -150,13 +152,23 @@ impl Likes {
             station: station.clone(),
             call,
         };
-        if self
+        let sent = self
             .requests
             .as_ref()
-            .is_some_and(|requests| requests.send(request).is_err())
-        {
+            .is_some_and(|requests| requests.send(request).is_ok());
+        if !sent {
             self.requests = None;
             self.in_flight = None;
+        }
+        sent
+    }
+
+    /// Is a like out and not yet given up on?
+    fn liking(&self, now: Instant) -> bool {
+        match (&self.in_flight, self.asked) {
+            (Some(Call::Like(_)), Some(at)) => now.saturating_duration_since(at) < GIVE_UP,
+            (Some(Call::Like(_)), None) => true,
+            (Some(Call::Status) | None, _) => false,
         }
     }
 }
@@ -264,7 +276,7 @@ impl Runtime {
             }
         }
         self.subwave.likes.seen = Some(air);
-        self.subwave.likes.send(&saved, Call::Status);
+        let _ = self.subwave.likes.send(&saved, Call::Status);
     }
 
     /// Take the worker's answers; one to an older question is dropped.
@@ -302,11 +314,13 @@ impl Runtime {
             return Ok(());
         }
         let likes = &mut self.subwave.likes;
-        if likes.in_flight.is_some() {
+        if likes.liking(Instant::now()) {
             return Ok(());
         }
         let song_id = likes.song_id.clone().ok_or("Nothing to like right now")?;
-        likes.send(&saved, Call::Like(song_id));
+        if !likes.send(&saved, Call::Like(song_id)) {
+            return Err("Couldn't send the like".into());
+        }
         Ok(())
     }
 }
@@ -435,6 +449,23 @@ mod tests {
         assert!(!likes.status_due(true, start + Duration::from_secs(20)));
         assert!(likes.status_due(true, start + Duration::from_secs(30)));
         likes.in_flight = Some(Call::Like("s1".into()));
-        assert!(!likes.status_due(true, start + Duration::from_secs(300)));
+        assert!(!likes.status_due(true, start + Duration::from_secs(29)));
+        assert!(likes.liking(start + Duration::from_secs(29)));
+        // A like whose reply is lost does not block the row for ever.
+        assert!(likes.status_due(true, start + Duration::from_secs(30)));
+        assert!(!likes.liking(start + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_question_with_no_worker_is_not_left_in_flight() {
+        let mut likes = idle();
+        let station = Saved {
+            url: "https://radio.example.com".into(),
+            password: "pw".into(),
+            name: "radio.example.com".into(),
+            format: reborn_platform::subwave::Format::Mp3,
+        };
+        assert!(!likes.send(&station, Call::Status));
+        assert_eq!(likes.in_flight, None);
     }
 }
