@@ -959,6 +959,7 @@ impl MainLoop {
                                 fetcher.settle(reply.thumb);
                             }
                             rt.navidrome.settle(reply.thumb);
+                            rt.audiobookshelf.browser.settle(reply.thumb);
                         }
                     }
                     _ => {}
@@ -995,6 +996,20 @@ impl MainLoop {
                     if let Some(id) = url.strip_prefix(reborn_ui::navidrome_browse::COVER_PREFIX) {
                         let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
                         if let Some(file) = rt.navidrome.cover(&cache, online, key, id) {
+                            jobs.push(artwork::Job {
+                                thumb: key,
+                                art: artwork::Art::Logo(file),
+                                cache: cache.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    // An Audiobookshelf cover: fetched through the browse worker.
+                    if let Some(what) =
+                        url.strip_prefix(reborn_ui::audiobookshelf_browse::COVER_PREFIX)
+                    {
+                        let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
+                        if let Some(file) = rt.audiobookshelf.cover(online, &cache, key, what) {
                             jobs.push(artwork::Job {
                                 thumb: key,
                                 art: artwork::Art::Logo(file),

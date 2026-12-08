@@ -437,6 +437,11 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::NavidromePlaylist
         | Screen::NavidromeSynced
         | Screen::NavidromeSearch => Mark::Icon(Icon::Note),
+        Screen::AudiobookshelfRoot
+        | Screen::AudiobookshelfList
+        | Screen::AudiobookshelfBook
+        | Screen::AudiobookshelfChapters
+        | Screen::AudiobookshelfSearch => Mark::Icon(Icon::Book),
         _ => Mark::Icon(Icon::Info),
     }
 }

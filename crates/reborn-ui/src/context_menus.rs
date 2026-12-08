@@ -237,6 +237,9 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if menu_key.starts_with("abs_") && crate::audiobookshelf_select::is_abs_screen(m.screen) {
+            return self.abs_context_action(m, &source_key, menu_key);
+        }
         if menu_key.starts_with("nd_") && crate::navidrome_browse::is_navidrome_screen(m.screen) {
             return self.navidrome_context_action(m, &source_key, menu_key);
         }
@@ -762,6 +765,13 @@ impl Ui {
                             return Effect::None;
                         }
                         self.navidrome_search(m, text)
+                    }
+                    Purpose::AudiobookshelfSearch => {
+                        if text.is_empty() {
+                            self.flash("Type a title to search for");
+                            return Effect::None;
+                        }
+                        self.abs_search(m, text)
                     }
                     Purpose::LibrarySearch => {
                         if text.is_empty() {

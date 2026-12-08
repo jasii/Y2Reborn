@@ -4,6 +4,7 @@
 //! Signing in needs the network (the password is traded for tokens, then dropped), so the
 //! import waits for Wi-Fi with its file left in place, and deletes it only after the account is
 //! saved. A call that changed the tokens (a refresh) is saved too.
+use crate::audiobookshelf_browse::{Browser, Call as BrowseCall};
 use crate::*;
 use reborn_core::AudiobookshelfRequest;
 use reborn_platform::audiobookshelf::{Client, Credentials, Error, Library};
@@ -100,7 +101,9 @@ enum Check {
 
 pub struct Audiobookshelf {
     pub(crate) state: State,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
+    /// The worker the browse pages read through.
+    pub(crate) browser: Browser,
     jobs: Option<Sender<Job>>,
     replies: Receiver<Reply>,
     /// The newest request; an older answer is dropped (so is every answer after a sign-out).
@@ -133,6 +136,7 @@ impl Audiobookshelf {
         Audiobookshelf {
             state: State::load(&path),
             path,
+            browser: Browser::start(),
             jobs,
             replies,
             latest: 0,
@@ -166,11 +170,11 @@ impl Audiobookshelf {
     }
 }
 
-const NO_WORKER: &str = "The network worker isn't running";
-const OFFLINE: &str = "Connect to Wi-Fi first";
+pub(crate) const NO_WORKER: &str = "The network worker isn't running";
+pub(crate) const OFFLINE: &str = "Connect to Wi-Fi first";
 
 impl Runtime {
-    fn abs_online(&self) -> bool {
+    pub(crate) fn abs_online(&self) -> bool {
         matches!(
             self.ui.wifi.status,
             WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
@@ -209,6 +213,7 @@ impl Runtime {
             self.ui.audiobookshelf = view;
             self.dirty.mark_render();
         }
+        self.audiobookshelf_libraries();
     }
 
     /// Answers from the worker; those to an older request than the newest are dropped.
@@ -228,6 +233,7 @@ impl Runtime {
             }
             self.audiobookshelf_view();
         }
+        self.audiobookshelf_browse_tick();
         if self.audiobookshelf.import_waiting && self.abs_online() {
             self.audiobookshelf_import();
         }
@@ -381,6 +387,8 @@ impl Runtime {
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
+                self.audiobookshelf_forget_covers();
+                let a = &mut self.audiobookshelf;
                 a.check = Check::Untested;
                 self.audiobookshelf_saved("Couldn't save the change")?;
                 self.model.navigation.focus = 0;
@@ -411,6 +419,15 @@ impl Runtime {
                 self.audiobookshelf_saved("Couldn't save the setting")?;
             }
             AudiobookshelfRequest::ClearCache => self.audiobookshelf_clear_cache(),
+            AudiobookshelfRequest::Browse { library, read } => {
+                self.audiobookshelf_browse(library, read);
+            }
+            AudiobookshelfRequest::SetFinished { item, finished } => {
+                self.audiobookshelf_progress(BrowseCall::Finish { item, finished })?;
+            }
+            AudiobookshelfRequest::HideFromContinue { progress } => {
+                self.audiobookshelf_progress(BrowseCall::Hide { progress })?;
+            }
         }
         self.audiobookshelf_view();
         self.dirty.mark_render();

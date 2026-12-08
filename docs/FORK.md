@@ -653,3 +653,43 @@ Code: `crates/reborn-platform/src/audiobookshelf_account.rs` (state file, import
 `app/reborn/src/audiobookshelf.rs` (worker, sign-in, import, what the page shows),
 `crates/reborn-ui/src/pages.rs` (`audiobookshelf`), `crates/reborn-ui/src/audiobookshelf_tests.rs`. Settings >
 Library now holds eight rows.
+
+## Audiobookshelf browse UI
+
+Code: `crates/reborn-core/src/audiobookshelf.rs` (`AbsRead`, the one read each page asks for),
+`crates/reborn-ui/src/audiobookshelf_browse.rs` (page state), `audiobookshelf_select.rs` (what Select, menus,
+search and paging do), `pages/abs_browse.rs` (rows), `views_audiobookshelf.rs` (the cover lists and the book
+header), `app/reborn/src/audiobookshelf_browse.rs` (the worker, record building, covers).
+
+Home has an "Audiobookshelf" place (key `audiobookshelf_library`), shown once an account exists and unless
+taken off in Customize > Home Menu; like Navidrome's it is appended after the saved order. It opens the root of
+the first visible library (`State::visible_libraries()`); with more than one library the root's first row,
+Library, switches (the pages of the old one are forgotten).
+
+- Book library root: Continue Listening, Recently Added, Continue Series (the server's shelves), Books (sorted
+  by Title, Author, Recently Added or Longest First, 100 per batch as the list is scrolled), Authors,
+  Narrators, Series (in series order, from the sequence the book carries), Collections, Playlists, Search
+  (keyboard; results by books, authors, series, narrators and episodes).
+- Podcast library root: Podcasts (100 per batch) and Latest Episodes; a podcast opens its episodes.
+- Book page: cover, title, author, narrator, series and place, length and progress (`Chapter 3 of 12 · 45 %`),
+  Chapters (the chapter the listener is in is marked), Mark Finished / Mark Not Finished and Remove from
+  Continue Listening. The same Mark Finished and Remove choices are on the hold menu of a book row. The pages
+  show the change at once and the request goes to the server afterwards (`SetFinished`, `HideFromContinue`).
+- A skin without a cover list shows a book's header as facts above the actions.
+- Letters (hold-and-turn, A to Z) work on the Title sort, Authors, Narrators, Series, Collections and Podcasts.
+- Every read is one `Effect::Audiobookshelf(Browse { library, read })`. The worker keeps the newest call per
+  read and drops an older answer; each answer carries the account's tokens as the call left them and the tick
+  saves a refresh. Pages stay in memory (32, the oldest touched dropped first) and are forgotten when the list
+  of visible libraries changes or the account signs out.
+- Covers: `audiobookshelf:item:ID` and `audiobookshelf:author:ID` addresses, fetched by the same worker into
+  `<root>/cache/audiobookshelf-covers/` and decoded like radio logos; sign-out clears that cache. A cover that
+  cannot be had is not asked for again.
+- Preview: `app/reborn/src/bin/preview/audiobookshelf.rs` adds the `96a` to `96p` cases (Home, the roots,
+  Continue Listening, Books, a book, its chapters, authors, an author, a series, search, loading, error,
+  offline, the library picker and a row menu).
+
+Hooks for the later steps: the book page's `book_actions` (`pages/abs_browse.rs`) and `abs_context_rows`
+(`audiobookshelf_select.rs`) are where Continue / Play and Start Over (streaming), Download, Bookmarks and Add
+to Playlist go; `AbsBook::downloaded` draws the Downloaded mark on rows, and the Downloaded row of the root
+comes with the download step (nothing sets the flag yet); an episode row has no Select action until podcast
+playback exists. A playlist that holds episodes lists only its books for now.

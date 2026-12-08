@@ -11,6 +11,8 @@ use reborn_ui::{BluetoothDeviceView, BluetoothView, NetworkView, Ui, WifiStatus,
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 
+#[path = "preview/audiobookshelf.rs"]
+mod preview_audiobookshelf;
 #[path = "preview/buttons.rs"]
 mod preview_buttons;
 #[path = "preview/radio.rs"]
@@ -2178,6 +2180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         nd_on
     );
+    cases.extend(preview_audiobookshelf::cases(at, home_focus));
     // Streaming playback: Now Playing says where the song comes from, and the menus play.
     fn nd_playing(cached: bool) -> impl Fn(&mut Ui, &mut AppModel) {
         move |ui, m| {
@@ -3317,6 +3320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut keys: Vec<u64> = tracks().iter().map(reborn_ui::art_key).collect();
     keys.extend(navidrome_cover_keys());
+    keys.extend(preview_audiobookshelf::cover_keys());
     keys.push(reborn_core::logo_key(SUBWAVE_COVER));
     let mut home = vec![];
     for (name, mut m, setup) in cases {

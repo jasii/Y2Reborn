@@ -38,6 +38,8 @@ pub enum Purpose {
     LibrarySearch,
     /// Searching the Navidrome server.
     NavidromeSearch,
+    /// Searching the Audiobookshelf server.
+    AudiobookshelfSearch,
     /// A new playlist's name, or a playlist's new name.
     PlaylistNew,
     PlaylistRename,
@@ -95,7 +97,10 @@ impl Purpose {
             Self::WifiPassword { .. } => 63,
             // An SSID: up to 32 bytes.
             Self::WifiName => 32,
-            Self::RadioSearch | Self::LibrarySearch | Self::NavidromeSearch => 40,
+            Self::RadioSearch
+            | Self::LibrarySearch
+            | Self::NavidromeSearch
+            | Self::AudiobookshelfSearch => 40,
             Self::PlaylistNew | Self::PlaylistRename => 60,
             Self::LastFmUser => 32,
             Self::LastFmPassword { .. } => 64,
@@ -131,7 +136,10 @@ impl Purpose {
         match self {
             Self::WifiPassword { .. } => "Join",
             Self::WifiName => "Next",
-            Self::RadioSearch | Self::LibrarySearch | Self::NavidromeSearch => "Search",
+            Self::RadioSearch
+            | Self::LibrarySearch
+            | Self::NavidromeSearch
+            | Self::AudiobookshelfSearch => "Search",
             Self::PlaylistNew => "Create",
             Self::PlaylistRename => "Rename",
             Self::LastFmUser => "Next",
@@ -159,6 +167,7 @@ impl Purpose {
             Self::RadioSearch => "Radio Search".into(),
             Self::LibrarySearch => "Search".into(),
             Self::NavidromeSearch => "Navidrome Search".into(),
+            Self::AudiobookshelfSearch => "Audiobookshelf Search".into(),
             Self::PlaylistNew => "New Playlist".into(),
             Self::PlaylistRename => "Rename Playlist".into(),
             Self::LastFmUser => "Last.fm Username".into(),
@@ -188,6 +197,7 @@ impl Purpose {
             Self::WifiName => "Network name".into(),
             Self::RadioSearch => "Station name".into(),
             Self::LibrarySearch | Self::NavidromeSearch => "Artist, album or song".into(),
+            Self::AudiobookshelfSearch => "Title, author or series".into(),
             Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
             Self::LastFmUser => "Username".into(),
             Self::LastFmPassword { username } => format!("Password for “{username}”"),

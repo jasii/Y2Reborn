@@ -1,0 +1,363 @@
+//! What Select does on the Audiobookshelf browse pages, their menus, search and paging.
+use crate::audiobookshelf_browse::{
+    named, AbsBook, AbsData, AbsEntry, AbsProgress, AbsRead, CONTINUE_LISTENING,
+};
+use crate::*;
+use reborn_core::{AbsSort, AudiobookshelfRequest as Request};
+
+pub(crate) fn is_abs_screen(screen: Screen) -> bool {
+    matches!(
+        screen,
+        Screen::AudiobookshelfRoot
+            | Screen::AudiobookshelfList
+            | Screen::AudiobookshelfBook
+            | Screen::AudiobookshelfChapters
+            | Screen::AudiobookshelfSearch
+    )
+}
+
+/// The filter of a row key that opens a page (`abs_list:FILTER`, `abs_book:FILTER`).
+pub(crate) fn opened<'a>(key: &'a str, prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(prefix)
+}
+
+/// The id of the book a page or row filter names.
+fn book_id(filter: &str) -> Option<String> {
+    match AbsRead::from_filter(filter)? {
+        AbsRead::Book(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// A book row's key.
+pub(crate) fn book_key(book: &AbsBook) -> String {
+    let read = if book.podcast {
+        AbsRead::Podcast(book.id.clone())
+    } else {
+        AbsRead::Book(book.id.clone())
+    };
+    let prefix = if book.podcast {
+        "abs_list:"
+    } else {
+        "abs_book:"
+    };
+    format!("{prefix}{}", named(&read.key(), &book.title))
+}
+
+impl Ui {
+    /// The read that fills the Audiobookshelf page on screen; none for pages that need no server.
+    pub fn abs_read(&self, m: &AppModel) -> Option<AbsRead> {
+        let filter = m.navigation.filter.as_str();
+        match m.screen {
+            Screen::AudiobookshelfList
+            | Screen::AudiobookshelfBook
+            | Screen::AudiobookshelfChapters => AbsRead::from_filter(filter),
+            Screen::AudiobookshelfSearch => Some(AbsRead::Search(filter.to_owned())),
+            _ => None,
+        }
+    }
+
+    /// Ask for a read and note that the page waits for it.
+    fn abs_ask(&mut self, read: AbsRead) -> Effect {
+        let Some(library) = self.abs.library().map(|l| l.id.clone()) else {
+            return Effect::None;
+        };
+        self.abs.asking(&read);
+        Effect::Audiobookshelf(Request::Browse { library, read })
+    }
+
+    /// Open a page and read what it shows.
+    fn abs_open(&mut self, m: &mut AppModel, screen: Screen, filter: &str) -> Effect {
+        Self::go(m, screen, filter);
+        match self.abs_read(m) {
+            Some(read) => self.abs_ask(read),
+            None => Effect::None,
+        }
+    }
+
+    /// Select on an Audiobookshelf page.
+    pub(crate) fn abs_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        match key {
+            "abs_libraries" => Self::go(m, Screen::AudiobookshelfList, "libraries"),
+            "abs_sorts" => Self::go(m, Screen::AudiobookshelfList, "sorts"),
+            "abs_search" | "abs_search_again" => {
+                let typed = if key == "abs_search_again" {
+                    m.navigation.filter.clone()
+                } else {
+                    self.abs.query.clone()
+                };
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::AudiobookshelfSearch,
+                    typed,
+                ));
+            }
+            "abs_retry" | "abs_more_retry" => {
+                let read = match self.abs_next_batch(m) {
+                    Some(read) if key == "abs_more_retry" => Some(read),
+                    _ => self.abs_read(m),
+                };
+                if let Some(read) = read {
+                    return self.abs_ask(read);
+                }
+            }
+            "abs_wifi" => Self::go(m, Screen::Wifi, ""),
+            "abs_settings" => Self::go(m, Screen::Audiobookshelf, ""),
+            "abs_chapters" => {
+                let filter = m.navigation.filter.clone();
+                Self::go(m, Screen::AudiobookshelfChapters, filter);
+            }
+            "abs_finish" | "abs_unfinish" => {
+                return self.abs_set_finished(m, None, key == "abs_finish")
+            }
+            "abs_hide" => return self.abs_hide(m, None),
+            _ => return self.abs_open_item(m, key),
+        }
+        Effect::None
+    }
+
+    /// Select on a row that opens something.
+    fn abs_open_item(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        if let Some(id) = key.strip_prefix("abs_pick:") {
+            self.abs.choose(id);
+            Self::back(m);
+            return Effect::None;
+        }
+        if let Some(filter) = opened(key, "abs_list:") {
+            return self.abs_open(m, Screen::AudiobookshelfList, filter);
+        }
+        if let Some(filter) = opened(key, "abs_book:") {
+            return self.abs_open(m, Screen::AudiobookshelfBook, filter);
+        }
+        Effect::None
+    }
+
+    /// Mark a book finished or not: the pages change now, the server is told. `row`: the book
+    /// of a menu's row; else the book page on screen.
+    fn abs_set_finished(&mut self, m: &mut AppModel, row: Option<&str>, finished: bool) -> Effect {
+        let id = row
+            .and_then(book_id_of_key)
+            .or_else(|| book_id(&m.navigation.filter));
+        let Some(item) = id else {
+            return Effect::None;
+        };
+        self.abs.set_finished(&item, finished);
+        Effect::Audiobookshelf(Request::SetFinished { item, finished })
+    }
+
+    /// Take a book off Continue Listening.
+    fn abs_hide(&mut self, m: &mut AppModel, row: Option<&str>) -> Effect {
+        let id = row
+            .and_then(book_id_of_key)
+            .or_else(|| book_id(&m.navigation.filter));
+        let progress = id
+            .and_then(|id| self.abs.find_book(&id))
+            .and_then(|b| b.progress.as_ref())
+            .map(|p| p.id.clone());
+        let Some(progress) = progress else {
+            return Effect::None;
+        };
+        self.abs.forget_continue(&progress);
+        Effect::Audiobookshelf(Request::HideFromContinue { progress })
+    }
+
+    /// The menu of a book row: Mark Finished and Remove from Continue Listening. The actions
+    /// that play, download, bookmark and add to a playlist come with their own steps.
+    pub(crate) fn abs_context_rows(&self, key: &str) -> Vec<Item> {
+        let Some(book) = book_id_of_key(key).and_then(|id| self.abs.find_book(&id)) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let finished = book.progress.as_ref().is_some_and(|p| p.finished);
+        rows.push(if finished {
+            Item::new("Mark Not Finished", "abs_unfinish")
+        } else {
+            Item::new("Mark Finished", "abs_finish")
+        });
+        if on_continue_listening(book.progress.as_ref()) {
+            rows.push(Item::new("Remove from Continue Listening", "abs_hide"));
+        }
+        rows
+    }
+
+    /// A choice of a book row's menu.
+    pub(crate) fn abs_context_action(
+        &mut self,
+        m: &mut AppModel,
+        key: &str,
+        choice: &str,
+    ) -> Effect {
+        Self::close_modal(m);
+        match choice {
+            "abs_finish" | "abs_unfinish" => {
+                self.abs_set_finished(m, Some(key), choice == "abs_finish")
+            }
+            "abs_hide" => self.abs_hide(m, Some(key)),
+            _ => Effect::None,
+        }
+    }
+
+    /// The words of the Search keyboard were typed: search for them.
+    pub(crate) fn abs_search(&mut self, m: &mut AppModel, query: String) -> Effect {
+        self.keyboard = None;
+        self.abs.query.clone_from(&query);
+        // A search from a results page replaces it.
+        if m.screen == Screen::AudiobookshelfSearch {
+            Self::back(m);
+        }
+        self.abs_open(m, Screen::AudiobookshelfSearch, &query)
+    }
+
+    /// The next batch of the list on screen, if it is one that is paged and was read.
+    fn abs_next_batch(&self, m: &AppModel) -> Option<AbsRead> {
+        if m.screen != Screen::AudiobookshelfList {
+            return None;
+        }
+        let read = self.abs_read(m)?;
+        let entry = self.abs.entry(&read.key())?;
+        let paged = matches!(read, AbsRead::Books { .. } | AbsRead::Podcasts { .. });
+        (paged && entry.data.is_some()).then(|| read.at(entry.next))
+    }
+
+    /// As the listener scrolls a long list towards its end, the next batch is asked for.
+    pub(crate) fn abs_paging(&mut self, m: &AppModel) -> Option<Effect> {
+        let read = self.abs_next_batch(m)?;
+        let entry = self.abs.entry(&read.key())?;
+        let near_end = m.navigation.focus + 10 >= entry_len(entry);
+        if !entry.more || entry.asking || entry.error.is_some() || !near_end {
+            return None;
+        }
+        Some(self.abs_ask(read))
+    }
+
+    /// Whether the list on screen reads A to Z (its rows have letters).
+    pub(crate) fn abs_lettered(m: &AppModel) -> bool {
+        m.screen == Screen::AudiobookshelfList
+            && matches!(
+                AbsRead::from_filter(&m.navigation.filter),
+                Some(
+                    AbsRead::Books {
+                        sort: AbsSort::Title,
+                        ..
+                    } | AbsRead::Podcasts { .. }
+                        | AbsRead::Authors
+                        | AbsRead::Narrators
+                        | AbsRead::SeriesList
+                        | AbsRead::Collections
+                )
+            )
+    }
+
+    /// The letter row `index` of the list on screen files under.
+    pub(crate) fn abs_letter(&self, m: &AppModel, index: usize) -> Option<char> {
+        if !Self::abs_lettered(m) {
+            return None;
+        }
+        let rows = self.rows(m, &[]);
+        let label = &rows.get(index).filter(|r| r.enabled)?.label;
+        Some(crate::initial(label, letter_screen(&m.navigation.filter)))
+    }
+
+    /// Where a letter jump from the focused row lands.
+    pub(crate) fn abs_letter_step(&self, m: &AppModel, forward: bool) -> Option<usize> {
+        if !Self::abs_lettered(m) {
+            return None;
+        }
+        let rows = self.rows(m, &[]);
+        let screen = letter_screen(&m.navigation.filter);
+        let letters: Vec<Option<char>> = rows
+            .iter()
+            .map(|r| r.enabled.then(|| crate::initial(&r.label, screen)))
+            .collect();
+        let from = m.navigation.focus.min(letters.len().checked_sub(1)?);
+        let here = letters[from]?;
+        if forward {
+            let next = (from + 1..letters.len()).find(|i| letters[*i] != Some(here));
+            return Some(next.unwrap_or(letters.len() - 1));
+        }
+        let mut first = from;
+        while first > 0 && letters[first - 1] == Some(here) {
+            first -= 1;
+        }
+        if first < from || first == 0 {
+            return Some(first);
+        }
+        let before = letters[first - 1];
+        let mut i = first - 1;
+        while i > 0 && letters[i - 1] == before {
+            i -= 1;
+        }
+        Some(i)
+    }
+}
+
+/// Authors and narrators file by their names; the rest by titles.
+fn letter_screen(filter: &str) -> Screen {
+    match AbsRead::from_filter(filter) {
+        Some(AbsRead::Authors | AbsRead::Narrators) => Screen::Artists,
+        _ => Screen::AudiobookshelfList,
+    }
+}
+
+/// The id of the book a row key names (`abs_book:book:ID\u{1f}Title`).
+fn book_id_of_key(key: &str) -> Option<String> {
+    book_id(key.strip_prefix("abs_book:")?)
+}
+
+/// A book with progress that Continue Listening still shows.
+pub(crate) fn on_continue_listening(progress: Option<&AbsProgress>) -> bool {
+    progress.is_some_and(|p| !p.hidden && !p.finished && p.percent > 0)
+}
+
+fn entry_len(entry: &AbsEntry) -> usize {
+    match &entry.data {
+        Some(AbsData::Books(books)) => books.len(),
+        _ => 0,
+    }
+}
+
+/// The shelf of books being listened to, as a list's filter.
+pub(crate) fn continue_listening_filter() -> String {
+    named(
+        &AbsRead::Shelf(CONTINUE_LISTENING.into()).key(),
+        "Continue Listening",
+    )
+}
+
+/// The cover a row shows, as the application fetches it: `item:ID` for a book or a podcast,
+/// `author:ID` for an author.
+pub(crate) fn cover_of_key(key: &str) -> Option<String> {
+    if let Some(filter) = key.strip_prefix("abs_book:") {
+        return book_id(filter).map(|id| format!("item:{id}"));
+    }
+    match AbsRead::from_filter(key.strip_prefix("abs_list:")?)? {
+        AbsRead::Podcast(id) => Some(format!("item:{id}")),
+        AbsRead::Author(id) => Some(format!("author:{id}")),
+        _ => None,
+    }
+}
+
+/// The title of an Audiobookshelf list, book or chapter page: the name its filter carries, else
+/// what the list is.
+pub(crate) fn title(m: &AppModel) -> String {
+    let filter = m.navigation.filter.as_str();
+    let name = filter.split_once('\u{1f}').map_or("", |(_, name)| name);
+    if m.screen == Screen::AudiobookshelfChapters {
+        return "Chapters".into();
+    }
+    if !name.is_empty() {
+        return name.to_owned();
+    }
+    match AbsRead::from_filter(filter) {
+        _ if filter == "libraries" => "Library".into(),
+        _ if filter == "sorts" => "Books".into(),
+        Some(AbsRead::Books { sort, .. }) => format!("Books by {}", sort.label()),
+        Some(AbsRead::Podcasts { .. }) => "Podcasts".into(),
+        Some(AbsRead::Authors) => "Authors".into(),
+        Some(AbsRead::Narrators) => "Narrators".into(),
+        Some(AbsRead::SeriesList) => "Series".into(),
+        Some(AbsRead::Collections) => "Collections".into(),
+        Some(AbsRead::Playlists) => "Playlists".into(),
+        Some(AbsRead::Episodes) => "Latest Episodes".into(),
+        _ => "Audiobookshelf".into(),
+    }
+}

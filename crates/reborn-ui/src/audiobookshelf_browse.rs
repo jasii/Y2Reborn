@@ -1,0 +1,468 @@
+//! Browsing an Audiobookshelf library: what the server answered for each page and the page's
+//! state while the answer is on the way. What Select does on these pages is in
+//! `audiobookshelf_select`.
+pub use reborn_core::AbsRead;
+use std::collections::HashMap;
+
+pub use crate::navidrome_browse::{named, OFFLINE};
+
+/// The first part of a cover's address in `Ui::take_wanted_logos`; the application fetches what
+/// follows it (`item:ID` or `author:ID`) from the server.
+pub const COVER_PREFIX: &str = "audiobookshelf:";
+
+/// The thumbnail key and address of a cover (`what`: `item:ID` or `author:ID`).
+pub fn cover_address(what: &str) -> (u64, String) {
+    let address = format!("{COVER_PREFIX}{what}");
+    (reborn_core::logo_key(&address), address)
+}
+
+/// How far the listener is in a book or an episode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsProgress {
+    /// The server's id of this progress (what Remove from Continue Listening names).
+    pub id: String,
+    /// 0 to 100.
+    pub percent: u8,
+    /// Seconds into the whole book.
+    pub seconds: u32,
+    pub finished: bool,
+    /// Taken off Continue Listening.
+    pub hidden: bool,
+}
+
+/// A book (or podcast) as a row shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsBook {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub narrator: String,
+    /// The series it belongs to, and its place in it.
+    pub series: String,
+    pub sequence: String,
+    pub seconds: u32,
+    pub progress: Option<AbsProgress>,
+    /// The book is on the player (downloads come with a later step; nothing sets this yet).
+    pub downloaded: bool,
+    /// A podcast: its page lists episodes.
+    pub podcast: bool,
+    /// Episodes of a podcast.
+    pub episodes: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsChapter {
+    pub title: String,
+    /// Seconds from the start of the book.
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One book's page: what its header says and its chapters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsBookPage {
+    pub book: AbsBook,
+    pub subtitle: String,
+    pub chapters: Vec<AbsChapter>,
+}
+
+impl AbsBookPage {
+    /// The chapter a place in the book falls in.
+    pub fn chapter_at(&self, seconds: u32) -> Option<usize> {
+        self.chapters
+            .iter()
+            .rposition(|c| c.start <= seconds)
+            .filter(|_| !self.chapters.is_empty())
+    }
+
+    /// "Chapter 3 of 12 \u{b7} 45 %", "Finished", or nothing for a book not begun.
+    pub fn progress_line(&self) -> String {
+        let Some(progress) = &self.book.progress else {
+            return String::new();
+        };
+        if progress.finished {
+            return "Finished".to_owned();
+        }
+        let percent = format!("{} %", progress.percent);
+        match self.chapter_at(progress.seconds) {
+            Some(at) => format!(
+                "Chapter {} of {} \u{b7} {percent}",
+                at + 1,
+                self.chapters.len()
+            ),
+            None => percent,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsAuthor {
+    pub id: String,
+    pub name: String,
+    pub books: u32,
+}
+
+/// A narrator, as the server counts them: by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsName {
+    pub name: String,
+    pub books: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsSeries {
+    pub id: String,
+    pub name: String,
+    pub books: u32,
+    pub seconds: u32,
+}
+
+/// A collection or a playlist in a list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsGroup {
+    pub id: String,
+    pub name: String,
+    pub books: u32,
+    pub seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsEpisode {
+    pub id: String,
+    /// The podcast it belongs to.
+    pub show_id: String,
+    pub title: String,
+    pub show: String,
+    pub seconds: u32,
+    /// Seconds since the Unix epoch.
+    pub published: Option<i64>,
+    pub progress: Option<AbsProgress>,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsFound {
+    pub books: Vec<AbsBook>,
+    pub podcasts: Vec<AbsBook>,
+    pub authors: Vec<AbsAuthor>,
+    pub series: Vec<AbsSeries>,
+    pub narrators: Vec<AbsName>,
+    pub episodes: Vec<AbsEpisode>,
+}
+
+impl AbsFound {
+    pub fn is_empty(&self) -> bool {
+        self.books.is_empty()
+            && self.podcasts.is_empty()
+            && self.authors.is_empty()
+            && self.series.is_empty()
+            && self.narrators.is_empty()
+            && self.episodes.is_empty()
+    }
+}
+
+/// An author's page: their series, then their books.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsAuthorPage {
+    pub series: Vec<AbsSeries>,
+    pub books: Vec<AbsBook>,
+}
+
+/// What a read returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AbsData {
+    Books(Vec<AbsBook>),
+    Authors(Vec<AbsAuthor>),
+    Narrators(Vec<AbsName>),
+    Series(Vec<AbsSeries>),
+    Groups(Vec<AbsGroup>),
+    Episodes(Vec<AbsEpisode>),
+    Author(AbsAuthorPage),
+    Book(Box<AbsBookPage>),
+    Found(AbsFound),
+}
+
+/// An answer from the server, ready to be shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbsDelivered {
+    pub read: AbsRead,
+    pub data: AbsData,
+    /// The server may hold more after this batch.
+    pub more: bool,
+    /// Where the next batch starts (the items the server sent so far).
+    pub next: u32,
+}
+
+/// A library of the server as the browse pages list it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbsLibrary {
+    pub id: String,
+    pub name: String,
+    pub podcasts: bool,
+}
+
+/// One page: what is shown, or why not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbsEntry {
+    pub data: Option<AbsData>,
+    /// Why the last request failed.
+    pub error: Option<String>,
+    /// A further batch is on the way.
+    pub asking: bool,
+    /// The server may hold more after the items here.
+    pub more: bool,
+    /// Where the next batch starts.
+    pub next: u32,
+    /// When the page was last asked for or answered (the oldest pages are dropped first).
+    stamp: u64,
+}
+
+/// The most pages kept; a longer browse drops the ones touched longest ago.
+const KEPT: usize = 32;
+
+#[derive(Clone, Debug, Default)]
+pub struct AbsBrowse {
+    libraries: Vec<AbsLibrary>,
+    chosen: Option<String>,
+    entries: HashMap<String, AbsEntry>,
+    stamp: u64,
+    /// The words last typed in Search.
+    pub query: String,
+}
+
+impl AbsBrowse {
+    /// Everything forgotten (sign out).
+    pub fn clear(&mut self) {
+        *self = AbsBrowse::default();
+    }
+
+    /// The libraries the browse pages show; the pages are forgotten when the list changed.
+    pub fn set_libraries(&mut self, libraries: Vec<AbsLibrary>) {
+        if libraries != self.libraries {
+            self.entries.clear();
+            self.libraries = libraries;
+        }
+    }
+
+    pub fn libraries(&self) -> &[AbsLibrary] {
+        &self.libraries
+    }
+
+    /// The library the pages show: the one chosen, else the first.
+    pub fn library(&self) -> Option<&AbsLibrary> {
+        self.chosen
+            .as_deref()
+            .and_then(|id| self.libraries.iter().find(|l| l.id == id))
+            .or_else(|| self.libraries.first())
+    }
+
+    /// Show another library; the pages of the old one are forgotten.
+    pub fn choose(&mut self, id: &str) {
+        if self.library().is_some_and(|l| l.id == id) || !self.libraries.iter().any(|l| l.id == id)
+        {
+            return;
+        }
+        self.chosen = Some(id.to_owned());
+        self.entries.clear();
+    }
+
+    pub fn entry(&self, key: &str) -> Option<&AbsEntry> {
+        self.entries.get(key)
+    }
+
+    /// The book with this id from whichever page holds it.
+    pub fn find_book(&self, id: &str) -> Option<&AbsBook> {
+        let page = self.book_page(id).map(|p| &p.book);
+        page.or_else(|| {
+            self.entries.values().find_map(|e| match e.data.as_ref()? {
+                AbsData::Books(books) => books.iter().find(|b| b.id == id),
+                AbsData::Author(page) => page.books.iter().find(|b| b.id == id),
+                AbsData::Found(found) => found.books.iter().find(|b| b.id == id),
+                _ => None,
+            })
+        })
+    }
+
+    pub fn book_page(&self, id: &str) -> Option<&AbsBookPage> {
+        match self
+            .entries
+            .get(&AbsRead::Book(id.to_owned()).key())?
+            .data
+            .as_ref()?
+        {
+            AbsData::Book(page) => Some(page),
+            _ => None,
+        }
+    }
+
+    fn touch(&mut self, key: &str) -> &mut AbsEntry {
+        self.stamp += 1;
+        if self.entries.len() >= KEPT && !self.entries.contains_key(key) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.stamp)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        let entry = self.entries.entry(key.to_owned()).or_default();
+        entry.stamp = self.stamp;
+        entry
+    }
+
+    /// A request goes out: a page that is here stays while it is read again, and a further
+    /// batch shows as loading.
+    pub fn asking(&mut self, read: &AbsRead) {
+        let entry = self.touch(&read.key());
+        entry.error = None;
+        entry.asking = read.offset() > 0;
+    }
+
+    pub fn apply(&mut self, delivered: AbsDelivered) {
+        let AbsDelivered {
+            read,
+            data,
+            more,
+            next,
+        } = delivered;
+        let offset = read.offset();
+        let entry = self.touch(&read.key());
+        entry.asking = false;
+        entry.error = None;
+        entry.more = more;
+        entry.next = next;
+        match (data, entry.data.as_mut()) {
+            (AbsData::Books(new), Some(AbsData::Books(old))) if offset > 0 => {
+                for book in new {
+                    if !old.iter().any(|b| b.id == book.id) {
+                        old.push(book);
+                    }
+                }
+            }
+            (data, _) => entry.data = Some(data),
+        }
+    }
+
+    /// A request failed: the page shows `why`.
+    pub fn fail(&mut self, read: &AbsRead, why: String) {
+        let entry = self.touch(&read.key());
+        entry.asking = false;
+        entry.error = Some(why);
+    }
+
+    /// Change every book `is` picks, wherever the pages hold it.
+    fn each_book(&mut self, is: impl Fn(&AbsBook) -> bool, mut change: impl FnMut(&mut AbsBook)) {
+        let mut visit = |book: &mut AbsBook| {
+            if is(book) {
+                change(book);
+            }
+        };
+        for entry in self.entries.values_mut() {
+            match entry.data.as_mut() {
+                Some(AbsData::Books(books)) => books.iter_mut().for_each(&mut visit),
+                Some(AbsData::Author(page)) => page.books.iter_mut().for_each(&mut visit),
+                Some(AbsData::Book(page)) => visit(&mut page.book),
+                Some(AbsData::Found(found)) => {
+                    found.books.iter_mut().for_each(&mut visit);
+                    found.podcasts.iter_mut().for_each(&mut visit);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The listener marked a book finished, or not: the pages say so at once.
+    pub fn set_finished(&mut self, id: &str, finished: bool) {
+        self.each_book(
+            |book| book.id == id,
+            |book| {
+                let seconds = book.seconds;
+                let progress = book.progress.get_or_insert_with(|| AbsProgress {
+                    id: book.id.clone(),
+                    ..AbsProgress::default()
+                });
+                progress.finished = finished;
+                if finished {
+                    progress.percent = 100;
+                    progress.seconds = seconds;
+                } else if progress.percent >= 100 {
+                    progress.percent = 0;
+                    progress.seconds = 0;
+                }
+            },
+        );
+    }
+
+    /// The listener took a book off Continue Listening: the shelf drops it, and the pages that
+    /// show the book know it is off.
+    pub fn forget_continue(&mut self, progress_id: &str) {
+        let shelf = AbsRead::Shelf(CONTINUE_LISTENING.into()).key();
+        if let Some(AbsData::Books(books)) =
+            self.entries.get_mut(&shelf).and_then(|e| e.data.as_mut())
+        {
+            books.retain(|b| b.progress.as_ref().is_none_or(|p| p.id != progress_id));
+        }
+        self.each_book(
+            |book| book.progress.as_ref().is_some_and(|p| p.id == progress_id),
+            |book| {
+                if let Some(progress) = book.progress.as_mut() {
+                    progress.hidden = true;
+                }
+            },
+        );
+    }
+}
+
+/// The shelf of books being listened to.
+pub const CONTINUE_LISTENING: &str = "continue-listening";
+
+/// "12 h 5 min", "9 h", "45 min", "30 s"; nothing for no length.
+pub fn hours(seconds: u32) -> String {
+    match seconds {
+        0 => String::new(),
+        1..=59 => format!("{seconds} s"),
+        _ => {
+            let min = seconds.div_ceil(60);
+            if min >= 60 && min.is_multiple_of(60) {
+                format!("{} h", min / 60)
+            } else if min >= 60 {
+                format!("{} h {} min", min / 60, min % 60)
+            } else {
+                format!("{min} min")
+            }
+        }
+    }
+}
+
+/// "m:ss" or "h:mm:ss" of a place in a book.
+pub fn clock(seconds: u32) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// "2026-12-08" of a moment given in seconds since the Unix epoch (UTC).
+pub fn date_text(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    // Civil date from a day count (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
