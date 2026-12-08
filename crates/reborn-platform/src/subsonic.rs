@@ -1,0 +1,957 @@
+//! Subsonic / Navidrome client: request building, typed replies and downloads.
+//!
+//! The server speaks the Subsonic 1.16.1 JSON API with token authentication:
+//! every request carries `u` (user), `s` (a random salt) and `t`
+//! (`md5(password + salt)`), so the password itself is neither sent nor kept.
+//! As in [`crate::radio`], the network side is the spawned `curl` (TLS with
+//! certificate checks, redirects, timeouts); this module only builds URLs,
+//! reads the JSON and manages downloads. Nothing here logs or returns the
+//! token: every error text goes through [`redact`].
+
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// Identifies Navidrome entries in the play queue (`Track::source_id`).
+pub const SOURCE_ID: &str = "navidrome";
+/// The Subsonic API level this client speaks.
+pub const API_VERSION: &str = "1.16.1";
+/// The `c` parameter every request carries.
+pub const CLIENT_NAME: &str = "reborn-y2";
+const CURL: &str = "/usr/bin/curl";
+const USER_AGENT: &str = concat!("Y2Reborn/", env!("CARGO_PKG_VERSION"));
+/// A JSON reply larger than this is refused (a big library's artist index is a few MB).
+pub const JSON_MAX_BYTES: usize = 32_000_000;
+/// A track download slower than `STALL_BYTES_PER_SECOND` for this long is given up.
+const STALL_SECONDS: u32 = 30;
+const STALL_BYTES_PER_SECOND: u32 = 1024;
+const POLL: Duration = Duration::from_millis(100);
+/// Error replies that came with an HTTP 200 are small; larger files are audio.
+const ERROR_BODY_MAX: u64 = 65_536;
+
+fn curl() -> String {
+    std::env::var("REBORN_CURL").unwrap_or_else(|_| CURL.into())
+}
+
+// ------------------------------------------------------------------ errors
+
+/// Why a request failed. [`Display`](std::fmt::Display) gives text fit for the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The server address is not an http(s) URL.
+    InvalidUrl,
+    /// Subsonic code 40 (and 41): the user name or password is wrong.
+    WrongCredentials,
+    /// Subsonic code 50: the user may not do this.
+    NotAuthorized,
+    /// Subsonic code 70: the item does not exist.
+    NotFound,
+    /// Any other `status: failed` reply.
+    Api { code: i32, message: String },
+    /// curl exit 6: the host name did not resolve.
+    Dns,
+    /// curl exit 7: nothing listens there, or the network is down.
+    Connect,
+    /// curl exit 28: the server did not answer in time, or a download stalled.
+    Timeout,
+    /// The certificate or TLS handshake was refused.
+    Tls,
+    /// A non-success HTTP status (curl `--fail`).
+    Http(u16),
+    /// The reply exceeded [`JSON_MAX_BYTES`].
+    TooLarge,
+    /// The reply was not the JSON we expected.
+    BadResponse(String),
+    /// curl is missing or could not start.
+    Tool(String),
+    /// curl failed in another way (exit code, redacted detail).
+    Curl { code: i32, detail: String },
+    /// Reading or writing a local file failed.
+    Io(String),
+    /// The caller cancelled; a partial download stays resumable.
+    Cancelled,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::InvalidUrl => f.write_str("Not a valid server address."),
+            Error::WrongCredentials => f.write_str("Wrong user name or password."),
+            Error::NotAuthorized => f.write_str("This user is not allowed to do that."),
+            Error::NotFound => f.write_str("Not found on the server."),
+            Error::Api { code, message } => write!(f, "The server said: {message} ({code})"),
+            Error::Dns => f.write_str("Couldn't find the server. Check Wi-Fi."),
+            Error::Connect => f.write_str("Couldn't connect to the server."),
+            Error::Timeout => f.write_str("The server didn't answer."),
+            Error::Tls => f.write_str("The server's certificate isn't trusted."),
+            Error::Http(status) => write!(f, "The server refused the request ({status})."),
+            Error::TooLarge => f.write_str("The server's reply is too large."),
+            Error::BadResponse(why) => write!(f, "Not a Navidrome server reply: {why}"),
+            Error::Tool(why) => write!(f, "Network tool unavailable: {why}"),
+            Error::Curl { code, detail } => write!(f, "The request failed (curl {code}) {detail}"),
+            Error::Io(why) => write!(f, "Storage error: {why}"),
+            Error::Cancelled => f.write_str("Cancelled."),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn api_error(code: i32, message: &str) -> Error {
+    match code {
+        40 | 41 => Error::WrongCredentials,
+        50 => Error::NotAuthorized,
+        70 => Error::NotFound,
+        _ => Error::Api {
+            code,
+            message: redact(message),
+        },
+    }
+}
+
+fn curl_error(code: Option<i32>, stderr: &str) -> Error {
+    let detail = redact(stderr.trim());
+    match code {
+        Some(6) => Error::Dns,
+        Some(7) => Error::Connect,
+        Some(28) => Error::Timeout,
+        Some(35) | Some(51) | Some(58) | Some(59) | Some(60) | Some(77) => Error::Tls,
+        Some(63) => Error::TooLarge,
+        Some(22) => Error::Http(http_status(&detail)),
+        Some(code) => Error::Curl { code, detail },
+        None => Error::Tool("curl was stopped".into()),
+    }
+}
+
+/// The status number in curl's "The requested URL returned error: 404".
+fn http_status(detail: &str) -> u16 {
+    detail
+        .rsplit_once("error: ")
+        .map(|(_, tail)| {
+            tail.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+fn io_error(error: io::Error) -> Error {
+    Error::Io(error.to_string())
+}
+
+/// Hide the values of the `t`, `s` and `p` query parameters (token, salt, password).
+pub fn redact(text: &str) -> String {
+    const SECRET_KEYS: [&str; 3] = ["t=", "s=", "p="];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find(['?', '&']) {
+        let (before, from_mark) = rest.split_at(position);
+        out.push_str(before);
+        let (mark, after) = from_mark.split_at(1);
+        out.push_str(mark);
+        match SECRET_KEYS.iter().find(|key| after.starts_with(**key)) {
+            Some(key) => {
+                out.push_str(key);
+                out.push_str("<redacted>");
+                let value = &after[key.len()..];
+                let end = value
+                    .find(|c: char| matches!(c, '&' | '"' | '\'' | ')' | '>') || c.is_whitespace())
+                    .unwrap_or(value.len());
+                rest = &value[end..];
+            }
+            None => rest = after,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// ------------------------------------------------------------ credentials
+
+/// What is kept on disk for an account: never the password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credentials {
+    pub url: String,
+    pub user: String,
+    pub salt: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials { .. }")
+    }
+}
+
+/// `md5(password + salt)` as lowercase hex: the Subsonic `t` parameter.
+pub fn derive_token(password: &str, salt: &str) -> String {
+    let mut data = Vec::with_capacity(password.len() + salt.len());
+    data.extend_from_slice(password.as_bytes());
+    data.extend_from_slice(salt.as_bytes());
+    crate::lastfm::hex(&crate::lastfm::md5(&data))
+}
+
+/// A fresh random salt (16 hex characters from the kernel's random source).
+pub fn random_salt() -> Result<String, Error> {
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(io_error)?;
+    Ok(crate::lastfm::hex(&bytes))
+}
+
+impl Credentials {
+    /// Turn a typed or imported password into salt and token.
+    pub fn from_password(url: &str, user: &str, password: &str) -> Result<Credentials, Error> {
+        let salt = random_salt()?;
+        let token = derive_token(password, &salt);
+        Ok(Credentials {
+            url: url.to_string(),
+            user: user.to_string(),
+            salt,
+            token,
+        })
+    }
+}
+
+// ----------------------------------------------------------------- records
+
+/// The server's answer to `ping`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerInfo {
+    /// Subsonic API level.
+    pub version: String,
+    /// Server product ("navidrome").
+    #[serde(rename = "type")]
+    pub product: String,
+    pub server_version: String,
+    pub open_subsonic: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub album_count: u32,
+    pub cover_art: Option<String>,
+}
+
+/// An artist with their albums (`getArtist`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArtistDetail {
+    pub id: String,
+    pub name: String,
+    pub album_count: u32,
+    pub cover_art: Option<String>,
+    pub album: Vec<Album>,
+}
+
+/// One letter group of the artist index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ArtistIndex {
+    pub name: String,
+    pub artist: Vec<Artist>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Artists {
+    pub ignored_articles: String,
+    pub index: Vec<ArtistIndex>,
+}
+
+/// An album; `song` is filled by `getAlbum` only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Album {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub cover_art: Option<String>,
+    pub song_count: u32,
+    /// Seconds.
+    pub duration: u32,
+    pub year: Option<i32>,
+    pub genre: Option<String>,
+    pub created: Option<String>,
+    pub play_count: u32,
+    pub song: Vec<Song>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Song {
+    pub id: String,
+    pub title: String,
+    pub album: String,
+    pub album_id: Option<String>,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub track: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<i32>,
+    pub genre: Option<String>,
+    pub cover_art: Option<String>,
+    /// Bytes of the original file.
+    pub size: u64,
+    pub content_type: Option<String>,
+    /// File extension of the original ("flac", "mp3").
+    pub suffix: Option<String>,
+    /// Seconds.
+    pub duration: u32,
+    /// Kilobits per second.
+    pub bit_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    pub sampling_rate: Option<u32>,
+    pub channel_count: Option<u32>,
+    /// Path under the server's music folder.
+    pub path: Option<String>,
+    pub play_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub comment: Option<String>,
+    pub owner: Option<String>,
+    pub public: bool,
+    pub song_count: u32,
+    /// Seconds.
+    pub duration: u32,
+    pub created: Option<String>,
+    pub changed: Option<String>,
+    pub cover_art: Option<String>,
+    /// The tracks; filled by `getPlaylist` only.
+    pub entry: Vec<Song>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SearchResult {
+    pub artist: Vec<Artist>,
+    pub album: Vec<Album>,
+    pub song: Vec<Song>,
+}
+
+// ----------------------------------------------------------------- options
+
+/// Sort orders of `getAlbumList2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlbumList {
+    Random,
+    Newest,
+    Frequent,
+    Recent,
+    AlphabeticalByName,
+    AlphabeticalByArtist,
+    Starred,
+}
+
+impl AlbumList {
+    fn as_str(self) -> &'static str {
+        match self {
+            AlbumList::Random => "random",
+            AlbumList::Newest => "newest",
+            AlbumList::Frequent => "frequent",
+            AlbumList::Recent => "recent",
+            AlbumList::AlphabeticalByName => "alphabeticalByName",
+            AlbumList::AlphabeticalByArtist => "alphabeticalByArtist",
+            AlbumList::Starred => "starred",
+        }
+    }
+}
+
+/// How many of each kind `search3` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    pub artists: u32,
+    pub albums: u32,
+    pub songs: u32,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        SearchLimits {
+            artists: 20,
+            albums: 20,
+            songs: 40,
+        }
+    }
+}
+
+/// Transcoding and start offset of a `stream` request; all `None` streams the original.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    /// "opus", "mp3", ... ("raw" for the original).
+    pub format: Option<String>,
+    /// Kilobits per second ceiling (0 or `None`: the server's default).
+    pub max_bit_rate: Option<u32>,
+    /// Start this many seconds in (transcoded streams only).
+    pub time_offset: Option<u32>,
+}
+
+// -------------------------------------------------------------------- URLs
+
+/// Percent-encode everything except the RFC 3986 unreserved characters.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && url.len() <= 2048
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+// ------------------------------------------------------------------ client
+
+/// A Navidrome account: server address plus salted-token credentials.
+#[derive(Clone)]
+pub struct Client {
+    base: String,
+    user: String,
+    salt: String,
+    token: String,
+    curl: String,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+struct Status {
+    status: String,
+    error: Option<ApiError>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ApiError {
+    code: i32,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    #[serde(rename = "subsonic-response")]
+    response: T,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StatusEnvelope {
+    #[serde(rename = "subsonic-response")]
+    response: Status,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
+struct ArtistsBody {
+    artists: Artists,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ArtistBody {
+    artist: ArtistDetail,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AlbumBody {
+    album: Album,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AlbumListBody {
+    #[serde(rename = "albumList2")]
+    album_list: AlbumListInner,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AlbumListInner {
+    album: Vec<Album>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlaylistsBody {
+    playlists: PlaylistsInner,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlaylistsInner {
+    playlist: Vec<Playlist>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlaylistBody {
+    playlist: Playlist,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SearchBody {
+    #[serde(rename = "searchResult3")]
+    result: SearchResult,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PingBody {
+    version: String,
+    #[serde(rename = "type")]
+    product: String,
+    server_version: String,
+    open_subsonic: bool,
+}
+
+/// Check the reply's `status` and map `failed` to an [`Error`]; the payload is not read.
+fn check_status(body: &[u8]) -> Result<(), Error> {
+    let envelope: StatusEnvelope =
+        serde_json::from_slice(body).map_err(|e| Error::BadResponse(e.to_string()))?;
+    let status = envelope.response;
+    match status.status.as_str() {
+        "ok" => Ok(()),
+        "failed" => {
+            let error = status.error.unwrap_or_default();
+            Err(api_error(error.code, &error.message))
+        }
+        other => Err(Error::BadResponse(format!("status \"{}\"", redact(other)))),
+    }
+}
+
+/// Parse a reply: `status: failed` becomes an error, otherwise the payload `T`.
+fn parse_reply<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Error> {
+    check_status(body)?;
+    let envelope: Envelope<T> =
+        serde_json::from_slice(body).map_err(|e| Error::BadResponse(e.to_string()))?;
+    Ok(envelope.response)
+}
+
+impl Client {
+    /// An account from its stored parts. `url` is the server root, e.g. `https://music.example`.
+    pub fn new(url: &str, user: &str, salt: &str, token: &str) -> Result<Client, Error> {
+        let base = url.trim().trim_end_matches('/');
+        if !http_url(base) || user.is_empty() || salt.is_empty() || token.is_empty() {
+            return Err(Error::InvalidUrl);
+        }
+        Ok(Client {
+            base: base.to_string(),
+            user: user.to_string(),
+            salt: salt.to_string(),
+            token: token.to_string(),
+            curl: curl(),
+        })
+    }
+
+    pub fn from_credentials(credentials: &Credentials) -> Result<Client, Error> {
+        Client::new(
+            &credentials.url,
+            &credentials.user,
+            &credentials.salt,
+            &credentials.token,
+        )
+    }
+
+    /// Run curl through another program (tests).
+    #[cfg(test)]
+    fn with_curl(mut self, program: &str) -> Client {
+        self.curl = program.to_string();
+        self
+    }
+
+    /// `redact` plus this account's own salt and token wherever they appear.
+    fn scrub(&self, text: &str) -> String {
+        let text = redact(text);
+        text.replace(&self.token, "<redacted>")
+            .replace(&self.salt, "<redacted>")
+    }
+
+    fn scrub_error(&self, error: Error) -> Error {
+        match error {
+            Error::Api { code, message } => Error::Api {
+                code,
+                message: self.scrub(&message),
+            },
+            Error::BadResponse(why) => Error::BadResponse(self.scrub(&why)),
+            Error::Curl { code, detail } => Error::Curl {
+                code,
+                detail: self.scrub(&detail),
+            },
+            Error::Tool(why) => Error::Tool(self.scrub(&why)),
+            Error::Io(why) => Error::Io(self.scrub(&why)),
+            other @ (Error::InvalidUrl
+            | Error::WrongCredentials
+            | Error::NotAuthorized
+            | Error::NotFound
+            | Error::Dns
+            | Error::Connect
+            | Error::Timeout
+            | Error::Tls
+            | Error::Http(_)
+            | Error::TooLarge
+            | Error::Cancelled) => other,
+        }
+    }
+
+    /// `<base>/rest/<endpoint>?u=..&t=..&s=..&v=..&c=..&f=json&<params>`.
+    fn url(&self, endpoint: &str, params: &[(&str, String)]) -> String {
+        let mut url = format!(
+            "{}/rest/{endpoint}?u={}&t={}&s={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
+            self.base,
+            encode(&self.user),
+            encode(&self.token),
+            encode(&self.salt),
+        );
+        for (key, value) in params {
+            url.push('&');
+            url.push_str(key);
+            url.push('=');
+            url.push_str(&encode(value));
+        }
+        url
+    }
+
+    /// A call that returns JSON.
+    fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        endpoint: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, Error> {
+        let url = self.url(endpoint, params);
+        let body = fetch_json(&self.curl, &url).map_err(|e| self.scrub_error(e))?;
+        parse_reply(&body).map_err(|e| self.scrub_error(e))
+    }
+
+    // ---- calls
+
+    /// Check the server and the credentials.
+    pub fn ping(&self) -> Result<ServerInfo, Error> {
+        let body: PingBody = self.call("ping", &[])?;
+        Ok(ServerInfo {
+            version: body.version,
+            product: body.product,
+            server_version: body.server_version,
+            open_subsonic: body.open_subsonic,
+        })
+    }
+
+    pub fn artists(&self) -> Result<Artists, Error> {
+        Ok(self.call::<ArtistsBody>("getArtists", &[])?.artists)
+    }
+
+    pub fn artist(&self, id: &str) -> Result<ArtistDetail, Error> {
+        Ok(self
+            .call::<ArtistBody>("getArtist", &[("id", id.into())])?
+            .artist)
+    }
+
+    /// An album with its tracks.
+    pub fn album(&self, id: &str) -> Result<Album, Error> {
+        Ok(self
+            .call::<AlbumBody>("getAlbum", &[("id", id.into())])?
+            .album)
+    }
+
+    /// `size` albums (the server allows up to 500) from `offset`.
+    pub fn album_list(&self, kind: AlbumList, size: u32, offset: u32) -> Result<Vec<Album>, Error> {
+        let params = [
+            ("type", kind.as_str().to_string()),
+            ("size", size.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        Ok(self
+            .call::<AlbumListBody>("getAlbumList2", &params)?
+            .album_list
+            .album)
+    }
+
+    pub fn playlists(&self) -> Result<Vec<Playlist>, Error> {
+        Ok(self
+            .call::<PlaylistsBody>("getPlaylists", &[])?
+            .playlists
+            .playlist)
+    }
+
+    /// A playlist with its tracks.
+    pub fn playlist(&self, id: &str) -> Result<Playlist, Error> {
+        Ok(self
+            .call::<PlaylistBody>("getPlaylist", &[("id", id.into())])?
+            .playlist)
+    }
+
+    pub fn search(&self, query: &str, limits: SearchLimits) -> Result<SearchResult, Error> {
+        let params = [
+            ("query", query.to_string()),
+            ("artistCount", limits.artists.to_string()),
+            ("albumCount", limits.albums.to_string()),
+            ("songCount", limits.songs.to_string()),
+        ];
+        Ok(self.call::<SearchBody>("search3", &params)?.result)
+    }
+
+    /// Report a play. `submission = false` is a "now playing" notice; `time_ms` is the
+    /// Unix time in milliseconds the play started.
+    pub fn scrobble(&self, id: &str, time_ms: Option<u64>, submission: bool) -> Result<(), Error> {
+        let mut params = vec![
+            ("id", id.to_string()),
+            ("submission", submission.to_string()),
+        ];
+        if let Some(time) = time_ms {
+            params.push(("time", time.to_string()));
+        }
+        self.call::<PingBody>("scrobble", &params).map(|_| ())
+    }
+
+    // ---- URLs for the player and the downloader (not fetched here)
+
+    /// `stream` URL: the original, or a transcode when `options` ask for one.
+    pub fn stream_url(&self, id: &str, options: &StreamOptions) -> String {
+        let mut params = vec![("id", id.to_string())];
+        if let Some(format) = &options.format {
+            params.push(("format", format.clone()));
+        }
+        if let Some(rate) = options.max_bit_rate {
+            params.push(("maxBitRate", rate.to_string()));
+        }
+        if let Some(offset) = options.time_offset {
+            params.push(("timeOffset", offset.to_string()));
+        }
+        self.url("stream", &params)
+    }
+
+    /// `download` URL: the original file, never transcoded.
+    pub fn download_url(&self, id: &str) -> String {
+        self.url("download", &[("id", id.into())])
+    }
+
+    /// `getCoverArt` URL, scaled to at most `size` pixels when given.
+    pub fn cover_art_url(&self, id: &str, size: Option<u32>) -> String {
+        let mut params = vec![("id", id.to_string())];
+        if let Some(size) = size {
+            params.push(("size", size.to_string()));
+        }
+        self.url("getCoverArt", &params)
+    }
+
+    /// Fetch a [`stream_url`](Self::stream_url) or [`download_url`](Self::download_url) to
+    /// `dest`: written as `<dest>.part` (resumed when one is left over), then renamed.
+    /// `cancel` stops it early and keeps the partial file; `progress` gets the bytes so far.
+    /// Returns the file's size.
+    pub fn download_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64, Error> {
+        download(&self.curl, url, dest, cancel, progress).map_err(|e| self.scrub_error(e))
+    }
+}
+
+// -------------------------------------------------------------------- curl
+
+/// The player's curl for http(s) only: redirects (at most five), no other protocol.
+fn curl_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args([
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-redirs",
+            "5",
+        ])
+        .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
+        .args(["--user-agent", USER_AGENT, "--connect-timeout", "10"]);
+    command
+}
+
+fn read_stderr(child: &mut Child) -> String {
+    let mut text = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        // A curl error line is short; the cap only guards against a runaway.
+        let _ = stderr.take(8192).read_to_end(&mut text);
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// GET a JSON reply, bounded in size and time.
+fn fetch_json(program: &str, url: &str) -> Result<Vec<u8>, Error> {
+    let mut command = curl_command(program);
+    command
+        .args(["--fail", "--max-time", "20"])
+        .args(["--max-filesize", &JSON_MAX_BYTES.to_string()])
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| Error::Tool(e.to_string()))?;
+    let mut body = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        // `--max-filesize` needs a Content-Length; this cap holds for chunked replies too.
+        let read = stdout
+            .take(JSON_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut body);
+        if let Err(e) = read {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io_error(e));
+        }
+    }
+    if body.len() > JSON_MAX_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::TooLarge);
+    }
+    let stderr = read_stderr(&mut child);
+    let status = child.wait().map_err(io_error)?;
+    if status.success() {
+        Ok(body)
+    } else {
+        Err(curl_error(status.code(), &stderr))
+    }
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Whether the failed download should start over instead of resuming: the server
+/// refused the range (416, or curl's "no byte ranges" exit 33).
+fn restart_wanted(error: &Error) -> bool {
+    matches!(error, Error::Http(416) | Error::Curl { code: 33, .. })
+}
+
+fn download(
+    program: &str,
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, Error> {
+    if !http_url(url) {
+        return Err(Error::InvalidUrl);
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let part = part_path(dest);
+    let mut outcome = download_once(program, url, &part, cancel, progress);
+    if matches!(&outcome, Err(error) if restart_wanted(error)) {
+        let _ = fs::remove_file(&part);
+        outcome = download_once(program, url, &part, cancel, progress);
+    }
+    let content_type = outcome?;
+    if let Some(error) = error_reply(&part, &content_type) {
+        let _ = fs::remove_file(&part);
+        return Err(error);
+    }
+    fs::rename(&part, dest).map_err(io_error)?;
+    fs::metadata(dest).map(|m| m.len()).map_err(io_error)
+}
+
+/// One curl run into `part`, resuming what is there. Returns the reply's content type.
+fn download_once(
+    program: &str,
+    url: &str,
+    part: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<String, Error> {
+    let mut command = curl_command(program);
+    command
+        .arg("--fail")
+        .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
+        .args(["--speed-time", &STALL_SECONDS.to_string()])
+        .args(["--continue-at", "-", "--write-out", "%{content_type}"])
+        .arg("--output")
+        .arg(part)
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| Error::Tool(e.to_string()))?;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io_error(e));
+            }
+        }
+        progress(fs::metadata(part).map(|m| m.len()).unwrap_or(0));
+        thread::sleep(POLL);
+    };
+    let stderr = read_stderr(&mut child);
+    if !status.success() {
+        return Err(curl_error(status.code(), &stderr));
+    }
+    progress(fs::metadata(part).map(|m| m.len()).unwrap_or(0));
+    let mut content_type = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        content_type = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
+    }
+    Ok(content_type)
+}
+
+/// A server that fails a `stream`/`download` still answers 200 with a JSON or XML body.
+fn error_reply(part: &Path, content_type: &str) -> Option<Error> {
+    let looks_like_error = content_type.contains("json") || content_type.contains("xml");
+    let small = fs::metadata(part)
+        .map(|m| m.len() <= ERROR_BODY_MAX)
+        .unwrap_or(false);
+    if !(looks_like_error && small) {
+        return None;
+    }
+    let body = fs::read(part).ok()?;
+    match check_status(&body) {
+        Err(error) => Some(error),
+        Ok(()) => Some(Error::BadResponse(
+            "expected audio, got a text reply".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

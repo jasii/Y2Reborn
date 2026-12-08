@@ -1,0 +1,2 @@
+{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.53.3 (13ba2f8)","openSubsonic":true,"playlist":{"id":"pl-1","name":"Road Trip","owner":"joe","public":false,"songCount":1,"duration":201,"entry":[
+{"id":"tr-1","title":"Dawn","album":"First Light","artist":"Ancient Lights","albumId":"al-1","artistId":"ar-1","track":1,"suffix":"flac","contentType":"audio/flac","duration":201,"bitRate":324,"size":8123456}]}}}
