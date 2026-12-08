@@ -36,7 +36,7 @@ so conflicts should be rare. Keep `OFFICIAL_UPDATES = false` when resolving them
 Reborn links Linux-only libraries (D-Bus, DRM, ALSA, FFmpeg), so it does not build on macOS. Run
 `tools/dev/check-docker.sh [tree]` instead: it builds the `reborn-check:1.99.0` image once (Rust 1.99.0 from
 `rust-toolchain.toml` plus the dev libraries) and runs `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --locked --no-fail-fast`.
+`cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` and `cargo test --workspace --locked --no-fail-fast`.
 
 ## Known container test failures
 
@@ -45,7 +45,7 @@ Compare later steps against this list; anything else is new.
 
 - clippy: `reborn-audio` `casting to the same type is unnecessary (u8 -> u8)` stops `-D warnings`. It stops the
   run before the other crates, so lints there stay hidden: check them with
-  `cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` (clean).
+  `cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` (clean). The script runs clippy with that allow, so the baseline upstream error no longer hides new warnings.
 - `reborn` bin (20 tests, no sound device): the `playback::` tests, namely
   - `playback::stream_continuity_tests::a_pause_keeps_the_stream_started_with_silence_and_play_continues_in_it`
   - `playback::stream_continuity_tests::a_seek_holds_with_silence_and_restarts_in_the_open_stream`
