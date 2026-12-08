@@ -1,7 +1,7 @@
 //! RTSP as RAOP speaks it: text requests with a `CSeq`, answered one by one on the same TCP
 //! connection.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -120,10 +120,17 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
     })
 }
 
+/// The two directions of an encrypted connection, made from the TCP stream.
+pub struct Halves {
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+}
+
 /// The connection to a receiver.
 pub struct Client {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
+    tcp: TcpStream,
+    writer: Box<dyn Write + Send>,
+    reader: BufReader<Box<dyn Read + Send>>,
     cseq: u32,
     session: Option<String>,
     /// Headers every request carries.
@@ -136,12 +143,30 @@ impl Client {
         stream.set_write_timeout(Some(ANSWER_TIME))?;
         stream.set_nodelay(true)?;
         Ok(Client {
-            reader: BufReader::new(stream.try_clone()?),
-            writer: stream,
+            reader: BufReader::new(Box::new(stream.try_clone()?)),
+            writer: Box::new(stream.try_clone()?),
+            tcp: stream,
             cseq: 0,
             session: None,
             common,
         })
+    }
+
+    /// Carry on over `halves` (wrapped around a clone of the TCP stream, see
+    /// [`Client::stream`]): the next requests and answers go through them. Nothing may be waiting
+    /// unread: it was read before the keys were agreed.
+    pub fn switch(&mut self, halves: Halves) -> io::Result<()> {
+        if !self.reader.buffer().is_empty() {
+            return Err(bad("data arrived before the keys were agreed"));
+        }
+        self.reader = BufReader::new(halves.reader);
+        self.writer = halves.writer;
+        Ok(())
+    }
+
+    /// A clone of the TCP stream, for the layer that encrypts it.
+    pub fn stream(&self) -> io::Result<TcpStream> {
+        self.tcp.try_clone()
     }
 
     /// The session the receiver named in a SETUP answer; later requests carry it.
@@ -163,11 +188,11 @@ impl Client {
 
     /// Whether the receiver still holds the connection open (it has not hung up).
     pub fn alive(&self) -> bool {
-        if self.writer.set_nonblocking(true).is_err() {
+        if self.tcp.set_nonblocking(true).is_err() {
             return false;
         }
-        let seen = self.writer.peek(&mut [0u8; 1]);
-        let _ = self.writer.set_nonblocking(false);
+        let seen = self.tcp.peek(&mut [0u8; 1]);
+        let _ = self.tcp.set_nonblocking(false);
         match seen {
             Ok(0) => false,
             Ok(_) => true,
@@ -177,7 +202,7 @@ impl Client {
 
     /// Close the connection.
     pub fn shutdown(&self) {
-        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
 

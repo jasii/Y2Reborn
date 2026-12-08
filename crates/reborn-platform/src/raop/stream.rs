@@ -13,6 +13,7 @@
 //! commands, the keepalive, the loss checks); the control socket's (resend requests); the timing
 //! socket's (timing requests).
 
+use super::airplay2::{crypto as ap2_crypto, ptp::Master};
 use super::{alac, crypto::StreamKey, rtp, rtsp, FRAMES, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
@@ -37,6 +38,9 @@ const PAD_AFTER: Duration = Duration::from_millis(150);
 
 /// An idle connection is asked something this often.
 const KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// An AirPlay 2 receiver is sent a feedback request this often.
+const FEEDBACK: Duration = Duration::from_secs(2);
 
 /// A receiver that stops asking for the time this long is gone.
 const TIMING_SILENCE: Duration = Duration::from_secs(10);
@@ -73,7 +77,8 @@ pub(super) enum Command {
 pub(super) struct Wire {
     pub audio: UdpSocket,
     pub control: UdpSocket,
-    pub timing: UdpSocket,
+    /// The socket timing requests come to (AirPlay 1, and AirPlay 2 on NTP timing).
+    pub timing: Option<UdpSocket>,
     pub audio_to: SocketAddr,
     pub control_to: SocketAddr,
 }
@@ -108,11 +113,35 @@ struct Poll {
     error: Option<String>,
 }
 
+/// How the audio payload is protected.
+pub(super) enum Cipher {
+    Clear,
+    /// AirPlay 1: AES-128-CBC from a key wrapped under the receivers' RSA key.
+    Aes(StreamKey),
+    /// AirPlay 2: ChaCha20-Poly1305 per packet under the key given in the stream's SETUP.
+    Chacha([u8; 32]),
+}
+
+/// Where the receiver gets the stream's time.
+pub(super) enum Clock {
+    /// Our timing port answers the receiver's requests; sync packets carry NTP time.
+    Ntp,
+    /// We are the PTP master; sync packets carry its time and clock identity.
+    Ptp(Master),
+}
+
 /// The stream's constants.
 pub(super) struct Setup {
     pub latency: u32,
-    pub key: Option<StreamKey>,
+    pub cipher: Cipher,
+    pub clock: Clock,
     pub ssrc: u32,
+}
+
+impl Setup {
+    fn ap2(&self) -> bool {
+        matches!(self.cipher, Cipher::Chacha(_))
+    }
 }
 
 /// The state the pacer and the pipe share.
@@ -136,6 +165,8 @@ struct Core {
     /// Something was sent since the receiver was last flushed.
     dirty: bool,
     history: VecDeque<Sent>,
+    /// Packets sealed so far: the nonce of the next AirPlay 2 packet.
+    sealed: u64,
 }
 
 fn frames_in(elapsed: Duration) -> u64 {
@@ -163,6 +194,7 @@ impl Core {
             paused: false,
             dirty: false,
             history: VecDeque::new(),
+            sealed: 0,
         }
     }
 
@@ -251,13 +283,21 @@ impl Core {
             .last_sync
             .is_none_or(|at| now.duration_since(at) >= SYNC_EVERY)
         {
-            let packet = rtp::sync(
-                self.sync_first,
-                Core::clock(&segment, now) as u32,
-                setup.latency,
-                rtp::Ntp::now(),
-            );
-            poll.out.push(Out::Control(packet.to_vec()));
+            let at = Core::clock(&segment, now) as u32;
+            let packet = match &setup.clock {
+                Clock::Ntp => {
+                    rtp::sync(self.sync_first, at, setup.latency, rtp::Ntp::now()).to_vec()
+                }
+                Clock::Ptp(master) => rtp::sync_ptp(
+                    self.sync_first,
+                    at,
+                    setup.latency,
+                    Master::now_ns(),
+                    master.clock_id(),
+                )
+                .to_vec(),
+            };
+            poll.out.push(Out::Control(packet));
             self.last_sync = Some(now);
             self.sync_first = false;
         }
@@ -296,17 +336,26 @@ impl Core {
     fn cut(&mut self, setup: &Setup) -> Result<Vec<u8>, String> {
         let pcm: Vec<u8> = self.pcm.drain(..alac::PCM_BYTES).collect();
         let frame = alac::verbatim(&pcm).ok_or("a frame of the wrong size")?;
-        let payload = match &setup.key {
-            Some(key) => key.seal(&frame)?,
-            None => frame,
+        let head = |payload: &[u8]| {
+            rtp::audio(
+                self.fresh,
+                self.next_seq,
+                self.next_timestamp as u32,
+                setup.ssrc,
+                payload,
+            )
         };
-        let packet = rtp::audio(
-            self.fresh,
-            self.next_seq,
-            self.next_timestamp as u32,
-            setup.ssrc,
-            &payload,
-        );
+        let packet = match &setup.cipher {
+            Cipher::Clear => head(&frame),
+            Cipher::Aes(key) => head(&key.seal(&frame)?),
+            Cipher::Chacha(key) => {
+                let mut packet = head(&[]);
+                let tail = ap2_crypto::seal_audio(key, self.sealed, &packet, &frame)?;
+                packet.extend_from_slice(&tail);
+                self.sealed += 1;
+                packet
+            }
+        };
         self.history.push_back(Sent {
             seq: self.next_seq,
             index: self.sent_index,
@@ -506,8 +555,10 @@ impl Stream {
         )?;
         let control = inner.clone();
         spawn("raop-control", Box::new(move || answer_resends(&control)))?;
-        let timing = inner.clone();
-        spawn("raop-timing", Box::new(move || answer_timing(&timing)))?;
+        if inner.wire.timing.is_some() {
+            let timing = inner.clone();
+            spawn("raop-timing", Box::new(move || answer_timing(&timing)))?;
+        }
         Ok(Stream { inner })
     }
 
@@ -689,6 +740,13 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
                 continue;
             }
         }
+        let keepalive = if inner.setup.ap2() {
+            FEEDBACK
+        } else {
+            KEEPALIVE
+        };
+        // Only a request resets the wait: a quiet turn of the loop must not.
+        let idle = command.is_none() && asked.elapsed() < keepalive;
         let result = match command {
             Some(Command::Close) => {
                 let _ = client.call(rtsp::Request {
@@ -725,17 +783,26 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
                 }
                 result
             }
-            None if asked.elapsed() >= KEEPALIVE => client
-                .call(rtsp::Request {
-                    method: "OPTIONS",
-                    uri: "*",
-                    headers: Vec::new(),
-                    body: None,
-                })
-                .map(|_| ()),
+            None if asked.elapsed() >= keepalive => {
+                let (method, uri) = if inner.setup.ap2() {
+                    ("POST", "/feedback")
+                } else {
+                    ("OPTIONS", "*")
+                };
+                client
+                    .call(rtsp::Request {
+                        method,
+                        uri,
+                        headers: Vec::new(),
+                        body: None,
+                    })
+                    .map(|_| ())
+            }
             None => Ok(()),
         };
-        asked = Instant::now();
+        if !idle {
+            asked = Instant::now();
+        }
         if let Err(error) = result {
             inner.lose(format!("the receiver stopped answering: {error}"));
             client.shutdown();
@@ -746,7 +813,8 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
             client.shutdown();
             return;
         }
-        if timing_gone(&locked(&inner.timing), Instant::now()) {
+        let listening = matches!(inner.setup.clock, Clock::Ntp);
+        if listening && timing_gone(&locked(&inner.timing), Instant::now()) {
             inner.lose("the receiver stopped asking for the time".into());
             client.shutdown();
             return;
@@ -805,7 +873,9 @@ fn answer_resends(inner: &Inner) {
 /// The timing socket's thread: every request is answered with the time it came and the time
 /// the answer left.
 fn answer_timing(inner: &Inner) {
-    let socket = &inner.wire.timing;
+    let Some(socket) = &inner.wire.timing else {
+        return;
+    };
     let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
     let mut buffer = [0u8; 64];
     while !inner.stopped() {
@@ -832,7 +902,8 @@ mod tests {
     fn setup() -> Setup {
         Setup {
             latency: 88_200,
-            key: None,
+            cipher: Cipher::Clear,
+            clock: Clock::Ntp,
             ssrc: 7,
         }
     }
@@ -901,6 +972,27 @@ mod tests {
             1_000 + FRAMES as u32
         );
         assert_eq!(core.history.len(), packets.len());
+    }
+
+    #[test]
+    fn an_airplay_2_stream_seals_each_packet_under_its_key_with_a_fresh_nonce() {
+        let key = [3u8; 32];
+        let setup = Setup {
+            cipher: Cipher::Chacha(key),
+            ..setup()
+        };
+        let mut core = core_with(FRAMES * 4);
+        let poll = core.poll(Instant::now(), &setup);
+        let packets = audio_packets(&poll);
+        assert_eq!(packets.len(), 4);
+        let pcm = pcm_of(FRAMES * 4, 0);
+        for (n, packet) in packets.iter().enumerate() {
+            let frame = ap2_crypto::open_audio(&key, packet).expect("the packet opens");
+            assert_eq!(alac::decode(&frame).unwrap(), pcm[n * 1408..(n + 1) * 1408]);
+            assert_eq!(&packet[packet.len() - 8..], &(n as u64).to_le_bytes());
+        }
+        // What the history keeps is what went out, so a resend repeats the same bytes.
+        assert_eq!(&core.history[2].packet, packets[2]);
     }
 
     #[test]

@@ -69,6 +69,27 @@ pub fn sync(first: bool, now_timestamp: u32, latency: u32, time: Ntp) -> [u8; 20
     packet
 }
 
+/// A sync packet of AirPlay 2, which tells the stream's time on the PTP clock: `80 d7 00 07 |
+/// the timestamp playing now | PTP time in nanoseconds | the timestamp of that time | the PTP
+/// clock's identity`. The first after a start has the extension bit.
+pub fn sync_ptp(
+    first: bool,
+    now_timestamp: u32,
+    latency: u32,
+    time_ns: u64,
+    clock_id: u64,
+) -> [u8; 28] {
+    let mut packet = [0; 28];
+    packet[0] = if first { 0x90 } else { 0x80 };
+    packet[1] = 0xd7;
+    packet[2..4].copy_from_slice(&7u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&now_timestamp.wrapping_sub(latency).to_be_bytes());
+    packet[8..16].copy_from_slice(&time_ns.to_be_bytes());
+    packet[16..20].copy_from_slice(&now_timestamp.to_be_bytes());
+    packet[20..28].copy_from_slice(&clock_id.to_be_bytes());
+    packet
+}
+
 /// What a receiver asks for on the control port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resend {
@@ -115,6 +136,32 @@ pub fn timing_reply(request: &[u8], received: Ntp, sent: Ntp) -> Option<[u8; 32]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_airplay_2_sync_packet_names_the_ptp_time_and_clock() {
+        let packet = sync_ptp(
+            true,
+            90_000,
+            77_175,
+            0x0102_0304_0506_0708,
+            0xaabb_ccdd_eeff_0011,
+        );
+        assert_eq!(&packet[..4], &[0x90, 0xd7, 0, 7]);
+        assert_eq!(
+            u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]),
+            12_825
+        );
+        assert_eq!(&packet[8..16], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            u32::from_be_bytes([packet[16], packet[17], packet[18], packet[19]]),
+            90_000
+        );
+        assert_eq!(
+            &packet[20..],
+            &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0x11]
+        );
+        assert_eq!(sync_ptp(false, 1, 1, 0, 0)[0], 0x80);
+    }
 
     #[test]
     fn an_audio_packet_has_the_rtp_header_then_the_payload() {
