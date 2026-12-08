@@ -334,6 +334,7 @@ pub(crate) fn run() -> Result<(), String> {
         radio_favorites: reborn_platform::radio::load_favorites(&root.join("state/radio.json")),
         radio_current: None,
         navidrome: navidrome::Navidrome::load(&root),
+        audiobookshelf: audiobookshelf::Audiobookshelf::load(&root),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -401,6 +402,8 @@ pub(crate) fn run() -> Result<(), String> {
     rt.lastfm_view();
     rt.navidrome_view();
     rt.navidrome_import();
+    rt.audiobookshelf_view();
+    rt.audiobookshelf_import();
     rt.subwave_import();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
@@ -1655,6 +1658,7 @@ impl MainLoop {
             rt.radio_reply(reply);
         }
         rt.navidrome_tick();
+        rt.audiobookshelf_tick();
         rt.cast_tick();
         rt.cast_play_tick();
         rt.airplay_tick();
@@ -2142,6 +2146,7 @@ impl MainLoop {
                     let g = rt.model.generation;
                     rt.model.apply(Event::SourceChanged(sources.clone()));
                     rt.navidrome_import();
+                    rt.audiobookshelf_import();
                     rt.subwave_import();
                     rt.retry_saved_skin();
                     rt.ui.invalidate_catalog();

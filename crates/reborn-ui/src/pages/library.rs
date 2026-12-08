@@ -33,6 +33,12 @@ pub(super) fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
             row("Wi-Fi Share", "wifi_share", "Copy music from a phone").with_kind(RowKind::Chevron),
             row("Last.fm", "lastfm", lastfm_summary(ui, m)).with_kind(RowKind::Chevron),
             row("Navidrome", "navidrome", navidrome_summary(ui)).with_kind(RowKind::Chevron),
+            row(
+                "Audiobookshelf",
+                "audiobookshelf",
+                audiobookshelf_summary(ui),
+            )
+            .with_kind(RowKind::Chevron),
         ])
     }
 }

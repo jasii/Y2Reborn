@@ -101,6 +101,9 @@ impl Ui {
                     ConfirmAction::NavidromeSignOut => {
                         Effect::Navidrome(reborn_core::NavidromeRequest::SignOut)
                     }
+                    ConfirmAction::AudiobookshelfSignOut => {
+                        Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::SignOut)
+                    }
                     ConfirmAction::DeletePlaylist => match self.playlists.target.take() {
                         Some(path) => {
                             Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Delete(path)))
@@ -652,6 +655,60 @@ impl Ui {
                         self.keyboard = None;
                         Effect::Navidrome(reborn_core::NavidromeRequest::SignIn {
                             url,
+                            user,
+                            password,
+                        })
+                    }
+                    Purpose::AudiobookshelfServer { next } => {
+                        let url = text;
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        if next {
+                            self.keyboard = Some(keyboard::Keyboard::new(
+                                Purpose::AudiobookshelfUser { url },
+                                "",
+                            ));
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::SetServer(url))
+                    }
+                    Purpose::AudiobookshelfAltServer => {
+                        if !text.is_empty()
+                            && !text.starts_with("http://")
+                            && !text.starts_with("https://")
+                        {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::SetAltServer(
+                            text,
+                        ))
+                    }
+                    Purpose::AudiobookshelfUser { url } => {
+                        if text.is_empty() {
+                            self.flash("Type your Audiobookshelf user name");
+                            return Effect::None;
+                        }
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::AudiobookshelfPassword { url, user: text },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::AudiobookshelfPassword { url, user } => {
+                        if k.text.is_empty() {
+                            self.flash("Type your Audiobookshelf password");
+                            return Effect::None;
+                        }
+                        let password = std::mem::take(&mut k.text);
+                        self.keyboard = None;
+                        Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::SignIn {
+                            url,
+                            alt_url: None,
                             user,
                             password,
                         })

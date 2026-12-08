@@ -333,6 +333,12 @@ const HELP: &[Help] = &[
         "Play and copy music from your Navidrome server over Wi-Fi.",
         "",
     ),
+    help(
+        "audiobookshelf",
+        "Listen to and download audiobooks and podcasts from your Audiobookshelf server \
+         over Wi-Fi.",
+        "",
+    ),
     // ------------------------------------------------------------------ System
     help(
         "software_update",
@@ -647,7 +653,7 @@ mod tests {
     fn settings_page_rows(screen: Screen) -> usize {
         match screen {
             Screen::Settings => 8,
-            Screen::SettingsLibrary => 7,
+            Screen::SettingsLibrary => 8,
             _ => 6,
         }
     }

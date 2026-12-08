@@ -240,6 +240,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::SettingsAudio => sound(ui, m),
         Screen::LastFm => lastfm(ui, m),
         Screen::Navidrome => navidrome(ui),
+        Screen::Audiobookshelf => audiobookshelf(ui, m),
         Screen::Equalizer => equalizer(ui, m),
         Screen::Crossfade => crossfade(m),
         Screen::Balance => balance(m),
@@ -520,6 +521,103 @@ fn navidrome(ui: &Ui) -> Page {
         row("Clear Cache", "navidrome_clear_cache", ""),
         row("Sign Out", "confirm:navidrome_sign_out", ""),
     ])
+}
+
+/// Settings > Audiobookshelf: the account, a connection test, the libraries to show, the
+/// cache and the download settings. Without an account the page says how to add one.
+fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
+    let a = &ui.audiobookshelf;
+    if m.navigation.filter == crate::ABS_LIBRARIES && a.signed_in {
+        return abs_libraries(a);
+    }
+    if !a.signed_in {
+        let how = if a.busy {
+            "Signing in…"
+        } else {
+            "Copy an Audiobookshelf.json file (url, user, password) to the player's \
+             storage. It is read and deleted, and the password isn't kept."
+        };
+        return Page {
+            status: a.status.clone().filter(|_| !a.busy),
+            ..Page::hero("No Audiobookshelf Account", how).with_rows(vec![row(
+                "Sign In",
+                "audiobookshelf_sign_in",
+                "",
+            )
+            .with_kind(RowKind::Chevron)])
+        };
+    }
+    let test = if a.busy {
+        "Testing…".to_owned()
+    } else {
+        a.status.clone().unwrap_or_default()
+    };
+    let shown = a.libraries.iter().filter(|l| l.2).count();
+    let alt = if a.alt_server.is_empty() {
+        "None".to_owned()
+    } else {
+        a.alt_server.clone()
+    };
+    let mut user = row("User", "audiobookshelf_user", a.user.clone());
+    user.enabled = false;
+    Page::rows(vec![
+        row("Server", "audiobookshelf_server", a.server.clone()).with_kind(RowKind::Chevron),
+        row("Alternate Address", "audiobookshelf_alt_server", alt).with_kind(RowKind::Chevron),
+        user,
+        row("Test Connection", "audiobookshelf_test", test),
+        row(
+            "Libraries",
+            "audiobookshelf_libraries",
+            format!("{shown} of {}", a.libraries.len()),
+        )
+        .with_kind(RowKind::Chevron),
+        row(
+            "Cache Size",
+            "audiobookshelf_cache_size",
+            a.cache_size.clone(),
+        ),
+        row("Clear Cache", "audiobookshelf_clear_cache", ""),
+        row(
+            "Download Location",
+            "audiobookshelf_location",
+            a.location.clone(),
+        ),
+        row(
+            "Keep Next Books Offline",
+            "audiobookshelf_keep_next",
+            a.keep_next.to_string(),
+        ),
+        row("Auto-download Podcasts", "audiobookshelf_auto_podcasts", "")
+            .with_kind(RowKind::Toggle(a.auto_podcasts)),
+        row("Sign Out", "confirm:audiobookshelf_sign_out", ""),
+    ])
+}
+
+/// Which libraries the browse pages show: one switch each.
+fn abs_libraries(a: &crate::AudiobookshelfView) -> Page {
+    if a.libraries.is_empty() {
+        return Page::hero(
+            "No Libraries",
+            "The server has none yet. Test the connection to read them again.",
+        );
+    }
+    Page::rows(
+        a.libraries
+            .iter()
+            .map(|(id, name, shown)| {
+                row(name, &format!("abs_library:{id}"), "").with_kind(RowKind::Toggle(*shown))
+            })
+            .collect(),
+    )
+}
+
+/// Audiobookshelf's row on Settings > Library: the account, or Off.
+fn audiobookshelf_summary(ui: &Ui) -> String {
+    if ui.audiobookshelf.signed_in {
+        ui.audiobookshelf.user.clone()
+    } else {
+        "Off".to_owned()
+    }
 }
 
 /// Navidrome's row on Settings > Library: the account, or Off.

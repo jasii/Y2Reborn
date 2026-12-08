@@ -58,6 +58,19 @@ pub enum Purpose {
         url: String,
         user: String,
     },
+    /// Audiobookshelf sign-in: the server address (`next`: the user name and password follow),
+    /// then the user name, then the password. The alternate address is its own page row.
+    AudiobookshelfServer {
+        next: bool,
+    },
+    AudiobookshelfAltServer,
+    AudiobookshelfUser {
+        url: String,
+    },
+    AudiobookshelfPassword {
+        url: String,
+        user: String,
+    },
     /// The name cars, phones and headphones list the player by (#217).
     DeviceName,
     /// The code an AirPlay 2 receiver shows to pair with it (`name`: the receiver).
@@ -88,7 +101,9 @@ impl Purpose {
             Self::LastFmPassword { .. } => 64,
             Self::NavidromeServer { .. } => 200,
             Self::NavidromeUser { .. } => 64,
-            Self::NavidromePassword { .. } => 128,
+            Self::NavidromePassword { .. } | Self::AudiobookshelfPassword { .. } => 128,
+            Self::AudiobookshelfServer { .. } | Self::AudiobookshelfAltServer => 200,
+            Self::AudiobookshelfUser { .. } => 64,
             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
             Self::AirPlayPin { .. } => 8,
             Self::SubWaveRequest => REQUEST_MAX,
@@ -109,6 +124,7 @@ impl Purpose {
             Self::WifiPassword { .. }
                 | Self::LastFmPassword { .. }
                 | Self::NavidromePassword { .. }
+                | Self::AudiobookshelfPassword { .. }
         )
     }
     pub fn done_label(&self) -> &'static str {
@@ -119,9 +135,16 @@ impl Purpose {
             Self::PlaylistNew => "Create",
             Self::PlaylistRename => "Rename",
             Self::LastFmUser => "Next",
-            Self::LastFmPassword { .. } | Self::NavidromePassword { .. } => "Sign In",
-            Self::NavidromeServer { next: true } | Self::NavidromeUser { .. } => "Next",
-            Self::NavidromeServer { next: false } => "Save",
+            Self::LastFmPassword { .. }
+            | Self::NavidromePassword { .. }
+            | Self::AudiobookshelfPassword { .. } => "Sign In",
+            Self::NavidromeServer { next: true }
+            | Self::NavidromeUser { .. }
+            | Self::AudiobookshelfServer { next: true }
+            | Self::AudiobookshelfUser { .. } => "Next",
+            Self::NavidromeServer { next: false }
+            | Self::AudiobookshelfServer { next: false }
+            | Self::AudiobookshelfAltServer => "Save",
             Self::DeviceName => "Save",
             Self::AirPlayPin { .. } => "Pair",
             Self::SubWaveRequest => "Send",
@@ -143,6 +166,10 @@ impl Purpose {
             Self::NavidromeServer { .. } => "Navidrome Server".into(),
             Self::NavidromeUser { .. } => "Navidrome User".into(),
             Self::NavidromePassword { .. } => "Navidrome Password".into(),
+            Self::AudiobookshelfServer { .. } => "Audiobookshelf Server".into(),
+            Self::AudiobookshelfAltServer => "Alternate Address".into(),
+            Self::AudiobookshelfUser { .. } => "Audiobookshelf User".into(),
+            Self::AudiobookshelfPassword { .. } => "Audiobookshelf Password".into(),
             Self::DeviceName => "Name".into(),
             Self::AirPlayPin { .. } => "AirPlay Code".into(),
             Self::SubWaveRequest => "Request a Song".into(),
@@ -166,7 +193,12 @@ impl Purpose {
             Self::LastFmPassword { username } => format!("Password for “{username}”"),
             Self::NavidromeServer { .. } => "Server address".into(),
             Self::NavidromeUser { .. } => "User name".into(),
-            Self::NavidromePassword { user, .. } => format!("Password for “{user}”"),
+            Self::NavidromePassword { user, .. } | Self::AudiobookshelfPassword { user, .. } => {
+                format!("Password for “{user}”")
+            }
+            Self::AudiobookshelfServer { .. } => "Server address".into(),
+            Self::AudiobookshelfAltServer => "Address to try next (empty: none)".into(),
+            Self::AudiobookshelfUser { .. } => "User name".into(),
             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
             Self::AirPlayPin { name } => format!("Code shown on “{name}”"),
             Self::SubWaveRequest => "A song, an artist or a mood".into(),

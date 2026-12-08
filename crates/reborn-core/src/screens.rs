@@ -100,6 +100,8 @@ pub enum Screen {
     LastFm,
     /// Settings > Navidrome: account, connection test, quality and cache.
     Navidrome,
+    /// Settings > Audiobookshelf: account, connection test, libraries, cache and downloads.
+    Audiobookshelf,
     /// The Navidrome library: Artists, Albums, Playlists, Search.
     NavidromeRoot,
     /// Navidrome's artists, A to Z.

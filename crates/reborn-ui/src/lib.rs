@@ -20,6 +20,8 @@ mod glyph_cache;
 pub use glyph_cache::{
     available as cjk_font_available, set_budget as set_glyph_budget, GLYPHS_PER_FRAME,
 };
+#[cfg(test)]
+mod audiobookshelf_tests;
 pub mod keyboard;
 mod light;
 pub mod lyrics;
@@ -365,6 +367,27 @@ pub struct NavidromeView {
     pub cached: bool,
 }
 
+/// Settings > Audiobookshelf as the player knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudiobookshelfView {
+    pub signed_in: bool,
+    pub server: String,
+    /// The alternate address, empty for none.
+    pub alt_server: String,
+    pub user: String,
+    /// The server's libraries: id, name, shown on the browse pages.
+    pub libraries: Vec<(String, String, bool)>,
+    pub cache_size: String,
+    /// Where downloads go, as the page reads it.
+    pub location: String,
+    pub keep_next: u8,
+    pub auto_podcasts: bool,
+    /// The outcome of the last Test Connection or sign-in, or why it could not run.
+    pub status: Option<String>,
+    /// A sign-in or connection test is running.
+    pub busy: bool,
+}
+
 /// Where a scan for receivers stands, as the Cast page reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CastPhase {
@@ -413,6 +436,8 @@ pub enum FmView {
 
 /// The filter of `Screen::SettingsLibrary` that is the Wi-Fi Share page.
 pub const SHARE: &str = "share";
+/// The filter of `Screen::Audiobookshelf` that is the library picker.
+pub const ABS_LIBRARIES: &str = "libraries";
 /// The filter of `Screen::SettingsDisplay` that is the Battery Saver picker.
 pub const BATTERY_SAVER: &str = "battery_saver";
 
@@ -618,6 +643,7 @@ pub struct Ui {
     pub station_lyrics: lyrics::StationLyrics,
     pub lastfm: LastFmView,
     pub navidrome: NavidromeView,
+    pub audiobookshelf: AudiobookshelfView,
     /// The Cast page's receivers.
     pub cast: CastView,
     /// What the Navidrome library pages show.
@@ -904,6 +930,7 @@ fn route(key: &str) -> Option<Screen> {
         "radio" => Screen::Radio,
         "lastfm" => Screen::LastFm,
         "navidrome" => Screen::Navidrome,
+        "audiobookshelf" => Screen::Audiobookshelf,
         reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
@@ -955,6 +982,7 @@ fn confirm_action(name: &str) -> Option<ConfirmAction> {
         "forget_bluetooth" => ConfirmAction::ForgetAllBluetooth,
         "clear_cache" => ConfirmAction::ClearCache,
         "navidrome_sign_out" => ConfirmAction::NavidromeSignOut,
+        "audiobookshelf_sign_out" => ConfirmAction::AudiobookshelfSignOut,
         "update_apply" | "update_cancel" | "update_rollback" | "storage_benchmark"
         | "library_benchmark" | "internal_setup" | "sd_repair" => {
             ConfirmAction::Platform(platform_task(name))
@@ -981,7 +1009,7 @@ fn confirm_label(action: ConfirmAction) -> &'static str {
         ConfirmAction::ForgetAllBluetooth => "Remove All",
         ConfirmAction::ResetSettings => "Reset",
         ConfirmAction::ClearCache => "Clear",
-        ConfirmAction::NavidromeSignOut => "Sign Out",
+        ConfirmAction::NavidromeSignOut | ConfirmAction::AudiobookshelfSignOut => "Sign Out",
         ConfirmAction::DeletePlaylist => "Delete",
         ConfirmAction::ClearPlaylist => "Clear",
         ConfirmAction::PowerOff => "Power Off",
@@ -1044,6 +1072,10 @@ fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
         ConfirmAction::NavidromeSignOut => (
             "Sign Out of Navidrome?",
             "The saved login is removed from the player. Songs already copied to the player stay.",
+        ),
+        ConfirmAction::AudiobookshelfSignOut => (
+            "Sign Out of Audiobookshelf?",
+            "The saved login is removed from the player. Books already downloaded stay.",
         ),
         ConfirmAction::PowerOff => ("Power Off?", "Your queue and position are saved."),
         ConfirmAction::Reboot => ("Restart?", "Your queue and position are saved."),

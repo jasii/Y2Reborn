@@ -676,6 +676,51 @@ impl std::fmt::Debug for LastFmRequest {
     }
 }
 
+/// Settings > Audiobookshelf requests. A password lives only in `SignIn` on its way to the one
+/// call that trades it for tokens; it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AudiobookshelfRequest {
+    /// A typed account (`alt_url`: the address tried when `url` can't be reached).
+    SignIn {
+        url: String,
+        alt_url: Option<String>,
+        user: String,
+        password: String,
+    },
+    /// A new server address for the signed-in account (it keeps its tokens until the test).
+    SetServer(String),
+    /// A new alternate address, or none (empty).
+    SetAltServer(String),
+    TestConnection,
+    SignOut,
+    /// Show or hide one library (its id) on the browse pages.
+    ToggleLibrary(String),
+    /// Cache Size, Download Location and Keep Next Books step to their next value.
+    NextCacheSize,
+    NextLocation,
+    NextKeepNext,
+    ToggleAutoPodcasts,
+    ClearCache,
+}
+
+impl std::fmt::Debug for AudiobookshelfRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignIn { .. } => f.write_str("SignIn { .. }"),
+            Self::SetServer(_) => f.write_str("SetServer(..)"),
+            Self::SetAltServer(_) => f.write_str("SetAltServer(..)"),
+            Self::TestConnection => f.write_str("TestConnection"),
+            Self::SignOut => f.write_str("SignOut"),
+            Self::ToggleLibrary(_) => f.write_str("ToggleLibrary(..)"),
+            Self::NextCacheSize => f.write_str("NextCacheSize"),
+            Self::NextLocation => f.write_str("NextLocation"),
+            Self::NextKeepNext => f.write_str("NextKeepNext"),
+            Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
+            Self::ClearCache => f.write_str("ClearCache"),
+        }
+    }
+}
+
 /// Settings > Navidrome requests. A password lives only in `SignIn` on its way
 /// to the one request that turns it into a salt and a token; it is never printed.
 #[derive(Clone, PartialEq, Eq)]
@@ -998,6 +1043,8 @@ pub enum ConfirmAction {
     ClearCache,
     /// Settings > Navidrome > Sign Out.
     NavidromeSignOut,
+    /// Settings > Audiobookshelf > Sign Out.
+    AudiobookshelfSignOut,
     DeletePlaylist,
     /// Take every song out of a playlist (Y2Linux #103).
     ClearPlaylist,
@@ -1857,6 +1904,7 @@ pub enum Effect {
     Playlist(Box<PlaylistRequest>),
     LastFm(LastFmRequest),
     Navidrome(NavidromeRequest),
+    Audiobookshelf(AudiobookshelfRequest),
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
     SetUpdateNotices(bool),
