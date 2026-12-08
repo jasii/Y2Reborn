@@ -279,6 +279,7 @@ pub(super) fn start_ms(
 ) -> u64 {
     match start {
         BookStart::Beginning => 0,
+        BookStart::At(seconds) => u64::from(seconds) * 1000,
         BookStart::Chapter(n) => spans
             .get(n)
             .and_then(|span| {
@@ -424,6 +425,7 @@ mod tests {
         assert_eq!(at(BookStart::Chapter(1)), 6_000);
         assert_eq!(at(BookStart::Chapter(2)), 10_000);
         assert_eq!(at(BookStart::Chapter(9)), 0);
+        assert_eq!(at(BookStart::At(7)), 7_000);
         // Ten minutes away: fifteen seconds back, but not before the start.
         assert_eq!(at(BookStart::Resume), 0);
     }

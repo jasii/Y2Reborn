@@ -127,6 +127,10 @@ impl Runtime {
         let (part, position) = match start {
             BookStart::Resume => library.shelf.resume(&book, &library.tracks, now()),
             BookStart::Beginning => (0, 0),
+            BookStart::At(seconds) => reborn_core::audiobookshelf_play::locate(
+                &listening.part_ms,
+                u64::from(seconds) * 1000,
+            ),
             BookStart::Chapter(n) => listening
                 .chapters
                 .get(n)

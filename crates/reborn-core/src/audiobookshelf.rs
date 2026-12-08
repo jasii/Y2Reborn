@@ -78,6 +78,8 @@ pub enum AbsRead {
     Playlist(String),
     Podcast(String),
     Book(String),
+    /// The bookmarks of a book.
+    Bookmarks(String),
     Search(String),
 }
 
@@ -101,6 +103,7 @@ impl AbsRead {
             Self::Playlist(id) => format!("playlist:{id}"),
             Self::Podcast(id) => format!("podcast:{id}"),
             Self::Book(id) => format!("book:{id}"),
+            Self::Bookmarks(id) => format!("bookmarks:{id}"),
             Self::Search(query) => format!("search:{query}"),
         }
     }
@@ -131,6 +134,7 @@ impl AbsRead {
             "playlist" => Self::Playlist(id()),
             "podcast" => Self::Podcast(id()),
             "book" => Self::Book(id()),
+            "bookmarks" => Self::Bookmarks(id()),
             "search" => Self::Search(id()),
             _ => return None,
         })
@@ -183,6 +187,7 @@ mod tests {
             AbsRead::Playlist("pl_1".into()),
             AbsRead::Podcast("li_9".into()),
             AbsRead::Book("li_1".into()),
+            AbsRead::Bookmarks("li_1".into()),
             AbsRead::Search("dune: part".into()),
         ];
         for read in reads {

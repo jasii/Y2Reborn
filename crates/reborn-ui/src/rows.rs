@@ -34,7 +34,9 @@ impl Ui {
         }
         // A book: its chapters; shuffle and repeat do not apply to it.
         if let Some((book, _)) = m.book_part() {
-            return playing_book_rows(m, book);
+            let mut rows = playing_book_rows(m, book);
+            rows.extend(Self::abs_playing_bookmark_row(m));
+            return rows;
         }
         // The song after this one, named where Up Next opens.
         let next = m

@@ -237,6 +237,9 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if menu_key == "abs_add_bookmark" {
+            return self.abs_bookmark_now(m);
+        }
         if menu_key.starts_with("abs_") && crate::audiobookshelf_select::is_abs_screen(m.screen) {
             return self.abs_context_action(m, &source_key, menu_key);
         }
@@ -765,6 +768,10 @@ impl Ui {
                             return Effect::None;
                         }
                         self.navidrome_search(m, text)
+                    }
+                    purpose @ (Purpose::AudiobookshelfBookmark { .. }
+                    | Purpose::AudiobookshelfBookmarkRename { .. }) => {
+                        self.abs_bookmark_typed(&purpose, text)
                     }
                     Purpose::AudiobookshelfSearch => {
                         if text.is_empty() {

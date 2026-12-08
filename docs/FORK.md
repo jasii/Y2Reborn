@@ -729,15 +729,47 @@ server) and `audiobookshelf_play/session.rs` (the accounting of one session).
   seconds to what is owed and is tried again every 5 s while the book plays; a paused book gives up after 3
   failures. A report with no network waits for it. A session the server forgot (404) is opened again once the
   book plays, and what was owed goes with it.
-- The listener's places are also written on the player (`state/audiobookshelf-progress.json`, at most once a
-  minute while playing, at once on a pause, a new book and the end of one; 500 books). A book resumes from the
-  newer of the server's place (`lastUpdate`) and the player's; the server's wins a tie, a place within a second
-  of the end starts over, and a book the server has finished starts from the beginning unless it was listened
-  to since. The speed of a book is kept with its place. Signing out clears them and ends the session.
-- Wi-Fi: streaming keeps Wi-Fi on exactly as Navidrome does (`idle.rs`: the power-down is skipped while the
-  file playing is not in the cache, a download runs or a report is on its way, and a dark start of a stream
-  brings the radio back first). A cached book plays with Wi-Fi off; its reports wait. No Y2Linux platform
-  change is needed.
-- Known limits: a pause of more than 30 s on a file that is still arriving restarts its download (as for
-  Navidrome); a seek in a file that is not whole is refused ("Seek works once the song has loaded"); episodes
-  of podcasts (Episode Select) come with the podcast step.
+- The listener's places are also written on the player (`state/audiobookshelf-progress.json`, at
+  most once a minute while playing, at once on a pause, a new book and the end of one; 500 books). A
+  book resumes from the newer of the server's place (`lastUpdate`) and the player's; the server's
+  wins a tie, a place within a second of the end starts over, and a book the server has finished
+  starts from the beginning unless it was listened to since. The speed of a book is kept with its
+  place. Signing out clears them and ends the session.
+- Wi-Fi: streaming keeps Wi-Fi on exactly as Navidrome does (`idle.rs`: the power-down is skipped
+  while the file playing is not in the cache, a download runs or a report is on its way, and a dark
+  start of a stream brings the radio back first). A cached book plays with Wi-Fi off; its reports
+  wait. No Y2Linux platform change is needed.
+- Known limits: a pause of more than 30 s on a file that is still arriving restarts its download (as
+  for Navidrome); a seek in a file that is not whole is refused ("Seek works once the song has
+  loaded"); episodes of podcasts (Episode Select) come with the podcast step.
+
+## Audiobookshelf bookmarks
+
+Code: `crates/reborn-ui/src/audiobookshelf_bookmarks.rs` (Add Bookmark, the Bookmarks page, its
+menu; tests in `audiobookshelf_bookmarks_tests.rs`),
+`crates/reborn-platform/src/audiobookshelf_bookmarks.rs` (the queue file),
+`app/reborn/src/audiobookshelf_bookmarks.rs` (sending and the queue's tick). The client calls are
+`Client::add_bookmark`, `rename_bookmark` and `delete_bookmark` in `audiobookshelf.rs`
+(`/api/me/item/ID/bookmark`).
+
+- Add: hold Select on Now Playing while a book of the server plays; the menu's last row is Add
+  Bookmark. The keyboard opens with the chapter's name and the time in the book ("Chapter One
+  11:40", up to 60 characters) to edit; Save adds it. A book on the card has no such row (bookmarks
+  are the server's).
+- Book page > Bookmarks (a book, not a podcast) lists the book's bookmarks with their time. The
+  first row, Sort, switches between Time in Book and Date Added (newest first). Select plays the
+  book from the bookmark (`BookStart::At(seconds)`, Wi-Fi needed, as Play); hold Select opens Play
+  from Here, Rename and Delete. The list comes from `GET /api/me` (`bookmarks`, filtered to the
+  book), so a bookmark made in the web UI shows on the player the next time the page is opened, and
+  one made on the player is in the web UI.
+- Offline: a new bookmark is written to `state/audiobookshelf-bookmarks.json` before anything else
+  and removed once the server has it. Each tick, with Wi-Fi and an account, the oldest is sent.
+  Anything but a definite refusal (no network, a curl error, a server error, 408, 429, a sign-in to
+  renew) keeps the bookmark and tries again 30 s later, without limit. A refusal (any other 4xx, a
+  gone book, no permission) drops it with a notice. At most 200 wait: past that the oldest is
+  dropped, with a notice. A file that cannot be written also gives a notice. A page read meanwhile
+  lists the waiting ones as "Waiting to sync". Renaming or deleting a waiting bookmark changes the
+  queue; for a bookmark the server has they need Wi-Fi ("Connect to Wi-Fi first"). Only signing out
+  clears the queue; a connection test without Wi-Fi leaves it.
+- The server keeps one bookmark per second of a book: adding one at the same second as another is
+  refused by the server (shown as "Bookmark not saved").
