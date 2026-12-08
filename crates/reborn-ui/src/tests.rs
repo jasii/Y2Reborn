@@ -6927,6 +6927,7 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
         user: "luca".into(),
         quality: "Original".into(),
         sync_format: "Opus 192".into(),
+        send_plays: true,
         cache_size: "1 GB".into(),
         status: Some("OK, Navidrome 0.54.1".into()),
         busy: false,
@@ -6942,6 +6943,7 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
             "navidrome_test",
             "navidrome_quality",
             "navidrome_sync_format",
+            "navidrome_send_plays",
             "navidrome_cache_size",
             "navidrome_clear_cache",
             "confirm:navidrome_sign_out"
@@ -6956,6 +6958,12 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
         select_key(&mut ui, &mut m, "navidrome_quality"),
         Effect::Navidrome(NavidromeRequest::NextQuality)
     );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_send_plays"),
+        Effect::Navidrome(NavidromeRequest::ToggleSendPlays)
+    );
+    assert_eq!(rows[5].label, "Send plays to Navidrome");
+    assert_eq!(rows[5].kind, RowKind::Toggle(true));
     assert_eq!(
         select_key(&mut ui, &mut m, "navidrome_clear_cache"),
         Effect::Navidrome(NavidromeRequest::ClearCache)

@@ -12,6 +12,7 @@ mod lyrics;
 mod main_loop;
 mod meter;
 mod navidrome;
+mod navidrome_plays;
 mod outputs;
 mod performance;
 mod playback;

@@ -108,6 +108,8 @@ pub struct Settings {
     pub sync_format: SyncFormat,
     /// The cap of the stream cache in megabytes.
     pub cache_mb: u32,
+    /// Tell the server about plays (now playing, and a play once it counts).
+    pub send_plays: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +118,7 @@ impl Default for Settings {
             stream_quality: StreamQuality::default(),
             sync_format: SyncFormat::default(),
             cache_mb: DEFAULT_CACHE_MB,
+            send_plays: true,
         }
     }
 }
@@ -327,6 +330,7 @@ mod tests {
                 stream_quality: StreamQuality::Mp3320,
                 sync_format: SyncFormat::Opus192,
                 cache_mb: 2048,
+                send_plays: false,
             },
         };
         state.save(&path).expect("save");

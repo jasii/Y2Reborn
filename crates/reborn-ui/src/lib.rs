@@ -353,6 +353,8 @@ pub struct NavidromeView {
     /// Streaming Quality, Sync Format and Cache Size as they read on the page.
     pub quality: String,
     pub sync_format: String,
+    /// Send plays to the server (Settings > Navidrome > Send plays to Navidrome).
+    pub send_plays: bool,
     pub cache_size: String,
     /// The outcome of the last Test Connection, or why it could not run.
     pub status: Option<String>,

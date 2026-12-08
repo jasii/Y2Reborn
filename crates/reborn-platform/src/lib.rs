@@ -13,6 +13,7 @@ pub mod kernel_events;
 pub mod lastfm;
 mod native;
 pub mod navidrome;
+pub mod navidrome_scrobble;
 pub mod navidrome_stream;
 pub mod navidrome_sync;
 pub mod playlists;

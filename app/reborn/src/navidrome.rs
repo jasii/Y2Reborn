@@ -339,6 +339,8 @@ pub struct Navidrome {
     sync_status: sync::Status,
     /// Songs or playlists changed: the library is to be scanned again.
     rescan_wanted: bool,
+    /// Plays reported to the server (`navidrome_plays`).
+    pub(crate) plays: crate::navidrome_plays::Plays,
 }
 
 /// The settings that decide how a song plays: a change tells the player again.
@@ -428,6 +430,7 @@ impl Navidrome {
             sync: sync::Handle::spawn(),
             sync_status: sync::Status::default(),
             rescan_wanted: false,
+            plays: crate::navidrome_plays::Plays::load(root),
         }
     }
 }
@@ -533,6 +536,7 @@ impl Runtime {
                 .unwrap_or_default(),
             quality: settings.stream_quality.label().to_owned(),
             sync_format: settings.sync_format.label().to_owned(),
+            send_plays: settings.send_plays,
             cache_size: account::cache_label(settings.cache_mb),
             status: match &n.check {
                 Check::Said(text) => Some(text.clone()),
@@ -1047,6 +1051,11 @@ impl Runtime {
             NavidromeRequest::NextSyncFormat => {
                 let settings = &mut self.navidrome.state.settings;
                 settings.sync_format = settings.sync_format.next();
+                self.navidrome_saved("Couldn't save the setting")?;
+            }
+            NavidromeRequest::ToggleSendPlays => {
+                let settings = &mut self.navidrome.state.settings;
+                settings.send_plays = !settings.send_plays;
                 self.navidrome_saved("Couldn't save the setting")?;
             }
             NavidromeRequest::NextCacheSize => {
