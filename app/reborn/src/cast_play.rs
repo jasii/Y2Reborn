@@ -12,6 +12,7 @@ use crate::runtime::{art_owner_of, keeps_art};
 use crate::*;
 use reborn_core::{CastDevice, CastTarget};
 use reborn_platform::cast_formats::{self, StreamPlan};
+use reborn_platform::cast_http::{Served, Server};
 use reborn_platform::chromecast::{
     Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Status, Timing,
     Worker,
@@ -49,6 +50,8 @@ pub(crate) struct Remote {
     /// The last Play (true) or Pause (false) sent.
     asked: Option<(bool, Instant)>,
     volume_sent: Option<Instant>,
+    /// Gives the receiver the local songs; not running without a Wi-Fi address.
+    server: Option<Server>,
 }
 
 /// Where the music was when the cast ended.
@@ -84,6 +87,7 @@ impl Remote {
             loaded: false,
             asked: None,
             volume_sent: None,
+            server: reborn_platform::share::own_address().and_then(|host| Server::start(host).ok()),
         })
     }
 
@@ -278,7 +282,7 @@ impl Runtime {
         } else if let Some(song) = Song::of(track) {
             Self::cast_navidrome(track, &song, &mut media)?;
         } else {
-            self.cast_local(track, &mut media)?;
+            self.cast_local(track, entry, &mut media)?;
         }
         Ok(Item { entry, media })
     }
@@ -334,8 +338,54 @@ impl Runtime {
         Ok(())
     }
 
-    fn cast_local(&self, _track: &Track, _media: &mut Media) -> Result<(), String> {
-        Err("Can't cast songs from this player yet".into())
+    /// A file of the player: the receiver fetches it from `cast_http`. A format it cannot play
+    /// is refused, unless the file is a synced Navidrome song: then the server's stream is given.
+    fn cast_local(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
+        let playable = match cast_formats::local(&track.codec, &track.path) {
+            Ok(playable) => playable,
+            Err(refused) => {
+                let song =
+                    reborn_platform::navidrome_sync::id_of_path(&track.path).map(|id| Song {
+                        id,
+                        suffix: track.codec.clone(),
+                    });
+                return match song {
+                    Some(song) => {
+                        Self::cast_navidrome(track, &song, media).map_err(|_| refused.message())
+                    }
+                    None => Err(refused.message()),
+                };
+            }
+        };
+        if !track.path.is_file() {
+            return Err("track source unavailable".into());
+        }
+        let server = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.server.as_ref())
+            .ok_or("Connect to Wi-Fi to cast this song")?;
+        server.add(
+            entry,
+            Served {
+                path: track.path.clone(),
+                playable,
+            },
+        );
+        media.url = server.url(entry, &playable);
+        media.content_type = playable.content_type.into();
+        Ok(())
+    }
+
+    /// Only the song playing and the one after it are given out.
+    fn cast_retain(&self) {
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let keep: Vec<u64> = remote.current.into_iter().chain(remote.next).collect();
+        if let Some(server) = remote.server.as_ref() {
+            server.retain(&keep);
+        }
     }
 
     /// The song after the current one, when the receiver can have it ready.
@@ -382,6 +432,7 @@ impl Runtime {
         remote.seen = None;
         remote.asks(autoplay);
         let epoch = remote.epoch;
+        self.cast_retain();
         self.cast_send(Request::Load {
             epoch,
             load: Box::new(load),
@@ -410,6 +461,7 @@ impl Runtime {
         }
         remote.next = wanted;
         let epoch = remote.epoch;
+        self.cast_retain();
         self.cast_send(Request::Next { epoch, next });
     }
 
@@ -555,6 +607,7 @@ impl Runtime {
         self.dirty.mark_both();
         self.dirty.mark_persistence();
         self.cast_next_changed();
+        self.cast_retain();
     }
 
     /// The receiver finished its last song: the queue decides what comes.
@@ -673,6 +726,7 @@ mod tests {
             loaded: true,
             asked: None,
             volume_sent: None,
+            server: None,
         }
     }
 
