@@ -3,3 +3,4 @@
 /.cache/
 *.tmp
 __pycache__/
+/target-previews/

@@ -181,6 +181,7 @@ pub enum Command {
     OpenVideos,
     OpenPlaylists,
     OpenRadio,
+    OpenNavidrome,
     OpenSearch,
     OpenSettings,
     /// Not offered: the start-up escape (Back held five seconds) asks for it.
@@ -189,7 +190,7 @@ pub enum Command {
 
 impl Command {
     /// What the pickers offer, in their order.
-    pub const OFFERED: [Self; 34] = [
+    pub const OFFERED: [Self; 35] = [
         Self::Select,
         Self::Back,
         Self::Home,
@@ -221,6 +222,7 @@ impl Command {
         Self::OpenVideos,
         Self::OpenPlaylists,
         Self::OpenRadio,
+        Self::OpenNavidrome,
         Self::OpenSearch,
         Self::OpenSettings,
         Self::Nothing,
@@ -260,6 +262,7 @@ impl Command {
             Self::OpenVideos => "Open Videos",
             Self::OpenPlaylists => "Open Playlists",
             Self::OpenRadio => "Open Radio",
+            Self::OpenNavidrome => "Open Navidrome",
             Self::OpenSearch => "Open Search",
             Self::OpenSettings => "Open Settings",
             Self::RebornDefault => "Reborn Default",
@@ -301,6 +304,7 @@ impl Command {
             Self::OpenVideos => "open_videos",
             Self::OpenPlaylists => "open_playlists",
             Self::OpenRadio => "open_radio",
+            Self::OpenNavidrome => "open_navidrome",
             Self::OpenSearch => "open_search",
             Self::OpenSettings => "open_settings",
             Self::RebornDefault => "reborn_default",
@@ -349,6 +353,7 @@ impl Command {
             | Self::OpenVideos
             | Self::OpenPlaylists
             | Self::OpenRadio
+            | Self::OpenNavidrome
             | Self::OpenSearch
             | Self::OpenSettings => "Opens that place from anywhere.",
             Self::RebornDefault => "The buttons as Reborn made them.",

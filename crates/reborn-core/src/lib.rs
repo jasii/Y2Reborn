@@ -9,7 +9,7 @@ pub mod eq;
 pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
-pub use home::{HOME_HIDEABLE, HOME_PINNABLE};
+pub use home::{HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE};
 pub mod lyrics;
 mod names;
 pub mod output_eq;
@@ -652,7 +652,67 @@ pub enum NavidromeRequest {
     NextSyncFormat,
     NextCacheSize,
     ClearCache,
+    /// Read a page of the library from the server.
+    Browse(Browse),
 }
+
+/// The lists Navidrome's Albums page offers (`getAlbumList2` types).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlbumKind {
+    Newest,
+    Frequent,
+    Random,
+    AlphabeticalByName,
+}
+impl AlbumKind {
+    pub const ALL: [AlbumKind; 4] = [
+        AlbumKind::Newest,
+        AlbumKind::Frequent,
+        AlbumKind::Random,
+        AlbumKind::AlphabeticalByName,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Recently Added",
+            Self::Frequent => "Most Played",
+            Self::Random => "Random",
+            Self::AlphabeticalByName => "A\u{2013}Z",
+        }
+    }
+    /// The page filter and row key of this list.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Newest => "newest",
+            Self::Frequent => "frequent",
+            Self::Random => "random",
+            Self::AlphabeticalByName => "alphabetical",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.key() == key)
+    }
+}
+
+/// One read of the Navidrome library. Each is its own page of the browse screens, and the
+/// application drops an answer once the same read was asked for again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Browse {
+    Artists,
+    Artist(String),
+    Album(String),
+    /// A batch of `NAVIDROME_BATCH` albums from `offset`.
+    AlbumList {
+        kind: AlbumKind,
+        offset: u32,
+    },
+    Playlists,
+    Playlist(String),
+    Search(String),
+}
+
+/// Albums asked for at a time as the listener scrolls an album list.
+pub const NAVIDROME_BATCH: u32 = 100;
+
 impl std::fmt::Debug for NavidromeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -664,6 +724,7 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::NextSyncFormat => f.write_str("NextSyncFormat"),
             Self::NextCacheSize => f.write_str("NextCacheSize"),
             Self::ClearCache => f.write_str("ClearCache"),
+            Self::Browse(browse) => write!(f, "Browse({browse:?})"),
         }
     }
 }

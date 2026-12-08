@@ -31,6 +31,149 @@ fn signed_in_navidrome() -> reborn_ui::NavidromeView {
     }
 }
 
+/// A Navidrome library of a few artists, with covers the preview paints from their ids.
+fn navidrome_library() -> reborn_ui::navidrome_browse::NdBrowse {
+    use reborn_core::{AlbumKind, Browse};
+    use reborn_ui::navidrome_browse::{
+        Delivered, NdAlbum, NdArtist, NdBrowse, NdFound, NdPlaylist, NdSong, NdSongs,
+    };
+    let artist = |id: &str, name: &str, albums| NdArtist {
+        id: id.into(),
+        name: name.into(),
+        albums,
+    };
+    let album = |id: &str, title: &str, who: &str, year| NdAlbum {
+        id: id.into(),
+        title: title.into(),
+        artist: who.into(),
+        year: Some(year),
+        songs: 9,
+        cover: Some(format!("cv-{id}")),
+    };
+    let song = |id: &str, title: &str, who: &str, track, seconds| NdSong {
+        id: id.into(),
+        title: title.into(),
+        artist: who.into(),
+        track: Some(track),
+        seconds,
+    };
+    let albums = vec![
+        album("al1", "Night Drive", "Northark", 2021),
+        album("al2", "Echoes of a Higher Place", "Northark", 2019),
+        album("al3", "Low Tide", "Quiet Harbour", 2022),
+        album(
+            "al4",
+            "A Landscape in Sound",
+            "Émilie & the Northern Lights",
+            2023,
+        ),
+        album("al5", "Halcyon Days", "Verdant", 2018),
+        album("al6", "Slow Light", "Marlowe", 2020),
+        album("al7", "Paper Moons", "Ines Calder", 2017),
+        album("al8", "Cold Water", "Lowlands", 2016),
+    ];
+    let songs = vec![
+        song("s1", "A Brighter Silence", "Northark", 1, 247),
+        song("s2", "Fields of Tomorrow", "Northark", 2, 203),
+        song("s3", "The Weighing Sky", "Northark", 3, 311),
+        song("s4", "Halcyon Lights", "Northark", 4, 198),
+        song("s5", "Still Water", "Northark", 5, 264),
+        song("s6", "Morning Ferry", "Northark", 6, 232),
+    ];
+    let mut nd = NdBrowse::default();
+    nd.apply(Delivered::Artists(vec![
+        artist("ar1", "Ines Calder", 1),
+        artist("ar2", "Lowlands", 1),
+        artist("ar3", "Marlowe", 2),
+        artist("ar4", "Northark", 2),
+        artist("ar5", "Quiet Harbour", 1),
+        artist("ar6", "Verdant", 1),
+        artist("ar7", "Émilie & the Northern Lights", 3),
+    ]));
+    nd.apply(Delivered::Artist {
+        id: "ar4".into(),
+        albums: albums[..2].to_vec(),
+    });
+    for (kind, from, to) in [
+        (AlbumKind::Newest, 0, 8),
+        (AlbumKind::Frequent, 2, 8),
+        (AlbumKind::Random, 0, 5),
+        (AlbumKind::AlphabeticalByName, 0, 8),
+    ] {
+        nd.apply(Delivered::AlbumList {
+            kind,
+            offset: 0,
+            albums: albums[from..to].to_vec(),
+            more: kind == AlbumKind::Newest,
+        });
+    }
+    nd.apply(Delivered::Album {
+        id: "al1".into(),
+        page: NdSongs {
+            artist: "Northark".into(),
+            year: Some(2021),
+            cover: Some("cv-al1".into()),
+            songs: songs.clone(),
+        },
+    });
+    nd.apply(Delivered::Playlists(vec![
+        NdPlaylist {
+            id: "pl1".into(),
+            name: "Morning Run".into(),
+            songs: 24,
+            seconds: 5_460,
+        },
+        NdPlaylist {
+            id: "pl2".into(),
+            name: "Rainy Day".into(),
+            songs: 12,
+            seconds: 2_880,
+        },
+    ]));
+    nd.apply(Delivered::Playlist {
+        id: "pl1".into(),
+        page: NdSongs {
+            artist: String::new(),
+            year: None,
+            cover: None,
+            songs: songs
+                .iter()
+                .map(|s| NdSong {
+                    track: None,
+                    ..s.clone()
+                })
+                .collect(),
+        },
+    });
+    nd.query = "north".into();
+    nd.apply(Delivered::Search {
+        query: "north".into(),
+        found: NdFound {
+            artists: vec![artist("ar4", "Northark", 2)],
+            albums: albums[..2].to_vec(),
+            songs: songs[..3].to_vec(),
+        },
+    });
+    // Pages for the loading and error states.
+    nd.asking(&Browse::Album("loading".into()));
+    nd.fail(
+        &Browse::Album("failed".into()),
+        "The server did not answer in time.".into(),
+    );
+    nd.fail(
+        &Browse::Artist("offline".into()),
+        "Connect to Wi-Fi first".into(),
+    );
+    nd
+}
+
+/// The cover thumbnails the Navidrome fixtures show.
+fn navidrome_cover_keys() -> Vec<u64> {
+    (1..=8)
+        .map(|n| reborn_ui::navidrome_browse::cover_address(&format!("cv-al{n}")).0)
+        .collect()
+}
+
 fn tracks() -> Vec<Track> {
     let albums = [
         ("Northark", "Night Drive", ["A Brighter Silence", "Fields of Tomorrow", "The Weighing Sky"]),
@@ -1918,6 +2061,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             m.navigation.focus = 2;
         }
     );
+    // Navidrome library (home entry, pages, loading and error states).
+    fn nd_on(ui: &mut Ui, _: &mut AppModel) {
+        ui.navidrome = signed_in_navidrome();
+        ui.nd = navidrome_library();
+    }
+    case!("97a-navidrome-home", at(Screen::Home, ""), |ui, m| {
+        nd_on(ui, m);
+        home_focus(ui, m, reborn_core::NAVIDROME_PLACE);
+    });
+    case!("97b-navidrome-root", at(Screen::NavidromeRoot, ""), nd_on);
+    case!(
+        "97c-navidrome-not-signed-in",
+        at(Screen::NavidromeRoot, ""),
+        |_, _| {}
+    );
+    case!(
+        "97d-navidrome-artists",
+        at(Screen::NavidromeArtists, ""),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 3;
+        }
+    );
+    case!(
+        "97e-navidrome-artist",
+        at(
+            Screen::NavidromeArtist,
+            &reborn_ui::navidrome_browse::named("ar4", "Northark")
+        ),
+        nd_on
+    );
+    case!(
+        "97f-navidrome-albums",
+        at(Screen::NavidromeAlbums, ""),
+        nd_on
+    );
+    case!(
+        "97g-navidrome-album-list",
+        at(Screen::NavidromeAlbumList, "newest"),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+        }
+    );
+    case!(
+        "97h-navidrome-album",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("al1", "Night Drive")
+        ),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 1;
+        }
+    );
+    case!(
+        "97i-navidrome-playlists",
+        at(Screen::NavidromePlaylists, ""),
+        nd_on
+    );
+    case!(
+        "97j-navidrome-playlist",
+        at(
+            Screen::NavidromePlaylist,
+            &reborn_ui::navidrome_browse::named("pl1", "Morning Run")
+        ),
+        nd_on
+    );
+    case!(
+        "97k-navidrome-search",
+        at(Screen::NavidromeSearch, "north"),
+        |ui, m| {
+            nd_on(ui, m);
+            m.navigation.focus = 3;
+        }
+    );
+    case!(
+        "97l-navidrome-loading",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("loading", "Night Drive")
+        ),
+        nd_on
+    );
+    case!(
+        "97m-navidrome-error",
+        at(
+            Screen::NavidromeAlbum,
+            &reborn_ui::navidrome_browse::named("failed", "Night Drive")
+        ),
+        nd_on
+    );
+    case!(
+        "97n-navidrome-offline",
+        at(
+            Screen::NavidromeArtist,
+            &reborn_ui::navidrome_browse::named("offline", "Northark")
+        ),
+        nd_on
+    );
     case!(
         "96d-settings-with-lastfm",
         at(Screen::Settings, ""),
@@ -2499,7 +2742,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap(),
         )
     };
-    let keys: Vec<u64> = tracks().iter().map(reborn_ui::art_key).collect();
+    let mut keys: Vec<u64> = tracks().iter().map(reborn_ui::art_key).collect();
+    keys.extend(navidrome_cover_keys());
     let mut home = vec![];
     for (name, mut m, setup) in cases {
         let mut ui = ui();

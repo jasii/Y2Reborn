@@ -124,6 +124,15 @@ fn native_screen(
         Screen::Radio | Screen::RadioStations | Screen::RadioCategories | Screen::RadioInfo => {
             crate::views_radio::screen(c, ui, m, tracks, interactive)
         }
+        Screen::NavidromeRoot
+        | Screen::NavidromeArtists
+        | Screen::NavidromeArtist
+        | Screen::NavidromeAlbums
+        | Screen::NavidromeAlbumList
+        | Screen::NavidromeAlbum
+        | Screen::NavidromePlaylists
+        | Screen::NavidromePlaylist
+        | Screen::NavidromeSearch => crate::views_navidrome::screen(c, ui, m, tracks, interactive),
         // Wi-Fi Share's address and code: a page with a QR code, like the Last.fm sign-in.
         Screen::SettingsLibrary if !ui.share.address.is_empty() => {
             views_settings::screen(c, ui, m, tracks, interactive)
@@ -178,6 +187,15 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::SettingsAudio => keys!("sound"),
         Screen::LastFm => keys!("lastfm"),
         Screen::Navidrome => keys!("navidrome"),
+        Screen::NavidromeRoot => keys!("navidrome_library"),
+        Screen::NavidromeArtists => keys!("navidrome_artists"),
+        Screen::NavidromeArtist => keys!("navidrome_artist"),
+        Screen::NavidromeAlbums => keys!("navidrome_albums"),
+        Screen::NavidromeAlbumList => keys!("navidrome_album_list"),
+        Screen::NavidromeAlbum => keys!("navidrome_album"),
+        Screen::NavidromePlaylists => keys!("navidrome_playlists"),
+        Screen::NavidromePlaylist => keys!("navidrome_playlist"),
+        Screen::NavidromeSearch => keys!("navidrome_search"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -822,7 +840,22 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::PcTransfer => "Computer".into(),
         Screen::SettingsAudio => "Sound".into(),
         Screen::LastFm => "Last.fm".into(),
-        Screen::Navidrome => "Navidrome".into(),
+        Screen::Navidrome | Screen::NavidromeRoot => "Navidrome".into(),
+        Screen::NavidromeArtists => "Artists".into(),
+        Screen::NavidromeAlbums => "Albums".into(),
+        Screen::NavidromePlaylists => "Playlists".into(),
+        Screen::NavidromeArtist | Screen::NavidromeAlbum | Screen::NavidromePlaylist => {
+            let name = crate::navidrome_browse::id_and_name(filter).1;
+            if name.is_empty() {
+                "Navidrome".into()
+            } else {
+                name.into()
+            }
+        }
+        Screen::NavidromeAlbumList => reborn_core::AlbumKind::from_key(filter)
+            .map_or("Albums", reborn_core::AlbumKind::label)
+            .into(),
+        Screen::NavidromeSearch => format!("Search \u{201c}{filter}\u{201d}"),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

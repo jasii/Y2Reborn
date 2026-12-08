@@ -25,6 +25,9 @@ mod light;
 pub mod lyrics;
 mod maskdata;
 mod motion;
+pub mod navidrome_browse;
+#[cfg(test)]
+mod navidrome_tests;
 pub mod pages;
 mod play_options;
 pub mod playlist_index;
@@ -54,6 +57,7 @@ mod views_books;
 mod views_buttons;
 mod views_coverflow;
 mod views_library;
+mod views_navidrome;
 mod views_playing;
 mod views_playlists;
 mod views_queue;
@@ -505,6 +509,8 @@ pub struct Ui {
     pub radio: RadioView,
     pub lastfm: LastFmView,
     pub navidrome: NavidromeView,
+    /// What the Navidrome library pages show.
+    pub nd: navidrome_browse::NdBrowse,
     pub share: ShareView,
     pub pairing: Option<String>,
     pub pairing_focus: usize,
@@ -787,6 +793,7 @@ fn route(key: &str) -> Option<Screen> {
         "radio" => Screen::Radio,
         "lastfm" => Screen::LastFm,
         "navidrome" => Screen::Navidrome,
+        reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

@@ -12,16 +12,17 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 5] = [
+pub const HOME_HIDEABLE: [(&str, &str); 6] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
+    (NAVIDROME_PLACE, "Navidrome"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 11] = [
+pub const HOME_PLACES: [(&str, &str); 12] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -32,8 +33,13 @@ pub const HOME_PLACES: [(&str, &str); 11] = [
     ("folders", "Folders"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
+    (NAVIDROME_PLACE, "Navidrome"),
     ("search", "Search"),
 ];
+
+/// Home's place for the Navidrome library. It stands on Home once an account exists, unless
+/// hidden; a saved Home order that does not know it keeps its order and gets it last.
+pub const NAVIDROME_PLACE: &str = "navidrome_library";
 
 /// `known` in `order`'s order first (unknown and repeated names skipped), the rest as they come.
 pub fn ordered<'a, T>(known: &'a [T], order: &[String], name: impl Fn(&T) -> &str) -> Vec<&'a T> {
@@ -78,9 +84,17 @@ impl Settings {
     }
     /// Whether a place stands on Home: Audiobooks once the library holds a book (`has_books`),
     /// Videos once it holds a film (`has_videos`) and unless hidden, a Music list once pinned,
-    /// Home's own places unless hidden.
-    pub fn home_place_shown(&self, key: &str, has_books: bool, has_videos: bool) -> bool {
-        if key == "audiobooks" {
+    /// Home's own places unless hidden, Navidrome once an account exists (`has_account`).
+    pub fn home_place_shown(
+        &self,
+        key: &str,
+        has_books: bool,
+        has_videos: bool,
+        has_account: bool,
+    ) -> bool {
+        if key == NAVIDROME_PLACE {
+            has_account && self.home_shows(key)
+        } else if key == "audiobooks" {
             self.audiobooks_on_home && has_books
         } else if key == "videos" {
             has_videos && self.home_shows(key)
@@ -120,9 +134,25 @@ mod tests {
                 "genres",
                 "folders",
                 "playlists",
+                NAVIDROME_PLACE,
                 "search"
             ]
         );
+        // A complete saved order from before Navidrome keeps every place where it was.
+        let before: Vec<String> = HOME_PLACES
+            .iter()
+            .filter(|(k, _)| *k != NAVIDROME_PLACE)
+            .rev()
+            .map(|(k, _)| (*k).to_owned())
+            .collect();
+        s.home_order = before.clone();
+        let keys: Vec<String> = s
+            .home_places()
+            .iter()
+            .map(|(k, _)| (*k).to_owned())
+            .collect();
+        assert_eq!(keys[..before.len()], before[..]);
+        assert_eq!(keys.last().map(String::as_str), Some(NAVIDROME_PLACE));
         assert_eq!(moved(&[1, 2, 3, 4], 0, 2), [2, 3, 1, 4]);
         assert_eq!(moved(&[1, 2, 3, 4], 3, 0), [4, 1, 2, 3]);
     }
@@ -130,20 +160,28 @@ mod tests {
     #[test]
     fn home_shows_its_own_places_unless_hidden_and_music_lists_once_pinned() {
         let mut s = Settings::default();
-        assert!(s.home_place_shown("radio", false, false));
-        assert!(!s.home_place_shown("albums", false, false));
+        assert!(s.home_place_shown("radio", false, false, false));
+        assert!(!s.home_place_shown("albums", false, false, false));
         assert!(
-            !s.home_place_shown("audiobooks", false, false),
+            !s.home_place_shown("audiobooks", false, false, false),
             "no books, no Audiobooks"
         );
         assert!(
-            !s.home_place_shown("videos", false, false),
+            !s.home_place_shown("videos", false, false, false),
             "no films, no Videos"
         );
-        assert!(s.home_place_shown("videos", false, true));
+        assert!(s.home_place_shown("videos", false, true, false));
+        assert!(
+            !s.home_place_shown(NAVIDROME_PLACE, false, false, false),
+            "no account, no Navidrome"
+        );
+        assert!(s.home_place_shown(NAVIDROME_PLACE, false, false, true));
+        s.show_on_home(NAVIDROME_PLACE, false);
+        assert!(!s.home_place_shown(NAVIDROME_PLACE, false, false, true));
+        s.show_on_home(NAVIDROME_PLACE, true);
         s.pin_home("albums", true);
         s.show_on_home("radio", false);
-        assert!(s.home_place_shown("albums", false, false));
-        assert!(!s.home_place_shown("radio", false, false));
+        assert!(s.home_place_shown("albums", false, false, false));
+        assert!(!s.home_place_shown("radio", false, false, false));
     }
 }

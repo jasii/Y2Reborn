@@ -66,7 +66,7 @@ impl Ui {
 
     /// A Home Menu switch changes Home's rows while Home waits in the
     /// history: Back returns to the place that was focused, not its index.
-    pub(crate) fn keep_home_focus(m: &mut AppModel, tracks: &[Track], effect: &Effect) {
+    pub(crate) fn keep_home_focus(&self, m: &mut AppModel, tracks: &[Track], effect: &Effect) {
         let mut after = m.settings.clone();
         match effect {
             Effect::SetHomePin(key, on) => after.pin_home(key, *on),
@@ -83,8 +83,9 @@ impl Ui {
             return;
         };
         let shelves = reborn_core::home::home_shelves(tracks);
-        let before = pages::home_rows(&m.settings, shelves);
-        let after = pages::home_rows(&after, shelves);
+        let account = self.navidrome.signed_in;
+        let before = pages::home_rows(&m.settings, shelves, account);
+        let after = pages::home_rows(&after, shelves, account);
         let frame = &mut m.navigation.history[at];
         let key = before.get(frame.focus).map(|r| r.key.as_str());
         frame.focus = key

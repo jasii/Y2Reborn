@@ -26,10 +26,16 @@ impl Ui {
         if m.screen == Screen::NowPlaying && m.current().is_some_and(Track::is_video) {
             self.show_video_controls();
         }
-        let effect = self
+        let mut effect = self
             .lyrics_action(m, action)
             .or_else(|| self.whats_new_action(m, action))
             .unwrap_or_else(|| self.action_inner(m, tracks, action));
+        // A scroll towards the end of a Navidrome album list asks for the next batch.
+        if effect == Effect::None {
+            if let Some(paging) = self.navidrome_paging(m) {
+                effect = paging;
+            }
+        }
         if matches!(effect, Effect::AdjustVolume(_)) {
             self.volume_wheel = matches!(
                 action,
@@ -569,6 +575,9 @@ impl Ui {
             Self::home(m);
             return Effect::None;
         }
+        if crate::navidrome_browse::is_navidrome_screen(m.screen) {
+            return self.navidrome_select(m, key);
+        }
         if key.starts_with("value:") {
             self.more_about = None;
             Self::go(m, Screen::ValueDetail, key.trim_start_matches("value:"));
@@ -789,7 +798,7 @@ impl Ui {
             };
         }
         if let Some(effect) = self.setting(m, key) {
-            Self::keep_home_focus(m, tracks, &effect);
+            self.keep_home_focus(m, tracks, &effect);
             return effect;
         }
         match m.screen {
