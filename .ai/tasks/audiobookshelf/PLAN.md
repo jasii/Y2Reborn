@@ -146,9 +146,9 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | s1 | API client | - | merged | audiobookshelf-s1 |
 | s2 | Account and settings | s1 | merged | audiobookshelf-s2 |
 | s3 | Browse UI | s2 | merged | audiobookshelf-s3 |
-| s4 | Streaming + progress sync | s3 | building | audiobookshelf-s4 |
-| s5 | Downloads + offline progress | s4 | todo | |
-| s6 | Bookmarks | s4 | todo | |
+| s4 | Streaming + progress sync | s3 | merged | audiobookshelf-s4 |
+| s5 | Downloads + offline progress | s4 | building | audiobookshelf-s5 |
+| s6 | Bookmarks | s4 | building | audiobookshelf-s6 |
 | s7 | Podcasts | s5 | todo | |
 | s8 | Playlists, collections, smart continue | s5 | todo | |
 | s9 | Stats | s3 | todo | |
@@ -162,3 +162,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 - 2026-12-08 s1 merged (API client; checker FAIL on one test-only expect, fixed). Builds/tests run in Docker via tools/dev/check-docker.sh volumes; Mac lacks dbus.
 - 2026-12-08 s2 merged (one 102-col line fixed). Length ratchet warnings accepted (warn only): context_menus `entry`, selects `setting`, pages.rs, reborn-core lib.rs grew; later steps should put new arms in helpers.
 - 2026-12-08 s3 merged. Home entry shows with an account (like Navidrome). Hooks left: Play/Continue/Start Over in pages/abs_browse.rs::book_actions + abs_context_rows (s4); AbsBook.downloaded + Downloaded root row (s5); bookmarks (s6); episode Select (s7); Add to Playlist (s8). Mark Finished is optimistic, no rollback on failure.
+- 2026-12-08 s4 merged. Limits (FORK.md): pause >30 s on a file still arriving restarts its download; seeks refused until the file is whole; episode Select still open (s7). No platform change for Wi-Fi keep-up. s5 and s6 run in parallel.
