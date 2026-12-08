@@ -194,7 +194,11 @@ mod tests {
         assert!(Store::load(&root).get("a").is_none());
         fs::write(
             root.join(FILE),
-            br#"{"devices":{"a":{"identifier":"x","seed":"zz","accessory_public":"00","accessory_id":""}}}"#,
+            [
+                br#"{"devices":{"a":{"identifier":"x","seed":"zz","#.as_slice(),
+                br#""accessory_public":"00","accessory_id":""}}}"#.as_slice(),
+            ]
+            .concat(),
         )
         .unwrap();
         assert!(Store::load(&root).get("a").is_none());
