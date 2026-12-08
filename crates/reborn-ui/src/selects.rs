@@ -201,6 +201,11 @@ impl Ui {
                 }
                 None => Effect::None,
             },
+            "subwave_like" => Effect::Radio(RadioRequest::SubWaveLike),
+            "subwave_lyrics" | "subwave_request" => {
+                self.flash("Coming in the next update");
+                Effect::None
+            }
             "radio_back" => {
                 Self::back(m);
                 Effect::None

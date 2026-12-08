@@ -275,6 +275,20 @@ Stations, Remove), `reborn_core::redact` (address redaction). The plan is `.ai/t
 Previews: `target-previews/subwave/{native,classic}/98s..98v` (Now Playing with a song and with the DJ, My
 Stations, a station's menu with Remove).
 
+### SubWave screen (`Screen::SubWave`, plan `.ai/tasks/subwave-app/PLAN.md` step 2)
+
+- **Reached from:** Now Playing's hold-Select menu (a **SubWave** row while a SUB/WAVE station plays) and My
+  Stations' station menu (starts the station unless it is on air, then opens the screen).
+- **Rows:** cover (the song's cover, `RadioStation::favicon`), title, artist and album, or the DJ and show; then
+  `Like · N` / `Liked · N` (heart icon), `Lyrics`, `Request`. `ui.subwave` (`SubWaveView`) decides which rows
+  exist: Like is hidden when `GET /like` says disabled or no song is likeable. Lyrics and Request are in the row
+  model but the runtime leaves them off until steps 3 and 4 (their Select flashes "Coming in the next update").
+- **Worker:** `app/reborn/src/subwave_like.rs` (`Likes`, own thread, `move || worker.run()`), request/reply with a
+  sequence number, stale replies dropped. While the screen is open `GET /like` is asked on entry, when the song
+  changes (never faster than every 10 s) and every 60 s. Select on Like sends `POST /like` with the song id the
+  status named; 409 refreshes at once, 429 flashes "Try again in Ns", other refusals show the station's text.
+- Previews: `target-previews/subwave-app/{native,classic}/98w..98za` (unliked, liked, likes off, DJ, the menu).
+
 ## Casting (Quick Menu > Cast)
 
 Plan: `.ai/tasks/casting/PLAN.md`. Step 1 is discovery and the Cast page; step 2 is Chromecast control (below);

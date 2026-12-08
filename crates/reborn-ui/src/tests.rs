@@ -5683,6 +5683,108 @@ fn station_info_shows_a_station_and_plays_or_saves_it() {
 }
 
 #[test]
+fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
+    use reborn_core::RadioRequest;
+    let mut ui = radios();
+    let mut station = station("SUB/WAVE", "");
+    station.subwave = true;
+    station.url = "https://radio.example.com/stream.mp3".into();
+    ui.radio.now = Some(station.clone());
+    ui.radio.set_song(Some("Hannes Hofkind - Springtime"));
+    let mut m = app(Screen::SubWave);
+    let labels = |ui: &Ui, m: &AppModel| -> Vec<String> {
+        ui.rows(m, &m.library.tracks)
+            .into_iter()
+            .map(|r| r.label)
+            .collect()
+    };
+    // Nothing the station has switched on: no rows, but the song is the page.
+    assert!(labels(&ui, &m).is_empty());
+    ui.subwave = SubWaveView {
+        like: LikeView::Open { count: 12 },
+        lyrics: true,
+        request: false,
+    };
+    assert_eq!(labels(&ui, &m), ["Like · 12", "Lyrics"]);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Radio(RadioRequest::SubWaveLike)
+    );
+    ui.subwave.like = LikeView::Liked { count: 13 };
+    ui.subwave.request = true;
+    assert_eq!(labels(&ui, &m), ["Liked · 13", "Lyrics", "Request"]);
+    // Drawn: the song, its artist and the rows.
+    let text = drawn_text(&ui.draw(&m, &m.library.tracks.clone(), false));
+    assert!(
+        text.contains("Springtime") && text.contains("Hannes Hofkind") && text.contains("Liked"),
+        "{text}"
+    );
+    // Likes off at the station: the row is gone.
+    ui.subwave.like = LikeView::Hidden;
+    assert_eq!(labels(&ui, &m), ["Lyrics", "Request"]);
+    // Without a SUB/WAVE station on air the screen says so and goes back.
+    ui.radio.now = None;
+    assert_eq!(labels(&ui, &m), ["Back to Radio"]);
+}
+
+#[test]
+fn the_subwave_screen_opens_from_now_playing_and_from_my_stations() {
+    use reborn_core::RadioRequest;
+    let mut ui = radios();
+    let mut sub = station("SUB/WAVE", "");
+    sub.subwave = true;
+    sub.url = "https://radio.example.com/stream.mp3".into();
+    let menu = |ui: &mut Ui, m: &mut AppModel| -> Vec<String> {
+        ui.model_action(m, Action::ContextMenu);
+        ui.modal_rows_public(m, &m.library.tracks)
+            .into_iter()
+            .map(|r| r.key)
+            .collect()
+    };
+    // Now Playing's menu while a SUB/WAVE station plays, and while another one does.
+    let mut m = app(Screen::NowPlaying);
+    m.replace_queue(vec![reborn_core::Track::radio(&sub)], 0)
+        .unwrap();
+    ui.radio.now = Some(sub.clone());
+    let keys = menu(&mut ui, &mut m);
+    let at = keys.iter().position(|k| k == "subwave_open_current");
+    assert!(at.is_some(), "{keys:?}");
+    m.navigation.modal_focus = at.unwrap_or(0);
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    assert_eq!(m.screen, Screen::SubWave);
+    let mut plain = app(Screen::NowPlaying);
+    let jazz = station("Jazz One", "a-1");
+    plain
+        .replace_queue(vec![reborn_core::Track::radio(&jazz)], 0)
+        .unwrap();
+    ui.radio.now = Some(jazz);
+    let keys = menu(&mut ui, &mut plain);
+    assert!(
+        !keys.contains(&"subwave_open_current".to_owned()),
+        "{keys:?}"
+    );
+    // My Stations: the entry starts the station unless it is on air; the screen shows either way.
+    ui.radio.now = None;
+    ui.radio.stations = vec![sub.clone()];
+    let mut m = app(Screen::RadioStations);
+    let keys = menu(&mut ui, &mut m);
+    let at = keys.iter().position(|k| k == "subwave_open");
+    assert!(at.is_some(), "{keys:?}");
+    m.navigation.modal_focus = at.unwrap_or(0);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Radio(RadioRequest::Play(0))
+    );
+    assert_eq!(m.screen, Screen::SubWave);
+    ui.radio.now = Some(sub);
+    let mut m = app(Screen::RadioStations);
+    menu(&mut ui, &mut m);
+    m.navigation.modal_focus = at.unwrap_or(0);
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    assert_eq!(m.screen, Screen::SubWave);
+}
+
+#[test]
 fn radio_stations_play_mark_favorites_and_offer_options() {
     use reborn_core::RadioRequest;
     let mut ui = radios();

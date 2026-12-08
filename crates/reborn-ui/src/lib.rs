@@ -66,6 +66,7 @@ mod views_radio;
 mod views_search;
 mod views_settings;
 mod views_storage;
+mod views_subwave;
 mod views_system;
 pub mod views_videos;
 pub mod whats_new;
@@ -515,6 +516,28 @@ impl RadioView {
     }
 }
 
+/// The Like row of the SubWave screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LikeView {
+    /// Likes are off at the station, nothing likeable plays or the answer is not in yet: no row.
+    #[default]
+    Hidden,
+    /// Not liked yet, with the song's likes so far.
+    Open { count: u64 },
+    /// Liked by this listener.
+    Liked { count: u64 },
+}
+
+/// What the SubWave screen shows besides the song (`RadioView::song`, `segment`, `album`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubWaveView {
+    pub like: LikeView,
+    /// The station has lyrics on: a Lyrics row.
+    pub lyrics: bool,
+    /// The station takes requests: a Request row.
+    pub request: bool,
+}
+
 /// Stations A to Z by name, as library lists sort.
 pub fn sort_stations(stations: &mut [reborn_core::RadioStation]) {
     stations.sort_by_cached_key(|s| {
@@ -550,6 +573,7 @@ pub struct Ui {
     pub wifi: WifiView,
     pub bluetooth: BluetoothView,
     pub radio: RadioView,
+    pub subwave: SubWaveView,
     pub lastfm: LastFmView,
     pub navidrome: NavidromeView,
     /// The Cast page's receivers.

@@ -27,6 +27,7 @@ mod share;
 mod skins;
 mod sleep_timer;
 mod subwave;
+mod subwave_like;
 mod video;
 mod views;
 mod volume;

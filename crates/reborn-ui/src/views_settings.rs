@@ -422,9 +422,11 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         Screen::Battery => Mark::Icon(Icon::Bolt),
         Screen::Update | Screen::About => Mark::Icon(Icon::Download),
         Screen::Storage | Screen::SettingsLibrary => Mark::Icon(Icon::Drive),
-        Screen::Radio | Screen::RadioStations | Screen::RadioCategories | Screen::RadioInfo => {
-            Mark::Icon(Icon::Broadcast)
-        }
+        Screen::Radio
+        | Screen::RadioStations
+        | Screen::RadioCategories
+        | Screen::RadioInfo
+        | Screen::SubWave => Mark::Icon(Icon::Broadcast),
         Screen::NavidromeRoot
         | Screen::NavidromeArtists
         | Screen::NavidromeArtist

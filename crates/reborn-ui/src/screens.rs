@@ -125,6 +125,7 @@ fn native_screen(
         Screen::Radio | Screen::RadioStations | Screen::RadioCategories | Screen::RadioInfo => {
             crate::views_radio::screen(c, ui, m, tracks, interactive)
         }
+        Screen::SubWave => crate::views_subwave::screen(c, ui, m, tracks, interactive),
         Screen::NavidromeRoot
         | Screen::NavidromeArtists
         | Screen::NavidromeArtist
@@ -182,6 +183,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::RadioStations => keys!("radio_stations"),
         Screen::RadioCategories => keys!("radio_categories"),
         Screen::RadioInfo => keys!("radio_info"),
+        Screen::SubWave => keys!("subwave"),
         Screen::Playlists => &["playlists", "list"],
         Screen::Playlist => &["playlist", "list"],
         Screen::Bluetooth => keys!("bluetooth"),
@@ -834,6 +836,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::RadioStations => "Stations".into(),
         Screen::RadioCategories => "Radio".into(),
         Screen::RadioInfo => "Station Info".into(),
+        Screen::SubWave => "SubWave".into(),
         Screen::Playlists => "Playlists".into(),
         Screen::Playlist => std::path::Path::new(filter)
             .file_stem()

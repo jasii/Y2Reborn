@@ -222,6 +222,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::RadioStations => radio::radio_stations(ui),
         Screen::RadioCategories => radio::radio_categories(ui),
         Screen::RadioInfo => radio::radio_info(ui),
+        Screen::SubWave => radio::subwave(ui),
         Screen::NavidromeRoot
         | Screen::NavidromeArtists
         | Screen::NavidromeArtist
