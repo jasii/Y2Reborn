@@ -535,6 +535,8 @@ A review pass over the Chromecast, HTTP, discovery and AirPlay code.
 
 - **Credentials:** a Navidrome track and its cover are proxied through `cast_http` (a spawned curl) under the random
   token path; the receiver never sees the Subsonic `u=`, `t=`, `s=` or `p=` parameters. A test checks the LOAD URL.
+- **Curl argv:** every Navidrome curl (JSON, stream, download, scrobble, cast proxy) gets its URL as a config on
+  stdin (`--config -`), so the sign-in is not in `/proc/<pid>/cmdline`; one helper, `spawn_with_url`; a test checks the argv.
 - **Persistence:** the cast target file is written by `atomic_write` (temp, fsync, rename, directory fsync); a failed
   `airplay_begin` rolls the target back; the receiver's volume is never saved into `settings.volume`; the AirPlay
   pairing store is saved off the main loop and keeps entries it cannot parse verbatim.

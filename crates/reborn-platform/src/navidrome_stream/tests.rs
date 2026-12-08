@@ -173,7 +173,7 @@ fn a_transcoded_stream_restarts_at_the_seek_with_a_time_offset() {
     let args = dir.join("args");
     // The cover fetch is a call of its own: only the song's arguments are kept.
     let script = format!(
-        "all=\"$*\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
+        "all=\"$*$(cat)\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
          case \"$out\" in *cover*) ;; *) printf '%s\\n' \"$all\" > '{}';; esac\n\
          printf 'OPUS' >> \"$out\"\nprintf 'audio/flac'",
         args.display(),

@@ -776,8 +776,10 @@ mod tests {
 
     #[test]
     fn a_navidrome_song_is_passed_on_and_its_sign_in_never_reaches_the_receiver() {
-        let (client, dir) =
-            fake_client("pass", "printf '%s\\n' \"$@\" > '{dir}/args'\nprintf AUDIO");
+        let (client, dir) = fake_client(
+            "pass",
+            "printf '%s\\n' \"$@\" > '{dir}/args'\ncat >> '{dir}/args'\nprintf AUDIO",
+        );
         let server = server();
         let upstream = client.stream_url("al-1", &crate::subsonic::StreamOptions::default());
         assert!(upstream.contains("u=joe"));

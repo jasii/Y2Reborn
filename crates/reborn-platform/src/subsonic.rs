@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -774,12 +774,9 @@ impl Client {
             .arg("--fail")
             .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
             .args(["--speed-time", &STALL_SECONDS.to_string()])
-            .arg("--")
-            .arg(url)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        command.spawn().map_err(|e| Error::Tool(e.to_string()))
+        spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))
     }
 
     /// Fetch a [`stream_url`](Self::stream_url) or [`download_url`](Self::download_url) to
@@ -815,6 +812,38 @@ fn curl_command(program: &str) -> Command {
     command
 }
 
+/// `url` as a curl config line (`url = "..."`): `\\`, `"` and control characters escaped.
+fn url_config(url: &str) -> String {
+    let mut line = String::from("url = \"");
+    for c in url.chars() {
+        match c {
+            '\\' => line.push_str("\\\\"),
+            '"' => line.push_str("\\\""),
+            '\n' => line.push_str("\\n"),
+            '\r' => line.push_str("\\r"),
+            '\t' => line.push_str("\\t"),
+            _ => line.push(c),
+        }
+    }
+    line.push_str("\"\n");
+    line
+}
+
+/// Start `command` (a [`curl_command`] with its options) fetching `url`. The address carries
+/// the sign-in, so it goes to curl as a config on stdin (`-K -`), never on the command line
+/// where any local process could read it.
+fn spawn_with_url(command: &mut Command, url: &str) -> io::Result<Child> {
+    let mut child = command
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A curl that exits early closes the pipe; its exit status tells the story.
+        let _ = stdin.write_all(url_config(url).as_bytes());
+    }
+    Ok(child)
+}
+
 fn read_stderr(child: &mut Child) -> String {
     let mut text = Vec::new();
     if let Some(stderr) = child.stderr.take() {
@@ -830,12 +859,9 @@ fn fetch_json(program: &str, url: &str) -> Result<Vec<u8>, Error> {
     command
         .args(["--fail", "--max-time", "20"])
         .args(["--max-filesize", &JSON_MAX_BYTES.to_string()])
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| Error::Tool(e.to_string()))?;
+    let mut child = spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))?;
     let mut body = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         // `--max-filesize` needs a Content-Length; this cap holds for chunked replies too.
@@ -918,12 +944,9 @@ fn download_once(
         .args(["--continue-at", "-", "--write-out", "%{content_type}"])
         .arg("--output")
         .arg(part)
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| Error::Tool(e.to_string()))?;
+    let mut child = spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))?;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();

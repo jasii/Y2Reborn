@@ -49,7 +49,8 @@ fn serving(dir: &Path, fixture: &str) -> Client {
     fs::write(dir.join("reply.json"), fixture).expect("fixture");
     let reply = dir.join("reply.json");
     let script = format!(
-        "printf '%s\\n' \"$@\" > '{}'\ncat '{}'",
+        "printf '%s\\n' \"$@\" > '{}'\ncat >> '{}'\ncat '{}'",
+        dir.join("args").display(),
         dir.join("args").display(),
         reply.display()
     );
@@ -466,7 +467,7 @@ fn an_oversized_reply_is_cut_off() {
 /// and prints the content type for `--write-out`.
 fn download_script(dir: &Path, body: &str, content_type: &str) -> String {
     let script = format!(
-        "printf '%s\\n' \"$@\" > '{args}'\n\
+        "printf '%s\\n' \"$@\" > '{args}'\ncat >> '{args}'\n\
          while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
          printf '%s' '{body}' >> \"$out\"\n\
          printf '%s' '{content_type}'",
@@ -591,4 +592,45 @@ fn a_download_needs_an_http_address() {
     let cancel = AtomicBool::new(false);
     let result = c.download_file("file:///etc/passwd", &dir.join("x"), &cancel, &mut |_| {});
     assert_eq!(result, Err(Error::InvalidUrl));
+}
+
+#[test]
+fn the_sign_in_reaches_curl_on_stdin_and_never_on_its_command_line() {
+    let dir = sandbox("secret-argv");
+    fs::write(dir.join("reply.json"), PING).expect("fixture");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > '{}'\ncat > '{}'\ncat '{}'",
+        dir.join("argv").display(),
+        dir.join("stdin").display(),
+        dir.join("reply.json").display()
+    );
+    client(&fake_curl(&dir, &script)).ping().expect("ping");
+    let argv = fs::read_to_string(dir.join("argv")).expect("argv");
+    assert!(argv.contains("--config\n-\n"));
+    for secret in [
+        "t=",
+        "s=",
+        "u=",
+        "p=",
+        "auth=",
+        "joe",
+        "tok456",
+        "slt123",
+        "music.example",
+    ] {
+        assert!(!argv.contains(secret), "{secret} in {argv}");
+    }
+    let config = fs::read_to_string(dir.join("stdin")).expect("stdin");
+    assert_eq!(
+        config,
+        "url = \"https://music.example/rest/ping?u=joe&t=tok456&s=slt123&v=1.16.1&c=reborn-y2&f=json\"\n"
+    );
+}
+
+#[test]
+fn a_url_is_escaped_for_a_curl_config() {
+    assert_eq!(
+        url_config("http://h/a\"b\\c\nd"),
+        "url = \"http://h/a\\\"b\\\\c\\nd\"\n"
+    );
 }
