@@ -102,6 +102,17 @@ pub enum Screen {
     Navidrome,
     /// Settings > Audiobookshelf: account, connection test, libraries, cache and downloads.
     Audiobookshelf,
+    /// The Audiobookshelf library: shelves, Books, Authors, Narrators, Series and Search.
+    AudiobookshelfRoot,
+    /// An Audiobookshelf list (`filter`: the read it shows, `AbsRead::key`, then `\u{1f}` and the
+    /// title). `libraries`: the library switcher.
+    AudiobookshelfList,
+    /// One book (`filter`: `book:ID`, `\u{1f}`, the title).
+    AudiobookshelfBook,
+    /// One book's chapters (same filter as the book).
+    AudiobookshelfChapters,
+    /// Searching Audiobookshelf (`filter`: the words).
+    AudiobookshelfSearch,
     /// The Navidrome library: Artists, Albums, Playlists, Search.
     NavidromeRoot,
     /// Navidrome's artists, A to Z.

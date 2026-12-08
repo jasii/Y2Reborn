@@ -635,6 +635,14 @@ impl Ui {
         counts
     }
 
+    /// The online accounts that open a place on Home.
+    pub(crate) fn accounts(&self) -> reborn_core::Accounts {
+        reborn_core::Accounts {
+            navidrome: self.navidrome.signed_in,
+            audiobookshelf: self.audiobookshelf.signed_in,
+        }
+    }
+
     /// Whether the library holds a book and a film on the player, looked for again only when
     /// the library changes: a new library has a new stamp, and the app calls
     /// `invalidate_catalog` when it publishes one or a card comes or goes.

@@ -138,6 +138,13 @@ fn native_screen(
         | Screen::NavidromePlaylist
         | Screen::NavidromeSynced
         | Screen::NavidromeSearch => crate::views_navidrome::screen(c, ui, m, tracks, interactive),
+        Screen::AudiobookshelfRoot
+        | Screen::AudiobookshelfList
+        | Screen::AudiobookshelfBook
+        | Screen::AudiobookshelfChapters
+        | Screen::AudiobookshelfSearch => {
+            crate::views_audiobookshelf::screen(c, ui, m, tracks, interactive)
+        }
         // Wi-Fi Share's address and code: a page with a QR code, like the Last.fm sign-in.
         Screen::SettingsLibrary if !ui.share.address.is_empty() => {
             views_settings::screen(c, ui, m, tracks, interactive)
@@ -205,6 +212,11 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::NavidromePlaylist => keys!("navidrome_playlist"),
         Screen::NavidromeSearch => keys!("navidrome_search"),
         Screen::NavidromeSynced => keys!("navidrome_synced"),
+        Screen::AudiobookshelfRoot => keys!("audiobookshelf_library"),
+        Screen::AudiobookshelfList => keys!("audiobookshelf_list"),
+        Screen::AudiobookshelfBook => keys!("audiobookshelf_book"),
+        Screen::AudiobookshelfChapters => keys!("audiobookshelf_chapters"),
+        Screen::AudiobookshelfSearch => keys!("audiobookshelf_search"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -873,6 +885,11 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .map_or("Albums", reborn_core::AlbumKind::label)
             .into(),
         Screen::NavidromeSearch => format!("Search \u{201c}{filter}\u{201d}"),
+        Screen::AudiobookshelfRoot => "Audiobookshelf".into(),
+        Screen::AudiobookshelfSearch => format!("Search \u{201c}{filter}\u{201d}"),
+        Screen::AudiobookshelfList
+        | Screen::AudiobookshelfBook
+        | Screen::AudiobookshelfChapters => crate::audiobookshelf_select::title(m),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

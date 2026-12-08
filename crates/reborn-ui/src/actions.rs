@@ -32,7 +32,7 @@ impl Ui {
             .unwrap_or_else(|| self.action_inner(m, tracks, action));
         // A scroll towards the end of a Navidrome album list asks for the next batch.
         if effect == Effect::None {
-            if let Some(paging) = self.navidrome_paging(m) {
+            if let Some(paging) = self.navidrome_paging(m).or_else(|| self.abs_paging(m)) {
                 effect = paging;
             }
         }
@@ -327,7 +327,10 @@ impl Ui {
         // fast as a long library list.
         let accelerate = m.navigation.modal.is_none()
             && (Self::is_catalog(m.screen)
-                || matches!(m.screen, Screen::TimeZone | Screen::Audiobooks))
+                || matches!(
+                    m.screen,
+                    Screen::TimeZone | Screen::Audiobooks | Screen::AudiobookshelfList
+                ))
             && self.row_count(m, tracks) >= ACCELERATED_LIST_MINIMUM;
         let now = Instant::now();
         // #30: while the letter shows, each detent goes to the next or the
@@ -391,6 +394,9 @@ impl Ui {
         if !Self::lettered(m) {
             return None;
         }
+        if m.screen == Screen::AudiobookshelfList {
+            return self.abs_letter_step(m, forward);
+        }
         let mut c = self.catalog.borrow_mut();
         self.ensure_catalog(&mut c, m, tracks);
         let by_artist = m.settings.album_order == reborn_core::AlbumOrder::Artist;
@@ -406,6 +412,7 @@ impl Ui {
                 Screen::Albums => !Self::albums_by_row(m),
                 Screen::Artists | Screen::Folders => true,
                 Screen::Tracks => m.navigation.filter.is_empty(),
+                Screen::AudiobookshelfList => Self::abs_lettered(m),
                 _ => false,
             }
     }
@@ -420,6 +427,9 @@ impl Ui {
     pub(crate) fn row_letter(&self, m: &AppModel, tracks: &[Track], index: usize) -> Option<char> {
         if !Self::lettered(m) {
             return None;
+        }
+        if m.screen == Screen::AudiobookshelfList {
+            return self.abs_letter(m, index);
         }
         let mut c = self.catalog.borrow_mut();
         self.ensure_catalog(&mut c, m, tracks);
@@ -574,6 +584,9 @@ impl Ui {
         if key == "home" {
             Self::home(m);
             return Effect::None;
+        }
+        if crate::audiobookshelf_select::is_abs_screen(m.screen) {
+            return self.abs_select(m, key);
         }
         if crate::navidrome_browse::is_navidrome_screen(m.screen) {
             return self.navidrome_select(m, key);

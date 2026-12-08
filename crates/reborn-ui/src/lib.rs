@@ -20,6 +20,10 @@ mod glyph_cache;
 pub use glyph_cache::{
     available as cjk_font_available, set_budget as set_glyph_budget, GLYPHS_PER_FRAME,
 };
+pub mod audiobookshelf_browse;
+#[cfg(test)]
+mod audiobookshelf_browse_tests;
+mod audiobookshelf_select;
 #[cfg(test)]
 mod audiobookshelf_tests;
 pub mod keyboard;
@@ -55,6 +59,7 @@ pub mod theme;
 mod time_zone;
 mod ui_state;
 mod up_next;
+mod views_audiobookshelf;
 mod views_books;
 mod views_buttons;
 mod views_coverflow;
@@ -648,6 +653,8 @@ pub struct Ui {
     pub cast: CastView,
     /// What the Navidrome library pages show.
     pub nd: navidrome_browse::NdBrowse,
+    /// What the Audiobookshelf library pages show.
+    pub abs: audiobookshelf_browse::AbsBrowse,
     pub share: ShareView,
     pub pairing: Option<String>,
     pub pairing_focus: usize,
@@ -932,6 +939,7 @@ fn route(key: &str) -> Option<Screen> {
         "navidrome" => Screen::Navidrome,
         "audiobookshelf" => Screen::Audiobookshelf,
         reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
+        reborn_core::AUDIOBOOKSHELF_PLACE => Screen::AudiobookshelfRoot,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

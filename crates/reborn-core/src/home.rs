@@ -12,17 +12,18 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 6] = [
+pub const HOME_HIDEABLE: [(&str, &str); 7] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
     (NAVIDROME_PLACE, "Navidrome"),
+    (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 12] = [
+pub const HOME_PLACES: [(&str, &str); 13] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -34,12 +35,34 @@ pub const HOME_PLACES: [(&str, &str); 12] = [
     ("playlists", "Playlists"),
     ("radio", "Radio"),
     (NAVIDROME_PLACE, "Navidrome"),
+    (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     ("search", "Search"),
 ];
 
 /// Home's place for the Navidrome library. It stands on Home once an account exists, unless
 /// hidden; a saved Home order that does not know it keeps its order and gets it last.
 pub const NAVIDROME_PLACE: &str = "navidrome_library";
+
+/// Home's place for the Audiobookshelf library, kept like Navidrome's: it stands on Home once
+/// an account exists, unless hidden, and a saved Home order that does not know it gets it last.
+pub const AUDIOBOOKSHELF_PLACE: &str = "audiobookshelf_library";
+
+/// The online accounts on the player; each opens a place on Home.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Accounts {
+    pub navidrome: bool,
+    pub audiobookshelf: bool,
+}
+
+/// A bare flag is the Navidrome account (how Home was asked before there was a second one).
+impl From<bool> for Accounts {
+    fn from(navidrome: bool) -> Accounts {
+        Accounts {
+            navidrome,
+            audiobookshelf: false,
+        }
+    }
+}
 
 /// `known` in `order`'s order first (unknown and repeated names skipped), the rest as they come.
 pub fn ordered<'a, T>(known: &'a [T], order: &[String], name: impl Fn(&T) -> &str) -> Vec<&'a T> {
@@ -84,16 +107,20 @@ impl Settings {
     }
     /// Whether a place stands on Home: Audiobooks once the library holds a book (`has_books`),
     /// Videos once it holds a film (`has_videos`) and unless hidden, a Music list once pinned,
-    /// Home's own places unless hidden, Navidrome once an account exists (`has_account`).
+    /// Home's own places unless hidden, Navidrome and Audiobookshelf once their account exists
+    /// (`accounts`).
     pub fn home_place_shown(
         &self,
         key: &str,
         has_books: bool,
         has_videos: bool,
-        has_account: bool,
+        accounts: impl Into<Accounts>,
     ) -> bool {
+        let accounts = accounts.into();
         if key == NAVIDROME_PLACE {
-            has_account && self.home_shows(key)
+            accounts.navidrome && self.home_shows(key)
+        } else if key == AUDIOBOOKSHELF_PLACE {
+            accounts.audiobookshelf && self.home_shows(key)
         } else if key == "audiobooks" {
             self.audiobooks_on_home && has_books
         } else if key == "videos" {
@@ -135,13 +162,14 @@ mod tests {
                 "folders",
                 "playlists",
                 NAVIDROME_PLACE,
+                AUDIOBOOKSHELF_PLACE,
                 "search"
             ]
         );
         // A complete saved order from before Navidrome keeps every place where it was.
         let before: Vec<String> = HOME_PLACES
             .iter()
-            .filter(|(k, _)| *k != NAVIDROME_PLACE)
+            .filter(|(k, _)| *k != NAVIDROME_PLACE && *k != AUDIOBOOKSHELF_PLACE)
             .rev()
             .map(|(k, _)| (*k).to_owned())
             .collect();
@@ -152,7 +180,10 @@ mod tests {
             .map(|(k, _)| (*k).to_owned())
             .collect();
         assert_eq!(keys[..before.len()], before[..]);
-        assert_eq!(keys.last().map(String::as_str), Some(NAVIDROME_PLACE));
+        assert_eq!(
+            keys[before.len()..],
+            [NAVIDROME_PLACE, AUDIOBOOKSHELF_PLACE]
+        );
         assert_eq!(moved(&[1, 2, 3, 4], 0, 2), [2, 3, 1, 4]);
         assert_eq!(moved(&[1, 2, 3, 4], 3, 0), [4, 1, 2, 3]);
     }
@@ -183,5 +214,23 @@ mod tests {
         s.show_on_home("radio", false);
         assert!(s.home_place_shown("albums", false, false, false));
         assert!(!s.home_place_shown("radio", false, false, false));
+    }
+
+    #[test]
+    fn audiobookshelf_stands_on_home_for_its_own_account_only() {
+        let mut s = Settings::default();
+        let abs = Accounts {
+            navidrome: false,
+            audiobookshelf: true,
+        };
+        assert!(!s.home_place_shown(AUDIOBOOKSHELF_PLACE, false, false, false));
+        assert!(
+            !s.home_place_shown(AUDIOBOOKSHELF_PLACE, false, false, true),
+            "a Navidrome account is not an Audiobookshelf one"
+        );
+        assert!(s.home_place_shown(AUDIOBOOKSHELF_PLACE, false, false, abs));
+        assert!(!s.home_place_shown(NAVIDROME_PLACE, false, false, abs));
+        s.show_on_home(AUDIOBOOKSHELF_PLACE, false);
+        assert!(!s.home_place_shown(AUDIOBOOKSHELF_PLACE, false, false, abs));
     }
 }

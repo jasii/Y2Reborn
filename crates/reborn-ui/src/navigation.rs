@@ -83,7 +83,7 @@ impl Ui {
             return;
         };
         let shelves = reborn_core::home::home_shelves(tracks);
-        let account = self.navidrome.signed_in;
+        let account = self.accounts();
         let before = pages::home_rows(&m.settings, shelves, account);
         let after = pages::home_rows(&after, shelves, account);
         let frame = &mut m.navigation.history[at];

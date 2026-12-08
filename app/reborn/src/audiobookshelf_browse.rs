@@ -1,0 +1,1001 @@
+//! The Audiobookshelf browse pages' side of the application: the worker that reads the server
+//! for them, the covers it fetches and the record building that turns the server's answers
+//! into what the pages show.
+//!
+//! One thread runs the calls one after another so the screen never waits for the network. Each
+//! call is named by a [`Key`]; an answer to an older call than the newest about the same thing
+//! is dropped. Every answer carries the account's tokens as the call left them (a refresh
+//! changes them) and the tick saves any change.
+use crate::*;
+use reborn_core::{AbsRead, AbsSort, ABS_BATCH};
+use reborn_platform::audiobookshelf::{
+    AuthorSort, Client, Credentials, Error, Filter, ItemSort, ItemsQuery, LibraryItem,
+    MediaProgress, MediaType, Paging, PodcastEpisode, ProgressUpdate, SearchItem, Section, Series,
+    SeriesSort, Shelf,
+};
+use reborn_ui::audiobookshelf_browse::{
+    AbsAuthor, AbsAuthorPage, AbsBook, AbsBookPage, AbsChapter, AbsData, AbsDelivered, AbsEpisode,
+    AbsFound, AbsGroup, AbsLibrary, AbsName, AbsProgress, AbsSeries,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// The size covers are asked for.
+const COVER_SIZE: u32 = 256;
+
+/// Covers on disk, under the player's cache folder.
+const COVER_DIR: &str = "audiobookshelf-covers";
+
+/// What a search asks for of each kind.
+const SEARCH_LIMIT: u32 = 12;
+
+/// How many of the newest episodes Latest Episodes lists.
+const EPISODES: u32 = 50;
+
+/// One call to the server.
+#[derive(Clone, Debug)]
+pub(crate) enum Call {
+    Browse {
+        library: String,
+        read: AbsRead,
+    },
+    Finish {
+        item: String,
+        finished: bool,
+    },
+    Hide {
+        progress: String,
+    },
+    /// Save a cover to `dest`; `key` is the thumbnail it becomes.
+    Cover {
+        key: u64,
+        path: String,
+        dest: PathBuf,
+    },
+}
+
+/// What a call is about: a newer call about the same thing makes an older answer stale.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Browse(String, AbsRead),
+    Finish(String),
+    Hide(String),
+    Cover(u64),
+}
+
+impl Call {
+    fn key(&self) -> Key {
+        match self {
+            Call::Browse { library, read } => Key::Browse(library.clone(), read.clone()),
+            Call::Finish { item, .. } => Key::Finish(item.clone()),
+            Call::Hide { progress } => Key::Hide(progress.clone()),
+            Call::Cover { key, .. } => Key::Cover(*key),
+        }
+    }
+}
+
+pub(crate) enum Answer {
+    Browsed(AbsDelivered),
+    Done,
+    /// The cover is on disk (`true`) or could not be fetched.
+    Cover(bool),
+}
+
+struct Job {
+    sequence: u64,
+    credentials: Credentials,
+    call: Call,
+}
+
+pub(crate) struct Reply {
+    sequence: u64,
+    key: Key,
+    /// The tokens as the call left them.
+    credentials: Credentials,
+    result: Result<Answer, Error>,
+}
+
+/// The newest call about each thing; an answer is used only if it is that one.
+#[derive(Default)]
+struct Pending {
+    last: u64,
+    newest: HashMap<Key, u64>,
+}
+
+impl Pending {
+    fn issue(&mut self, key: Key) -> u64 {
+        self.last += 1;
+        self.newest.insert(key, self.last);
+        self.last
+    }
+
+    /// Whether an answer is the newest about its key; it is then used up.
+    fn accept(&mut self, key: &Key, sequence: u64) -> bool {
+        if self.newest.get(key) == Some(&sequence) {
+            self.newest.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn forget(&mut self) {
+        self.newest.clear();
+    }
+}
+
+/// The worker and what the application tracks about its calls.
+pub(crate) struct Browser {
+    jobs: Option<Sender<Job>>,
+    replies: Receiver<Reply>,
+    pending: Pending,
+    fetching: HashSet<u64>,
+    settled: HashSet<u64>,
+}
+
+impl Browser {
+    pub(crate) fn start() -> Browser {
+        let (jobs, queue) = channel::<Job>();
+        let (replies_tx, replies) = channel::<Reply>();
+        let jobs = std::thread::Builder::new()
+            .name("audiobookshelf-browse".into())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let reply = run(job);
+                    if replies_tx.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()
+            .map(|_| jobs);
+        Browser {
+            jobs,
+            replies,
+            pending: Pending::default(),
+            fetching: HashSet::new(),
+            settled: HashSet::new(),
+        }
+    }
+
+    /// Queue a call; whether the worker took it.
+    fn send(&mut self, credentials: Credentials, call: Call) -> bool {
+        let sequence = self.pending.issue(call.key());
+        let job = Job {
+            sequence,
+            credentials,
+            call,
+        };
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+
+    /// Every answer still on the way is stale (sign out, another account).
+    pub(crate) fn forget(&mut self) {
+        self.pending.forget();
+    }
+
+    /// A cover that does not decode is not asked for again.
+    pub(crate) fn settle(&mut self, thumb: u64) {
+        self.settled.insert(thumb);
+    }
+
+    /// The file of a cover the screen wants (`cache` is the player's cache folder, `what` is
+    /// `item:ID` or `author:ID`), fetched from the server first when it is not on disk. `None`
+    /// until it is (the screen asks again) and for a cover that cannot be had.
+    pub(crate) fn cover(
+        &mut self,
+        credentials: Option<Credentials>,
+        cache: &Path,
+        thumb: u64,
+        what: &str,
+    ) -> Option<PathBuf> {
+        let file = cache.join(COVER_DIR).join(format!("{thumb:016x}.img"));
+        if file.exists() {
+            return Some(file);
+        }
+        if self.settled.contains(&thumb)
+            || self.fetching.len() >= 8
+            || self.fetching.contains(&thumb)
+        {
+            return None;
+        }
+        let path = cover_path(what)?;
+        let credentials = credentials?;
+        let call = Call::Cover {
+            key: thumb,
+            path,
+            dest: file,
+        };
+        if self.send(credentials, call) {
+            self.fetching.insert(thumb);
+        } else {
+            self.settled.insert(thumb);
+        }
+        None
+    }
+}
+
+/// The server's address of a cover (`item:ID` or `author:ID`).
+fn cover_path(what: &str) -> Option<String> {
+    match what.split_once(':')? {
+        ("item", id) => Some(Client::cover_path(id, Some(COVER_SIZE))),
+        ("author", id) => Some(Client::author_image_path(id, Some(COVER_SIZE))),
+        _ => None,
+    }
+}
+
+fn run(job: Job) -> Reply {
+    let Job {
+        sequence,
+        credentials,
+        call,
+    } = job;
+    let key = call.key();
+    let client = match Client::from_credentials(&credentials) {
+        Ok(client) => client,
+        Err(error) => {
+            return Reply {
+                sequence,
+                key,
+                credentials,
+                result: Err(error),
+            }
+        }
+    };
+    let result = carry_out(&client, call);
+    Reply {
+        sequence,
+        key,
+        // A refreshed token is in the client now.
+        credentials: client.credentials(),
+        result,
+    }
+}
+
+fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
+    match call {
+        Call::Browse { library, read } => read_page(client, &library, &read).map(Answer::Browsed),
+        Call::Finish { item, finished } => client
+            .update_progress(&item, None, &ProgressUpdate::finished(finished))
+            .map(|()| Answer::Done),
+        Call::Hide { progress } => client
+            .hide_from_continue_listening(&progress)
+            .map(|()| Answer::Done),
+        Call::Cover { path, dest, .. } => {
+            let saved = client
+                .fetch_image(&path)
+                .ok()
+                .filter(|bytes| !bytes.is_empty())
+                .is_some_and(|bytes| save_cover(&dest, &bytes));
+            Ok(Answer::Cover(saved))
+        }
+    }
+}
+
+/// Write a cover through a temporary file, so a half-written one is never read.
+fn save_cover(dest: &Path, bytes: &[u8]) -> bool {
+    let Some(dir) = dest.parent() else {
+        return false;
+    };
+    let temporary = dest.with_extension("part");
+    std::fs::create_dir_all(dir).is_ok()
+        && std::fs::write(&temporary, bytes).is_ok()
+        && std::fs::rename(&temporary, dest).is_ok()
+}
+
+// ------------------------------------------------------------------ records
+
+/// How far the listener is in each item: `(item, episode)` to progress.
+type Progresses = HashMap<(String, Option<String>), MediaProgress>;
+
+fn progresses(client: &Client) -> Progresses {
+    client
+        .me()
+        .map(|me| {
+            me.media_progress
+                .into_iter()
+                .map(|p| ((p.library_item_id.clone(), p.episode_id.clone()), p))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whole seconds of a length.
+fn whole(seconds: f64) -> u32 {
+    if seconds.is_finite() && seconds > 0. {
+        seconds.round().min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
+
+fn progress_record(p: &MediaProgress) -> AbsProgress {
+    let percent = if p.is_finished {
+        100
+    } else {
+        (p.progress * 100.).round().clamp(0., 100.) as u8
+    };
+    AbsProgress {
+        id: p.id.clone(),
+        percent,
+        seconds: whole(p.current_time),
+        finished: p.is_finished,
+        hidden: p.hide_from_continue_listening,
+    }
+}
+
+/// A book or podcast as a row shows it; `series` is the series the page lists it under.
+pub(crate) fn book_record(
+    item: &LibraryItem,
+    progress: &Progresses,
+    series: Option<&str>,
+) -> AbsBook {
+    let metadata = &item.media.metadata;
+    let podcast = item.media_type == MediaType::Podcast;
+    let place = series
+        .and_then(|id| metadata.series.iter().find(|s| s.id == id))
+        .or_else(|| metadata.series.first());
+    let narrator = metadata
+        .narrator_name
+        .clone()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| metadata.narrators.join(", "));
+    let sequence = place
+        .and_then(|s| s.sequence.clone())
+        .or_else(|| item.series_sequence.clone())
+        .unwrap_or_default();
+    let series_name = place
+        .map(|s| s.name.clone())
+        .or_else(|| metadata.series_name.clone())
+        .unwrap_or_default();
+    AbsBook {
+        id: item.id.clone(),
+        title: item.title().to_owned(),
+        author: item.author(),
+        narrator,
+        series: series_name,
+        sequence,
+        seconds: whole(item.duration()),
+        progress: progress
+            .get(&(item.id.clone(), None))
+            .filter(|_| !podcast)
+            .map(progress_record),
+        downloaded: false,
+        podcast,
+        episodes: item
+            .media
+            .num_episodes
+            .unwrap_or(item.media.episodes.len() as u32),
+    }
+}
+
+fn episode_record(
+    show: &LibraryItem,
+    episode: &PodcastEpisode,
+    progress: &Progresses,
+) -> AbsEpisode {
+    AbsEpisode {
+        id: episode.id.clone(),
+        show_id: show.id.clone(),
+        title: episode.title.clone(),
+        show: show.title().to_owned(),
+        seconds: whole(episode.length()),
+        published: episode.published_at.map(|ms| ms / 1000),
+        progress: progress
+            .get(&(show.id.clone(), Some(episode.id.clone())))
+            .map(progress_record),
+    }
+}
+
+/// The place in a series a sequence names: "2", "2.5"; text sorts after the numbers.
+fn sequence_order(sequence: &str) -> (bool, f64) {
+    match sequence.trim().parse::<f64>() {
+        Ok(number) if number.is_finite() => (false, number),
+        _ => (true, 0.),
+    }
+}
+
+/// Books in the order of their series.
+pub(crate) fn in_series_order(books: &mut [AbsBook]) {
+    books.sort_by(|a, b| {
+        let (a_text, a_number) = sequence_order(&a.sequence);
+        let (b_text, b_number) = sequence_order(&b.sequence);
+        a_text
+            .cmp(&b_text)
+            .then(a_number.total_cmp(&b_number))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+}
+
+fn series_record(series: &Series) -> AbsSeries {
+    AbsSeries {
+        id: series.id.clone(),
+        name: series.name.clone(),
+        books: series.books.len() as u32,
+        seconds: whole(series.total_duration),
+    }
+}
+
+fn books_of(items: &[LibraryItem], progress: &Progresses, series: Option<&str>) -> Vec<AbsBook> {
+    items
+        .iter()
+        .map(|item| book_record(item, progress, series))
+        .collect()
+}
+
+fn found_books(items: &[SearchItem], progress: &Progresses) -> Vec<AbsBook> {
+    items
+        .iter()
+        .map(|found| book_record(&found.library_item, progress, None))
+        .collect()
+}
+
+/// A read the server answers whole, in one go.
+fn whole_page(read: &AbsRead, data: AbsData) -> AbsDelivered {
+    let next = match &data {
+        AbsData::Books(books) => books.len() as u32,
+        _ => 0,
+    };
+    AbsDelivered {
+        read: read.clone(),
+        data,
+        more: false,
+        next,
+    }
+}
+
+// -------------------------------------------------------------------- reads
+
+fn section<'a>(sections: &'a [Section], id: &str) -> Option<&'a Section> {
+    sections.iter().find(|s| s.id == id)
+}
+
+/// What a shelf of the library's start page holds.
+fn shelf_data(shelf: Option<&Shelf>, progress: &Progresses) -> AbsData {
+    match shelf {
+        Some(Shelf::Books(items) | Shelf::Podcasts(items)) => {
+            AbsData::Books(books_of(items, progress, None))
+        }
+        Some(Shelf::Series(series)) => AbsData::Series(series.iter().map(series_record).collect()),
+        Some(Shelf::Authors(authors)) => AbsData::Authors(
+            authors
+                .iter()
+                .map(|a| AbsAuthor {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    books: a.num_books.unwrap_or(0),
+                })
+                .collect(),
+        ),
+        Some(Shelf::Episodes(items)) => AbsData::Episodes(
+            items
+                .iter()
+                .filter_map(|show| {
+                    Some(episode_record(
+                        show,
+                        show.recent_episode.as_ref()?,
+                        progress,
+                    ))
+                })
+                .collect(),
+        ),
+        Some(Shelf::Unknown) | None => AbsData::Books(Vec::new()),
+    }
+}
+
+/// How the Books list sorts on the server.
+fn sort_of(sort: AbsSort) -> (ItemSort, bool) {
+    match sort {
+        AbsSort::Title => (ItemSort::Title, false),
+        AbsSort::Author => (ItemSort::AuthorNameLastFirst, false),
+        AbsSort::Added => (ItemSort::AddedAt, true),
+        AbsSort::Duration => (ItemSort::Duration, true),
+    }
+}
+
+/// One batch of books or podcasts.
+fn batch(
+    client: &Client,
+    library: &str,
+    read: &AbsRead,
+    offset: u32,
+    sort: (ItemSort, bool),
+    podcasts: bool,
+) -> Result<AbsDelivered, Error> {
+    let query = ItemsQuery {
+        paging: Paging {
+            limit: Some(ABS_BATCH),
+            page: Some(offset / ABS_BATCH),
+            descending: sort.1,
+        },
+        sort: Some(sort.0),
+        episode_counts: podcasts,
+        ..ItemsQuery::default()
+    };
+    let page = client.items(library, &query)?;
+    let progress = if podcasts {
+        Progresses::new()
+    } else {
+        progresses(client)
+    };
+    let next = offset + page.results.len() as u32;
+    Ok(AbsDelivered {
+        read: read.clone(),
+        more: next < page.total && !page.results.is_empty(),
+        next,
+        data: AbsData::Books(books_of(&page.results, &progress, None)),
+    })
+}
+
+fn book_page(client: &Client, id: &str) -> Result<AbsData, Error> {
+    let item = client.item(id)?;
+    let mut progress = Progresses::new();
+    if let Some(p) = client.progress(id, None)? {
+        progress.insert((id.to_owned(), None), p);
+    }
+    let chapters = item
+        .media
+        .chapters
+        .iter()
+        .map(|c| AbsChapter {
+            title: c.title.clone(),
+            start: whole(c.start),
+            end: whole(c.end),
+        })
+        .collect();
+    Ok(AbsData::Book(Box::new(AbsBookPage {
+        book: book_record(&item, &progress, None),
+        subtitle: item.media.metadata.subtitle.clone().unwrap_or_default(),
+        chapters,
+    })))
+}
+
+fn podcast_page(client: &Client, id: &str) -> Result<AbsData, Error> {
+    let show = client.item(id)?;
+    let progress = progresses(client);
+    let mut episodes: Vec<&PodcastEpisode> = show.media.episodes.iter().collect();
+    episodes.sort_by_key(|e| std::cmp::Reverse(e.published_at.unwrap_or(0)));
+    Ok(AbsData::Episodes(
+        episodes
+            .into_iter()
+            .map(|e| episode_record(&show, e, &progress))
+            .collect(),
+    ))
+}
+
+fn author_page(client: &Client, id: &str) -> Result<AbsData, Error> {
+    let author = client.author(id)?;
+    let progress = progresses(client);
+    Ok(AbsData::Author(AbsAuthorPage {
+        series: author
+            .series
+            .iter()
+            .map(|s| AbsSeries {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                books: s.items.len() as u32,
+                seconds: whole(s.items.iter().map(LibraryItem::duration).sum()),
+            })
+            .collect(),
+        books: books_of(&author.library_items, &progress, None),
+    }))
+}
+
+fn series_page(client: &Client, library: &str, id: &str) -> Result<AbsData, Error> {
+    let query = ItemsQuery {
+        filter: Some(Filter::Series(id.to_owned())),
+        ..ItemsQuery::default()
+    };
+    let page = client.items(library, &query)?;
+    let mut books = books_of(&page.results, &progresses(client), Some(id));
+    in_series_order(&mut books);
+    Ok(AbsData::Books(books))
+}
+
+fn narrator_page(client: &Client, library: &str, name: &str) -> Result<AbsData, Error> {
+    let query = ItemsQuery {
+        sort: Some(ItemSort::Title),
+        filter: Some(Filter::Narrator(name.to_owned())),
+        ..ItemsQuery::default()
+    };
+    let page = client.items(library, &query)?;
+    Ok(AbsData::Books(books_of(
+        &page.results,
+        &progresses(client),
+        None,
+    )))
+}
+
+fn group_record(id: &str, name: &str, items: &[LibraryItem]) -> AbsGroup {
+    AbsGroup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        books: items.len() as u32,
+        seconds: whole(items.iter().map(LibraryItem::duration).sum()),
+    }
+}
+
+fn search_page(client: &Client, library: &str, query: &str) -> Result<AbsData, Error> {
+    if query.trim().is_empty() {
+        return Ok(AbsData::Found(AbsFound::default()));
+    }
+    let found = client.search(library, query, SEARCH_LIMIT)?;
+    let progress = progresses(client);
+    let shows: HashMap<&str, &LibraryItem> = found
+        .podcast
+        .iter()
+        .map(|s| (s.library_item.id.as_str(), &s.library_item))
+        .collect();
+    Ok(AbsData::Found(AbsFound {
+        books: found_books(&found.book, &progress),
+        podcasts: found_books(&found.podcast, &progress),
+        authors: found
+            .authors
+            .iter()
+            .map(|a| AbsAuthor {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                books: a.num_books.unwrap_or(0),
+            })
+            .collect(),
+        series: found.series.iter().map(series_record).collect(),
+        narrators: found
+            .narrators
+            .iter()
+            .map(|n| AbsName {
+                name: n.name.clone(),
+                books: n.num_books.or(n.num_items).unwrap_or(0),
+            })
+            .collect(),
+        episodes: found
+            .episodes
+            .iter()
+            .filter_map(|e| {
+                let show = shows.get(e.library_item.id.as_str()).copied()?;
+                Some(episode_record(
+                    show,
+                    e.library_item.recent_episode.as_ref()?,
+                    &progress,
+                ))
+            })
+            .chain(
+                found
+                    .episodes
+                    .iter()
+                    .filter(|e| !shows.contains_key(e.library_item.id.as_str()))
+                    .filter_map(|e| {
+                        let item = &e.library_item;
+                        Some(episode_record(
+                            item,
+                            item.recent_episode.as_ref()?,
+                            &progress,
+                        ))
+                    }),
+            )
+            .collect(),
+    }))
+}
+
+/// Read one page of a library.
+fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelivered, Error> {
+    Ok(match read {
+        AbsRead::Books { sort, offset } => {
+            batch(client, library, read, *offset, sort_of(*sort), false)?
+        }
+        AbsRead::Podcasts { offset } => batch(
+            client,
+            library,
+            read,
+            *offset,
+            (ItemSort::Title, false),
+            true,
+        )?,
+        other => whole_page(
+            read,
+            match other {
+                AbsRead::Shelf(id) => {
+                    let sections = client.personalized(library)?;
+                    let shelf = section(&sections, id).map(|s| &s.shelf);
+                    shelf_data(shelf, &progresses(client))
+                }
+                AbsRead::Authors => {
+                    let page =
+                        client.authors(library, Paging::default(), Some(AuthorSort::Name))?;
+                    AbsData::Authors(
+                        page.results
+                            .iter()
+                            .map(|a| AbsAuthor {
+                                id: a.id.clone(),
+                                name: a.name.clone(),
+                                books: a.num_books.unwrap_or(0),
+                            })
+                            .collect(),
+                    )
+                }
+                AbsRead::Narrators => {
+                    let mut names: Vec<AbsName> = client
+                        .narrators(library)?
+                        .iter()
+                        .map(|n| AbsName {
+                            name: n.name.clone(),
+                            books: n.num_books.unwrap_or(0),
+                        })
+                        .collect();
+                    names.sort_by_key(|n| n.name.to_lowercase());
+                    AbsData::Narrators(names)
+                }
+                AbsRead::SeriesList => {
+                    let page =
+                        client.series(library, Paging::default(), Some(SeriesSort::Name), None)?;
+                    AbsData::Series(page.results.iter().map(series_record).collect())
+                }
+                AbsRead::Collections => {
+                    let page = client.collections(library, Paging::default())?;
+                    AbsData::Groups(
+                        page.results
+                            .iter()
+                            .map(|c| group_record(&c.id, &c.name, &c.books))
+                            .collect(),
+                    )
+                }
+                AbsRead::Playlists => AbsData::Groups(
+                    client
+                        .playlists(library)?
+                        .iter()
+                        .map(|p| {
+                            // A playlist of episodes is for the podcast pages, a later step.
+                            let books: Vec<LibraryItem> = p
+                                .items
+                                .iter()
+                                .filter(|i| i.episode_id.is_none())
+                                .map(|i| i.library_item.clone())
+                                .collect();
+                            group_record(&p.id, &p.name, &books)
+                        })
+                        .collect(),
+                ),
+                AbsRead::Episodes => {
+                    let recent = client.recent_episodes(library, EPISODES, 0)?;
+                    let progress = progresses(client);
+                    AbsData::Episodes(
+                        recent
+                            .episodes
+                            .iter()
+                            .map(|r| AbsEpisode {
+                                id: r.episode.id.clone(),
+                                show_id: r.episode.library_item_id.clone().unwrap_or_default(),
+                                title: r.episode.title.clone(),
+                                show: r.podcast.metadata.title.clone(),
+                                seconds: whole(r.episode.length()),
+                                published: r.episode.published_at.map(|ms| ms / 1000),
+                                progress: r
+                                    .episode
+                                    .library_item_id
+                                    .clone()
+                                    .and_then(|item| {
+                                        progress.get(&(item, Some(r.episode.id.clone())))
+                                    })
+                                    .map(progress_record),
+                            })
+                            .collect(),
+                    )
+                }
+                AbsRead::Author(id) => author_page(client, id)?,
+                AbsRead::Narrator(name) => narrator_page(client, library, name)?,
+                AbsRead::Series(id) => series_page(client, library, id)?,
+                AbsRead::Collection(id) => {
+                    let progress = progresses(client);
+                    AbsData::Books(books_of(&client.collection(id)?.books, &progress, None))
+                }
+                AbsRead::Playlist(id) => {
+                    let progress = progresses(client);
+                    let playlist = client.playlist(id)?;
+                    // Episodes in a playlist belong to a later step; the books are listed.
+                    let books: Vec<LibraryItem> = playlist
+                        .items
+                        .into_iter()
+                        .filter(|i| i.episode_id.is_none())
+                        .map(|i| i.library_item)
+                        .collect();
+                    AbsData::Books(books_of(&books, &progress, None))
+                }
+                AbsRead::Podcast(id) => podcast_page(client, id)?,
+                AbsRead::Book(id) => book_page(client, id)?,
+                AbsRead::Search(query) => search_page(client, library, query)?,
+                AbsRead::Books { .. } | AbsRead::Podcasts { .. } => AbsData::Books(Vec::new()),
+            },
+        ),
+    })
+}
+
+// ------------------------------------------------------------------ runtime
+
+impl crate::audiobookshelf::Audiobookshelf {
+    /// The file of a cover a screen wants; `None` until it is on disk (the screen asks again).
+    pub(crate) fn cover(
+        &mut self,
+        online: bool,
+        cache: &Path,
+        thumb: u64,
+        what: &str,
+    ) -> Option<PathBuf> {
+        let credentials = self.state.credentials.clone().filter(|_| online);
+        self.browser.cover(credentials, cache, thumb, what)
+    }
+}
+
+impl Runtime {
+    /// The libraries the browse pages show, from the account.
+    pub(crate) fn audiobookshelf_libraries(&mut self) {
+        let libraries: Vec<AbsLibrary> = self
+            .audiobookshelf
+            .state
+            .visible_libraries()
+            .into_iter()
+            .map(|l| AbsLibrary {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                podcasts: l.podcasts,
+            })
+            .collect();
+        if self.ui.abs.libraries() != libraries.as_slice() {
+            self.ui.abs.set_libraries(libraries);
+            self.dirty.mark_render();
+        }
+    }
+
+    fn abs_send(&mut self, call: Call) -> Result<(), String> {
+        let credentials = self
+            .audiobookshelf
+            .state
+            .credentials
+            .clone()
+            .ok_or("Sign in first")?;
+        if !self.abs_online() {
+            return Err(crate::audiobookshelf::OFFLINE.into());
+        }
+        if self.audiobookshelf.browser.send(credentials, call) {
+            Ok(())
+        } else {
+            Err(crate::audiobookshelf::NO_WORKER.into())
+        }
+    }
+
+    /// A browse page asks for a read.
+    pub(crate) fn audiobookshelf_browse(&mut self, library: String, read: AbsRead) {
+        let call = Call::Browse {
+            library,
+            read: read.clone(),
+        };
+        if let Err(why) = self.abs_send(call) {
+            self.ui.abs.fail(&read, why);
+        }
+    }
+
+    /// Mark a book finished or not (the pages already say so), or take one off Continue
+    /// Listening.
+    pub(crate) fn audiobookshelf_progress(&mut self, call: Call) -> Result<(), String> {
+        self.abs_send(call)
+    }
+
+    /// Answers from the browse worker.
+    pub(crate) fn audiobookshelf_browse_tick(&mut self) {
+        let replies: Vec<Reply> = self.audiobookshelf.browser.replies.try_iter().collect();
+        for reply in replies {
+            let Reply {
+                sequence,
+                key,
+                credentials,
+                result,
+            } = reply;
+            if let Key::Cover(thumb) = &key {
+                self.audiobookshelf.browser.fetching.remove(thumb);
+            }
+            if !self.audiobookshelf.browser.pending.accept(&key, sequence) {
+                continue;
+            }
+            self.audiobookshelf_keep_tokens(credentials);
+            match (key, result) {
+                (Key::Browse(_, _), Ok(Answer::Browsed(delivered))) => {
+                    self.ui.abs.apply(delivered);
+                }
+                (Key::Browse(_, read), Err(error)) => {
+                    self.ui.abs.fail(&read, error.to_string());
+                }
+                // The next frame asks again and finds the file.
+                (Key::Cover(_), Ok(Answer::Cover(true))) => {}
+                (Key::Cover(thumb), _) => {
+                    self.audiobookshelf.browser.settled.insert(thumb);
+                }
+                (Key::Finish(_) | Key::Hide(_), Err(error)) => {
+                    self.ui.flash(error.to_string());
+                }
+                _ => {}
+            }
+            self.dirty.mark_render();
+        }
+    }
+
+    /// Tokens a call refreshed are saved, for the account that is still signed in.
+    fn audiobookshelf_keep_tokens(&mut self, credentials: Credentials) {
+        let a = &mut self.audiobookshelf;
+        let same =
+            a.state.credentials.as_ref().is_some_and(|now| {
+                now.user_id == credentials.user_id && now.url == credentials.url
+            });
+        if same && a.state.credentials.as_ref() != Some(&credentials) {
+            a.state.credentials = Some(credentials);
+            let _ = a.state.save(&a.path);
+        }
+    }
+
+    /// The covers go with the account.
+    pub(crate) fn audiobookshelf_forget_covers(&mut self) {
+        self.audiobookshelf.browser.forget();
+        self.audiobookshelf.browser.settled.clear();
+        let _ = std::fs::remove_dir_all(self.root.join("cache").join(COVER_DIR));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(title: &str, sequence: &str) -> AbsBook {
+        AbsBook {
+            title: title.into(),
+            sequence: sequence.into(),
+            ..AbsBook::default()
+        }
+    }
+
+    #[test]
+    fn a_series_reads_in_the_order_of_its_numbers_then_its_text() {
+        let mut books = vec![
+            book("Ten", "10"),
+            book("Extra", "Bonus"),
+            book("Two and a half", "2.5"),
+            book("Two", "2"),
+            book("Loose", ""),
+        ];
+        in_series_order(&mut books);
+        let titles: Vec<&str> = books.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["Two", "Two and a half", "Ten", "Extra", "Loose"]);
+    }
+
+    #[test]
+    fn covers_are_asked_for_by_item_or_author() {
+        assert!(cover_path("item:li_1").is_some_and(|p| p.contains("li_1")));
+        assert!(cover_path("author:au_1").is_some_and(|p| p.contains("au_1")));
+        assert_eq!(cover_path("other:x"), None);
+        assert_eq!(cover_path("nothing"), None);
+    }
+
+    #[test]
+    fn lengths_round_to_whole_seconds_and_never_wrap() {
+        assert_eq!(whole(59.6), 60);
+        assert_eq!(whole(-3.), 0);
+        assert_eq!(whole(f64::NAN), 0);
+        assert_eq!(whole(1e20), u32::MAX);
+    }
+
+    #[test]
+    fn progress_reads_as_a_percent_and_finished_as_all() {
+        let begun = MediaProgress {
+            id: "mp".into(),
+            progress: 0.456,
+            current_time: 100.4,
+            ..MediaProgress::default()
+        };
+        let record = progress_record(&begun);
+        assert_eq!((record.percent, record.seconds), (46, 100));
+        let done = MediaProgress {
+            is_finished: true,
+            progress: 0.5,
+            ..MediaProgress::default()
+        };
+        assert_eq!(progress_record(&done).percent, 100);
+    }
+}

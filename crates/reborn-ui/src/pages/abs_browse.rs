@@ -1,0 +1,489 @@
+//! The Audiobookshelf library's pages: the root, lists of books, authors, narrators, series,
+//! collections and playlists, a book's page and its chapters, and search. A page that is still
+//! loading or could not load is a message with a way on.
+use super::*;
+use crate::audiobookshelf_browse::{
+    clock, hours, named, AbsAuthor, AbsBook, AbsBookPage, AbsData, AbsEntry, AbsEpisode, AbsFound,
+    AbsGroup, AbsName, AbsRead, AbsSeries, OFFLINE,
+};
+use crate::audiobookshelf_select::{book_key, continue_listening_filter, on_continue_listening};
+use reborn_core::AbsSort;
+
+fn loading() -> Page {
+    Page::hero("Loading…", "Asking your Audiobookshelf server.")
+}
+
+/// A page that could not be read: why, and how to try again (or get online).
+fn failed(why: &str) -> Page {
+    let rows = if why == OFFLINE {
+        vec![row("Connect to Wi-Fi", "abs_wifi", "")]
+    } else {
+        vec![row("Try Again", "abs_retry", "")]
+    };
+    Page::hero("Couldn't Load", why).with_rows(rows)
+}
+
+fn books_word(n: u32) -> String {
+    crate::components::count(n as usize, "book", "books")
+}
+
+/// A row that opens a list.
+fn list_row(label: &str, read: &AbsRead, secondary: impl Into<String>) -> Item {
+    let key = format!("abs_list:{}", named(&read.key(), label));
+    row(label, &key, secondary).with_kind(RowKind::Chevron)
+}
+
+/// "45 %" for a book begun, "Finished" for one done.
+fn progress_text(book: &AbsBook) -> Option<String> {
+    let progress = book.progress.as_ref()?;
+    if progress.finished {
+        Some("Finished".to_owned())
+    } else if progress.percent > 0 {
+        Some(format!("{} %", progress.percent))
+    } else {
+        None
+    }
+}
+
+/// A book's row: title over author, length and how far the listener is. `numbered`: the book's
+/// place in the series leads the line.
+fn book_row(b: &AbsBook, numbered: bool) -> Item {
+    let mut detail = Vec::new();
+    if numbered && !b.sequence.is_empty() {
+        detail.push(format!("#{}", b.sequence));
+    }
+    if b.podcast {
+        if b.episodes > 0 {
+            detail.push(crate::components::count(
+                b.episodes as usize,
+                "episode",
+                "episodes",
+            ));
+        }
+        if !b.author.is_empty() {
+            detail.push(b.author.clone());
+        }
+    } else {
+        if !b.author.is_empty() {
+            detail.push(b.author.clone());
+        }
+        let length = hours(b.seconds);
+        if !length.is_empty() {
+            detail.push(length);
+        }
+        detail.extend(progress_text(b));
+    }
+    let mut item = row(&b.title, &book_key(b), detail.join(" \u{b7} "));
+    if b.downloaded {
+        item = item.with_kind(RowKind::Check(true));
+    }
+    item
+}
+
+fn author_row(a: &AbsAuthor) -> Item {
+    list_row(&a.name, &AbsRead::Author(a.id.clone()), books_word(a.books))
+}
+
+fn name_row(n: &AbsName) -> Item {
+    list_row(
+        &n.name,
+        &AbsRead::Narrator(n.name.clone()),
+        books_word(n.books),
+    )
+}
+
+fn series_row(s: &AbsSeries) -> Item {
+    let mut detail = vec![books_word(s.books)];
+    let length = hours(s.seconds);
+    if !length.is_empty() {
+        detail.push(length);
+    }
+    list_row(
+        &s.name,
+        &AbsRead::Series(s.id.clone()),
+        detail.join(" \u{b7} "),
+    )
+}
+
+fn group_row(g: &AbsGroup, read: AbsRead) -> Item {
+    let mut detail = vec![books_word(g.books)];
+    let length = hours(g.seconds);
+    if !length.is_empty() {
+        detail.push(length);
+    }
+    list_row(&g.name, &read, detail.join(" \u{b7} "))
+}
+
+fn episode_row(e: &AbsEpisode, with_show: bool) -> Item {
+    let mut detail = Vec::new();
+    if with_show && !e.show.is_empty() {
+        detail.push(e.show.clone());
+    }
+    if let Some(published) = e.published {
+        detail.push(crate::audiobookshelf_browse::date_text(published));
+    }
+    let length = hours(e.seconds);
+    if !length.is_empty() {
+        detail.push(length);
+    }
+    if e.progress.as_ref().is_some_and(|p| p.finished) {
+        detail.push("Played".to_owned());
+    }
+    row(
+        &e.title,
+        &format!("abs_episode:{}", e.id),
+        detail.join(" \u{b7} "),
+    )
+}
+
+fn header(label: &str) -> Item {
+    let mut head = row(label, &format!("abs_head:{label}"), "");
+    head.enabled = false;
+    head
+}
+
+pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
+    let filter = m.navigation.filter.as_str();
+    match m.screen {
+        Screen::AudiobookshelfRoot => root(ui),
+        Screen::AudiobookshelfList => list(ui, filter),
+        Screen::AudiobookshelfBook => book(ui, filter),
+        Screen::AudiobookshelfChapters => chapters(ui, filter),
+        Screen::AudiobookshelfSearch => search(ui, filter),
+        _ => Page::default(),
+    }
+}
+
+/// Shelves and lists of the current library; without an account or a library, how to get one.
+fn root(ui: &Ui) -> Page {
+    if !ui.audiobookshelf.signed_in {
+        return Page::hero(
+            "Not Signed In",
+            "Add your server under Settings, Library, Audiobookshelf.",
+        )
+        .with_rows(vec![row(
+            "Open Audiobookshelf Settings",
+            "abs_settings",
+            "",
+        )]);
+    }
+    let Some(library) = ui.abs.library() else {
+        return Page::hero(
+            "No Libraries",
+            "Show a library under Settings, Library, Audiobookshelf.",
+        )
+        .with_rows(vec![row(
+            "Open Audiobookshelf Settings",
+            "abs_settings",
+            "",
+        )]);
+    };
+    let mut rows = Vec::new();
+    if ui.abs.libraries().len() > 1 {
+        rows.push(
+            row("Library", "abs_libraries", library.name.clone()).with_kind(RowKind::Chevron),
+        );
+    }
+    if library.podcasts {
+        rows.push(list_row("Podcasts", &AbsRead::Podcasts { offset: 0 }, ""));
+        rows.push(list_row("Latest Episodes", &AbsRead::Episodes, ""));
+    } else {
+        rows.push(
+            row(
+                "Continue Listening",
+                &format!("abs_list:{}", continue_listening_filter()),
+                "",
+            )
+            .with_kind(RowKind::Chevron),
+        );
+        let shelf = |label: &str, id: &str| list_row(label, &AbsRead::Shelf(id.into()), "");
+        rows.push(shelf("Recently Added", "recently-added"));
+        rows.push(shelf("Continue Series", "continue-series"));
+        rows.push(row("Books", "abs_sorts", "").with_kind(RowKind::Chevron));
+        rows.push(list_row("Authors", &AbsRead::Authors, ""));
+        rows.push(list_row("Narrators", &AbsRead::Narrators, ""));
+        rows.push(list_row("Series", &AbsRead::SeriesList, ""));
+        rows.push(list_row("Collections", &AbsRead::Collections, ""));
+        rows.push(list_row("Playlists", &AbsRead::Playlists, ""));
+    }
+    rows.push(row("Search", "abs_search", ui.abs.query.clone()).with_kind(RowKind::Chevron));
+    Page::rows(rows)
+}
+
+/// A page's data, or the message that stands for its state.
+fn loaded(entry: Option<&AbsEntry>, rows: impl FnOnce(&AbsEntry, &AbsData) -> Page) -> Page {
+    match entry {
+        None => loading(),
+        Some(e) => match (&e.data, &e.error) {
+            (Some(data), _) => rows(e, data),
+            (None, Some(why)) => failed(why),
+            (None, None) => loading(),
+        },
+    }
+}
+
+/// The rows that close a list that is read in batches: why the next one failed, or that it is
+/// on the way.
+fn batch_tail(entry: &AbsEntry, rows: &mut Vec<Item>) {
+    if let Some(why) = entry.error.as_ref().filter(|_| entry.more) {
+        rows.push(row("Couldn't load more. Try Again", "abs_more_retry", why));
+    } else if entry.asking {
+        let mut waiting = row("Loading more…", "abs_more", "");
+        waiting.enabled = false;
+        rows.push(waiting);
+    }
+}
+
+fn libraries(ui: &Ui) -> Page {
+    let current = ui.abs.library().map(|l| l.id.clone());
+    Page::rows(
+        ui.abs
+            .libraries()
+            .iter()
+            .map(|l| {
+                row(&l.name, &format!("abs_pick:{}", l.id), "")
+                    .with_kind(RowKind::Check(current.as_deref() == Some(l.id.as_str())))
+            })
+            .collect(),
+    )
+}
+
+fn sorts() -> Page {
+    Page::rows(
+        AbsSort::ALL
+            .iter()
+            .map(|sort| {
+                let read = AbsRead::Books {
+                    sort: *sort,
+                    offset: 0,
+                };
+                list_row(sort.label(), &read, "")
+            })
+            .collect(),
+    )
+}
+
+fn list(ui: &Ui, filter: &str) -> Page {
+    match filter {
+        "libraries" => return libraries(ui),
+        "sorts" => return sorts(),
+        _ => {}
+    }
+    let Some(read) = AbsRead::from_filter(filter) else {
+        return Page::default();
+    };
+    loaded(ui.abs.entry(&read.key()), |entry, data| {
+        let mut rows = match data {
+            AbsData::Books(books) => {
+                if books.is_empty() {
+                    return Page::hero(empty_title(&read), empty_body(&read));
+                }
+                let numbered = matches!(read, AbsRead::Series(_));
+                books.iter().map(|b| book_row(b, numbered)).collect()
+            }
+            AbsData::Authors(authors) => authors.iter().map(author_row).collect(),
+            AbsData::Narrators(names) => names.iter().map(name_row).collect(),
+            AbsData::Series(series) => series.iter().map(series_row).collect(),
+            AbsData::Groups(groups) => groups
+                .iter()
+                .map(|g| group_row(g, group_read(&read, &g.id)))
+                .collect(),
+            AbsData::Episodes(episodes) => episodes
+                .iter()
+                .map(|e| episode_row(e, matches!(read, AbsRead::Episodes)))
+                .collect(),
+            AbsData::Author(author) => author_rows(author),
+            AbsData::Book(_) | AbsData::Found(_) => Vec::new(),
+        };
+        if rows.is_empty() {
+            return Page::hero(empty_title(&read), empty_body(&read));
+        }
+        batch_tail(entry, &mut rows);
+        Page::rows(rows)
+    })
+}
+
+/// What opens a row of the collections or the playlists list.
+fn group_read(list: &AbsRead, id: &str) -> AbsRead {
+    match list {
+        AbsRead::Playlists => AbsRead::Playlist(id.to_owned()),
+        _ => AbsRead::Collection(id.to_owned()),
+    }
+}
+
+fn author_rows(author: &crate::audiobookshelf_browse::AbsAuthorPage) -> Vec<Item> {
+    let mut rows = Vec::new();
+    if !author.series.is_empty() {
+        rows.push(header("Series"));
+        rows.extend(author.series.iter().map(series_row));
+    }
+    if !author.books.is_empty() {
+        rows.push(header("Books"));
+        rows.extend(author.books.iter().map(|b| book_row(b, false)));
+    }
+    rows
+}
+
+fn empty_title(read: &AbsRead) -> &'static str {
+    match read {
+        AbsRead::Shelf(_) => "Nothing Here",
+        AbsRead::Authors => "No Authors",
+        AbsRead::Narrators => "No Narrators",
+        AbsRead::SeriesList => "No Series",
+        AbsRead::Collections => "No Collections",
+        AbsRead::Playlists => "No Playlists",
+        AbsRead::Episodes | AbsRead::Podcast(_) => "No Episodes",
+        AbsRead::Podcasts { .. } => "No Podcasts",
+        _ => "No Books",
+    }
+}
+
+fn empty_body(read: &AbsRead) -> &'static str {
+    match read {
+        AbsRead::Shelf(id) if id == crate::audiobookshelf_browse::CONTINUE_LISTENING => {
+            "Books you start listening to appear here."
+        }
+        AbsRead::Shelf(_) => "The server has nothing on this shelf.",
+        AbsRead::Playlists | AbsRead::Collections => "This library has none yet.",
+        AbsRead::Episodes | AbsRead::Podcast(_) => "There are no episodes yet.",
+        _ => "This library has nothing here yet.",
+    }
+}
+
+/// A book's page: what its header shows is drawn by the view; the rows are what can be done.
+fn book(ui: &Ui, filter: &str) -> Page {
+    let Some(AbsRead::Book(id)) = AbsRead::from_filter(filter) else {
+        return Page::default();
+    };
+    loaded(
+        ui.abs.entry(&AbsRead::Book(id).key()),
+        |_, data| match data {
+            AbsData::Book(page) => book_facts(page).with_rows(book_actions(page)),
+            _ => Page::default(),
+        },
+    )
+}
+
+/// What a book's page says about it: the view draws these as its header, a skin lists them.
+fn book_facts(page: &AbsBookPage) -> Page {
+    let book = &page.book;
+    let series = match (book.series.is_empty(), book.sequence.is_empty()) {
+        (true, _) => String::new(),
+        (false, true) => book.series.clone(),
+        (false, false) => format!("{} #{}", book.series, book.sequence),
+    };
+    let facts = [
+        ("Author", book.author.clone()),
+        ("Progress", page.progress_line()),
+        ("Narrator", book.narrator.clone()),
+        ("Series", series),
+        ("Length", hours(book.seconds)),
+    ];
+    facts
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .fold(Page::default(), |page, (label, value)| {
+            page.fact(label, value)
+        })
+}
+
+/// What can be done with a book. Continue and Play, Start Over, Download, Bookmarks and Add to
+/// Playlist stand here once the streaming, download, bookmark and playlist steps have them.
+fn book_actions(page: &AbsBookPage) -> Vec<Item> {
+    let mut rows = Vec::new();
+    if !page.chapters.is_empty() {
+        let detail = crate::components::count(page.chapters.len(), "chapter", "chapters");
+        rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));
+    }
+    let finished = page.book.progress.as_ref().is_some_and(|p| p.finished);
+    rows.push(if finished {
+        row("Mark Not Finished", "abs_unfinish", "")
+    } else {
+        row("Mark Finished", "abs_finish", "")
+    });
+    if on_continue_listening(page.book.progress.as_ref()) {
+        rows.push(row("Remove from Continue Listening", "abs_hide", ""));
+    }
+    rows
+}
+
+fn chapters(ui: &Ui, filter: &str) -> Page {
+    let Some(AbsRead::Book(id)) = AbsRead::from_filter(filter) else {
+        return Page::default();
+    };
+    loaded(ui.abs.entry(&AbsRead::Book(id).key()), |_, data| {
+        let AbsData::Book(page) = data else {
+            return Page::default();
+        };
+        if page.chapters.is_empty() {
+            return Page::hero("No Chapters", "This book has no chapters.");
+        }
+        let now = page
+            .book
+            .progress
+            .as_ref()
+            .filter(|p| !p.finished)
+            .and_then(|p| page.chapter_at(p.seconds));
+        Page::rows(
+            page.chapters
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let detail = format!(
+                        "{} \u{b7} {}",
+                        clock(c.start),
+                        hours(c.end.saturating_sub(c.start))
+                    );
+                    row(&c.title, &format!("abs_chapter:{i}"), detail)
+                        .with_kind(RowKind::Check(now == Some(i)))
+                })
+                .collect(),
+        )
+    })
+}
+
+fn search(ui: &Ui, query: &str) -> Page {
+    let again = row("Search Again", "abs_search_again", query).with_kind(RowKind::Chevron);
+    loaded(
+        ui.abs.entry(&AbsRead::Search(query.to_owned()).key()),
+        |_, data| {
+            let AbsData::Found(found) = data else {
+                return Page::default();
+            };
+            if found.is_empty() {
+                return Page::hero("Nothing Found", format!("No match for “{query}”."))
+                    .with_rows(vec![again]);
+            }
+            let mut rows = vec![again];
+            found_rows(found, &mut rows);
+            Page::rows(rows)
+        },
+    )
+}
+
+fn found_rows(found: &AbsFound, rows: &mut Vec<Item>) {
+    if !found.books.is_empty() {
+        rows.push(header("Books"));
+        rows.extend(found.books.iter().map(|b| book_row(b, false)));
+    }
+    if !found.podcasts.is_empty() {
+        rows.push(header("Podcasts"));
+        rows.extend(found.podcasts.iter().map(|b| book_row(b, false)));
+    }
+    if !found.episodes.is_empty() {
+        rows.push(header("Episodes"));
+        rows.extend(found.episodes.iter().map(|e| episode_row(e, true)));
+    }
+    if !found.authors.is_empty() {
+        rows.push(header("Authors"));
+        rows.extend(found.authors.iter().map(author_row));
+    }
+    if !found.series.is_empty() {
+        rows.push(header("Series"));
+        rows.extend(found.series.iter().map(series_row));
+    }
+    if !found.narrators.is_empty() {
+        rows.push(header("Narrators"));
+        rows.extend(found.narrators.iter().map(name_row));
+    }
+}

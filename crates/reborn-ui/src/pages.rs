@@ -3,6 +3,7 @@
 //! A page is an optional hero message (empty, off, error or progress state),
 //! a few static facts, and the interactive rows the wheel moves through.
 //! Engineering detail is never placed here; it belongs to `diagnostics`.
+mod abs_browse;
 mod library;
 mod navidrome;
 mod radio;
@@ -62,14 +63,18 @@ impl Page {
 /// Audiobooks once the library holds a book (Beta 8.19, can be switched off), any Music lists
 /// pinned, and Home's own places unless taken off (#52, #55). Now Playing stays first, Settings
 /// last. `shelves` is whether the library holds a book and a film (`Ui::home_shelves`);
-/// Navidrome stands there once an account exists (`account`).
-pub(crate) fn home_rows(s: &Settings, shelves: (bool, bool), account: bool) -> Vec<Item> {
+/// Navidrome and Audiobookshelf stand there once their account exists (`accounts`).
+pub(crate) fn home_rows(
+    s: &Settings,
+    shelves: (bool, bool),
+    accounts: impl Into<reborn_core::Accounts> + Copy,
+) -> Vec<Item> {
     let (has_books, has_videos) = shelves;
     let mut rows = vec![row("Now Playing", "now_playing", "")];
     rows.extend(
         s.home_places()
             .into_iter()
-            .filter(|(key, _)| s.home_place_shown(key, has_books, has_videos, account))
+            .filter(|(key, _)| s.home_place_shown(key, has_books, has_videos, accounts))
             .map(|(key, label)| row(label, key, "")),
     );
     rows.push(row("Settings", "settings", ""));
@@ -100,6 +105,9 @@ fn home_menu(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
             let note = match key {
                 _ if carried == Some(place) => "Moving",
                 reborn_core::NAVIDROME_PLACE if !ui.navidrome.signed_in => "Not signed in",
+                reborn_core::AUDIOBOOKSHELF_PLACE if !ui.audiobookshelf.signed_in => {
+                    "Not signed in"
+                }
                 "audiobooks" if !has_books => "No books yet",
                 "videos" if !has_videos => "No videos yet",
                 _ => "",
@@ -205,7 +213,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::Home => Page::rows(home_rows(
             &m.settings,
             ui.home_shelves(tracks),
-            ui.navidrome.signed_in,
+            ui.accounts(),
         )),
         Screen::Music => Page::rows(music(ui, m, tracks)),
         Screen::HomeMenu => home_menu(ui, m, tracks),
@@ -234,6 +242,11 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::NavidromePlaylist
         | Screen::NavidromeSynced
         | Screen::NavidromeSearch => navidrome::page(ui, m),
+        Screen::AudiobookshelfRoot
+        | Screen::AudiobookshelfList
+        | Screen::AudiobookshelfBook
+        | Screen::AudiobookshelfChapters
+        | Screen::AudiobookshelfSearch => abs_browse::page(ui, m),
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),
         Screen::PcTransfer => pc_transfer(m),

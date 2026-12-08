@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod albums;
+pub mod audiobookshelf;
+pub use audiobookshelf::{AbsRead, AbsSort, ABS_BATCH};
 pub use buttons::{NowPlayingWheel, ScreenOffButtons};
 pub mod books;
 pub mod buttons;
@@ -11,7 +13,7 @@ pub mod eq;
 pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
-pub use home::{HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE};
+pub use home::{Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE};
 pub mod lyrics;
 mod names;
 pub mod output_eq;
@@ -701,6 +703,20 @@ pub enum AudiobookshelfRequest {
     NextKeepNext,
     ToggleAutoPodcasts,
     ClearCache,
+    /// A browse page asks for a read of one library.
+    Browse {
+        library: String,
+        read: AbsRead,
+    },
+    /// Mark a book finished, or not finished.
+    SetFinished {
+        item: String,
+        finished: bool,
+    },
+    /// Take a book off Continue Listening (`progress`: the server's id of the book's progress).
+    HideFromContinue {
+        progress: String,
+    },
 }
 
 impl std::fmt::Debug for AudiobookshelfRequest {
@@ -717,6 +733,9 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::NextKeepNext => f.write_str("NextKeepNext"),
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
             Self::ClearCache => f.write_str("ClearCache"),
+            Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
+            Self::SetFinished { finished, .. } => write!(f, "SetFinished({finished})"),
+            Self::HideFromContinue { .. } => f.write_str("HideFromContinue"),
         }
     }
 }
