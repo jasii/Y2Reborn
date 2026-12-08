@@ -293,9 +293,60 @@ pub(super) fn subwave(ui: &Ui) -> Page {
     }
     if ui.subwave.request {
         rows.push(row("Request", "subwave_request", ""));
+        let name = match ui.subwave.name.as_str() {
+            "" => "Sent without a name",
+            name => name,
+        };
+        rows.push(row("Your name", "subwave_name", name));
     }
     Page {
         hero: Some(Hero { title, body }),
         ..Page::rows(rows)
     }
+}
+
+/// Where the song asked of the SUB/WAVE station stands.
+pub(super) fn subwave_request(ui: &Ui) -> Page {
+    use crate::RequestPhase::{Accepted, Declined, Refused, Sending, TimedOut, Unknown, Waiting};
+    let sent = &ui.subwave.sent;
+    let said = |fallback: &str| match (sent.message.as_str(), sent.ack.as_str()) {
+        ("", "") => fallback.to_owned(),
+        ("", ack) => ack.to_owned(),
+        (message, _) => message.to_owned(),
+    };
+    let (title, body) = match sent.phase {
+        Sending => ("Sending…".to_owned(), String::new()),
+        Waiting => ("Request sent".to_owned(), said("The DJ is looking for it.")),
+        Accepted => (
+            match sent.position {
+                Some(position) if position > 0 => format!("In the queue · {position}"),
+                _ => "Request taken".to_owned(),
+            },
+            said(""),
+        ),
+        Declined => ("Not played".to_owned(), said("The DJ passed on it.")),
+        Refused => ("Request refused".to_owned(), said("The station said no.")),
+        Unknown => (
+            "Request lost".to_owned(),
+            "The station no longer knows this request.".to_owned(),
+        ),
+        TimedOut => (
+            "Still waiting".to_owned(),
+            "No answer yet. It may still be played.".to_owned(),
+        ),
+    };
+    let mut page = Page {
+        hero: Some(Hero { title, body }),
+        ..Page::rows(vec![
+            row("Request another", "subwave_request", ""),
+            row("Back", "radio_back", ""),
+        ])
+    };
+    if !sent.song.is_empty() {
+        page.facts.push(("Song".into(), sent.song.clone()));
+    }
+    if !sent.text.is_empty() {
+        page.facts.push(("You asked".into(), sent.text.clone()));
+    }
+    page
 }

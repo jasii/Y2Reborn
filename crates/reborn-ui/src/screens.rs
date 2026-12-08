@@ -185,6 +185,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::RadioCategories => keys!("radio_categories"),
         Screen::RadioInfo => keys!("radio_info"),
         Screen::SubWave => keys!("subwave"),
+        Screen::SubWaveRequest => keys!("subwave_request"),
         Screen::Playlists => &["playlists", "list"],
         Screen::Playlist => &["playlist", "list"],
         Screen::Bluetooth => keys!("bluetooth"),
@@ -839,6 +840,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::RadioInfo => "Station Info".into(),
         Screen::SubWave => "SubWave".into(),
         Screen::SubWaveLyrics => "Lyrics".into(),
+        Screen::SubWaveRequest => "Request".into(),
         Screen::Playlists => "Playlists".into(),
         Screen::Playlist => std::path::Path::new(filter)
             .file_stem()

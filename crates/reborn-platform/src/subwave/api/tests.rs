@@ -65,6 +65,27 @@ fn state_reads_privacy_and_the_lyrics_switch() {
     );
     let bare = client(&dir, 200, "{}").state().expect("state");
     assert_eq!(bare, StationState::default());
+    assert!(bare.requests_open(), "no field means open");
+}
+
+#[test]
+fn state_says_whether_requests_are_open() {
+    let dir = sandbox("requests-switch");
+    let closed = r#"{"requests":{"open":false,"reason":"show","message":"Closed for the show."}}"#;
+    let state = client(&dir, 200, closed).state().expect("state");
+    assert!(!state.requests_open());
+    assert_eq!(
+        state.requests.message.as_deref(),
+        Some("Closed for the show.")
+    );
+    let open = client(&dir, 200, r#"{"requests":{"open":true}}"#)
+        .state()
+        .expect("state");
+    assert!(open.requests_open());
+    let odd = client(&dir, 200, r#"{"requests":{"open":"no"}}"#)
+        .state()
+        .expect("state");
+    assert!(odd.requests_open());
 }
 
 #[test]

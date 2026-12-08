@@ -281,9 +281,10 @@ Stations, a station's menu with Remove).
   Stations' station menu (starts the station unless it is on air, then opens the screen).
 - **Rows:** cover (the song's cover, `RadioStation::favicon`), title, artist and album, or the DJ and show; then
   `Like · N` / `Liked · N` (heart icon), `Lyrics`, `Request`. `ui.subwave` (`SubWaveView`) decides which rows
-  exist: Like is hidden when `GET /like` says disabled or no song is likeable. Lyrics shows when the station's
-  `GET /state` says `lyrics.enabled` (asked on entry and then every 60 s while the SubWave screens are open);
-  Request is in the row model but stays off until step 4 (its Select flashes "Coming in the next update").
+  exist: Like is hidden when `GET /like` says disabled or no song is likeable. Lyrics and Request show when the
+  station's `GET /state` says so (`lyrics.enabled`, and `requests.open`, which a station without the field
+  leaves open); the state is asked on entry and then every 60 s while the SubWave screens are open. A fourth
+  row, **Your name**, shows with Request.
 - **Worker:** `app/reborn/src/subwave_like.rs` (`Likes`, own thread, `move || worker.run()`), request/reply with a
   sequence number, stale replies dropped. While the screen is open `GET /like` is asked on entry, when the song
   changes (never faster than every 10 s) and every 60 s. Select on Like sends `POST /like` with the song id the
@@ -313,6 +314,30 @@ Stations, a station's menu with Remove).
   wrong password or no connection is said on the page (no connection is retried every 20 s). A new song starts
   the page from the top and asks for its lyrics.
 - Preview: `target-previews/subwave-app/{native,classic}/98zb` (synced lyrics, the fourth line active).
+
+#### SubWave requests (`Screen::SubWaveRequest`, plan step 4)
+
+- **Typing:** the Request row opens the same full-screen keyboard as the Search pages (`keyboard::Purpose::SubWaveRequest`,
+  up to 280 characters, a count shows beside the text while there is room; Send is hold Select or the Send key,
+  Cancel or a held Back leaves). The text is trimmed; empty is refused with a flash. Sending opens the status page.
+- **Name:** the **Your name** row (same screen) opens the keyboard for an optional requester name (at most 40
+  characters, empty sends none), saved as `requester` in `state/subwave.json` (`State::set_requester`; written only
+  when set, so an older file loads and an older build ignores it). It is sent as `name` with every request.
+- **Sending and following:** `app/reborn/src/subwave_request.rs` (`Requests`, own thread, `move || worker.run()`, sequence
+  number, stale answers dropped, nothing on the main loop). `POST /request` gives a receipt; then
+  `GET /request/<id>` is asked every 3 s for up to 2 min (`due`), also while the page is not on screen. It stops
+  on a final status (`resolved`, `failed`), on `404` (`unknown`), and at 2 min (the page then says "Still waiting").
+  A poll that cannot connect is asked again; `429` on a poll waits the station's time (at most 30 s); any other
+  refusal ends the asking. A newer request replaces the one being followed; a station change forgets it.
+- **Status page** (a hero page with facts and two rows, **Request another** and **Back**): Sending; Request sent
+  (with the DJ's `ack`); In the queue · N (with the matched song and `ack`); Request taken (answered without a
+  song, as the DJ may); Not played (the failed `message`); Request lost (`404`); Still waiting. A refusal at
+  once (503 closed or nobody listening, 429, 400, 401, no connection) shows the station's own text on the page:
+  `Closed`, `Rejected` and `RetryAfter` messages as sent (bounded, control characters stripped), "Try again in Ns."
+  when the station gives no text, and "Couldn't reach the station" for no connection.
+- Tests: `after_submit` / `after_poll` for each outcome, `due` for the 3 s / 2 min timing, the keyboard limits,
+  Select to keyboard to effect, the status page for each phase, the saved name and an old file without it.
+- Previews: `target-previews/subwave-app/{native,classic}/98zc..98zf` (keyboard, waiting, queued, closed).
 
 ## Casting (Quick Menu > Cast)
 

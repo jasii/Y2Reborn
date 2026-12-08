@@ -23,6 +23,8 @@ impl Runtime {
             }
             RadioRequest::RemoveStation(index) => self.subwave_remove(index)?,
             RadioRequest::SubWaveLike => self.subwave_like()?,
+            RadioRequest::SubWaveRequest(text) => self.subwave_request(text)?,
+            RadioRequest::SubWaveName(name) => self.subwave_name(&name)?,
             RadioRequest::Play(index) => {
                 let station = self
                     .ui
@@ -276,6 +278,7 @@ impl Runtime {
         let driving = self.subwave_tick();
         self.subwave_screen_tick();
         self.subwave_station_tick();
+        self.subwave_request_tick();
         self.subwave_lyrics_position();
         if driving {
             if self.radio_live.as_deref() != Some("Live") {

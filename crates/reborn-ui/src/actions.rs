@@ -863,7 +863,8 @@ impl Ui {
             | Screen::RadioStations
             | Screen::RadioCategories
             | Screen::RadioInfo
-            | Screen::SubWave => return self.radio_select(m, key),
+            | Screen::SubWave
+            | Screen::SubWaveRequest => return self.radio_select(m, key),
             _ => {}
         }
         Effect::None

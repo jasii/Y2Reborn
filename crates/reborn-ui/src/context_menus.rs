@@ -672,6 +672,33 @@ impl Ui {
                         Self::go(m, Screen::RadioStations, &title);
                         Effect::Radio(RadioRequest::Search(text))
                     }
+                    Purpose::SubWaveRequest => {
+                        if text.is_empty() {
+                            self.flash("Type the song you want to hear");
+                            return Effect::None;
+                        }
+                        if text.chars().count() > 280 {
+                            self.flash("Requests take up to 280 characters");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        self.subwave.sent = crate::RequestView {
+                            text: text.clone(),
+                            ..crate::RequestView::default()
+                        };
+                        if m.screen != Screen::SubWaveRequest {
+                            Self::go(m, Screen::SubWaveRequest, "");
+                        }
+                        Effect::Radio(RadioRequest::SubWaveRequest(text))
+                    }
+                    Purpose::SubWaveName => {
+                        if text.chars().count() > 40 {
+                            self.flash("Names take up to 40 characters");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::Radio(RadioRequest::SubWaveName(text))
+                    }
                     Purpose::NavidromeSearch => {
                         if text.is_empty() {
                             self.flash("Type a name to search for");

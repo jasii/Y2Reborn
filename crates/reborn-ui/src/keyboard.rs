@@ -64,7 +64,16 @@ pub enum Purpose {
     AirPlayPin {
         name: String,
     },
+    /// The song asked of a SUB/WAVE station: up to its 280 characters.
+    SubWaveRequest,
+    /// The name a SUB/WAVE request goes under (optional).
+    SubWaveName,
 }
+
+/// The longest request text a SUB/WAVE station takes, in characters.
+const REQUEST_MAX: usize = 280;
+/// The longest requester name a SUB/WAVE station takes, in characters.
+const REQUESTER_MAX: usize = 40;
 
 impl Purpose {
     fn max_chars(&self) -> usize {
@@ -82,6 +91,8 @@ impl Purpose {
             Self::NavidromePassword { .. } => 128,
             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
             Self::AirPlayPin { .. } => 8,
+            Self::SubWaveRequest => REQUEST_MAX,
+            Self::SubWaveName => REQUESTER_MAX,
         }
     }
     /// Wi-Fi limits are in bytes (a 32 byte SSID, a 63 byte passphrase), and so is the
@@ -113,6 +124,8 @@ impl Purpose {
             Self::NavidromeServer { next: false } => "Save",
             Self::DeviceName => "Save",
             Self::AirPlayPin { .. } => "Pair",
+            Self::SubWaveRequest => "Send",
+            Self::SubWaveName => "Save",
         }
     }
     pub(crate) fn title(&self) -> String {
@@ -132,6 +145,8 @@ impl Purpose {
             Self::NavidromePassword { .. } => "Navidrome Password".into(),
             Self::DeviceName => "Name".into(),
             Self::AirPlayPin { .. } => "AirPlay Code".into(),
+            Self::SubWaveRequest => "Request a Song".into(),
+            Self::SubWaveName => "Your Name".into(),
         }
     }
     fn prompt(&self) -> String {
@@ -154,6 +169,8 @@ impl Purpose {
             Self::NavidromePassword { user, .. } => format!("Password for “{user}”"),
             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
             Self::AirPlayPin { name } => format!("Code shown on “{name}”"),
+            Self::SubWaveRequest => "A song, an artist or a mood".into(),
+            Self::SubWaveName => "Shown to the DJ with a request (empty: none)".into(),
         }
     }
 }
@@ -564,11 +581,17 @@ fn draw_with(
     };
     // The search's field is the search page's, which leaves the rail room.
     let field_w = if live { WIDTH - 24. } else { 10. * UNIT };
+    let counted = format!("{}/{REQUEST_MAX}", k.text.chars().count());
+    let note = if k.purpose == Purpose::SubWaveRequest && k.note.is_empty() {
+        &counted
+    } else {
+        &k.note
+    };
     field(
         c,
         (LEFT, at.field_y, field_w, at.field_h),
         &shown,
-        &k.note,
+        note,
         &placeholder,
         Some(accent),
     );
