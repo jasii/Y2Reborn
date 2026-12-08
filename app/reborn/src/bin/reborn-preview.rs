@@ -2512,6 +2512,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.model_action(m, Action::ContextMenu);
         }
     );
+    // The SubWave lyrics page, timed by the station's clock: the song is 25 s in.
+    case!(
+        "98zb-subwave-lyrics-synced",
+        at(Screen::SubWaveLyrics, ""),
+        move |ui, m| {
+            subwave_screen(ui, m, reborn_ui::LikeView::Open { count: 12 }, false);
+            let text = [
+                (0, "Morning on the harbour"),
+                (8, "The boats are slow to wake"),
+                (16, "Light along the water"),
+                (24, "Carries me back home"),
+                (32, "Back to where the quiet is"),
+                (40, "And the tide forgets my name"),
+                (48, "Hold the lantern low"),
+            ]
+            .iter()
+            .map(|(secs, line)| format!("[{:02}:{:02}.00]{line}\n", secs / 60, secs % 60))
+            .collect::<String>();
+            let document = reborn_core::lyrics::parse(text.as_bytes()).unwrap_or_default();
+            ui.station_lyrics.view.publish(
+                None,
+                reborn_ui::lyrics::State::Ready(std::sync::Arc::new(
+                    reborn_ui::lyrics::Prepared::new(document),
+                )),
+            );
+            ui.station_lyrics.position_ms = 25_000;
+        }
+    );
     // Casting: the Quick Menu's Cast row and the Cast page in its states.
     let cast_device = |id: &str, name: &str, kind| reborn_ui::CastEntry {
         device: reborn_core::CastDevice {

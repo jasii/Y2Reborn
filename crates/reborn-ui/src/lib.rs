@@ -537,7 +537,6 @@ pub struct SubWaveView {
     /// The station takes requests: a Request row.
     pub request: bool,
 }
-
 /// Stations A to Z by name, as library lists sort.
 pub fn sort_stations(stations: &mut [reborn_core::RadioStation]) {
     stations.sort_by_cached_key(|s| {
@@ -574,6 +573,8 @@ pub struct Ui {
     pub bluetooth: BluetoothView,
     pub radio: RadioView,
     pub subwave: SubWaveView,
+    /// The lyrics of the SUB/WAVE song on air.
+    pub station_lyrics: lyrics::StationLyrics,
     pub lastfm: LastFmView,
     pub navidrome: NavidromeView,
     /// The Cast page's receivers.

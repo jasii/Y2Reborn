@@ -71,6 +71,11 @@ pub(crate) struct SubWave {
     driving: bool,
     /// The SubWave screen's Like row.
     pub(crate) likes: crate::subwave_like::Likes,
+    /// The station's switches and the song's lyrics.
+    pub(crate) lyricist: crate::subwave_lyrics::Lyricist,
+    /// The song the feed names, with when it started: what the lyrics follow.
+    pub(crate) song: Option<crate::subwave_lyrics::SongClock>,
+    song_serial: u64,
 }
 
 impl SubWave {
@@ -100,7 +105,27 @@ impl SubWave {
             answer: None,
             driving: false,
             likes: crate::subwave_like::Likes::new(),
+            lyricist: crate::subwave_lyrics::Lyricist::new(),
+            song: None,
+            song_serial: 0,
         }
+    }
+
+    /// The feed names this song: a new clock when it is another one.
+    fn note_song(&mut self, song: (&str, &str, Option<&str>), started_ms: Option<u64>) {
+        let before = self.song.take();
+        let serial = self.song_serial + 1;
+        let clock = crate::subwave_lyrics::SongClock::observe(
+            before,
+            serial,
+            song,
+            started_ms,
+            Instant::now(),
+        );
+        if clock.serial == serial {
+            self.song_serial = serial;
+        }
+        self.song = Some(clock);
     }
 
     /// Forget what the feed said: another station starts, or this one stops.
@@ -110,6 +135,7 @@ impl SubWave {
         self.asked = None;
         self.in_flight = false;
         self.answer = None;
+        self.song = None;
     }
 
     /// Take the worker's answers; one to an older question is dropped.
@@ -339,7 +365,11 @@ impl Runtime {
                 artist,
                 album,
                 cover,
+                song_id,
+                started_at_ms,
             }) => {
+                self.subwave
+                    .note_song((&title, &artist, song_id.as_deref()), started_at_ms);
                 let song = Some((title, artist));
                 if self.ui.radio.song != song || self.ui.radio.album != album {
                     self.ui.radio.song = song;
@@ -350,6 +380,7 @@ impl Runtime {
                 self.subwave_cover(cover.as_deref());
             }
             Some(OnAir::Segment { dj, show }) => {
+                self.subwave.song = None;
                 let segment = Some(RadioSegment { dj, show });
                 if self.ui.radio.segment != segment {
                     self.ui.radio.segment = segment;

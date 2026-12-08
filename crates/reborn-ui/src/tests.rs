@@ -5703,7 +5703,7 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     ui.subwave = SubWaveView {
         like: LikeView::Open { count: 12 },
         lyrics: true,
-        request: false,
+        ..SubWaveView::default()
     };
     assert_eq!(labels(&ui, &m), ["Like · 12", "Lyrics"]);
     assert_eq!(
@@ -5725,6 +5725,85 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     // Without a SUB/WAVE station on air the screen says so and goes back.
     ui.radio.now = None;
     assert_eq!(labels(&ui, &m), ["Back to Radio"]);
+}
+
+/// The SubWave screen of a station with lyrics and requests on.
+fn subwave_with_everything() -> (Ui, AppModel) {
+    let mut ui = radios();
+    let mut station = station("SUB/WAVE", "");
+    station.subwave = true;
+    station.url = "https://radio.example.com/stream.mp3".into();
+    ui.radio.now = Some(station);
+    ui.radio.set_song(Some("Hannes Hofkind - Springtime"));
+    ui.subwave = SubWaveView {
+        lyrics: true,
+        request: true,
+        ..SubWaveView::default()
+    };
+    (ui, app(Screen::SubWave))
+}
+
+#[test]
+fn the_lyrics_row_opens_the_lyrics_page_and_back_returns() {
+    let (mut ui, mut m) = subwave_with_everything();
+    m.navigation.focus = 0;
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    assert_eq!(m.screen, Screen::SubWaveLyrics);
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(m.screen, Screen::SubWave);
+}
+
+#[test]
+fn station_lyrics_follow_the_stations_clock_and_the_wheel_browses_them() {
+    use crate::lyrics::{Prepared, State};
+    let (mut ui, mut m) = subwave_with_everything();
+    m.screen = Screen::SubWaveLyrics;
+    m.playback = PlaybackState::Playing;
+    let text = (0..30)
+        .map(|n| format!("[{:02}:{:02}]Station line {n}\n", n / 6, (n % 6) * 10))
+        .collect::<String>();
+    let document = reborn_core::lyrics::parse(text.as_bytes()).expect("lyrics");
+    ui.station_lyrics.view.publish(
+        None,
+        State::Ready(std::sync::Arc::new(Prepared::new(document))),
+    );
+    ui.station_lyrics.position_ms = 25_000;
+    assert_eq!(ui.station_lyrics.active(), Some(2));
+    let shown = drawn_text(&ui.draw(&m, &[], false));
+    assert!(
+        shown.contains("Station line 2") && shown.contains("Springtime"),
+        "{shown}"
+    );
+    // The page is the station's: the wheel scrolls it, and playback keys keep their meaning.
+    assert_eq!(
+        ui.model_action(&mut m, Action::WheelClockwise(3)),
+        Effect::None
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::PlayPause),
+        Effect::TogglePlayback
+    );
+    ui.station_lyrics.position_ms = 55_000;
+    assert_eq!(ui.station_lyrics.active(), Some(5));
+}
+
+#[test]
+fn station_lyrics_say_what_is_missing() {
+    use crate::lyrics::State;
+    let (mut ui, mut m) = subwave_with_everything();
+    m.screen = Screen::SubWaveLyrics;
+    for (state, words) in [
+        (State::Loading, "Loading lyrics"),
+        (State::Missing, "No lyrics for this song"),
+        (
+            State::Failed("Wrong station password.".into()),
+            "Wrong station password.",
+        ),
+    ] {
+        ui.station_lyrics.view.publish(None, state);
+        let shown = drawn_text(&ui.draw(&m, &[], false));
+        assert!(shown.contains(words), "{words}: {shown}");
+    }
 }
 
 #[test]

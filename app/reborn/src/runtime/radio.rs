@@ -275,6 +275,8 @@ impl Runtime {
         // A SUB/WAVE station's own feed names the song, or the DJ, better than the stream does.
         let driving = self.subwave_tick();
         self.subwave_screen_tick();
+        self.subwave_station_tick();
+        self.subwave_lyrics_position();
         if driving {
             if self.radio_live.as_deref() != Some("Live") {
                 self.radio_live = Some("Live".into());
