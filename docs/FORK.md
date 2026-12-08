@@ -2,14 +2,18 @@
 
 This is a fork of [SchulzCode/Y2Reborn](https://github.com/SchulzCode/Y2Reborn) that adds a Navidrome (Subsonic)
 client: browse, stream and sync albums and playlists from a Navidrome server. The plan is in
-`.ai/tasks/navidrome/PLAN.md`. The version carries a `+navidrome` suffix so the build is easy to recognise.
+`.ai/tasks/navidrome/PLAN.md`.
+
+The version stays the upstream one: a `+navidrome` suffix changes `BUILD_LABEL`, which Y2Linux's
+recorded contract goldens compare (`reborn_reads_the_platform_as_recorded`), so it is not used.
 
 ## Official updates are off
 
 Official Wi-Fi updates would replace this build with upstream Reborn, so they are disabled.
-`reborn_core::OFFICIAL_UPDATES` is `false`: the update worker refuses the check and download tasks, the
-background update watch never runs, and Settings → System → Software Update shows "Updates are off in this
-build". To update the device, build a new image from this fork.
+`reborn_core::OFFICIAL_UPDATES` is `false`: the update worker (`crates/reborn-platform/src/client.rs`)
+refuses the check and download tasks, the background update watch is skipped (guard in
+`app/reborn/src/main_loop.rs`), and the Software Update row in Settings shows "Updates are off in this
+build". Tapping Check for Updates on that page answers with the same text. To update the device, build a new image from this fork.
 
 ## Building into a Y2Linux image
 
@@ -24,5 +28,70 @@ Without it Y2Linux builds `../Y2Reborn`.
     git fetch upstream
     git merge upstream/main
 
-The fork's changes outside the Navidrome code are small (the `OFFICIAL_UPDATES` switch and the version suffix),
+The fork's changes outside the Navidrome code are small (the `OFFICIAL_UPDATES` switch),
 so conflicts should be rare. Keep `OFFICIAL_UPDATES = false` when resolving them.
+
+## Checking on Linux
+
+Reborn links Linux-only libraries (D-Bus, DRM, ALSA, FFmpeg), so it does not build on macOS. Run
+`tools/dev/check-docker.sh [tree]` instead: it builds the `reborn-check:1.99.0` image once (Rust 1.99.0 from
+`rust-toolchain.toml` plus the dev libraries) and runs `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --locked --no-fail-fast`.
+
+## Known container test failures
+
+The clean upstream checkout (376aa2db) fails the same way in the container, so these are not caused by the fork.
+Compare later steps against this list; anything else is new.
+
+- clippy: `reborn-audio` `casting to the same type is unnecessary (u8 -> u8)` stops `-D warnings`.
+- `reborn` bin (20 tests, no sound device): the `playback::` tests, namely
+  - `playback::stream_continuity_tests::a_pause_keeps_the_stream_started_with_silence_and_play_continues_in_it`
+  - `playback::stream_continuity_tests::a_seek_holds_with_silence_and_restarts_in_the_open_stream`
+  - `playback::stream_continuity_tests::every_codec_gets_its_cover_early_in_the_song_and_after_a_gapless_boundary`
+  - `playback::stream_continuity_tests::quick_skips_and_slow_song_starts_never_run_the_stream_dry`
+  - `playback::stream_continuity_tests::the_end_of_a_song_leaves_the_stream_running_for_the_next_one`
+  - `playback::tests::a_held_pause_stops_writing_and_resumes_without_reopening`
+  - `playback::tests::a_new_upcoming_list_changes_the_next_song_without_a_restart`
+  - `playback::tests::a_wired_dac_that_takes_the_volume_gets_the_stream_unscaled`
+  - `playback::tests::consecutive_streams_with_one_spec_open_the_sink_once`
+  - `playback::tests::crossfade_is_separate_from_gapless_and_reduces_the_overlap_window`
+  - `playback::tests::decoder_and_sink_agree_on_both_baseline_rates`
+  - `playback::tests::failed_next_track_is_skipped_to_the_following_decodable_track`
+  - `playback::tests::full_event_queue_cannot_extend_the_release_deadline`
+  - `playback::tests::gapless_queue_is_contiguous_when_crossfade_is_off`
+  - `playback::tests::live_volume_changes_queued_pcm_without_reopening_or_losing_frames`
+  - `playback::tests::pinned_file_probe_preserves_fixture_metadata_and_pcm_without_extension`
+  - `playback::tests::sink_failure_reaches_authoritative_model`
+  - `playback::tests::stop_invalidates_pending_pcm_and_output_switch_reopens`
+  - `playback::tests::wheel_clicks_sound_while_paused_and_never_over_the_music`
+  - `playback::tests::wheel_clicks_without_a_song_open_the_output_once_and_a_song_plays_in_it`
+- `reborn-media` lib (28 tests, FFmpeg fixtures) and `reborn-platform` lib (1 test, D-Bus):
+  - `avrcp::tests::private_bus_registration_controls_properties_and_sender_authority`
+  - `native::artwork_tests::embedded_art_is_decoded_to_fixed_rgba`
+  - `native::metadata_tests::a_book_speed_plays_faster_without_moving_positions_off_the_source`
+  - `native::metadata_tests::an_m4b_with_its_cover_as_a_video_track_plays_without_the_video`
+  - `native::metadata_tests::container_headers_preserve_properties_without_audio_or_picture_decode`
+  - `native::metadata_tests::corrupt_and_oversized_art_do_not_require_image_decode_during_ingest`
+  - `native::metadata_tests::lossy_gapless_skip_side_data_preserves_the_expected_sample_count`
+  - `native::metadata_tests::tags_and_source_precision_are_consistent_across_demux_and_playback`
+  - `native::tests::a_16_bit_file_with_nothing_changing_it_reaches_s16_bit_exact`
+  - `native::tests::a_full_profile_with_replaygain_stays_below_full_scale_at_24_and_16_bits`
+  - `native::tests::a_read_fills_its_whole_block_with_the_first_sample_s_position`
+  - `native::tests::a_reopened_file_seeks_from_the_points_an_earlier_decoder_found`
+  - `native::tests::cancellation_and_seek`
+  - `native::tests::crossfade_is_processed_by_ffmpeg_filter_graph`
+  - `native::tests::decoded_fltp_to_s24_rounds_q31_and_keeps_exact_frame_count`
+  - `native::tests::dither_goes_where_the_conversion_loses_information`
+  - `native::tests::every_fixture_format_reports_an_average_bitrate`
+  - `native::tests::fixture_formats_are_float_processed_and_s32_output`
+  - `native::tests::float_dsp_s32_container_does_not_claim_32_bit_preservation`
+  - `native::tests::limiter_only_when_the_graph_can_raise_a_peak`
+  - `native::tests::packed24_decode_float_dsp_and_sink_packing_keep_bits_below_s16`
+  - `native::tests::production_source_matrix_decodes_without_a_second_audio_stack`
+  - `native::tests::profile_shelves_and_preamp_reach_the_ffmpeg_graph`
+  - `native::tests::radio_streams_decode_from_a_pipe_without_seeking`
+  - `native::tests::replaygain_volume_eq_and_headroom_share_the_ffmpeg_graph`
+  - `native::tests::s24_crossfade_unpacks_and_repacks_24_valid_bits`
+  - `native::tests::seek_discards_coarse_demuxer_prefix_before_resampling`
+  - `native::tests::tags_and_no_metadata_are_distinguishable`
+  - `video::tests::the_sound_and_the_picture_count_from_the_same_start`
