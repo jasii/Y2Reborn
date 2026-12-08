@@ -26,6 +26,9 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
+        if self.casting() {
+            return self.cast_load(true);
+        }
         if self.wait_for_lost_peer() {
             return Ok(());
         }
@@ -189,7 +192,11 @@ impl Runtime {
         let Some(length) = self.model.current().map(|t| t.duration_ms) else {
             return;
         };
-        if self.navidrome_seek_refused() {
+        let casting = self.casting();
+        if casting && self.model.current().is_some_and(Track::is_radio) {
+            return;
+        }
+        if !casting && self.navidrome_seek_refused() {
             return;
         }
         self.model.position_ms = self
@@ -197,7 +204,9 @@ impl Runtime {
             .position_ms
             .saturating_add_signed(delta)
             .min(length.saturating_sub(1));
-        if matches!(
+        if casting {
+            self.seek_until = Some(Instant::now() + SEEK_SETTLE);
+        } else if matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
         ) {
@@ -219,6 +228,9 @@ impl Runtime {
             return;
         }
         self.seek_until = None;
+        if self.casting() {
+            return self.cast_seek();
+        }
         if !matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -323,6 +335,9 @@ impl Runtime {
         true
     }
     pub(crate) fn pause(&mut self) {
+        if self.casting() {
+            return self.cast_pause();
+        }
         self.paused_at = Some(Instant::now());
         self.playback_hints.clear();
         // A file paused while it plays holds in place: resume is instant. A
@@ -395,6 +410,8 @@ impl Runtime {
         ) {
             self.pause();
             Ok(())
+        } else if self.casting() {
+            self.cast_play()
         } else if let Some(back) = self.book_rewind() {
             // A book continues a little before where it was left.
             self.release_hold();

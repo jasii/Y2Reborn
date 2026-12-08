@@ -8,7 +8,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "${1:-$here/../..}" && pwd)
-image=reborn-check:1.99.0
+image=reborn-check:1.99.0-ssl
 key=$(printf '%s' "$tree" | cksum | cut -d' ' -f1)
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then

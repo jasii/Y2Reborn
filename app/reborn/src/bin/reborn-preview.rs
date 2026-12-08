@@ -2518,6 +2518,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.cast.phase = reborn_ui::CastPhase::Offline;
         ui.wifi.status = WifiStatus::Disconnected;
     });
+    // Casting: Now Playing while a Chromecast plays, and what the player says when it cannot.
+    let bedroom = reborn_core::CastTarget::of(
+        cast_device("a", "Bedroom", reborn_core::CastKind::Chromecast).device,
+    );
+    let casting = bedroom.clone();
+    case!(
+        "96g-cast-now-playing",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.cast_target = casting.clone();
+        }
+    );
+    let casting = bedroom.clone();
+    case!(
+        "96h-cast-format-refused",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.cast_target = casting.clone();
+            ui.flash("Can't cast ALAC files");
+        }
+    );
+    case!(
+        "96i-cast-receiver-lost",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.playback = PlaybackState::Paused;
+            ui.flash("Lost connection to Bedroom");
+        }
+    );
     // Playlists (Beta 6)
     let lists = || {
         let entry = |l: &str| reborn_core::playlist::PlaylistEntry {

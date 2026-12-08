@@ -2,6 +2,8 @@ pub mod allocation_counts;
 pub mod avrcp;
 pub mod bluetooth;
 pub mod cast_discovery;
+pub mod cast_formats;
+pub mod chromecast;
 pub mod client;
 pub mod codecs;
 pub mod contract;

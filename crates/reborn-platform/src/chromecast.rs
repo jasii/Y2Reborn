@@ -1,0 +1,256 @@
+//! A Chromecast as a remote control: the CASTV2 protocol over TLS to port 8009.
+//!
+//! The receiver fetches and decodes the songs itself (the Default Media Receiver, app
+//! `CC1AD845`); the player only tells it what to play and follows what it does. Reborn's
+//! queue stays the master: the receiver is given the current song and the next one (its
+//! queue preloads the next, so songs follow each other without a gap), and when the
+//! receiver moves on, [`Event::Advanced`] tells the player to move on too.
+//!
+//! * [`proto`]: the length-prefixed protobuf `CastMessage`, written by hand.
+//! * [`connection`]: TLS through the system OpenSSL, no certificate check (receivers are
+//!   self-signed; the connection stays on the local network).
+//! * [`messages`]: the JSON of the connection, heartbeat, receiver and media namespaces.
+//! * [`session`]: the conversation as a state machine.
+//! * [`Worker`]: a thread that owns one session and talks to the player by channels.
+//!
+//! `examples/cast_status.rs` connects and prints the receiver's status, nothing more.
+use std::net::SocketAddr;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+pub mod connection;
+pub mod messages;
+pub mod proto;
+pub mod session;
+
+#[cfg(test)]
+mod fake_receiver_tests;
+#[cfg(test)]
+mod session_tests;
+
+pub use connection::Error;
+pub use messages::Media;
+pub use session::{Session, Timing};
+
+/// How long the worker waits for the receiver between looks at its requests.
+const LISTEN: Duration = Duration::from_millis(100);
+
+/// A song with the identity the player knows it by (its queue entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub entry: u64,
+    pub media: Media,
+}
+
+/// What to play: the current song from `start_ms`, and the one after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Load {
+    pub current: Item,
+    pub next: Option<Item>,
+    pub start_ms: u64,
+    /// False to have the song ready and paused.
+    pub autoplay: bool,
+}
+
+/// What the player asks of the worker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// Connect to a receiver; answers carry `epoch`. A session already open is closed.
+    Open {
+        epoch: u64,
+        address: SocketAddr,
+    },
+    Load {
+        epoch: u64,
+        load: Box<Load>,
+    },
+    /// The song after the current one changed.
+    Next {
+        epoch: u64,
+        next: Option<Item>,
+    },
+    Play,
+    Pause,
+    Seek(u64),
+    /// 0.0 to 1.0.
+    Volume(f32),
+    /// Leave the receiver; `stop_app` also ends its player, so its screen goes back to rest.
+    Close {
+        stop_app: bool,
+    },
+}
+
+/// What the receiver's player is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerState {
+    Buffering,
+    Playing,
+    Paused,
+    Idle,
+}
+
+/// The receiver's view of the current song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub entry: u64,
+    pub state: PlayerState,
+    pub position_ms: u64,
+}
+
+/// Why a receiver is not usable any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loss {
+    /// It stopped answering the heartbeat.
+    Unreachable,
+    /// The connection broke or was closed.
+    Disconnected(String),
+    /// Its player was closed (from a remote, another phone).
+    AppClosed,
+    /// Someone else started something on it.
+    TakenOver,
+    /// It could not be reached or would not start its player.
+    Refused(String),
+}
+
+impl From<Error> for Loss {
+    fn from(error: Error) -> Loss {
+        Loss::Disconnected(error.text())
+    }
+}
+
+/// What the receiver says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Status(Status),
+    /// The receiver went on to the queue entry `entry` by itself; its status follows.
+    Advanced {
+        entry: u64,
+    },
+    /// The receiver finished its last song.
+    Ended {
+        entry: u64,
+    },
+    /// The receiver cannot play this song.
+    Failed {
+        entry: u64,
+        message: String,
+    },
+    /// The receiver's volume, 0.0 to 1.0.
+    Volume(f32),
+    Lost(Loss),
+}
+
+/// An event with the session it belongs to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub epoch: u64,
+    pub event: Event,
+}
+
+/// Owns one session at a time on its own thread. Spawn with `move || worker.run()`.
+pub struct Worker {
+    pub requests: Receiver<Request>,
+    pub replies: Sender<Reply>,
+    pub timing: Timing,
+}
+
+impl Worker {
+    pub fn run(self) {
+        let mut open: Option<(u64, Session)> = None;
+        loop {
+            let request = if open.is_some() {
+                match self.requests.try_recv() {
+                    Ok(request) => Some(request),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            } else {
+                match self.requests.recv() {
+                    Ok(request) => Some(request),
+                    Err(_) => break,
+                }
+            };
+            if let Some(request) = request {
+                if !self.handle(&mut open, request) {
+                    break;
+                }
+                continue;
+            }
+            let Some((epoch, session)) = &mut open else {
+                continue;
+            };
+            let epoch = *epoch;
+            match session.step(LISTEN) {
+                Ok(events) => {
+                    if events
+                        .into_iter()
+                        .any(|event| self.say(epoch, event).is_err())
+                    {
+                        break;
+                    }
+                }
+                Err(loss) => {
+                    open = None;
+                    if self.say(epoch, Event::Lost(loss)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((_, mut session)) = open {
+            session.close(false);
+        }
+    }
+
+    fn say(&self, epoch: u64, event: Event) -> Result<(), ()> {
+        self.replies.send(Reply { epoch, event }).map_err(|_| ())
+    }
+
+    /// Act on one request; false when the player is gone.
+    fn handle(&self, open: &mut Option<(u64, Session)>, request: Request) -> bool {
+        let result = match request {
+            Request::Open { epoch, address } => {
+                if let Some((_, mut old)) = open.take() {
+                    old.close(false);
+                }
+                match Session::open(address, self.timing) {
+                    Ok(session) => {
+                        *open = Some((epoch, session));
+                        Ok(())
+                    }
+                    Err(loss) => return self.say(epoch, Event::Lost(loss)).is_ok(),
+                }
+            }
+            Request::Close { stop_app } => {
+                if let Some((_, mut old)) = open.take() {
+                    old.close(stop_app);
+                }
+                Ok(())
+            }
+            other => match open {
+                Some((epoch, session)) => Self::command(*epoch, session, other),
+                None => Ok(()),
+            },
+        };
+        match result {
+            Ok(()) => true,
+            Err(loss) => {
+                let epoch = open.take().map(|(epoch, _)| epoch);
+                epoch.is_none_or(|epoch| self.say(epoch, Event::Lost(loss)).is_ok())
+            }
+        }
+    }
+
+    fn command(epoch: u64, session: &mut Session, request: Request) -> Result<(), Loss> {
+        match request {
+            Request::Load { epoch: asked, load } if asked == epoch => session.load(*load),
+            Request::Next { epoch: asked, next } if asked == epoch => session.set_next(next),
+            Request::Load { .. } | Request::Next { .. } => Ok(()),
+            Request::Play => session.play(),
+            Request::Pause => session.pause(),
+            Request::Seek(ms) => session.seek(ms),
+            Request::Volume(level) => session.set_volume(f64::from(level)),
+            Request::Open { .. } | Request::Close { .. } => Ok(()),
+        }
+    }
+}
