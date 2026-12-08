@@ -284,6 +284,14 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn the_scan_skips_the_stream_cache_folder() {
+        // The library walk leaves hidden folders alone (`playlists::hidden_or_system`), and
+        // that is the only thing keeping cached songs out of the library.
+        assert!(crate::playlists::hidden_or_system(CACHE_DIR));
+        assert!(crate::playlists::hidden_or_system(".navidrome-sync"));
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("reborn-navidrome-{name}-{}", std::process::id()));

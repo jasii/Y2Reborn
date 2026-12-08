@@ -769,6 +769,10 @@ fn friendly_error(error: &str) -> String {
         // Already user language.
         return error.to_owned();
     }
+    // Streaming's own words ("Connect to Wi-Fi to stream", the server's reply) are user language.
+    if lower.contains("stream") || lower.contains("navidrome") {
+        return error.to_owned();
+    }
     if lower.contains("source offline") || lower.contains("source unavailable") {
         return "This song is on storage that isn't available. Reinsert the SD card.".into();
     }

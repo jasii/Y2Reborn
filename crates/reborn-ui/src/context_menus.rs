@@ -234,6 +234,9 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if menu_key.starts_with("nd_") && crate::navidrome_browse::is_navidrome_screen(m.screen) {
+            return self.navidrome_context_action(m, &source_key, menu_key);
+        }
         if menu_key == "book_speed" {
             if let Some((book, _)) = m.book_part() {
                 self.speed_draft = Some(reborn_core::books::speed_percent(book.speed));

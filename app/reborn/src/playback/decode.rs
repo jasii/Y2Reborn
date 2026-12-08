@@ -39,7 +39,15 @@ impl DecodeWorker {
             decode_tempo.store((job.dsp.tempo() * 1000.).round() as u64, Ordering::Release);
             // A station may wait up to 45 s for data while it reconnects
             // (media.c RB_STREAM_STALL_MS); that is not a stuck worker.
-            let heartbeat_s = if job.track.is_radio() { 60 } else { 20 };
+            // A song of the Navidrome server may wait for its download (a restored place in
+            // the original arrives whole first, stalls end after 30 s).
+            let heartbeat_s = if job.track.is_navidrome() {
+                180
+            } else if job.track.is_radio() {
+                60
+            } else {
+                20
+            };
             dl.heartbeat("playback", heartbeat_s);
             let operation = self.play(&job, heartbeat_s);
             if let Err(e) = operation {
@@ -103,8 +111,9 @@ impl DecodeWorker {
             rate: job.spec.rate,
             format: processing_format,
         };
-        let mut decoder = BoundDecoder::open(
+        let mut decoder = BoundDecoder::open_at(
             &tracks[0],
+            job.position,
             &job.music_root,
             output,
             job.dsp.clone(),
@@ -127,7 +136,8 @@ impl DecodeWorker {
             decoder.metadata.corrupt_packets as f64,
         );
         // A live station has no position to return to.
-        if job.position > 0 && !tracks[0].is_radio() {
+        // A transcoded stream restarted at the seek already starts there.
+        if job.position > 0 && !tracks[0].is_radio() && decoder.seekable() {
             decoder.seek(job.position)?;
         }
         let overlap_frames =
@@ -233,7 +243,8 @@ impl DecodeWorker {
                     }
                 }
             }
-            if let Some(block) = read_pending_or_decoder(&mut decoder, &mut decoder_pending)? {
+            if let Some(mut block) = read_pending_or_decoder(&mut decoder, &mut decoder_pending)? {
+                block.position_ms += decoder.base_ms;
                 let packet_delta = block.packets.saturating_sub(packet_count);
                 packet_count = packet_count.max(block.packets);
                 dl.add("ffmpeg_packets_decoded", packet_delta as f64);

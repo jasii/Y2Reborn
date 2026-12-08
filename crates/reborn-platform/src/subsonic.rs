@@ -18,7 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Identifies Navidrome entries in the play queue (`Track::source_id`).
-pub const SOURCE_ID: &str = "navidrome";
+pub const SOURCE_ID: &str = reborn_core::NAVIDROME_SOURCE;
 /// The Subsonic API level this client speaks.
 pub const API_VERSION: &str = "1.16.1";
 /// The `c` parameter every request carries.
@@ -582,7 +582,7 @@ impl Client {
 
     /// Run curl through another program (tests).
     #[cfg(test)]
-    fn with_curl(mut self, program: &str) -> Client {
+    pub(crate) fn with_curl(mut self, program: &str) -> Client {
         self.curl = program.to_string();
         self
     }

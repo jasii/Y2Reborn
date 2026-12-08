@@ -35,7 +35,12 @@ pub struct PlayStats {
 
 /// Whether a play of `track` can count: a song long enough, not a station, book or film.
 pub fn counts(track: &Track) -> bool {
-    track.is_music() && !track.is_radio() && track.duration_ms >= MIN_TRACK_MS
+    // A song on the server has no library row to show a count on: Last.fm hears of it, the
+    // local lists (Most Played, Recently Played) do not.
+    track.is_music()
+        && !track.is_radio()
+        && !track.is_navidrome()
+        && track.duration_ms >= MIN_TRACK_MS
 }
 
 impl PlayStats {

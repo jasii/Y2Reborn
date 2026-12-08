@@ -107,6 +107,7 @@ pub fn now_playing(
     );
     let info_cy = artist_baseline + 45.;
     let source_offline = !radio
+        && !t.is_navidrome()
         && !m.sources.is_empty()
         && !m.sources.iter().any(|s| s.id == t.source_id && s.online);
     if source_offline || m.playback == PlaybackState::Error || starting(m) {
@@ -140,6 +141,15 @@ pub fn now_playing(
         let mut x = 222.;
         if let Some(label) = quality_label(t) {
             x += components::tag(c, x, info_cy, &label, accent) + 8.;
+        }
+        // Where a Navidrome song comes from: the stream, or the cache on the card.
+        if t.is_navidrome() {
+            let word = if ui.navidrome.cached {
+                "CACHED"
+            } else {
+                "STREAMING"
+            };
+            x += components::tag(c, x, info_cy, word, accent) + 8.;
         }
         // Favorites' heart for the song playing.
         let index = ui.current_index(m, tracks);

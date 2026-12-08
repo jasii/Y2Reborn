@@ -579,7 +579,10 @@ impl AppModel {
 
 /// A queue entry restored from a reference, not yet matched to the library.
 fn is_stub(track: &Track) -> bool {
-    track.size == 0 && !track.is_radio() && !track.path.as_os_str().is_empty()
+    track.size == 0
+        && !track.is_radio()
+        && !track.is_navidrome()
+        && !track.path.as_os_str().is_empty()
 }
 
 /// The queue as the session stores it: library songs by reference (source

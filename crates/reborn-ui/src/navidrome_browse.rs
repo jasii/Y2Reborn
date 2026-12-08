@@ -1,7 +1,7 @@
 //! Browsing a Navidrome library: what the server answered for each page, the page's state
 //! while it is on the way, and what Select does on the Navidrome screens.
 use crate::*;
-use reborn_core::{AlbumKind, Browse, NavidromeRequest};
+use reborn_core::{AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeWhat, QueueHow};
 use std::collections::HashMap;
 
 /// What a page says when Wi-Fi is off.
@@ -34,14 +34,8 @@ pub struct NdAlbum {
     pub cover: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NdSong {
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub track: Option<u32>,
-    pub seconds: u32,
-}
+/// A song as the pages carry it: everything a queue entry needs.
+pub type NdSong = reborn_core::NavidromeSong;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NdPlaylist {
@@ -380,7 +374,7 @@ impl Ui {
         }
     }
 
-    /// Select on a Navidrome screen. A song only takes the highlight for now.
+    /// Select on a Navidrome screen. A song plays its page from that song.
     pub(crate) fn navidrome_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         match key {
             "nd_artists" => return self.navidrome_open(m, Screen::NavidromeArtists, ""),
@@ -408,6 +402,9 @@ impl Ui {
             }
             "nd_wifi" => Self::go(m, Screen::Wifi, ""),
             "nd_settings" => Self::go(m, Screen::Navidrome, ""),
+            _ if key.starts_with("nd_song:") => {
+                return self.navidrome_play_song(m, key, QueueHow::Replace, false);
+            }
             _ => return self.navidrome_open_item(m, key),
         }
         Effect::None
@@ -434,6 +431,121 @@ impl Ui {
             return self.navidrome_open(m, Screen::NavidromePlaylist, filter);
         }
         Effect::None
+    }
+
+    /// The songs the page on screen lists, in order.
+    fn navidrome_page_songs(&self, m: &AppModel) -> Vec<NdSong> {
+        let (id, _) = id_and_name(&m.navigation.filter);
+        let page = match m.screen {
+            Screen::NavidromeAlbum => self.nd.album(id),
+            Screen::NavidromePlaylist => self.nd.playlist(id),
+            Screen::NavidromeSearch => {
+                return match self.nd.found(&m.navigation.filter) {
+                    Some(Load::Ready(found)) => found.songs.clone(),
+                    _ => Vec::new(),
+                };
+            }
+            _ => None,
+        };
+        match page {
+            Some(Load::Ready(page)) => page.songs.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the page on screen is called, for the queue's source line.
+    fn navidrome_page_label(&self, m: &AppModel) -> String {
+        let (_, name) = id_and_name(&m.navigation.filter);
+        match m.screen {
+            Screen::NavidromeAlbum | Screen::NavidromePlaylist if !name.is_empty() => {
+                name.to_owned()
+            }
+            Screen::NavidromeSearch => format!("Search: {}", m.navigation.filter),
+            _ => "Navidrome".to_owned(),
+        }
+    }
+
+    /// Play a song, or queue it, with the page it is on: a played song brings the songs after
+    /// it (`shuffle` mixes the whole page instead).
+    pub(crate) fn navidrome_play_song(
+        &mut self,
+        m: &AppModel,
+        key: &str,
+        how: QueueHow,
+        shuffle: bool,
+    ) -> Effect {
+        let id = key.strip_prefix("nd_song:").unwrap_or(key);
+        let songs = self.navidrome_page_songs(m);
+        let Some(at) = songs.iter().position(|s| s.id == id) else {
+            return Effect::None;
+        };
+        let label = self.navidrome_page_label(m);
+        let (songs, start) = match how {
+            QueueHow::Replace => (songs, at),
+            QueueHow::Next | QueueHow::Last => (vec![songs[at].clone()], 0),
+        };
+        Effect::Navidrome(NavidromeRequest::Play(NavidromePlay {
+            what: NavidromeWhat::Songs { songs, start },
+            how,
+            shuffle,
+            label,
+        }))
+    }
+
+    /// The menu of a Navidrome row: songs, and albums and playlists as a whole.
+    pub(crate) fn navidrome_context_rows(&self, m: &AppModel, key: &str) -> Vec<Item> {
+        let whole = |shuffle: bool| {
+            let mut rows = vec![Item::new("Play", "nd_play")];
+            if shuffle {
+                rows.push(Item::new("Shuffle", "nd_shuffle"));
+            }
+            rows.push(Item::new("Play Next", "nd_next"));
+            rows.push(Item::new("Add to Queue", "nd_queue"));
+            rows
+        };
+        if key.starts_with("nd_song:") {
+            let in_list = matches!(m.screen, Screen::NavidromeAlbum | Screen::NavidromePlaylist);
+            return whole(in_list);
+        }
+        if key.starts_with("nd_album:") || key.starts_with("nd_playlist:") {
+            return whole(true);
+        }
+        Vec::new()
+    }
+
+    /// A choice of a Navidrome row's menu.
+    pub(crate) fn navidrome_context_action(
+        &mut self,
+        m: &mut AppModel,
+        key: &str,
+        choice: &str,
+    ) -> Effect {
+        let (how, shuffle) = match choice {
+            "nd_play" => (QueueHow::Replace, false),
+            "nd_shuffle" => (QueueHow::Replace, true),
+            "nd_next" => (QueueHow::Next, false),
+            "nd_queue" => (QueueHow::Last, false),
+            _ => return Effect::None,
+        };
+        Self::close_modal(m);
+        if key.starts_with("nd_song:") {
+            return self.navidrome_play_song(m, key, how, shuffle);
+        }
+        let (what, label) = if let Some(id) = key.strip_prefix("nd_album:") {
+            let title = self.nd.find_album(id).map(|a| a.title.clone());
+            (NavidromeWhat::Album(id.to_owned()), title)
+        } else if let Some(id) = key.strip_prefix("nd_playlist:") {
+            let name = self.nd.find_playlist(id).map(|p| p.name.clone());
+            (NavidromeWhat::Playlist(id.to_owned()), name)
+        } else {
+            return Effect::None;
+        };
+        Effect::Navidrome(NavidromeRequest::Play(NavidromePlay {
+            what,
+            how,
+            shuffle,
+            label: label.unwrap_or_else(|| "Navidrome".to_owned()),
+        }))
     }
 
     /// The words of the Search keyboard were typed: search for them.

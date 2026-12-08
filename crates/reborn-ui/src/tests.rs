@@ -6930,6 +6930,7 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
         cache_size: "1 GB".into(),
         status: Some("OK, Navidrome 0.54.1".into()),
         busy: false,
+        cached: false,
     };
     let rows = ui.rows(&m, &m.library.tracks);
     let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();

@@ -43,7 +43,9 @@ Reborn links Linux-only libraries (D-Bus, DRM, ALSA, FFmpeg), so it does not bui
 The clean upstream checkout (376aa2db) fails the same way in the container, so these are not caused by the fork.
 Compare later steps against this list; anything else is new.
 
-- clippy: `reborn-audio` `casting to the same type is unnecessary (u8 -> u8)` stops `-D warnings`.
+- clippy: `reborn-audio` `casting to the same type is unnecessary (u8 -> u8)` stops `-D warnings`. It stops the
+  run before the other crates, so lints there stay hidden: check them with
+  `cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` (clean).
 - `reborn` bin (20 tests, no sound device): the `playback::` tests, namely
   - `playback::stream_continuity_tests::a_pause_keeps_the_stream_started_with_silence_and_play_continues_in_it`
   - `playback::stream_continuity_tests::a_seek_holds_with_silence_and_restarts_in_the_open_stream`
@@ -113,4 +115,67 @@ Home has a "Navidrome" place (key `navidrome_library`), shown only when signed i
 saved order, so existing Home orders keep their positions. It opens Artists, Albums (Recently Added, Most
 Played, Random, A-Z, 100 per batch as the list is scrolled), Playlists and Search. Covers are fetched by the
 Navidrome worker into `<root>/cache/navidrome-covers/` and decoded like radio logos; sign-in, sign-out and
-import clear that cache. Songs only highlight until playback lands.
+import clear that cache. A song plays (see below).
+
+## Streaming playback
+
+Code: `crates/reborn-platform/src/navidrome_stream.rs` (cache, downloads, stream), `app/reborn/src/navidrome.rs`
+(Play requests, Wi-Fi, prefetch, setup), `app/reborn/src/playback.rs` and `playback/decode.rs` (the decoder
+branch).
+
+### Investigation
+
+**a) Wi-Fi rest policy: Reborn alone is enough, no Y2Linux change.** The idle power-down is Reborn's own
+(`runtime/idle.rs` `wifi_idle_tick`, `reborn_core::platform::wifi_idle_power_down`): it blocks the radio after the
+screen has been dark and the player on battery for a while, unless something `in_use`. That flag was true for a
+station and for Bluetooth headphones. It is now also true while a Navidrome song that is not in the cache plays or a
+download runs (`Runtime::navidrome_needs_wifi`: `navidrome_stream::busy()` or the song playing is uncached). A cached
+song with its successor already prefetched lets Wi-Fi power down as before. A start of an uncached song while Wi-Fi is
+off from the idle power-down brings the radio back (`wifi_idle_restore`) and waits for it (network state
+`Recovering`, a bounded wait in `Setup::open`); a start with Wi-Fi off by the listener is refused with
+"Connect to Wi-Fi to stream". Wi-Fi lost while a song streams ends the downloads and the song ends with
+"Wi-Fi lost. Streaming stopped".
+
+**b) The scanner skips dot-folders.** `playlists::hidden_or_system` (the scanner's filter) skips names starting with
+a dot, so `<music_dir>/.navidrome-cache` is never scanned. Test: `navidrome::tests::the_scan_skips_the_stream_cache_folder`.
+
+**c) A non-file `source_id` through the player.** A Navidrome song is a `Track` with `source_id` "navidrome",
+`path` = the Subsonic id, `codec` = the original's extension, and a negative id made from the Subsonic id
+(`Track::navidrome`).
+- Queue and session: ids below zero are stored whole (`queue::stored`), not as a library reference, so the song
+  survives a restart with its tags; `rehydrate_queue` leaves it alone (`is_stub` excludes it). Test:
+  `a_navidrome_song_survives_the_session_whole`.
+- Source changes: `Event::SourceChanged` does not pause for it (it is on no storage); Now Playing's
+  "SD card removed" note, the restored cover job (`track_art::restored_job`) and the pin on the file
+  (`storage::pin_track`) skip it.
+- Restored with no Wi-Fi: Play shows "Connect to Wi-Fi to stream" and nothing crashes (`friendly_error` lets the
+  streaming messages through).
+- Gapless: the decoder opens the next song through the same branch as the first (`open_at`): from the cache when
+  the prefetch finished, else a stream.
+- History and play counts: `note_played` only keeps a reference; `play_stats::counts` excludes the song, so Most
+  Played and Recently Played (library lists) are not filled with ids.
+- Scrobbling: `scrobble::play_of` builds the play from the song's tags (title, artist, album, album artist, track
+  and length come from the server), so Last.fm and the scrobbler log get a complete record; it is not mistaken for
+  a local file (no path is sent). Test: `a_navidrome_song_scrobbles_with_its_tags_but_is_not_a_local_play`.
+
+### Behavior
+
+- Select on a song plays its album, playlist or search results from that song; hold Select on a song, album or
+  playlist for Play, Shuffle, Play Next, Add to Queue (Shuffle on a song only on an album or playlist page). An
+  album or playlist is read from the server first (`Call::Songs`), a page's songs are queued as they are.
+- Cached (`<music_dir>/.navidrome-cache/<id>.<ext>`): opened as a file, seekable, gapless.
+- Not cached: `curl` writes the cache `.part` and the decoder reads the same bytes through a pipe
+  (`Decoder::open_stream`, not seekable). A finished download is renamed into place; a failed or abandoned one
+  deletes its `.part`; a drop is retried once (resuming where it was). Containers that need to seek (m4a, mp4, and
+  other `SEEKING_FORMATS` sent as the original) arrive whole before they play.
+- The next song is fetched into the cache while the one playing is whole, and the fetch is dropped (cancelled)
+  when the queue changes.
+- Seek: cached, free; transcoded and not cached, the stream restarts at the position (`timeOffset`); Original and
+  not cached, refused with "Seek works once the song has loaded".
+- The cache keeps to the Settings size (least recently used first, never the song playing or arriving); Clear Cache
+  removes every song not in use. Leftover `.part` files go at the start.
+- Now Playing shows the title, artist and album from the server, the cover (fetched by the worker, or the file's own
+  picture once cached) and a STREAMING or CACHED tag beside the format.
+- Not signed in: "Sign in to Navidrome to play this song".
+
+Previews: `target-previews/navidrome/native/98a..98e`.

@@ -4,7 +4,9 @@ use crate::navidrome_browse::{
     named, Delivered, Load, NdAlbum, NdArtist, NdSong, NdSongs, OFFLINE,
 };
 use crate::*;
-use reborn_core::{AlbumKind, Browse, NavidromeRequest, NAVIDROME_BATCH, NAVIDROME_PLACE};
+use reborn_core::{
+    AlbumKind, Browse, NavidromeRequest, NavidromeWhat, QueueHow, NAVIDROME_BATCH, NAVIDROME_PLACE,
+};
 
 fn signed_in() -> Ui {
     let mut ui = Ui::default();
@@ -63,6 +65,7 @@ fn song(n: u32) -> NdSong {
         artist: "Northark".into(),
         track: Some(n),
         seconds: 200,
+        ..NdSong::default()
     }
 }
 
@@ -214,8 +217,17 @@ fn drilling_from_an_artist_to_an_album_and_back() {
     });
     assert_eq!(keys(&ui, &m), ["nd_song:s1", "nd_song:s2"]);
     assert_eq!(rows(&ui, &m)[1].secondary, "3:20");
-    // A song only takes the highlight for now.
-    assert_eq!(select(&mut ui, &mut m, "nd_song:s2"), Effect::None);
+    // A song plays the album from that song.
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = select(&mut ui, &mut m, "nd_song:s2")
+    else {
+        unreachable!("a song plays");
+    };
+    assert_eq!(play.how, QueueHow::Replace);
+    assert_eq!(play.label, "Album 2");
+    let NavidromeWhat::Songs { songs, start } = play.what else {
+        unreachable!("the page's songs");
+    };
+    assert_eq!((songs.len(), start), (2, 1));
     assert_eq!(m.screen, Screen::NavidromeAlbum);
 
     for expected in [
@@ -468,4 +480,109 @@ fn the_pages_draw_in_the_native_look() {
         wanted.iter().any(|(_, url)| url == "navidrome:cv1"),
         "{wanted:?}"
     );
+}
+
+/// The labels of the menu a hold on `key` opens.
+fn menu(ui: &mut Ui, m: &mut AppModel, key: &str) -> Vec<String> {
+    let at = rows(ui, m)
+        .iter()
+        .position(|r| r.key == key)
+        .unwrap_or_else(|| panic!("{key} is not on {:?}", m.screen));
+    m.navigation.focus = at;
+    ui.model_action(m, Action::ContextMenu);
+    ui.context_rows(m, &[])
+        .iter()
+        .map(|r| r.label.clone())
+        .collect()
+}
+
+/// Choose `key` in the menu that is open.
+fn choose(ui: &mut Ui, m: &mut AppModel, key: &str) -> Effect {
+    let at = ui
+        .context_rows(m, &[])
+        .iter()
+        .position(|r| r.key == key)
+        .unwrap_or_else(|| panic!("{key} is not in the menu"));
+    m.navigation.modal_focus = at;
+    ui.model_action(m, Action::Select)
+}
+
+fn album_page(ui: &mut Ui) -> AppModel {
+    let m = at(Screen::NavidromeAlbum, &named("al2", "Album 2"));
+    ui.nd.apply(Delivered::Album {
+        id: "al2".into(),
+        page: NdSongs {
+            artist: "Northark".into(),
+            year: Some(2020),
+            cover: None,
+            songs: vec![song(1), song(2), song(3)],
+        },
+    });
+    m
+}
+
+#[test]
+fn a_songs_menu_plays_or_queues_it_and_an_album_page_adds_shuffle() {
+    let mut ui = signed_in();
+    let mut m = album_page(&mut ui);
+    assert_eq!(
+        menu(&mut ui, &mut m, "nd_song:s2"),
+        ["Play", "Shuffle", "Play Next", "Add to Queue"]
+    );
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_next") else {
+        unreachable!("Play Next asks the player");
+    };
+    assert_eq!(play.how, QueueHow::Next);
+    let NavidromeWhat::Songs { songs, start } = play.what else {
+        unreachable!("one song");
+    };
+    assert_eq!(
+        (
+            songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            start
+        ),
+        (vec!["s2"], 0)
+    );
+    assert!(m.navigation.modal.is_none(), "the menu closed");
+
+    menu(&mut ui, &mut m, "nd_song:s3");
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_queue")
+    else {
+        unreachable!("Add to Queue asks the player");
+    };
+    assert_eq!(play.how, QueueHow::Last);
+    menu(&mut ui, &mut m, "nd_song:s1");
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_shuffle")
+    else {
+        unreachable!("Shuffle asks the player");
+    };
+    assert!(play.shuffle);
+    let NavidromeWhat::Songs { songs, .. } = play.what else {
+        unreachable!("the page");
+    };
+    assert_eq!(songs.len(), 3, "Shuffle mixes the whole album");
+}
+
+#[test]
+fn an_album_and_a_playlist_play_whole_from_their_rows() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeAlbumList, "newest");
+    ui.nd.apply(Delivered::AlbumList {
+        kind: AlbumKind::Newest,
+        offset: 0,
+        albums: vec![album(1)],
+        more: false,
+    });
+    let key = format!("nd_album:{}", album(1).id);
+    assert_eq!(
+        menu(&mut ui, &mut m, &key),
+        ["Play", "Shuffle", "Play Next", "Add to Queue"]
+    );
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_shuffle")
+    else {
+        unreachable!("Shuffle asks the player");
+    };
+    assert_eq!(play.what, NavidromeWhat::Album(album(1).id));
+    assert_eq!(play.label, album(1).title);
+    assert!(play.shuffle);
 }

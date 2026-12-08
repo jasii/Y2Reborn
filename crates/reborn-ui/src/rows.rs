@@ -342,6 +342,9 @@ impl Ui {
                 .and_then(|target| self.row_at(m, tracks, target).map(|item| item.key))
         });
         let key = selected_key.as_deref();
+        if crate::navidrome_browse::is_navidrome_screen(m.screen) {
+            return key.map_or_else(Vec::new, |k| self.navidrome_context_rows(m, k));
+        }
         if key == Some("selection") {
             return self.selection_menu(m);
         }
