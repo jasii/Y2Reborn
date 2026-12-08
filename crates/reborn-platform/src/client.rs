@@ -206,6 +206,9 @@ fn execute(task: PlatformTask) -> Reply {
                 Err(error) => Reply::Failed(task, friendly_error(&error)),
             }
         }
+        UpdateCheck | UpdateStage(_) if !reborn_core::OFFICIAL_UPDATES => {
+            return Reply::Failed(task, reborn_core::UPDATES_OFF_TEXT.into());
+        }
         UpdateCheck => {
             return Reply::Operation(
                 task,
