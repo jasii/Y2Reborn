@@ -34,7 +34,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// Error replies that came with an HTTP 200 are small; larger files are audio.
 const ERROR_BODY_MAX: u64 = 65_536;
 
-fn curl() -> String {
+pub(crate) fn curl() -> String {
     std::env::var("REBORN_CURL").unwrap_or_else(|_| CURL.into())
 }
 
@@ -114,7 +114,7 @@ fn api_error(code: i32, message: &str) -> Error {
     }
 }
 
-fn curl_error(code: Option<i32>, stderr: &str) -> Error {
+pub(crate) fn curl_error(code: Option<i32>, stderr: &str) -> Error {
     let detail = redact(stderr.trim());
     match code {
         Some(6) => Error::Dns,
@@ -419,7 +419,7 @@ fn encode(value: &str) -> String {
     out
 }
 
-fn http_url(url: &str) -> bool {
+pub(crate) fn http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     (lower.starts_with("http://") || lower.starts_with("https://"))
         && url.len() <= 2048
@@ -797,7 +797,7 @@ impl Client {
 // -------------------------------------------------------------------- curl
 
 /// The player's curl for http(s) only: redirects (at most five), no other protocol.
-fn curl_command(program: &str) -> Command {
+pub(crate) fn curl_command(program: &str) -> Command {
     let mut command = Command::new(program);
     command
         .args([
@@ -812,39 +812,55 @@ fn curl_command(program: &str) -> Command {
     command
 }
 
-/// `url` as a curl config line (`url = "..."`): `\\`, `"` and control characters escaped.
-fn url_config(url: &str) -> String {
-    let mut line = String::from("url = \"");
-    for c in url.chars() {
+/// `value` as a curl config string: `\\`, `"` and control characters escaped.
+fn quoted(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
         match c {
-            '\\' => line.push_str("\\\\"),
-            '"' => line.push_str("\\\""),
-            '\n' => line.push_str("\\n"),
-            '\r' => line.push_str("\\r"),
-            '\t' => line.push_str("\\t"),
-            _ => line.push(c),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
         }
     }
-    line.push_str("\"\n");
-    line
+    out.push('"');
+    out
+}
+
+/// One curl config line, `key = "value"` (`url`, `header`, `data`).
+pub(crate) fn config_line(key: &str, value: &str) -> String {
+    format!("{key} = {}\n", quoted(value))
+}
+
+/// `url` as a curl config line (`url = "..."`).
+fn url_config(url: &str) -> String {
+    config_line("url", url)
 }
 
 /// Start `command` (a [`curl_command`] with its options) fetching `url`. The address carries
 /// the sign-in, so it goes to curl as a config on stdin (`-K -`), never on the command line
 /// where any local process could read it.
 fn spawn_with_url(command: &mut Command, url: &str) -> io::Result<Child> {
+    spawn_with_config(command, &url_config(url))
+}
+
+/// Start `command` with `config` (lines from [`config_line`]) on stdin: the address, headers
+/// and body that hold a secret stay off the command line.
+pub(crate) fn spawn_with_config(command: &mut Command, config: &str) -> io::Result<Child> {
     let mut child = command
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         // A curl that exits early closes the pipe; its exit status tells the story.
-        let _ = stdin.write_all(url_config(url).as_bytes());
+        let _ = stdin.write_all(config.as_bytes());
     }
     Ok(child)
 }
 
-fn read_stderr(child: &mut Child) -> String {
+pub(crate) fn read_stderr(child: &mut Child) -> String {
     let mut text = Vec::new();
     if let Some(stderr) = child.stderr.take() {
         // A curl error line is short; the cap only guards against a runaway.

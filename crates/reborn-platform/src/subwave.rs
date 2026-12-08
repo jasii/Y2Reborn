@@ -16,6 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub mod api;
+
 /// The file a listener copies to a storage to add a station.
 pub const IMPORT_FILE: &str = "SubWave.json";
 /// The state file under `<root>`.
