@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// A launch that has not produced the app after this long failed.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
+/// A LOAD the receiver has not answered with a status after this long failed.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// A song that finished with another one queued must have started the next by now.
 const ADVANCE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -25,6 +27,7 @@ pub struct Timing {
     pub missed_limit: u32,
     pub launch_timeout: Duration,
     pub advance_timeout: Duration,
+    pub load_timeout: Duration,
 }
 
 impl Default for Timing {
@@ -34,6 +37,7 @@ impl Default for Timing {
             missed_limit: 3,
             launch_timeout: LAUNCH_TIMEOUT,
             advance_timeout: ADVANCE_TIMEOUT,
+            load_timeout: LOAD_TIMEOUT,
         }
     }
 }
@@ -85,6 +89,10 @@ pub struct Session {
     /// A LOAD is out and its first status has not come: statuses of the old media may.
     load_in_flight: bool,
     load_request: u64,
+    /// When the LOAD in flight went out.
+    load_sent: Option<Instant>,
+    /// The song after the current one, held until there is a media session to insert it into.
+    pending_next: Option<Item>,
     seen: Option<Seen>,
     idle_since: Option<Instant>,
     /// The end of the queue was told; polls that find the receiver idle say nothing more.
@@ -113,6 +121,8 @@ impl Session {
             current_item: None,
             load_in_flight: false,
             load_request: 0,
+            load_sent: None,
+            pending_next: None,
             seen: None,
             idle_since: None,
             ended: false,
@@ -153,6 +163,7 @@ impl Session {
     /// Play `load.current` (and preload `load.next`), launching the app first if needed.
     pub fn load(&mut self, load: Load) -> Result<(), Loss> {
         self.queue.clear();
+        self.pending_next = None;
         self.queue.push_back(load.current.clone());
         self.queue.extend(load.next.clone());
         self.item_entries.clear();
@@ -201,19 +212,26 @@ impl Session {
         };
         self.load_request = request;
         self.load_in_flight = true;
+        self.load_sent = Some(Instant::now());
         self.send_app(msg::NS_MEDIA, payload)
     }
 
     /// Set the song after the current one. The receiver's queue only grows at its end, so a
     /// change to a next song it already holds starts the queue again where it is.
     pub fn set_next(&mut self, next: Option<Item>) -> Result<(), Loss> {
+        self.pending_next = None;
         let held = self.queue.get(1).map(|item| (item.entry, &item.media.url));
         let wanted = next.as_ref().map(|item| (item.entry, &item.media.url));
         if held == wanted || self.queue.is_empty() || self.queue.front().is_some_and(is_live) {
             return Ok(());
         }
         if held.is_none() {
-            let (Some(media_session), Some(next)) = (self.media_session, next) else {
+            let Some(next) = next else {
+                return Ok(());
+            };
+            let Some(media_session) = self.media_session else {
+                // No media session yet to insert into: it goes in when the first status comes.
+                self.pending_next = Some(next);
                 return Ok(());
             };
             let request = self.next_request();
@@ -334,6 +352,20 @@ impl Session {
         {
             self.launching = None;
             return Err(Loss::Refused("The receiver didn't start its player".into()));
+        }
+        if self.load_in_flight
+            && self.load_sent.is_some_and(|since| {
+                now.saturating_duration_since(since) >= self.timing.load_timeout
+            })
+        {
+            self.load_in_flight = false;
+            self.load_sent = None;
+            if let Some(item) = self.queue.front() {
+                events.push(Event::Failed {
+                    entry: item.entry,
+                    message: "The receiver didn't load the song".into(),
+                });
+            }
         }
         if self.idle_since.is_some_and(|since| {
             now.saturating_duration_since(since) >= self.timing.advance_timeout
@@ -458,7 +490,13 @@ impl Session {
         if state == PlayerState::Idle {
             return self.idle(reason, events);
         }
+        // While a LOAD is out, a status of the media before it is not its answer: it changes
+        // nothing (it must not move the queue on or end the wait).
+        if self.load_in_flight && !self.answers_load(&status) {
+            return Ok(());
+        }
         self.load_in_flight = false;
+        self.load_sent = None;
         self.idle_since = None;
         self.ended = false;
         self.media_session = Some(status.media_session_id);
@@ -480,7 +518,26 @@ impl Session {
             state,
             position_ms,
         }));
-        self.flush_wants()
+        self.flush_wants()?;
+        match self.pending_next.take() {
+            Some(next) => self.set_next(Some(next)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a status is about the song the LOAD in flight asked for: it names that song. A
+    /// status that names another one, or none, is the media before the LOAD.
+    fn answers_load(&self, status: &MediaStatus) -> bool {
+        let named = status
+            .media
+            .as_ref()
+            .map(|media| media.content_id.as_str())
+            .filter(|content| !content.is_empty());
+        named.is_some_and(|content| {
+            self.queue
+                .front()
+                .is_some_and(|item| item.media.url == content)
+        })
     }
 
     /// Which queue entry a status is about, moving the queue on when the receiver did.

@@ -23,6 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// A thread name and what it runs.
+type Job = (&'static str, Box<dyn FnOnce() + Send>);
+
 /// How far ahead of the clock packets are sent.
 pub(super) const LEAD: Duration = Duration::from_millis(500);
 
@@ -45,8 +48,10 @@ const FEEDBACK: Duration = Duration::from_secs(2);
 /// A receiver that stops asking for the time this long is gone.
 const TIMING_SILENCE: Duration = Duration::from_secs(10);
 
-/// A flush waits this long for its answer.
-const FLUSH_WAIT: Duration = Duration::from_millis(1500);
+/// A flush waits this long for its answer, no longer: the caller is the player's audio thread.
+/// The flush names the first packet to keep, so one that is answered later still leaves the
+/// packets sent after it alone.
+const FLUSH_WAIT: Duration = Duration::from_millis(100);
 
 /// A pause keeps this much behind what is heard for resend requests.
 const RETAIN_FRAMES: u64 = SAMPLE_RATE as u64 / 2;
@@ -539,25 +544,37 @@ impl Stream {
                 last: None,
             }),
         });
-        let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
-            thread::Builder::new()
-                .name(name.to_owned())
-                .spawn(run)
-                .map(|_| ())
-                .map_err(|e| format!("could not start a thread: {e}"))
-        };
+        let mut jobs: Vec<Job> = Vec::new();
         let pacer = inner.clone();
-        spawn("raop-pace", Box::new(move || pace(&pacer)))?;
+        jobs.push(("raop-pace", Box::new(move || pace(&pacer))));
         let rtsp = inner.clone();
-        spawn(
+        jobs.push((
             "raop-rtsp",
             Box::new(move || conduct(&rtsp, client, &uri, &queue)),
-        )?;
+        ));
         let control = inner.clone();
-        spawn("raop-control", Box::new(move || answer_resends(&control)))?;
+        jobs.push(("raop-control", Box::new(move || answer_resends(&control))));
         if inner.wire.timing.is_some() {
             let timing = inner.clone();
-            spawn("raop-timing", Box::new(move || answer_timing(&timing)))?;
+            jobs.push(("raop-timing", Box::new(move || answer_timing(&timing))));
+        }
+        let mut started = Vec::new();
+        for (name, run) in jobs {
+            match thread::Builder::new().name(name.to_owned()).spawn(run) {
+                Ok(handle) => started.push(handle),
+                Err(error) => {
+                    // The threads that did start are ended and waited for, not left running
+                    // on a stream nobody holds.
+                    inner.stopped.store(true, Ordering::Release);
+                    inner.command(Command::Close);
+                    inner.wake.notify_all();
+                    inner.space.notify_all();
+                    for handle in started {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("could not start a thread: {error}"));
+                }
+            }
         }
         Ok(Stream { inner })
     }
@@ -702,11 +719,20 @@ fn pace(inner: &Inner) {
             return;
         }
         let poll = core.poll(Instant::now(), &inner.setup);
-        for out in &poll.out {
-            inner.send(out);
-        }
         if !poll.out.is_empty() {
+            // The packets are copied out of the lock: a send that stalls must not hold up the
+            // player's writes. Poll again before waiting, so no wake-up is missed meanwhile.
+            drop(core);
+            for out in &poll.out {
+                inner.send(out);
+            }
             inner.space.notify_all();
+            if let Some(error) = poll.error {
+                inner.lose(error);
+                return;
+            }
+            core = inner.core();
+            continue;
         }
         if let Some(error) = poll.error {
             drop(core);
@@ -859,13 +885,19 @@ fn answer_resends(inner: &Inner) {
         let Some(request) = rtp::parse_resend(&buffer[..length]) else {
             continue;
         };
-        let core = inner.core();
-        for step in 0..request.count.min(RESEND_LIMIT) {
-            let seq = request.first.wrapping_add(step);
-            if let Some(sent) = core.history.iter().find(|sent| sent.seq == seq) {
-                let answer = rtp::resent([buffer[2], buffer[3]], &sent.packet);
-                let _ = socket.send_to(&answer, from);
-            }
+        // The answers are made under the lock and sent after it.
+        let answers: Vec<Vec<u8>> = {
+            let core = inner.core();
+            (0..request.count.min(RESEND_LIMIT))
+                .filter_map(|step| {
+                    let seq = request.first.wrapping_add(step);
+                    let sent = core.history.iter().find(|sent| sent.seq == seq)?;
+                    Some(rtp::resent([buffer[2], buffer[3]], &sent.packet))
+                })
+                .collect()
+        };
+        for answer in &answers {
+            let _ = socket.send_to(answer, from);
         }
     }
 }

@@ -169,6 +169,11 @@ fn call_plist(client: &mut Client, method: &str, uri: &str, body: &Value) -> Res
             body: Some((PLIST, bplist::encode(body))),
         })?,
     )?;
+    // AirPlay 2 receivers (iOS's own flow, shairport-sync, OwnTone) tie a session to the
+    // connection and name none; one that does name a session in its SETUP answer is given it back.
+    if let Some(session) = answer.header("Session").filter(|_| method == "SETUP") {
+        client.set_session(session);
+    }
     if answer.body.is_empty() {
         return Ok(Value::Dict(Vec::new()));
     }

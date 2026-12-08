@@ -144,6 +144,10 @@ impl Client {
         let k = number(&multiplier(group, self.md)?)?;
         let x = number(&private_value(self.md, salt, &self.user, &self.password)?)?;
         let u = number(&scrambler(group, self.md, &self.a_pub, &b)?)?;
+        // A zero scrambler would make the secret independent of our password.
+        if u.num_bits() == 0 {
+            return Err("the SRP scrambler is not valid".into());
+        }
         // base = B - k * g^x mod N
         let mut gx = BigNum::new().map_err(text)?;
         gx.mod_exp(&group.g, &x, &group.n, &mut ctx).map_err(text)?;

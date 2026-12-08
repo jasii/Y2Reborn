@@ -7,19 +7,25 @@
 //! bits made when the server starts, so the address cannot be guessed from the network. Every
 //! other request, other method or path gets a 404.
 //!
+//! A Navidrome song (and its cover) is not given to the receiver as the server's address, which
+//! carries the account's sign-in: the receiver gets an address of this server too, and the
+//! bytes are fetched here with curl and passed on (whole, without `Content-Length`, no ranges).
+//!
 //! GET and HEAD, one `Range` (206, or 416 when it lies outside the file), `Content-Type` from
 //! the extension, `Content-Length`, `Accept-Ranges`. One request per connection. At most
 //! [`MAX_CONNECTIONS`] are served at once; a fifth is told to come back (503).
 use crate::cast_formats::Playable;
+use crate::subsonic::Client;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Connections served at the same time.
 pub const MAX_CONNECTIONS: usize = 4;
@@ -27,9 +33,22 @@ pub const MAX_CONNECTIONS: usize = 4;
 /// The request head may be no longer than this.
 const MAX_HEAD: usize = 8192;
 
-/// How long a request may take to arrive, and a response to be taken.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a whole request head may take to arrive, and a response to be taken.
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a connection turned away (503) may take, and how many may be at it at once.
+const BUSY_DEADLINE: Duration = Duration::from_secs(1);
+const MAX_TURNED_AWAY: usize = 8;
+
+/// A cover is served under its song's entry with this bit set.
+pub const COVER: u64 = 1 << 63;
+
+/// What a cover is served as: the server resizes to JPEG.
+pub const COVER_PLAYABLE: Playable = Playable {
+    content_type: "image/jpeg",
+    extension: "jpg",
+};
 
 /// How often the accept loop looks at the stop flag.
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
@@ -37,11 +56,45 @@ const ACCEPT_POLL: Duration = Duration::from_millis(25);
 /// The size of one piece of a file sent.
 const CHUNK: usize = 64 * 1024;
 
+/// Where the bytes of a served song come from.
+#[derive(Clone)]
+pub enum Source {
+    /// A file of the player.
+    File(PathBuf),
+    /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
+    Stream { client: Client, url: String },
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::File(path) => f.debug_tuple("File").field(path).finish(),
+            Source::Stream { .. } => f.write_str("Stream(<redacted>)"),
+        }
+    }
+}
+
 /// A song the server gives out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Served {
-    pub path: PathBuf,
+    pub source: Source,
     pub playable: Playable,
+}
+
+impl Served {
+    pub fn file(path: PathBuf, playable: Playable) -> Served {
+        Served {
+            source: Source::File(path),
+            playable,
+        }
+    }
+
+    pub fn stream(client: Client, url: String, playable: Playable) -> Served {
+        Served {
+            source: Source::Stream { client, url },
+            playable,
+        }
+    }
 }
 
 type Files = Arc<Mutex<HashMap<u64, Served>>>;
@@ -68,6 +121,7 @@ impl Server {
             token: token.clone(),
             files: Arc::clone(&files),
             active: Arc::new(AtomicUsize::new(0)),
+            turned_away: Arc::new(AtomicUsize::new(0)),
         };
         let flag = Arc::clone(&stop);
         let accept = std::thread::Builder::new()
@@ -104,7 +158,7 @@ impl Server {
     /// Keep only the entries in `keep`: the song playing and the one after it.
     pub fn retain(&self, keep: &[u64]) {
         if let Ok(mut files) = self.files.lock() {
-            files.retain(|entry, _| keep.contains(entry));
+            files.retain(|entry, _| keep.contains(&(entry & !COVER)));
         }
     }
 }
@@ -123,6 +177,7 @@ struct Shared {
     token: String,
     files: Files,
     active: Arc<AtomicUsize>,
+    turned_away: Arc<AtomicUsize>,
 }
 
 /// Counts a connection in and out.
@@ -144,22 +199,13 @@ fn accept_loop(listener: &TcpListener, shared: &Shared, stop: &AtomicBool) {
     }
 }
 
-/// Hand a connection to its own thread, or turn it away when four are busy.
-fn connection(mut stream: TcpStream, shared: &Shared) {
+/// Hand a connection to its own thread, or turn it away when four are busy. The accept loop
+/// never waits for either.
+fn connection(stream: TcpStream, shared: &Shared) {
     let _ = stream.set_nonblocking(false);
     if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
         shared.active.fetch_sub(1, Ordering::SeqCst);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = write_head(
-            &mut stream,
-            "503 Service Unavailable",
-            &[("Retry-After", "1")],
-        );
-        // Read what the client sent before closing, or the close resets the connection and
-        // the answer is lost.
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let _ = read_head(&mut stream);
+        turn_away(stream, shared);
         return;
     }
     let slot = Slot(Arc::clone(&shared.active));
@@ -173,6 +219,32 @@ fn connection(mut stream: TcpStream, shared: &Shared) {
         });
 }
 
+/// Say 503 from a short-lived thread of its own; past [`MAX_TURNED_AWAY`] at once the
+/// connection is just closed.
+fn turn_away(mut stream: TcpStream, shared: &Shared) {
+    if shared.turned_away.fetch_add(1, Ordering::SeqCst) >= MAX_TURNED_AWAY {
+        shared.turned_away.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let slot = Slot(Arc::clone(&shared.turned_away));
+    let _ = std::thread::Builder::new()
+        .name("cast-http-busy".into())
+        .spawn(move || {
+            let _slot = slot;
+            let deadline = Instant::now() + BUSY_DEADLINE;
+            let _ = stream.set_write_timeout(Some(BUSY_DEADLINE));
+            let _ = write_head(
+                &mut stream,
+                "503 Service Unavailable",
+                &[("Retry-After", "1")],
+            );
+            // Read what the client sent before closing, or the close resets the connection
+            // and the answer is lost.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = read_head(&mut stream, deadline);
+        });
+}
+
 /// What was asked, after parsing.
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
@@ -183,15 +255,22 @@ struct Request {
     range: Option<String>,
 }
 
-/// Read the head of the request, up to the blank line.
-fn read_head(stream: &mut TcpStream) -> io::Result<String> {
+/// Read the head of the request, up to the blank line, all of it before `deadline`.
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<String> {
     let mut data = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     while data.len() < MAX_HEAD && !data.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte)? == 0 {
-            break;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "head too slow"));
         }
-        data.extend_from_slice(&byte);
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => data.extend_from_slice(&byte),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
     if !data.ends_with(b"\r\n\r\n") {
         return Err(io::Error::new(
@@ -299,9 +378,8 @@ fn not_found(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let Ok(head) = read_head(&mut stream) else {
+    let Ok(head) = read_head(&mut stream, Instant::now() + HEAD_DEADLINE) else {
         return not_found(&mut stream);
     };
     let Some(request) = parse(&head) else {
@@ -318,11 +396,25 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let Some(song) = found else {
         return not_found(&mut stream);
     };
-    let Ok(mut file) = File::open(&song.path) else {
+    match &song.source {
+        Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
+        Source::Stream { client, url } => {
+            serve_stream(stream, &request, client, url, song.playable.content_type)
+        }
+    }
+}
+
+/// A file of the player, with ranges.
+fn serve_file(
+    mut stream: TcpStream,
+    request: &Request,
+    path: &Path,
+    content_type: &str,
+) -> io::Result<()> {
+    let Ok(mut file) = File::open(path) else {
         return not_found(&mut stream);
     };
     let len = file.metadata()?.len();
-    let content_type = song.playable.content_type;
     let (status, start, count, range) = match span(request.range.as_deref(), len) {
         Span::Whole => ("200 OK", 0, len, None),
         Span::Part { start, end } => (
@@ -358,12 +450,72 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let mut buffer = vec![0u8; CHUNK];
     while left > 0 {
         let want = usize::try_from(left).map_or(CHUNK, |n| n.min(CHUNK));
-        let read = file.read(&mut buffer[..want])?;
+        let read = match file.read(&mut buffer[..want]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if read == 0 {
             break;
         }
         stream.write_all(&buffer[..read])?;
         left -= read as u64;
+    }
+    stream.flush()
+}
+
+/// Ends the curl of a passed-on stream with the connection.
+struct Fetch(Child);
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A Navidrome address, passed on: 200 with the whole body and no length, whatever the range.
+fn serve_stream(
+    mut stream: TcpStream,
+    request: &Request,
+    client: &Client,
+    url: &str,
+    content_type: &str,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: none\r\n\
+         Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    );
+    if request.head_only {
+        return stream.write_all(head.as_bytes());
+    }
+    let Ok(child) = client.open_stream(url) else {
+        return write_head(&mut stream, "502 Bad Gateway", &[]);
+    };
+    let mut fetch = Fetch(child);
+    let Some(mut body) = fetch.0.stdout.take() else {
+        return write_head(&mut stream, "502 Bad Gateway", &[]);
+    };
+    let mut buffer = vec![0u8; CHUNK];
+    let mut sent_head = false;
+    loop {
+        let read = match body.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            break;
+        }
+        if !sent_head {
+            // The head goes out with the first bytes: a server that fails sends none.
+            stream.write_all(head.as_bytes())?;
+            sent_head = true;
+        }
+        stream.write_all(&buffer[..read])?;
+    }
+    if !sent_head {
+        return write_head(&mut stream, "502 Bad Gateway", &[]);
     }
     stream.flush()
 }
@@ -384,13 +536,13 @@ mod tests {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::write(&path, body).unwrap();
-        Served {
+        Served::file(
             path,
-            playable: Playable {
+            Playable {
                 content_type: "audio/mpeg",
                 extension: "mp3",
             },
-        }
+        )
     }
 
     fn server() -> Server {
@@ -546,7 +698,9 @@ mod tests {
     fn only_the_songs_kept_are_served_and_a_gone_file_is_a_404() {
         let server = server();
         let other = song("eight", b"zz");
-        let other_path = other.path.clone();
+        let Source::File(other_path) = other.source.clone() else {
+            unreachable!("a file");
+        };
         server.add(8, other);
         let (head, _) = get(&server, &path(&server, "8.mp3"), "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
@@ -595,6 +749,99 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let (head, _) = get(&server, &path(&server, "7.mp3"), "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
+    }
+
+    /// A client whose curl is a script that prints `AUDIO` and records its arguments.
+    fn fake_client(name: &str, script: &str) -> (Client, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("cast-http-curl-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temp = dir.join(".curl.tmp");
+        let script = script.replace("{dir}", &dir.to_string_lossy());
+        std::fs::write(&temp, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = dir.join("curl");
+        std::fs::rename(&temp, &program).unwrap();
+        let client = Client::new("http://music.example", "joe", "slt123", "tok456")
+            .unwrap()
+            .with_curl(&program.to_string_lossy());
+        (client, dir)
+    }
+
+    fn client_of() -> Client {
+        Client::new("http://m", "joe", "s", "tok456").unwrap()
+    }
+
+    #[test]
+    fn a_navidrome_song_is_passed_on_and_its_sign_in_never_reaches_the_receiver() {
+        let (client, dir) =
+            fake_client("pass", "printf '%s\\n' \"$@\" > '{dir}/args'\nprintf AUDIO");
+        let server = server();
+        let upstream = client.stream_url("al-1", &crate::subsonic::StreamOptions::default());
+        assert!(upstream.contains("u=joe"));
+        let playable = Playable {
+            content_type: "audio/mpeg",
+            extension: "mp3",
+        };
+        server.add(9, Served::stream(client, upstream.clone(), playable));
+        let url = server.url(9, &playable);
+        for param in ["u=", "t=", "s=", "p=", "joe", "tok456", "slt123"] {
+            assert!(!url.contains(param), "{param} in {url}");
+        }
+        let target = path(&server, "9.mp3");
+        let (head, body) = get(&server, &target, "Range: bytes=2-\r\n");
+        assert_eq!(status(&head), "HTTP/1.1 200 OK");
+        assert!(head.contains("Content-Type: audio/mpeg\r\n"));
+        assert_eq!(body, b"AUDIO");
+        let recorded = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(recorded.contains(&upstream));
+        let request = format!("HEAD {target} HTTP/1.1\r\n\r\n");
+        let (head, body) = ask(&server, &request);
+        assert_eq!(status(&head), "HTTP/1.1 200 OK");
+        assert!(body.is_empty());
+        let shown = format!("{:?}", Served::stream(client_of(), upstream, playable));
+        assert!(
+            !shown.contains("tok456") && !shown.contains("joe"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_failing_upstream_is_a_502_and_a_cover_follows_its_song() {
+        let (client, _) = fake_client("fail", "exit 22");
+        let server = server();
+        server.add(
+            COVER | 9,
+            Served::stream(client, "http://music.example/x".into(), COVER_PLAYABLE),
+        );
+        let (head, _) = get(&server, &format!("/{}/{}.jpg", server.token, COVER | 9), "");
+        assert_eq!(status(&head), "HTTP/1.1 502 Bad Gateway");
+        server.retain(&[9]);
+        assert_eq!(server.files.lock().unwrap().len(), 1);
+        server.retain(&[]);
+        assert!(server.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_head_that_trickles_in_is_given_up_at_the_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..30 {
+                if client.write_all(b"G").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let result = read_head(&mut accepted, started + Duration::from_millis(300));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = writer.join();
     }
 
     #[test]

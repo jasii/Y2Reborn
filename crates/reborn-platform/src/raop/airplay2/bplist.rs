@@ -7,6 +7,7 @@
 //! byte whose high nibble is its kind and whose low nibble is a size (15 means "the size follows
 //! as an integer object"). Containers hold object numbers, not objects.
 
+use std::cell::Cell;
 use std::fmt;
 
 const MAGIC: &[u8; 8] = b"bplist00";
@@ -16,6 +17,11 @@ const TRAILER: usize = 32;
 /// untrusted.
 const MAX_DEPTH: usize = 16;
 const MAX_OBJECTS: usize = 4096;
+/// How many values reading may make in all, and how many bytes of text and data. A container
+/// may name one object many times (a shared reference), so a small file can describe a huge
+/// tree: the reading stops at these, however it is shaped.
+const MAX_VALUES: usize = 8192;
+const MAX_DECODED_BYTES: usize = 1 << 20;
 
 /// A value of a property list. A dictionary keeps its keys in the order they were given.
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +295,8 @@ pub fn decode(bytes: &[u8]) -> Result<Value, Error> {
         offset_size,
         ref_size,
         count: count as usize,
+        values_left: Cell::new(MAX_VALUES),
+        bytes_left: Cell::new(MAX_DECODED_BYTES),
     };
     reader.object(top as usize, 0)
 }
@@ -303,9 +311,23 @@ struct Reader<'a> {
     offset_size: usize,
     ref_size: usize,
     count: usize,
+    values_left: Cell<usize>,
+    bytes_left: Cell<usize>,
 }
 
 impl Reader<'_> {
+    /// Count one value made of `bytes` bytes of content against the budgets.
+    fn spend(&self, bytes: usize) -> Result<(), Error> {
+        let values = self.values_left.get().checked_sub(1);
+        let content = self.bytes_left.get().checked_sub(bytes);
+        let (Some(values), Some(content)) = (values, content) else {
+            return Err(Error("too much"));
+        };
+        self.values_left.set(values);
+        self.bytes_left.set(content);
+        Ok(())
+    }
+
     fn slice(&self, at: usize, length: usize) -> Result<&[u8], Error> {
         let end = at.checked_add(length).ok_or(Error("out of range"))?;
         self.bytes.get(at..end).ok_or(Error("out of range"))
@@ -333,6 +355,7 @@ impl Reader<'_> {
         if depth > MAX_DEPTH || number >= self.count {
             return Err(Error("too deep"));
         }
+        self.spend(0)?;
         let entry = self.table_at + number * self.offset_size;
         let at = be(self.slice(entry, self.offset_size)?) as usize;
         let marker = *self.bytes.get(at).ok_or(Error("out of range"))?;
@@ -374,10 +397,12 @@ impl Reader<'_> {
             },
             0x4 => {
                 let (length, start) = self.sized(at, marker)?;
+                self.spend(length)?;
                 Ok(Value::Data(self.slice(start, length)?.to_vec()))
             }
             0x5 => {
                 let (length, start) = self.sized(at, marker)?;
+                self.spend(length)?;
                 let raw = self.slice(start, length)?;
                 String::from_utf8(raw.to_vec())
                     .map(Value::String)
@@ -385,7 +410,9 @@ impl Reader<'_> {
             }
             0x6 => {
                 let (length, start) = self.sized(at, marker)?;
-                let raw = self.slice(start, length.checked_mul(2).ok_or(Error("bad text"))?)?;
+                let size = length.checked_mul(2).ok_or(Error("bad text"))?;
+                self.spend(size)?;
+                let raw = self.slice(start, size)?;
                 let (pairs, _) = raw.as_chunks::<2>();
                 let units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
                 String::from_utf16(&units)
@@ -449,6 +476,38 @@ mod tests {
                 Value::Array(vec![Value::dict(vec![("type", Value::Int(96))])]),
             ),
         ])
+    }
+
+    /// A list of `levels` arrays, each naming the next one eight times, then a number: a few
+    /// hundred bytes that describe 8 to the power of `levels` values.
+    fn shared_references(levels: u8) -> Vec<u8> {
+        let mut bytes = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for level in 0..levels {
+            offsets.push(bytes.len() as u8);
+            bytes.push(0xa8);
+            bytes.extend_from_slice(&[level + 1; 8]);
+        }
+        offsets.push(bytes.len() as u8);
+        bytes.extend_from_slice(&[0x10, 0x01]);
+        let table_at = bytes.len() as u8;
+        bytes.extend_from_slice(&offsets);
+        bytes.extend_from_slice(&[0; 6]);
+        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&u64::from(levels + 1).to_be_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&u64::from(table_at).to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn shared_references_cannot_make_a_huge_tree() {
+        // Shallow enough to be read in full: 8 + 64 + 512 values.
+        assert!(decode(&shared_references(3)).is_ok());
+        // Within the depth limit but 8^14 values if followed: refused, quickly.
+        let started = std::time::Instant::now();
+        assert_eq!(decode(&shared_references(14)), Err(Error("too much")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

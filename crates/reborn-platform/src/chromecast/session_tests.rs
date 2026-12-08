@@ -159,8 +159,9 @@ fn a_station_is_a_live_stream_without_a_duration() {
 #[test]
 fn receiver_replies_are_read_tolerantly() {
     let status = msg::receiver_status(
-        r#"{"type":"RECEIVER_STATUS","requestId":3,"status":{"applications":[{"appId":"CC1AD845",
-        "transportId":"web-9","sessionId":"s","extra":[1]}],"volume":{"level":0.25,"muted":false}}}"#,
+        r#"{"type":"RECEIVER_STATUS","requestId":3,"status":{"applications":[
+        {"appId":"CC1AD845","transportId":"web-9","sessionId":"s","extra":[1]}],
+        "volume":{"level":0.25,"muted":false}}}"#,
     );
     assert_eq!(status.applications.len(), 1);
     assert_eq!(status.applications[0].transport_id, "web-9");

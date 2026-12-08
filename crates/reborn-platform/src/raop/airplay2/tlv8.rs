@@ -51,7 +51,8 @@ impl Tlv {
             }
             for piece in value.chunks(255) {
                 out.push(*kind);
-                out.push(piece.len() as u8);
+                // A piece is at most 255 bytes, so the conversion never falls back.
+                out.push(u8::try_from(piece.len()).unwrap_or(u8::MAX));
                 out.extend_from_slice(piece);
             }
         }

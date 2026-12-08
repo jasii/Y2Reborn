@@ -149,16 +149,7 @@ impl Runtime {
                     result: Ok(pairing),
                     ..
                 } => {
-                    if let Err(error) = self.airplay.keep_pairing(&device.id, pairing) {
-                        self.log.emit(
-                            Level::Warn,
-                            "cast",
-                            "airplay_pairing_not_saved",
-                            &error.to_string(),
-                            None,
-                            json!({}),
-                        );
-                    }
+                    self.airplay.keep_pairing(&device.id, pairing);
                     self.ui.flash(format!("Paired with {}", device.name));
                     if let Err(error) =
                         self.effect(Effect::SetCastTarget(reborn_core::CastTarget::of(device)))
