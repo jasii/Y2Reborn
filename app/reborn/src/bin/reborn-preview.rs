@@ -2400,6 +2400,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             m.playback = reborn_core::PlaybackState::Playing;
         }
     );
+    // SUB/WAVE: a saved station in My Stations (with Remove in its menu), the station's own feed
+    // on Now Playing as a song and as the DJ talking.
+    case!(
+        "98s-subwave-now-playing-song",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = teal;
+            let station = preview_radio::subwave_station();
+            let _ = m.replace_queue(vec![reborn_core::Track::radio(&station)], 0);
+            m.queue[0].artist = "Live".into();
+            ui.radio.now = Some(station);
+            ui.radio.song = Some(("Springtime Meditation".into(), "Hannes Hofkind".into()));
+            ui.radio.album = "Music for Meditation".into();
+            m.playback = reborn_core::PlaybackState::Playing;
+        }
+    );
+    case!(
+        "98t-subwave-now-playing-dj",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = teal;
+            let station = preview_radio::subwave_station();
+            let _ = m.replace_queue(vec![reborn_core::Track::radio(&station)], 0);
+            m.queue[0].artist = "Live".into();
+            ui.radio.now = Some(station);
+            ui.radio.segment = Some(reborn_ui::RadioSegment {
+                dj: "Indigo".into(),
+                show: "Deep Field".into(),
+            });
+            m.playback = reborn_core::PlaybackState::Playing;
+        }
+    );
+    case!(
+        "98u-subwave-my-stations",
+        at(Screen::RadioStations, "My Stations"),
+        move |ui, m| {
+            ui.radio.online = true;
+            ui.radio.last_request = Some(reborn_core::RadioRequest::Own);
+            ui.radio.set_stations(preview_radio::own_stations());
+            m.navigation.focus = 1;
+        }
+    );
+    case!(
+        "98v-subwave-station-menu",
+        at(Screen::RadioStations, "My Stations"),
+        move |ui, m| {
+            ui.radio.online = true;
+            ui.radio.last_request = Some(reborn_core::RadioRequest::Own);
+            ui.radio.set_stations(preview_radio::own_stations());
+            m.navigation.focus = 1;
+            ui.model_action(m, Action::ContextMenu);
+        }
+    );
     // Playlists (Beta 6)
     let lists = || {
         let entry = |l: &str| reborn_core::playlist::PlaylistEntry {

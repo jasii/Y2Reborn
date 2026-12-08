@@ -229,3 +229,48 @@ the server's `scrobble` call.
 - Code: `reborn_platform::navidrome_scrobble` (`Reporter`, `Queue`, `flush`), `app/reborn/src/navidrome_plays.rs`.
 
 Previews: `target-previews/navidrome/{native,classic}/99n`.
+
+## SUB/WAVE stations
+
+Code: `reborn_platform::subwave` (state, import, feed record), `app/reborn/src/subwave.rs` (the worker, My
+Stations, Remove), `reborn_core::redact` (address redaction). The plan is `.ai/tasks/subwave/PLAN.md`.
+
+- **Import:** `SubWave.json` at the root of Internal Storage or the SD card, read at start and when a storage
+  changes (like `Navidrome.json`):
+
+      {"url": "https://radio.example.com", "password": "secret", "name": "Late Night", "format": "mp3"}
+
+  `format` is mp3 (default), opus, aac or flac; `name` defaults to the host. The station is saved to
+  `<root>/state/subwave.json` (file mode 0600, written `.tmp` then renamed; up to 20 stations, the same address
+  replaces its entry) and the import file is deleted only after the save. A file that can't be used stays and the
+  reason is shown. An address with `user:pass@`, a query or a fragment is refused.
+- **Where the password lives:** only in `state/subwave.json`. The station in My Stations, the queue, the session,
+  favorites and Track Info carry the plain `<url>/stream.<format>`. `playback.rs` calls
+  `subwave::playable_url` when it opens the stream and gets `<url>/stream.<format>?auth=<percent-encoded password>`
+  for a saved station (every other address is unchanged). The password is in the `curl` command line of the
+  running transfer, as for any `?auth=` address; nothing is written.
+- **Remove:** My Stations > hold Select on the station > Remove deletes the saved station, its password and its
+  favorite entry. A station that is playing keeps playing until stopped (the stream already has its address).
+- **Now Playing:** while a saved station plays, Wi-Fi is up and the stream is playing, a worker thread asks
+  `<url>/api/now-playing` every 15 s (one question at a time, an answer to an older one is dropped). The reply is
+  a tolerant record (every field optional, wrong types and unknown fields ignored): `nowPlaying.{title, artist,
+  album, subsonic_id}`, `dj.name`, `activeShow.name`. A song shows title, artist and "album · station", its cover
+  (`<url>/api/cover/<subsonic_id>`, fetched through the radio logo path, the cover of the song before is deleted).
+  A jingle or station id (no artist and no `subsonic_id`) or a null `nowPlaying` with a DJ shows "<DJ> is on air",
+  the show and the station. An answer older than 40 s, a failed question, a feed with nothing to show or a stream
+  that failed all hand Now Playing back to the stream's own ICY titles. The cover of a song that has none is the
+  initials tile.
+- **Wrong password:** a 401 from any station ends the stream with "Wrong station password" (`radio::WRONG_PASSWORD`),
+  with no retries.
+- **Redaction:** `reborn_core::redact::url_secrets` masks `user:pass@` and the values of `auth`, `password`,
+  `pass`, `token`, `api_key` and `apikey` query keys. It runs in the observer's `safe_string` (every log message
+  and field, and so the diagnostic bundle, which is sanitized as a whole), in `parse_playlist` (a station without a
+  name is named by its host; names are masked), in Track Info and in the session writer (a radio entry's address).
+  A hand-written station that keeps its password in the address therefore does not resume after a restart (the
+  session holds `?auth=[redacted]`; start it again from My Stations). Favorites keep the address as written, so
+  that a favorite plays.
+- **Not done:** the diagnostic bundle and logs are tested with canaries, but the `curl` argument list of a running
+  transfer is visible to other processes on the player (as before for `?auth=` stations).
+
+Previews: `target-previews/subwave/{native,classic}/98s..98v` (Now Playing with a song and with the DJ, My
+Stations, a station's menu with Remove).

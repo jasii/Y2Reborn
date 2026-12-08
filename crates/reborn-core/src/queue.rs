@@ -608,6 +608,19 @@ pub(crate) mod stored {
         Full(Box<Track>),
     }
 
+    /// A station whose address carries a password (`?auth=`, `user:pass@`) is stored without it.
+    fn unsecret(track: &Track) -> Option<Track> {
+        if !track.is_radio() {
+            return None;
+        }
+        let shown = track.path.to_string_lossy();
+        let clean = crate::redact::url_secrets(&shown);
+        (clean != shown).then(|| Track {
+            path: PathBuf::from(clean),
+            ..track.clone()
+        })
+    }
+
     pub fn serialize<S: Serializer>(queue: &[Track], s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(Some(queue.len()))?;
         for track in queue {
@@ -615,6 +628,8 @@ pub(crate) mod stored {
                 seq.serialize_element(&RefOut {
                     r#ref: (&track.source_id, &track.path, track.id),
                 })?;
+            } else if let Some(clean) = unsecret(track) {
+                seq.serialize_element(&clean)?;
             } else {
                 seq.serialize_element(track)?;
             }

@@ -116,17 +116,11 @@ pub fn parse_playlist(text: &str) -> Vec<Station> {
     }
     stations.retain(|s| http_url(&s.url));
     for s in &mut stations {
+        // The host only: an address may carry its password as `user:pass@host`.
         if s.name.is_empty() {
-            s.name = s
-                .url
-                .split("://")
-                .nth(1)
-                .unwrap_or(&s.url)
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            s.name = reborn_core::redact::host_of(&s.url).to_owned();
         }
+        s.name = reborn_core::redact::url_secrets(&s.name);
     }
     stations
 }
@@ -644,6 +638,9 @@ impl Drop for Stream {
     }
 }
 
+/// What a station that refuses the stream password (HTTP 401) is reported as.
+pub const WRONG_PASSWORD: &str = "Wrong station password";
+
 const BACKOFF_S: [u64; 6] = [1, 2, 4, 8, 15, 30];
 
 fn run(url: &str, mut pipe: std::fs::File, shared: &Shared) {
@@ -734,7 +731,9 @@ fn receive(url: &str, pipe: &mut std::fs::File, shared: &Shared) -> Receive {
     }
     if !(200..300).contains(&response.status) {
         finish(shared);
-        return if response.status == 404 || response.status == 410 {
+        return if response.status == 401 {
+            Receive::Unsupported(WRONG_PASSWORD.into())
+        } else if response.status == 404 || response.status == 410 {
             Receive::Unsupported("The station is gone (address not found).".into())
         } else {
             Receive::Ended {
@@ -1040,6 +1039,7 @@ pub fn stations(value: &serde_json::Value) -> Vec<Station> {
                 countrycode: text("countrycode").chars().take(2).collect(),
                 votes: s["votes"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
                 clicks: s["clickcount"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                subwave: false,
             })
         })
         .collect()
@@ -1190,6 +1190,45 @@ mod tests {
             ["A", "B"]
         );
         assert!(is_hls("#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg1.ts"));
+    }
+
+    #[test]
+    fn a_station_named_by_its_address_never_shows_the_password() {
+        let m3u = "http://luca:USERINFO_CANARY@radio.example:8000/live?auth=QUERY_CANARY\n\
+                   #EXTINF:-1,Mine https://h/x?auth=NAME_CANARY\nhttps://h/y?auth=QUERY_CANARY\n";
+        let stations = parse_playlist(m3u);
+        assert_eq!(stations.len(), 2);
+        assert_eq!(stations[0].name, "radio.example:8000");
+        assert_eq!(stations[1].name, "Mine https://h/x?auth=[redacted]");
+        assert!(stations.iter().all(|s| !s.name.contains("_CANARY")));
+    }
+
+    /// A station that answers the stream with 401 reports the wrong password, once, without
+    /// retrying with a back-off.
+    #[test]
+    fn a_refused_password_is_reported_as_such() {
+        let _turn = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        use std::net::TcpListener;
+        if !Path::new(&curl()).exists() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let n = socket.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).contains("auth=nope"));
+            let _ = socket.write_all(b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        });
+        let stream =
+            Stream::start(&format!("http://127.0.0.1:{port}/stream.mp3?auth=nope")).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !matches!(stream.state(), StreamState::Failed(_)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(stream.state(), StreamState::Failed(WRONG_PASSWORD.into()));
+        server.join().unwrap();
     }
 
     #[test]

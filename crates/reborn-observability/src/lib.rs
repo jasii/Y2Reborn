@@ -206,6 +206,8 @@ fn secret(k: &str) -> bool {
     .any(|s| k.contains(s))
 }
 fn safe_string(s: &str) -> String {
+    // A station's address carries its password in the query or in front of the host.
+    let s = &reborn_core::redact::url_secrets(s);
     if secret(s) && (s.contains('=') || s.contains(':') || s.contains("BEGIN ") || s.contains('/'))
     {
         return "[redacted]".into();
@@ -810,6 +812,56 @@ mod tests {
         for v in ["one", "two", "three", "four", "psk=secret"] {
             assert!(!s.contains(v));
         }
+    }
+    #[test]
+    fn redaction_masks_station_passwords_in_addresses() {
+        let input = json!({
+            "message": "stream http://luca:USERINFO_CANARY@radio.example/live failed",
+            "url": "https://radio.example/stream.mp3?auth=QUERY_CANARY&x=1",
+            "nested": {"urls": ["http://radio.example/s?token=TOKEN_CANARY"]},
+        });
+        let s = sanitize(&input, true).to_string();
+        for canary in ["USERINFO_CANARY", "QUERY_CANARY", "TOKEN_CANARY"] {
+            assert!(!s.contains(canary), "{canary} in {s}");
+        }
+        assert!(
+            s.contains("radio.example/stream.mp3?auth=[redacted]&x=1"),
+            "{s}"
+        );
+        assert!(safe_string("play https://h/s?auth=zz").ends_with("auth=[redacted]"));
+    }
+    #[test]
+    fn events_and_bundles_never_hold_a_station_password() {
+        let p = std::env::temp_dir().join(format!("reborn-urlsecret-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        let o = Observer::new(&p.join("logs")).unwrap();
+        o.emit(
+            Level::Info,
+            "core",
+            "station",
+            "started https://h/stream.mp3?auth=EVENT_CANARY",
+            None,
+            json!({"url": "http://u:FIELD_CANARY@h/live"}),
+        );
+        let events = serde_json::to_string(&o.events(16, None, None, None)).unwrap();
+        assert!(
+            !events.contains("EVENT_CANARY") && !events.contains("FIELD_CANARY"),
+            "{events}"
+        );
+        let snapshot = json!({"queue_url": "https://h/s?auth=SNAPSHOT_CANARY"});
+        let path = o.diagnostic(&p.join("bundles"), snapshot, false).unwrap();
+        let gz = flate2::read::GzDecoder::new(fs::File::open(path).unwrap());
+        let mut archive = tar::Archive::new(gz);
+        let mut text = String::new();
+        for entry in archive.entries().unwrap() {
+            std::io::Read::read_to_string(&mut entry.unwrap(), &mut text).unwrap();
+        }
+        assert!(text.contains("diagnostic") || text.contains("snapshot"));
+        assert!(
+            !text.contains("SNAPSHOT_CANARY") && !text.contains("EVENT_CANARY"),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(p);
     }
     #[test]
     fn rotation_bounded() {

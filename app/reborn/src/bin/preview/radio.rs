@@ -20,6 +20,7 @@ pub fn stations() -> Vec<reborn_core::RadioStation> {
             countrycode: "CH".into(),
             votes: 4210,
             clicks: 2380,
+            subwave: false,
         },
         reborn_core::RadioStation {
             uuid: "b".into(),
@@ -35,6 +36,7 @@ pub fn stations() -> Vec<reborn_core::RadioStation> {
             countrycode: "FR".into(),
             votes: 9120,
             clicks: 5021,
+            subwave: false,
         },
         reborn_core::RadioStation {
             uuid: "c".into(),
@@ -50,6 +52,7 @@ pub fn stations() -> Vec<reborn_core::RadioStation> {
             countrycode: "US".into(),
             votes: 15400,
             clicks: 3900,
+            subwave: false,
         },
         reborn_core::RadioStation {
             uuid: "d".into(),
@@ -65,8 +68,31 @@ pub fn stations() -> Vec<reborn_core::RadioStation> {
             countrycode: "GB".into(),
             votes: 7300,
             clicks: 8800,
+            subwave: false,
         },
     ]
+}
+
+/// A saved SUB/WAVE station: its address has no password in it.
+pub fn subwave_station() -> reborn_core::RadioStation {
+    reborn_core::RadioStation {
+        name: "SUB/WAVE".into(),
+        url: "https://radio.example.com/stream.mp3".into(),
+        codec: "MP3".into(),
+        homepage: "https://radio.example.com".into(),
+        subwave: true,
+        ..Default::default()
+    }
+}
+
+/// My Stations: the saved SUB/WAVE station first, then a station of a playlist file.
+pub fn own_stations() -> Vec<reborn_core::RadioStation> {
+    let mine = reborn_core::RadioStation {
+        name: "Late Night FM".into(),
+        url: "http://latenight.example:8000/live".into(),
+        ..Default::default()
+    };
+    vec![subwave_station(), mine]
 }
 
 fn case(

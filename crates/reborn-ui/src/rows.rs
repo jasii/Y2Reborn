@@ -405,7 +405,7 @@ impl Ui {
                 else {
                     return vec![];
                 };
-                vec![
+                let mut items = vec![
                     Item::new("Play", "radio_play"),
                     Item::new(
                         if self.radio.is_favorite(station) {
@@ -416,7 +416,11 @@ impl Ui {
                         "radio_favorite",
                     ),
                     Item::new("Station Info", "radio_info"),
-                ]
+                ];
+                if station.subwave {
+                    items.push(Item::new("Remove", "radio_remove"));
+                }
+                items
             }
             Screen::Queue => self.up_next_menu(m, key),
             Screen::Bluetooth => self.bluetooth_menu(m, key),

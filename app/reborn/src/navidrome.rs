@@ -1131,10 +1131,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// Look for `Navidrome.json` on the storages and sign in with it. At start and whenever a
-    /// storage comes or goes.
-    pub(crate) fn navidrome_import(&mut self) {
-        let roots = self.storage_roots();
+    /// Deletes an import file (`Navidrome.json`, `SubWave.json`). The SD card is read-only
+    /// between writes: deleting a file on it opens a write window.
+    pub(crate) fn import_remover(&self) -> impl Fn(&Path) -> std::io::Result<()> + 'static {
         let cards: Vec<PathBuf> = self
             .model
             .sources
@@ -1142,8 +1141,7 @@ impl Runtime {
             .filter(|s| s.online && matches!(s.kind, reborn_core::MediaSource::SdCard(_)))
             .map(|s| s.root.clone())
             .collect();
-        // The SD card is read-only between writes: deleting the file opens a write window.
-        let remove = |path: &Path| {
+        move |path: &Path| {
             let on_card = cards.iter().any(|root| path.starts_with(root));
             if on_card {
                 let _ = client::sd_write_window(true);
@@ -1153,7 +1151,14 @@ impl Runtime {
                 let _ = client::sd_write_window(false);
             }
             removed
-        };
+        }
+    }
+
+    /// Look for `Navidrome.json` on the storages and sign in with it. At start and whenever a
+    /// storage comes or goes.
+    pub(crate) fn navidrome_import(&mut self) {
+        let roots = self.storage_roots();
+        let remove = self.import_remover();
         let path = self.navidrome.path.clone();
         match account::import(&roots, &mut self.navidrome.state, &path, remove) {
             Imported::NoFile => return,

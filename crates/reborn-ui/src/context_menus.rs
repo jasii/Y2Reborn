@@ -354,6 +354,10 @@ impl Ui {
                 Self::close_modal(m);
                 return Effect::Radio(RadioRequest::ToggleFavorite(station.unwrap_or(0)));
             }
+            "radio_remove" if station.is_some() => {
+                Self::close_modal(m);
+                return Effect::Radio(RadioRequest::RemoveStation(station.unwrap_or(0)));
+            }
             "radio_favorite_current" => {
                 Self::close_modal(m);
                 return Effect::Radio(RadioRequest::ToggleFavoriteCurrent);

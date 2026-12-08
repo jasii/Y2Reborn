@@ -19,6 +19,7 @@ pub mod play_stats;
 pub mod playlist;
 pub mod queue;
 mod radio;
+pub mod redact;
 mod saver;
 pub use saver::{BatterySaver, SAVER_BRIGHTNESS, SAVER_PERCENT, SAVER_TIMEOUT_SECONDS};
 mod screens;
@@ -2601,6 +2602,44 @@ mod tests {
         let mut stats = play_stats::PlayStats::default();
         stats.record(&track);
         assert_eq!(stats.plays(&track), 0);
+    }
+    #[test]
+    fn the_session_file_holds_no_station_password() {
+        let path =
+            std::env::temp_dir().join(format!("reborn-radio-session-{}.json", std::process::id()));
+        let station = |name: &str, url: &str| RadioStation {
+            name: name.into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let stations = [
+            station("Plain", "https://radio.example/stream.mp3"),
+            station(
+                "Query",
+                "https://radio.example/stream.mp3?auth=QUERY_CANARY",
+            ),
+            station(
+                "User",
+                "http://luca:USERINFO_CANARY@radio.example:8000/live",
+            ),
+        ];
+        let mut model = AppModel::default();
+        let tracks = stations.iter().map(Track::radio).collect();
+        model.replace_queue(tracks, 1).expect("valid queue");
+        model.checkpoint(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("_CANARY"), "{text}");
+        let restored = AppModel::restore(&path).unwrap();
+        assert_eq!(restored.queue.len(), 3);
+        assert_eq!(
+            restored.queue[0].path,
+            PathBuf::from("https://radio.example/stream.mp3")
+        );
+        assert!(restored.queue[1]
+            .path
+            .to_string_lossy()
+            .ends_with("?auth=[redacted]"));
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn a_navidrome_song_survives_the_session_whole() {

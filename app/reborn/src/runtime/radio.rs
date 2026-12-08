@@ -5,7 +5,7 @@ impl Runtime {
     /// Internet radio requests from the Radio screens and Now Playing.
     pub(crate) fn radio(&mut self, request: reborn_core::RadioRequest) -> Result<(), String> {
         use reborn_core::RadioRequest;
-        use reborn_platform::radio::{own_stations, Directory};
+        use reborn_platform::radio::Directory;
         let local = |ui: &mut Ui, stations: Vec<reborn_core::RadioStation>| {
             ui.radio.set_stations(stations);
             ui.radio.loading = false;
@@ -18,9 +18,10 @@ impl Runtime {
             | RadioRequest::FmShow(_) => return self.fm_request(request),
             RadioRequest::Favorites => local(&mut self.ui, self.radio_favorites.clone()),
             RadioRequest::Own => {
-                let stations = own_stations(&self.storage_roots());
+                let stations = self.own_stations_list();
                 local(&mut self.ui, stations);
             }
+            RadioRequest::RemoveStation(index) => self.subwave_remove(index)?,
             RadioRequest::Play(index) => {
                 let station = self
                     .ui
@@ -152,6 +153,7 @@ impl Runtime {
         } else if !self.radio_list.iter().any(|s| s.key() == station.key()) {
             self.radio_list.clear();
         }
+        self.subwave_started();
         self.ui.radio.now = Some(station.clone());
         self.ui.radio.set_song(None);
         self.radio_art = None;
@@ -265,6 +267,18 @@ impl Runtime {
             if self.ui.radio.now.take().is_some() {
                 self.ui.radio.set_song(None);
                 self.radio_art = None;
+                self.dirty.mark_render();
+            }
+            return;
+        }
+        // A SUB/WAVE station's own feed names the song, or the DJ, better than the stream does.
+        if self.subwave_tick() {
+            if self.radio_live.as_deref() != Some("Live") {
+                self.radio_live = Some("Live".into());
+                let position = self.model.queue_position;
+                if let Some(track) = self.model.queue.get_mut(position) {
+                    track.artist = "Live".into();
+                }
                 self.dirty.mark_render();
             }
             return;
