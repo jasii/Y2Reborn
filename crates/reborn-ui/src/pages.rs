@@ -7,7 +7,8 @@ mod library;
 mod navidrome;
 mod radio;
 use crate::{
-    components::output_label, BluetoothDeviceView, Item, NetworkView, RowKind, Ui, WifiStatus,
+    components::output_label, BluetoothDeviceView, CastPhase, Item, NetworkView, RowKind, Ui,
+    WifiStatus,
 };
 use reborn_core::{
     platform::{
@@ -242,6 +243,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::Balance => balance(m),
         Screen::ScreenTimeout => screen_timeout(m),
         Screen::Output => output(ui, m),
+        Screen::Cast => cast(ui, m),
         Screen::HeadphoneLevel => headphone_level(m),
         Screen::DacFilter => dac_filter(m),
         Screen::ErrorReports => error_reports(m),
@@ -595,6 +597,34 @@ fn playback_summary(m: &AppModel) -> String {
         0 => String::new(),
         ms => format!("Crossfade {}", crate::crossfade_label(ms)),
     }
+}
+
+/// Quick Menu > Cast: This Player and the receivers found on the network, the one the music
+/// goes to checked. The last-used receiver stands first (greyed while no scan has seen it);
+/// what the scan is doing is the last row.
+fn cast(ui: &Ui, m: &AppModel) -> Page {
+    let chosen = m.cast_target.device();
+    let mut rows =
+        vec![row("This Player", "cast_set:this", "").with_kind(RowKind::Check(chosen.is_none()))];
+    rows.extend(ui.cast.devices.iter().map(|entry| {
+        let device = &entry.device;
+        let current = chosen.is_some_and(|d| d.id == device.id);
+        let item = row(
+            &device.name,
+            &format!("cast_set:{}", device.id),
+            device.kind.label(),
+        )
+        .with_kind(RowKind::Check(current));
+        disabled(item, entry.found)
+    }));
+    let status = match ui.cast.phase {
+        CastPhase::Offline => Some("Connect to Wi-Fi first"),
+        CastPhase::Searching => Some("Searching…"),
+        CastPhase::Empty => Some("No devices found"),
+        CastPhase::Found => None,
+    };
+    rows.extend(status.map(|text| disabled(row(text, "cast_status", ""), false)));
+    Page::rows(rows)
 }
 
 /// Where music plays (the current one checked), then the headphone jack's

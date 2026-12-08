@@ -333,6 +333,7 @@ pub(crate) fn run() -> Result<(), String> {
         radio_favorites: reborn_platform::radio::load_favorites(&root.join("state/radio.json")),
         radio_current: None,
         navidrome: navidrome::Navidrome::load(&root),
+        cast: cast::Cast::load(&root),
         radio_sequence: 0,
         whats_new_reply: None,
         whats_new_asked: false,
@@ -1649,6 +1650,7 @@ impl MainLoop {
             rt.radio_reply(reply);
         }
         rt.navidrome_tick();
+        rt.cast_tick();
         rt.radio_tick();
         rt.whats_new_tick();
         rt.lost_peer_tick();

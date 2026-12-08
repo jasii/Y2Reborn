@@ -13,7 +13,7 @@ use reborn_core::{AppModel, Modal};
 use std::time::Instant;
 
 /// The panel and its tiles: `(x, y, w, h)`.
-const PANEL: (f32, f32, f32, f32) = (28., 34., 424., 294.);
+const PANEL: (f32, f32, f32, f32) = (28., 10., 424., 340.);
 const RADIUS: f32 = 22.;
 const TILE_RADIUS: f32 = 16.;
 const TILE_FILL: u32 = 0xFFFFFF14;
@@ -23,15 +23,16 @@ const TILE_FILL: u32 = 0xFFFFFF14;
 fn tile(key: &str, four: bool) -> (f32, f32, f32, f32) {
     let bottom = |i: f32| {
         if four {
-            (44. + i * 100.5, 234., 90.5, 80.)
+            (44. + i * 100.5, 258., 90.5, 80.)
         } else {
-            (44. + i.min(2.) * 134., 234., 124., 80.)
+            (44. + i.min(2.) * 134., 258., 124., 80.)
         }
     };
     match key {
-        "quick:wifi" => (44., 82., 192., 88.),
-        "quick:bluetooth" => (244., 82., 192., 88.),
-        "quick:brightness" => (44., 180., 392., 44.),
+        "quick:wifi" => (44., 58., 192., 88.),
+        "quick:bluetooth" => (244., 58., 192., 88.),
+        "quick:brightness" => (44., 154., 392., 44.),
+        "quick:cast" => (44., 206., 392., 44.),
         "quick:sleep" => bottom(0.),
         "quick:buttons" => bottom(1.),
         "quick:restart" => bottom(if four { 2. } else { 1. }),
@@ -165,6 +166,7 @@ pub(crate) fn draw(c: &mut Canvas, ui: &Ui, m: &AppModel) {
         match row.key.as_str() {
             "quick:wifi" | "quick:bluetooth" => radio_tile(c, ui, row),
             "quick:brightness" => brightness(c, ui, m, row),
+            "quick:cast" => cast_tile(c, row),
             _ => action_tile(c, ui, row, four(m)),
         }
         // The tiles appear one after another as the panel grows in.
@@ -284,6 +286,18 @@ fn brightness(c: &mut Canvas, ui: &Ui, m: &AppModel, row: &Item) {
     c.rrect(from, cy - 3., (to - from) * level, 6., 3., ui.accent());
     c.disc(from + (to - from) * level, cy, 7., color::TEXT);
     c.text_mid_right(x + w - 16., cy, &row.secondary, Face::S13, color::TEXT);
+}
+
+/// Cast: where the music plays now, the receiver's name at the right.
+fn cast_tile(c: &mut Canvas, row: &Item) {
+    let (x, y, w, h) = tile(&row.key, false);
+    c.rrect(x, y, w, h, TILE_RADIUS, TILE_FILL);
+    let cy = y + h / 2.;
+    c.disc(x + 26., cy, 14., color::GLASS);
+    c.icon(Icon::Broadcast, x + 26., cy, 16., color::TEXT);
+    c.text_mid(x + 52., cy, 90., &row.label, Face::S15, color::TEXT);
+    let shown = crate::text::fit(Face::S13, &row.secondary, w - 52. - 90. - 16.);
+    c.text_mid_right(x + w - 16., cy, &shown, Face::S13, color::TEXT);
 }
 
 /// Sleep Timer, Restart and Power Off; Power Off carries the turn-off ring while Power is held.

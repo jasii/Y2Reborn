@@ -364,6 +364,34 @@ pub struct NavidromeView {
     pub cached: bool,
 }
 
+/// Where a scan for receivers stands, as the Cast page reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CastPhase {
+    /// Wi-Fi is off or not connected: nothing to look on.
+    Offline,
+    /// Looking, nothing found yet.
+    #[default]
+    Searching,
+    Found,
+    /// Looked for six seconds and found nothing.
+    Empty,
+}
+
+/// A receiver on the Cast page; `found` is false for the remembered one while a scan has not
+/// seen it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CastEntry {
+    pub device: reborn_core::CastDevice,
+    pub found: bool,
+}
+
+/// The Cast page (Quick Menu > Cast): the last-used receiver first, then the others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CastView {
+    pub phase: CastPhase,
+    pub devices: Vec<CastEntry>,
+}
+
 /// FM radio as the Radio screens show it. Hidden without a tuner and when the listener switched it
 /// off (Settings → Customize → Browsing → FM Radio).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,6 +552,8 @@ pub struct Ui {
     pub radio: RadioView,
     pub lastfm: LastFmView,
     pub navidrome: NavidromeView,
+    /// The Cast page's receivers.
+    pub cast: CastView,
     /// What the Navidrome library pages show.
     pub nd: navidrome_browse::NdBrowse,
     pub share: ShareView,

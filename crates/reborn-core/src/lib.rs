@@ -3,6 +3,8 @@ pub mod albums;
 pub use buttons::{NowPlayingWheel, ScreenOffButtons};
 pub mod books;
 pub mod buttons;
+pub mod cast;
+pub use cast::{CastDevice, CastKind, CastTarget};
 pub mod clock;
 mod countries;
 pub mod eq;
@@ -1823,6 +1825,9 @@ pub struct AppModel {
     /// The running sleep timer (a restart ends it).
     #[serde(skip)]
     pub sleep_timer: Option<SleepTimer>,
+    /// Where the music goes: This Player, or the receiver chosen in Quick Menu > Cast.
+    #[serde(skip)]
+    pub cast_target: CastTarget,
 }
 
 /// How an audiobook starts.
@@ -1955,6 +1960,8 @@ pub enum Effect {
     /// The playing book's speed (kept for that book).
     SetBookSpeed(u16),
     SetSleepTimer(SleepChoice),
+    /// Quick Menu > Cast: send the music to this target (and remember a receiver).
+    SetCastTarget(CastTarget),
     SetShuffle(ShuffleMode),
     /// How a playlist's page orders its songs (its file's path).
     SetPlaylistSort(std::path::PathBuf, PlaylistSort),

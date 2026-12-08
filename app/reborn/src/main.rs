@@ -3,6 +3,7 @@ mod artwork;
 mod background;
 mod books;
 mod buttons;
+mod cast;
 mod dark;
 mod diagnostics;
 mod eq_files;
@@ -352,6 +353,8 @@ struct Runtime {
     radio_current: Option<reborn_core::RadioStation>,
     /// The Navidrome account, its worker and its connection test.
     navidrome: navidrome::Navidrome,
+    /// Quick Menu > Cast: the scan for receivers and the last one used.
+    cast: cast::Cast,
     radio_sequence: u64,
     /// What's New being fetched (Y2Linux #128), and whether it was asked for after an update.
     whats_new_reply:
