@@ -11,6 +11,7 @@ mod graphics_recovery;
 mod lyrics;
 mod main_loop;
 mod meter;
+mod navidrome;
 mod outputs;
 mod performance;
 mod playback;
@@ -347,6 +348,8 @@ struct Runtime {
     /// Internet radio: saved favorites, the station playing, directory replies.
     radio_favorites: Vec<reborn_core::RadioStation>,
     radio_current: Option<reborn_core::RadioStation>,
+    /// The Navidrome account, its worker and its connection test.
+    navidrome: navidrome::Navidrome,
     radio_sequence: u64,
     /// What's New being fetched (Y2Linux #128), and whether it was asked for after an update.
     whats_new_reply:

@@ -219,6 +219,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::PcTransfer => pc_transfer(m),
         Screen::SettingsAudio => sound(ui, m),
         Screen::LastFm => lastfm(ui, m),
+        Screen::Navidrome => navidrome(ui),
         Screen::Equalizer => equalizer(ui, m),
         Screen::Crossfade => crossfade(m),
         Screen::Balance => balance(m),
@@ -455,6 +456,47 @@ fn lastfm(ui: &Ui, m: &AppModel) -> Page {
         log,
         row("Disconnect", "lastfm_disconnect", ""),
     ])
+}
+
+/// Settings > Navidrome: the account, a connection test, the quality settings and the cache.
+/// Without an account the page says how to add one.
+fn navidrome(ui: &Ui) -> Page {
+    let n = &ui.navidrome;
+    if !n.signed_in {
+        return Page::hero(
+            "No Navidrome Account",
+            "Copy a Navidrome.json file (url, user, password) to the player's storage. It is read and deleted, and the password isn't kept.",
+        )
+        .with_rows(vec![row("Sign In", "navidrome_sign_in", "").with_kind(RowKind::Chevron)]);
+    }
+    let test = if n.busy {
+        "Testing…".to_owned()
+    } else {
+        n.status.clone().unwrap_or_default()
+    };
+    Page::rows(vec![
+        row("Server", "navidrome_server", n.server.clone()).with_kind(RowKind::Chevron),
+        row("User", "navidrome_user", n.user.clone()).with_kind(RowKind::Chevron),
+        row("Test Connection", "navidrome_test", test),
+        row("Streaming Quality", "navidrome_quality", n.quality.clone()),
+        row(
+            "Sync Format",
+            "navidrome_sync_format",
+            n.sync_format.clone(),
+        ),
+        row("Cache Size", "navidrome_cache_size", n.cache_size.clone()),
+        row("Clear Cache", "navidrome_clear_cache", ""),
+        row("Sign Out", "confirm:navidrome_sign_out", ""),
+    ])
+}
+
+/// Navidrome's row on Settings > Library: the account, or Off.
+fn navidrome_summary(ui: &Ui) -> String {
+    if ui.navidrome.signed_in {
+        ui.navidrome.user.clone()
+    } else {
+        "Off".to_owned()
+    }
 }
 
 /// Names of the equalizer presets and their gains (dB) per band

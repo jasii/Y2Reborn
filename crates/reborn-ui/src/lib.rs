@@ -340,6 +340,22 @@ pub struct LastFmView {
     pub busy: bool,
 }
 
+/// Settings > Navidrome as the player knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NavidromeView {
+    pub signed_in: bool,
+    pub server: String,
+    pub user: String,
+    /// Streaming Quality, Sync Format and Cache Size as they read on the page.
+    pub quality: String,
+    pub sync_format: String,
+    pub cache_size: String,
+    /// The outcome of the last Test Connection, or why it could not run.
+    pub status: Option<String>,
+    /// A connection test is running.
+    pub busy: bool,
+}
+
 /// FM radio as the Radio screens show it. Hidden without a tuner and when the listener switched it
 /// off (Settings → Customize → Browsing → FM Radio).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -488,6 +504,7 @@ pub struct Ui {
     pub bluetooth: BluetoothView,
     pub radio: RadioView,
     pub lastfm: LastFmView,
+    pub navidrome: NavidromeView,
     pub share: ShareView,
     pub pairing: Option<String>,
     pub pairing_focus: usize,
@@ -769,6 +786,7 @@ fn route(key: &str) -> Option<Screen> {
         "diagnostics" => Screen::Diagnostics,
         "radio" => Screen::Radio,
         "lastfm" => Screen::LastFm,
+        "navidrome" => Screen::Navidrome,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })
@@ -818,6 +836,7 @@ fn confirm_action(name: &str) -> Option<ConfirmAction> {
         "forget_wifi" => ConfirmAction::ForgetAllWifi,
         "forget_bluetooth" => ConfirmAction::ForgetAllBluetooth,
         "clear_cache" => ConfirmAction::ClearCache,
+        "navidrome_sign_out" => ConfirmAction::NavidromeSignOut,
         "update_apply" | "update_cancel" | "update_rollback" | "storage_benchmark"
         | "library_benchmark" | "internal_setup" | "sd_repair" => {
             ConfirmAction::Platform(platform_task(name))
@@ -844,6 +863,7 @@ fn confirm_label(action: ConfirmAction) -> &'static str {
         ConfirmAction::ForgetAllBluetooth => "Remove All",
         ConfirmAction::ResetSettings => "Reset",
         ConfirmAction::ClearCache => "Clear",
+        ConfirmAction::NavidromeSignOut => "Sign Out",
         ConfirmAction::DeletePlaylist => "Delete",
         ConfirmAction::ClearPlaylist => "Clear",
         ConfirmAction::PowerOff => "Power Off",
@@ -902,6 +922,10 @@ fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
         ConfirmAction::ClearCache => (
             "Clear Cache?",
             "Saved artwork copies are removed and recreated when needed. Music is not affected.",
+        ),
+        ConfirmAction::NavidromeSignOut => (
+            "Sign Out of Navidrome?",
+            "The saved login is removed from the player. Songs already copied to the player stay.",
         ),
         ConfirmAction::PowerOff => ("Power Off?", "Your queue and position are saved."),
         ConfirmAction::Reboot => ("Restart?", "Your queue and position are saved."),

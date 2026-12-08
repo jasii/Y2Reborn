@@ -328,6 +328,11 @@ const HELP: &[Help] = &[
         "Send what you listen to to your Last.fm profile.",
         "",
     ),
+    help(
+        "navidrome",
+        "Play and copy music from your Navidrome server over Wi-Fi.",
+        "",
+    ),
     // ------------------------------------------------------------------ System
     help(
         "software_update",
@@ -638,6 +643,15 @@ mod tests {
     use crate::text::{self, Face};
     use reborn_core::{Action, CodecPreference};
 
+    /// Rows a settings page holds: the root eight, Library seven (it scrolls), the rest six.
+    fn settings_page_rows(screen: Screen) -> usize {
+        match screen {
+            Screen::Settings => 8,
+            Screen::SettingsLibrary => 7,
+            _ => 6,
+        }
+    }
+
     /// Every settings page with every row in focus, on a player with headphones, a name and
     /// codec choices: each row's line exists and fits.
     #[test]
@@ -671,7 +685,7 @@ mod tests {
             let rows = crate::pages::page(&ui, &m, &[]).rows;
             assert!(!rows.is_empty(), "{screen:?} {filter}");
             assert!(
-                rows.len() <= if screen == Screen::Settings { 8 } else { 6 },
+                rows.len() <= settings_page_rows(screen),
                 "{screen:?} {filter}: a page holds at most six rows"
             );
             for (focus, row) in rows.iter().enumerate() {

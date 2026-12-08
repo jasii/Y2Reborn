@@ -95,3 +95,17 @@ Compare later steps against this list; anything else is new.
   - `native::tests::seek_discards_coarse_demuxer_prefix_before_resampling`
   - `native::tests::tags_and_no_metadata_are_distinguishable`
   - `video::tests::the_sound_and_the_picture_count_from_the_same_start`
+
+## Navidrome account (Settings > Library > Navidrome)
+
+Sign in by copying `Navidrome.json` to the root of Internal Storage or the SD card:
+
+    {"url": "https://music.example.com", "user": "luca", "password": "secret"}
+
+Reborn reads it at start and whenever a storage changes, turns the password into a salt and token, saves
+`<root>/state/navidrome.json` (server, user, salt, token and the settings, never the password) and then deletes
+the file. A file that can't be used is left in place and the reason is shown. The page also signs in with the
+on-screen keyboard (server, user, password).
+
+`reborn-platform` `subsonic::tests::error_text_from_the_server_and_curl_is_redacted` can fail with
+"Text file busy" (a script is executed while another test thread still holds it open); it passes on a rerun.

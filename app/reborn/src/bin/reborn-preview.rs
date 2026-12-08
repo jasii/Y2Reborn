@@ -18,6 +18,19 @@ mod preview_radio;
 #[path = "../skins.rs"]
 mod skins;
 
+fn signed_in_navidrome() -> reborn_ui::NavidromeView {
+    reborn_ui::NavidromeView {
+        signed_in: true,
+        server: "https://music.example.com".into(),
+        user: "luca".into(),
+        quality: "Original".into(),
+        sync_format: "Opus 192".into(),
+        cache_size: "1 GB".into(),
+        status: None,
+        busy: false,
+    }
+}
+
 fn tracks() -> Vec<Track> {
     let albums = [
         ("Northark", "Night Drive", ["A Brighter Silence", "Fields of Tomorrow", "The Weighing Sky"]),
@@ -1870,6 +1883,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         m.navigation.focus = 3;
     });
+    // Navidrome account: signed out (how to add one), signed in, and the connection test's answers.
+    case!(
+        "96e-navidrome-signed-out",
+        at(Screen::Navidrome, ""),
+        |_, _| {}
+    );
+    case!(
+        "96f-navidrome-signed-in",
+        at(Screen::Navidrome, ""),
+        |ui, _| {
+            ui.navidrome = signed_in_navidrome();
+        }
+    );
+    case!(
+        "96g-navidrome-tested",
+        at(Screen::Navidrome, ""),
+        |ui, m| {
+            ui.navidrome = reborn_ui::NavidromeView {
+                status: Some("OK, Navidrome 0.54.1".into()),
+                ..signed_in_navidrome()
+            };
+            m.navigation.focus = 2;
+        }
+    );
+    case!(
+        "96h-navidrome-wrong-password",
+        at(Screen::Navidrome, ""),
+        |ui, m| {
+            ui.navidrome = reborn_ui::NavidromeView {
+                status: Some("Wrong user name or password.".into()),
+                ..signed_in_navidrome()
+            };
+            m.navigation.focus = 2;
+        }
+    );
     case!(
         "96d-settings-with-lastfm",
         at(Screen::Settings, ""),

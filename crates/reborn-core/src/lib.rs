@@ -633,6 +633,41 @@ impl std::fmt::Debug for LastFmRequest {
     }
 }
 
+/// Settings > Navidrome requests. A password lives only in `SignIn` on its way
+/// to the one request that turns it into a salt and a token; it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NavidromeRequest {
+    /// A typed account: the password is turned into salt and token and dropped.
+    SignIn {
+        url: String,
+        user: String,
+        password: String,
+    },
+    /// A new server address for the signed-in account.
+    SetServer(String),
+    TestConnection,
+    SignOut,
+    /// Streaming Quality, Sync Format and Cache Size step to their next value.
+    NextQuality,
+    NextSyncFormat,
+    NextCacheSize,
+    ClearCache,
+}
+impl std::fmt::Debug for NavidromeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignIn { .. } => f.write_str("SignIn { .. }"),
+            Self::SetServer(_) => f.write_str("SetServer(..)"),
+            Self::TestConnection => f.write_str("TestConnection"),
+            Self::SignOut => f.write_str("SignOut"),
+            Self::NextQuality => f.write_str("NextQuality"),
+            Self::NextSyncFormat => f.write_str("NextSyncFormat"),
+            Self::NextCacheSize => f.write_str("NextCacheSize"),
+            Self::ClearCache => f.write_str("ClearCache"),
+        }
+    }
+}
+
 /* A queue occurrence is a playback identity, not a library identity. Two
  * occurrences may reference the same Track, so boundary and artwork updates
  * must be able to address the occurrence that was scheduled. */
@@ -762,6 +797,8 @@ pub enum ConfirmAction {
     ForgetAllWifi,
     ForgetAllBluetooth,
     ClearCache,
+    /// Settings > Navidrome > Sign Out.
+    NavidromeSignOut,
     DeletePlaylist,
     /// Take every song out of a playlist (Y2Linux #103).
     ClearPlaylist,
@@ -1617,6 +1654,7 @@ pub enum Effect {
     Radio(RadioRequest),
     Playlist(Box<PlaylistRequest>),
     LastFm(LastFmRequest),
+    Navidrome(NavidromeRequest),
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
     SetUpdateNotices(bool),
