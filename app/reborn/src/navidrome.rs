@@ -333,7 +333,7 @@ pub struct Navidrome {
     /// The next song being fetched into the cache, and what it was started for.
     prefetch: Option<Prefetch>,
     prefetch_for: Option<(String, Network)>,
-    network: Option<Network>,
+    pub(crate) network: Option<Network>,
     /// The sync worker, and what it last said it was doing.
     sync: Option<sync::Handle>,
     sync_status: sync::Status,
@@ -448,7 +448,7 @@ fn synced_item(item: sync::Synced) -> nd::SyncedItem {
 }
 
 /// Wi-Fi as streaming sees it. An idle power-down is a radio that is about to come back.
-fn network_for(status: &WifiStatus, idle_off: bool) -> Network {
+pub(crate) fn network_for(status: &WifiStatus, idle_off: bool) -> Network {
     match status {
         WifiStatus::Connected(_) | WifiStatus::NoInternet(_) => Network::Online,
         WifiStatus::Connecting(_) | WifiStatus::GettingAddress(_) => Network::Recovering,
@@ -459,14 +459,18 @@ fn network_for(status: &WifiStatus, idle_off: bool) -> Network {
 
 /// What starting a Navidrome song needs from Wi-Fi.
 #[derive(Debug, PartialEq, Eq)]
-enum Start {
+pub(crate) enum Start {
     Ready,
     /// The idle power-down switched Wi-Fi off: it has to come back first.
     WifiBack,
 }
 
 /// A song in the cache starts anywhere; one that has to stream needs Wi-Fi.
-fn start_needs(cached: bool, status: &WifiStatus, idle_off: bool) -> Result<Start, String> {
+pub(crate) fn start_needs(
+    cached: bool,
+    status: &WifiStatus,
+    idle_off: bool,
+) -> Result<Start, String> {
     if cached {
         Ok(Start::Ready)
     } else if idle_off {
@@ -621,11 +625,12 @@ impl Runtime {
         self.navidrome_network();
         self.navidrome_prefetch();
         self.navidrome_sync_tick();
-        let cached = self.model.current().is_some_and(|track| {
-            navidrome_stream::Song::of(track)
-                .zip(navidrome_stream::setup())
-                .is_some_and(|(song, setup)| setup.is_cached(&song))
-        });
+        let cached = self.abs_cached()
+            || self.model.current().is_some_and(|track| {
+                navidrome_stream::Song::of(track)
+                    .zip(navidrome_stream::setup())
+                    .is_some_and(|(song, setup)| setup.is_cached(&song))
+            });
         if cached != self.ui.navidrome.cached {
             self.ui.navidrome.cached = cached;
             self.dirty.mark_render();

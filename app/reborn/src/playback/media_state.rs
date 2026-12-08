@@ -87,6 +87,9 @@ pub(crate) fn publish_artwork(
     if track.is_navidrome() {
         return navidrome_artwork(track, decoder);
     }
+    if track.is_audiobookshelf() {
+        return audiobookshelf_artwork(track, decoder);
+    }
     // The folder's cover first, the embedded picture only when the folder has
     // none (same order as the thumbnail worker). Only embedded pictures are
     // cached here: a folder image can change without the track changing.
@@ -127,6 +130,25 @@ fn navidrome_artwork(track: &Track, decoder: &mut BoundDecoder) -> Option<Vec<u8
     let setup = reborn_platform::navidrome_stream::setup()?;
     let song = reborn_platform::navidrome_stream::Song::of(track)?;
     if let Some(cover) = setup.cover_path(&song) {
+        if let Ok(pixels) = external_artwork(&cover, ART_SIZE as u32) {
+            return Some(pixels);
+        }
+    }
+    decoder
+        .metadata
+        .artwork
+        .then(|| decoder.artwork(ART_SIZE as u32))
+        .and_then(Result::ok)
+}
+
+/// A book's cover as the server sent it (fetched when its first file opened), else the picture
+/// in the file.
+fn audiobookshelf_artwork(track: &Track, decoder: &mut BoundDecoder) -> Option<Vec<u8>> {
+    let setup = reborn_platform::audiobookshelf_stream::setup()?;
+    if let Some(cover) = track
+        .audiobookshelf_item()
+        .and_then(|item| setup.cover_path(item))
+    {
         if let Ok(pixels) = external_artwork(&cover, ART_SIZE as u32) {
             return Some(pixels);
         }

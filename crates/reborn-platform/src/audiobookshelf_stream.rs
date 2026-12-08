@@ -1,0 +1,210 @@
+//! Playing the files of Audiobookshelf books: the stream cache and the fetches that fill it.
+//!
+//! The machinery is the Navidrome one (`navidrome_stream`): a file arrives through one download
+//! job into `<cache>/<stem>.<ext>.part`, is renamed when whole, and plays through a pipe while
+//! it arrives or as a file when it is whole. What differs is the address (a server-relative
+//! path on the signed-in server, fetched with the bearer token) and that the server sends the
+//! original: a file that is still arriving cannot be sought in, and a container that needs to
+//! seek (m4b) arrives whole before it plays.
+
+use crate::audiobookshelf::{Client, Error};
+use crate::navidrome_stream::{
+    self as stream, Attach, Fetch, Fetched, OpenError, Opened, Prefetch, Protect, Seek,
+    SEEKING_FORMATS,
+};
+use reborn_core::Track;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// Cover size asked for the Now Playing picture.
+const COVER_SIZE: u32 = 256;
+
+/// The account and the cache that decide how a book's file plays.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    pub client: Client,
+    pub cache_dir: PathBuf,
+    pub cap_bytes: u64,
+}
+
+static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+
+/// The player's current setup, set by the application when the account or a setting changes
+/// (`None`: signed out). The decoder thread reads it when a book's file opens.
+pub fn configure(setup: Option<Setup>) {
+    if let Ok(mut slot) = SETUP.lock() {
+        *slot = setup;
+    }
+}
+
+pub fn setup() -> Option<Setup> {
+    SETUP.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// The part of a queue entry the cache needs: the file's address and its extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub address: String,
+    pub ext: String,
+}
+
+impl File {
+    /// `None` for anything but a file of an Audiobookshelf book.
+    pub fn of(track: &Track) -> Option<File> {
+        track.is_audiobookshelf().then(|| File {
+            address: track.path.to_string_lossy().into_owned(),
+            ext: track.codec.clone(),
+        })
+    }
+
+    fn extension(&self) -> String {
+        let ext: String = self
+            .ext
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(5)
+            .collect();
+        if ext.is_empty() {
+            "bin".to_owned()
+        } else {
+            ext.to_ascii_lowercase()
+        }
+    }
+
+    /// The container has to seek to be read: it arrives whole before it plays.
+    fn needs_whole(&self) -> bool {
+        SEEKING_FORMATS
+            .iter()
+            .any(|f| self.ext.eq_ignore_ascii_case(f))
+    }
+}
+
+impl Setup {
+    /// Where the whole file is (or will be) in the cache.
+    pub fn cache_path(&self, file: &File) -> PathBuf {
+        let stem = stream::file_stem(&file.address);
+        self.cache_dir.join(format!("{stem}.{}", file.extension()))
+    }
+
+    /// The file is whole on the player.
+    pub fn is_cached(&self, file: &File) -> bool {
+        fs::metadata(self.cache_path(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    }
+
+    /// What a seek does now: free in a whole file, refused while it is still arriving (the
+    /// server sends the original, which cannot start at an offset).
+    pub fn seek_policy(&self, file: &File) -> Seek {
+        if self.is_cached(file) {
+            Seek::Free
+        } else {
+            Seek::Refuse
+        }
+    }
+
+    /// The Now Playing picture of a book, once it has been fetched.
+    pub fn cover_path(&self, item: &str) -> Option<PathBuf> {
+        let path = self.cover_file(item);
+        path.is_file().then_some(path)
+    }
+
+    fn cover_file(&self, item: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("{}.cover", stream::file_stem(item)))
+    }
+
+    /// Delete cache files until the cache fits its cap; never the files playing or arriving.
+    pub fn trim(&self) -> u64 {
+        stream::evict(&self.cache_dir, self.cap_bytes)
+    }
+
+    fn attach(&self, file: &File) -> stream::Lease {
+        let client = self.client.clone();
+        let address = file.address.clone();
+        let fetch: Fetch = Arc::new(move |dest, cancel, progress| {
+            match client.download_file(&address, dest, cancel, progress) {
+                Ok(_) => Ok(()),
+                Err(Error::Cancelled) => Err(Fetched::Cancelled),
+                Err(error) => Err(Fetched::Failed(error.to_string())),
+            }
+        });
+        Attach {
+            id: file.address.clone(),
+            dest: self.cache_path(file),
+            cacheable: true,
+            resumable: true,
+            fetch,
+            cache_dir: self.cache_dir.clone(),
+            cap_bytes: self.cap_bytes,
+            thread: "audiobookshelf-fetch",
+        }
+        .run()
+    }
+
+    /// Fetch the cover in the background; the book's own tags are used until it is there.
+    fn fetch_cover(&self, item: &str) {
+        let dest = self.cover_file(item);
+        if dest.exists() {
+            return;
+        }
+        let client = self.client.clone();
+        let path = Client::cover_path(item, Some(COVER_SIZE));
+        let _ = thread::Builder::new()
+            .name("audiobookshelf-cover".into())
+            .spawn(move || {
+                let Ok(bytes) = client.fetch_image(&path) else {
+                    return;
+                };
+                if let Some(parent) = dest.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut part = dest.clone().into_os_string();
+                part.push(".tmp");
+                let part = PathBuf::from(part);
+                if fs::write(&part, bytes).is_ok() && fs::rename(&part, &dest).is_err() {
+                    let _ = fs::remove_file(&part);
+                }
+            });
+    }
+
+    /// Open `file` of the book `item` to play from `position_ms`. `cancelled` says the start was
+    /// replaced. A whole file opens as a file; one that has to arrive first is waited for when
+    /// the place is not its start (a pipe cannot seek); the rest plays through a pipe.
+    pub fn open(
+        &self,
+        item: Option<&str>,
+        file: &File,
+        position_ms: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Opened, OpenError> {
+        let keep = Protect::new(&file.address);
+        if self.is_cached(file) {
+            let path = self.cache_path(file);
+            stream::touch(&path);
+            return Ok(Opened::File { path, keep });
+        }
+        stream::await_network(cancelled)?;
+        if let Some(item) = item {
+            self.fetch_cover(item);
+        }
+        let lease = self.attach(file);
+        if position_ms > 0 || file.needs_whole() {
+            return stream::whole(self.cache_path(file), &lease, keep, cancelled);
+        }
+        let stream = stream::Stream::start(lease).map_err(|e| OpenError(e.to_string()))?;
+        Ok(Opened::Pipe { stream, base_ms: 0 })
+    }
+
+    /// Start filling the cache with a file that plays soon. `None` when it is there already or
+    /// the network is not. Dropping the handle cancels the fetch (when no stream needs it).
+    pub fn prefetch(&self, file: &File) -> Option<Prefetch> {
+        if self.is_cached(file) || stream::network() != stream::Network::Online {
+            return None;
+        }
+        Some(Prefetch::new(file.address.clone(), self.attach(file)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

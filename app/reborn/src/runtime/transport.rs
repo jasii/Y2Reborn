@@ -58,11 +58,13 @@ impl Runtime {
         self.reconfiguration_attempted = true;
         let track = self.model.current().cloned().ok_or("queue is empty")?;
         let radio = track.is_radio();
-        // A Navidrome song is a server id: it plays from the cache or the stream, and needs
-        // Wi-Fi unless it is cached.
-        let streamed = track.is_navidrome();
-        if streamed {
+        // A song of a server (Navidrome, Audiobookshelf) is an address there: it plays from the
+        // cache or the stream, and needs Wi-Fi unless it is cached.
+        let streamed = track.is_streamed();
+        if track.is_navidrome() {
             self.navidrome_ready(&track)?;
+        } else if track.is_audiobookshelf() {
+            self.abs_ready(&track)?;
         } else if !radio && !track.path.is_file() {
             return Err("track source unavailable".into());
         }
@@ -213,7 +215,7 @@ impl Runtime {
         if casting && self.model.current().is_some_and(Track::is_radio) {
             return;
         }
-        if !casting && self.navidrome_seek_refused() {
+        if !casting && (self.navidrome_seek_refused() || self.abs_seek_refused()) {
             return;
         }
         self.model.position_ms = self

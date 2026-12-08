@@ -39,9 +39,9 @@ impl DecodeWorker {
             decode_tempo.store((job.dsp.tempo() * 1000.).round() as u64, Ordering::Release);
             // A station may wait up to 45 s for data while it reconnects
             // (media.c RB_STREAM_STALL_MS); that is not a stuck worker.
-            // A song of the Navidrome server may wait for its download (a restored place in
-            // the original arrives whole first, stalls end after 30 s).
-            let heartbeat_s = if job.track.is_navidrome() {
+            // A song of a server (Navidrome, Audiobookshelf) may wait for its download (a
+            // restored place in the original arrives whole first, stalls end after 30 s).
+            let heartbeat_s = if job.track.is_streamed() {
                 180
             } else if job.track.is_radio() {
                 60

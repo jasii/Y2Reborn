@@ -107,7 +107,7 @@ pub fn now_playing(
     );
     let info_cy = artist_baseline + 45.;
     let source_offline = !radio
-        && !t.is_navidrome()
+        && !t.is_streamed()
         && !m.sources.is_empty()
         && !m.sources.iter().any(|s| s.id == t.source_id && s.online);
     if source_offline || m.playback == PlaybackState::Error || starting(m) {
@@ -147,8 +147,8 @@ pub fn now_playing(
         if let Some(label) = quality_label(t) {
             x += components::tag(c, x, info_cy, &label, accent) + 8.;
         }
-        // Where a Navidrome song comes from: the stream, or the cache on the card.
-        if t.is_navidrome() {
+        // Where a song of a server comes from: the stream, or the cache on the card.
+        if t.is_streamed() {
             let word = if ui.navidrome.cached {
                 "CACHED"
             } else {

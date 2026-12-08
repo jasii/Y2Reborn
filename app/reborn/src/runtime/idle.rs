@@ -16,7 +16,9 @@ impl Runtime {
         // A station started while dark (a headphone button, the queue) needs the radio back.
         // So does a Navidrome song that is not in the cache yet, and a download in flight.
         let streaming = (playing
-            && (self.model.current().is_some_and(|t| t.is_radio()) || self.navidrome_needs_wifi()))
+            && (self.model.current().is_some_and(|t| t.is_radio())
+                || self.navidrome_needs_wifi()
+                || self.abs_needs_wifi()))
             || self.navidrome_syncing()
             || self.casting()
             // The receiver is on Wi-Fi for as long as the output is on it.
@@ -417,7 +419,9 @@ impl Runtime {
             }
             PlaybackAction::Next => self.effect(Effect::NextTrack),
             PlaybackAction::Previous => self.effect(Effect::PreviousTrack),
-            PlaybackAction::Seek(_) if self.navidrome_seek_refused() => Ok(()),
+            PlaybackAction::Seek(_) if self.navidrome_seek_refused() || self.abs_seek_refused() => {
+                Ok(())
+            }
             PlaybackAction::Seek(ms) => {
                 self.model.position_ms = ms.min(
                     self.model
