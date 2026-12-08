@@ -235,6 +235,13 @@ impl Cast {
             .map(|d| crate::cast_play::socket_of(d.address, d.port))
     }
 
+    /// The AirPlay 1 receiver the scan has seen: where to send, or what to tell the listener.
+    pub(crate) fn found_airplay(&self, id: &str) -> Option<&discovery::CastDevice> {
+        self.found
+            .iter()
+            .find(|d| d.id == id && d.kind == Kind::AirPlay1)
+    }
+
     /// `device` is the one last used: listed first from now on, and again after a restart.
     fn remember(&mut self, device: &CastDevice) -> std::io::Result<()> {
         self.last = Some(device.clone());
@@ -296,6 +303,19 @@ impl Cast {
 }
 
 impl Runtime {
+    /// The receiver to send to, from the scan; or the sentence for a receiver that cannot be.
+    fn airplay_target(
+        &self,
+        device: &CastDevice,
+    ) -> Result<(CastDevice, reborn_platform::raop::Target), &'static str> {
+        let found = self
+            .cast
+            .found_airplay(&device.id)
+            .ok_or("That receiver is not on the network")?;
+        let target = crate::airplay::target_of(found, self.model.settings.volume)?;
+        Ok((device.clone(), target))
+    }
+
     /// Once per tick: the scan follows the page and Wi-Fi, and the page reads what it found.
     pub(crate) fn cast_tick(&mut self) {
         let online = matches!(
@@ -349,7 +369,35 @@ impl Runtime {
             self.dirty.mark_render();
             return;
         }
+        let airplay = match &target {
+            CastTarget::AirPlay1(device) => match self.airplay_target(device) {
+                Ok(airplay) => Some(airplay),
+                Err(words) => {
+                    self.ui.flash(words);
+                    self.dirty.mark_render();
+                    return;
+                }
+            },
+            CastTarget::ThisPlayer | CastTarget::Chromecast(_) | CastTarget::AirPlay2(_) => None,
+        };
         let resume = self.cast_stop();
+        if let Some((device, receiver)) = airplay {
+            if let Some(resume) = &resume {
+                self.model.position_ms = resume.position_ms;
+            }
+            if let Err(error) = self.with_model_action(|rt| rt.airplay_begin(device, receiver)) {
+                self.fail("cast", error);
+                if let Err(error) = self.airplay_leave() {
+                    self.fail("cast", error);
+                }
+            }
+            self.dirty.mark_both();
+            return;
+        }
+        // Leaving an AirPlay receiver: the output goes back to what it was.
+        if let Err(error) = self.airplay_leave() {
+            self.fail("cast", error);
+        }
         self.model.cast_target = target;
         match (chromecast, address) {
             (Some(device), Some(address)) => self.cast_start(device, address, resume),

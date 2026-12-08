@@ -1,0 +1,1045 @@
+//! The running stream: PCM in, paced RTP out, with what the receiver asks of the sender.
+//!
+//! The player writes PCM through a [`Pipe`] as fast as the pipe takes it. The pacer thread cuts
+//! it into frames of 352, wraps each as a verbatim ALAC packet and sends it at the speed of
+//! the music (at most [`LEAD`] ahead of the clock), with a sync packet every second. The
+//! receiver plays a packet `latency` after the sync packets say it was due, so what is heard
+//! now is the stream's clock less the latency: [`Pipe::delay`] is what was written but not yet
+//! heard, which is what the player takes off its position.
+//!
+//! Every packet sent is kept as it went (a receiver asks for the ones it missed) and as its PCM
+//! (a pause flushes the receiver, and the music it had buffered but not played is sent again
+//! when the music resumes, so a pause costs no music). Threads: the pacer; the RTSP thread (the
+//! commands, the keepalive, the loss checks); the control socket's (resend requests); the timing
+//! socket's (timing requests).
+
+use super::{alac, crypto::StreamKey, rtp, rtsp, FRAMES, SAMPLE_RATE};
+use std::collections::VecDeque;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How far ahead of the clock packets are sent.
+pub(super) const LEAD: Duration = Duration::from_millis(500);
+
+/// How much PCM a pipe holds before a write waits (about a third of a second).
+const QUEUE_FRAMES: usize = 15_000;
+
+/// Sync packets go this often.
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+
+/// A part of a frame left over this long is completed with silence, so the end of a song is
+/// not held back.
+const PAD_AFTER: Duration = Duration::from_millis(150);
+
+/// An idle connection is asked something this often.
+const KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// A receiver that stops asking for the time this long is gone.
+const TIMING_SILENCE: Duration = Duration::from_secs(10);
+
+/// A flush waits this long for its answer.
+const FLUSH_WAIT: Duration = Duration::from_millis(1500);
+
+/// A pause keeps this much behind what is heard for resend requests.
+const RETAIN_FRAMES: u64 = SAMPLE_RATE as u64 / 2;
+
+/// At most this many packets go out in one go (catching up after a late start).
+const BURST: usize = 64;
+
+/// A resend request is served up to this many packets.
+const RESEND_LIMIT: u16 = 64;
+
+/// The most that stays in the history at once.
+const HISTORY_LIMIT: usize = 700;
+
+/// What the RTSP thread does.
+pub(super) enum Command {
+    Volume(u8),
+    Progress(String),
+    /// Flush up to the packet `seq` / `timestamp`; `done` is told when the receiver answered.
+    Flush {
+        seq: u16,
+        timestamp: u32,
+        done: Option<SyncSender<()>>,
+    },
+    Close,
+}
+
+/// The sockets of the stream.
+pub(super) struct Wire {
+    pub audio: UdpSocket,
+    pub control: UdpSocket,
+    pub timing: UdpSocket,
+    pub audio_to: SocketAddr,
+    pub control_to: SocketAddr,
+}
+
+/// A packet sent, as it went and as the music it held.
+struct Sent {
+    seq: u16,
+    index: u64,
+    pcm: Vec<u8>,
+    packet: Vec<u8>,
+}
+
+/// A run of packets on one clock: the stream's clock reads `timestamp` at `since`.
+#[derive(Clone, Copy)]
+struct Segment {
+    since: Instant,
+    timestamp: u64,
+    /// The frame (counted from the first written) and timestamp the run began with.
+    first_index: u64,
+    first_timestamp: u64,
+}
+
+/// What a poll of the pacer has to send.
+enum Out {
+    Audio(Vec<u8>),
+    Control(Vec<u8>),
+}
+
+struct Poll {
+    out: Vec<Out>,
+    wait: Duration,
+    error: Option<String>,
+}
+
+/// The stream's constants.
+pub(super) struct Setup {
+    pub latency: u32,
+    pub key: Option<StreamKey>,
+    pub ssrc: u32,
+}
+
+/// The state the pacer and the pipe share.
+struct Core {
+    pcm: VecDeque<u8>,
+    /// Frames written, ever (since the last discard).
+    accepted: u64,
+    /// The index of the first frame in `pcm`: everything before it was cut into packets.
+    sent_index: u64,
+    /// Frames certainly heard before the current segment.
+    heard: u64,
+    next_seq: u16,
+    next_timestamp: u64,
+    /// The next packet starts a stream (marker bit; a new segment).
+    fresh: bool,
+    segment: Option<Segment>,
+    last_sync: Option<Instant>,
+    sync_first: bool,
+    last_write: Instant,
+    paused: bool,
+    /// Something was sent since the receiver was last flushed.
+    dirty: bool,
+    history: VecDeque<Sent>,
+}
+
+fn frames_in(elapsed: Duration) -> u64 {
+    (elapsed.as_micros() * u128::from(SAMPLE_RATE) / 1_000_000) as u64
+}
+
+fn duration_of(frames: u64) -> Duration {
+    Duration::from_micros(frames * 1_000_000 / u64::from(SAMPLE_RATE))
+}
+
+impl Core {
+    fn new(seq: u16, timestamp: u32) -> Core {
+        Core {
+            pcm: VecDeque::new(),
+            accepted: 0,
+            sent_index: 0,
+            heard: 0,
+            next_seq: seq,
+            next_timestamp: u64::from(timestamp),
+            fresh: true,
+            segment: None,
+            last_sync: None,
+            sync_first: true,
+            last_write: Instant::now(),
+            paused: false,
+            dirty: false,
+            history: VecDeque::new(),
+        }
+    }
+
+    /// The timestamp the stream's clock reads at `now`.
+    fn clock(segment: &Segment, now: Instant) -> u64 {
+        segment.timestamp + frames_in(now.saturating_duration_since(segment.since))
+    }
+
+    /// Frames heard at `now`.
+    fn heard_at(&self, now: Instant, latency: u32) -> u64 {
+        let Some(segment) = &self.segment else {
+            return self.heard;
+        };
+        let playing = Core::clock(segment, now).saturating_sub(u64::from(latency));
+        let by_clock = segment.first_index + playing.saturating_sub(segment.first_timestamp);
+        by_clock.max(self.heard).min(self.sent_index)
+    }
+
+    /// Frames written and not yet heard.
+    fn delay(&self, now: Instant, latency: u32) -> u64 {
+        self.accepted.saturating_sub(self.heard_at(now, latency))
+    }
+
+    fn queued_frames(&self) -> usize {
+        self.pcm.len() / 4
+    }
+
+    /// The segment ends; what was heard in it is kept.
+    fn close_segment(&mut self, now: Instant, latency: u32) {
+        self.heard = self.heard_at(now, latency);
+        self.segment = None;
+    }
+
+    fn begin_segment(&mut self, now: Instant) {
+        self.segment = Some(Segment {
+            since: now,
+            timestamp: self.next_timestamp,
+            first_index: self.sent_index,
+            first_timestamp: self.next_timestamp,
+        });
+        self.last_sync = None;
+        self.sync_first = true;
+        self.fresh = true;
+    }
+
+    /// The packets due at `now`, and how long until the pacer has to look again.
+    fn poll(&mut self, now: Instant, setup: &Setup) -> Poll {
+        let mut poll = Poll {
+            out: Vec::new(),
+            wait: Duration::from_millis(100),
+            error: None,
+        };
+        if self.paused {
+            return poll;
+        }
+        let waiting = self.queued_frames();
+        if waiting > 0
+            && waiting < FRAMES
+            && now.saturating_duration_since(self.last_write) >= PAD_AFTER
+        {
+            let missing = (FRAMES - waiting) * 4;
+            self.pcm.extend(std::iter::repeat_n(0u8, missing));
+            self.accepted += (FRAMES - waiting) as u64;
+        }
+        let behind_by =
+            |segment: &Segment, next: u64| Core::clock(segment, now).saturating_sub(next);
+        let too_late = u64::from(setup.latency).saturating_sub(SAMPLE_RATE as u64 * 2 / 5);
+        if self.queued_frames() >= FRAMES {
+            match self.segment {
+                None => self.begin_segment(now),
+                Some(segment) if behind_by(&segment, self.next_timestamp) > too_late => {
+                    self.close_segment(now, setup.latency);
+                    self.begin_segment(now);
+                }
+                Some(_) => {}
+            }
+        }
+        let Some(segment) = self.segment else {
+            if self.queued_frames() > 0 {
+                poll.wait = Duration::from_millis(20);
+            }
+            return poll;
+        };
+        let due_until = Core::clock(&segment, now) + frames_in(LEAD);
+        if self
+            .last_sync
+            .is_none_or(|at| now.duration_since(at) >= SYNC_EVERY)
+        {
+            let packet = rtp::sync(
+                self.sync_first,
+                Core::clock(&segment, now) as u32,
+                setup.latency,
+                rtp::Ntp::now(),
+            );
+            poll.out.push(Out::Control(packet.to_vec()));
+            self.last_sync = Some(now);
+            self.sync_first = false;
+        }
+        let mut sent = 0;
+        while self.pcm.len() >= alac::PCM_BYTES && self.next_timestamp <= due_until && sent < BURST
+        {
+            match self.cut(setup) {
+                Ok(packet) => poll.out.push(Out::Audio(packet)),
+                Err(error) => {
+                    poll.error = Some(error);
+                    return poll;
+                }
+            }
+            sent += 1;
+        }
+        self.trim(now, setup.latency);
+        poll.wait = self.wait_for_next(now, &segment);
+        poll
+    }
+
+    /// How long until the next packet or sync is due.
+    fn wait_for_next(&self, now: Instant, segment: &Segment) -> Duration {
+        let mut wait = Duration::from_millis(20);
+        if self.pcm.len() >= alac::PCM_BYTES {
+            let due = self.next_timestamp.saturating_sub(frames_in(LEAD));
+            let clock = Core::clock(segment, now);
+            wait = wait.min(duration_of(due.saturating_sub(clock)));
+        }
+        if let Some(at) = self.last_sync {
+            wait = wait.min((at + SYNC_EVERY).saturating_duration_since(now));
+        }
+        wait.max(Duration::from_millis(1))
+    }
+
+    /// The next frame of PCM as a packet, kept in the history.
+    fn cut(&mut self, setup: &Setup) -> Result<Vec<u8>, String> {
+        let pcm: Vec<u8> = self.pcm.drain(..alac::PCM_BYTES).collect();
+        let frame = alac::verbatim(&pcm).ok_or("a frame of the wrong size")?;
+        let payload = match &setup.key {
+            Some(key) => key.seal(&frame)?,
+            None => frame,
+        };
+        let packet = rtp::audio(
+            self.fresh,
+            self.next_seq,
+            self.next_timestamp as u32,
+            setup.ssrc,
+            &payload,
+        );
+        self.history.push_back(Sent {
+            seq: self.next_seq,
+            index: self.sent_index,
+            pcm,
+            packet: packet.clone(),
+        });
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_timestamp += FRAMES as u64;
+        self.sent_index += FRAMES as u64;
+        self.fresh = false;
+        self.dirty = true;
+        Ok(packet)
+    }
+
+    /// Forget what is too old to be asked for again.
+    fn trim(&mut self, now: Instant, latency: u32) {
+        let heard = self.heard_at(now, latency);
+        while let Some(front) = self.history.front() {
+            let old = front.index + FRAMES as u64 + RETAIN_FRAMES < heard;
+            if !old && self.history.len() <= HISTORY_LIMIT {
+                break;
+            }
+            self.history.pop_front();
+        }
+    }
+
+    /// The pause: what the receiver had buffered and not played goes back into the queue.
+    /// Returns where the receiver is flushed to.
+    fn pause(&mut self, now: Instant, latency: u32) -> (u16, u32) {
+        self.close_segment(now, latency);
+        let heard = self.heard;
+        let mut again: Vec<u8> = Vec::new();
+        for sent in self
+            .history
+            .iter()
+            .filter(|s| s.index + FRAMES as u64 > heard)
+        {
+            let skip = heard.saturating_sub(sent.index) as usize * 4;
+            again.extend_from_slice(&sent.pcm[skip.min(sent.pcm.len())..]);
+        }
+        self.history.retain(|s| s.index + FRAMES as u64 <= heard);
+        again.extend(self.pcm.drain(..));
+        self.pcm = again.into();
+        self.sent_index = heard;
+        self.fresh = true;
+        self.paused = true;
+        self.dirty = false;
+        (self.next_seq, self.next_timestamp as u32)
+    }
+
+    /// Everything is dropped: nothing plays on. Whether the receiver needs a flush.
+    fn discard(&mut self) -> Option<(u16, u32)> {
+        self.pcm.clear();
+        self.history.clear();
+        self.accepted = 0;
+        self.sent_index = 0;
+        self.heard = 0;
+        self.segment = None;
+        self.fresh = true;
+        self.paused = false;
+        let flush = self
+            .dirty
+            .then_some((self.next_seq, self.next_timestamp as u32));
+        self.dirty = false;
+        flush
+    }
+}
+
+/// What the receiver last asked the sender for on the timing port.
+pub(super) struct Timing {
+    started: Instant,
+    last: Option<Instant>,
+}
+
+/// The shared part of a stream.
+pub(super) struct Inner {
+    core: Mutex<Core>,
+    wake: Condvar,
+    space: Condvar,
+    commands: Mutex<Sender<Command>>,
+    wire: Wire,
+    setup: Setup,
+    lost: Mutex<Option<String>>,
+    stopped: AtomicBool,
+    timing: Mutex<Timing>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Inner {
+    fn core(&self) -> MutexGuard<'_, Core> {
+        locked(&self.core)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn command(&self, command: Command) {
+        let _ = locked(&self.commands).send(command);
+    }
+
+    /// The receiver is gone (or the stream broke): no more audio, and the reason for the player.
+    fn lose(&self, why: String) {
+        {
+            let mut lost = locked(&self.lost);
+            if lost.is_none() {
+                *lost = Some(why);
+            }
+        }
+        self.stopped.store(true, Ordering::Release);
+        self.wake.notify_all();
+        self.space.notify_all();
+    }
+
+    /// Flush the receiver and wait for its answer (not long).
+    fn flush(&self, at: (u16, u32)) {
+        if self.stopped() {
+            return;
+        }
+        let (done, answered) = sync_channel(1);
+        self.command(Command::Flush {
+            seq: at.0,
+            timestamp: at.1,
+            done: Some(done),
+        });
+        let _ = answered.recv_timeout(FLUSH_WAIT);
+    }
+
+    fn send(&self, out: &Out) {
+        let _ = match out {
+            Out::Audio(packet) => self.wire.audio.send_to(packet, self.wire.audio_to),
+            Out::Control(packet) => self.wire.control.send_to(packet, self.wire.control_to),
+        };
+    }
+}
+
+/// An open stream to a receiver.
+pub struct Stream {
+    pub(super) inner: Arc<Inner>,
+}
+
+/// The sender's end of the PCM: what a player's sink writes to.
+pub struct Pipe {
+    inner: Arc<Inner>,
+}
+
+/// The volume the receiver is told for a level of 0 to 100: -30 dB to 0 dB, and -144 (mute) for 0.
+pub fn volume_db(percent: u8) -> f32 {
+    match percent {
+        0 => -144.0,
+        level => -30.0 + 30.0 * f32::from(level.min(100)) / 100.0,
+    }
+}
+
+impl Stream {
+    pub(super) fn start(
+        wire: Wire,
+        setup: Setup,
+        seq: u16,
+        timestamp: u32,
+        client: rtsp::Client,
+        uri: String,
+        commands: (Sender<Command>, Receiver<Command>),
+    ) -> Result<Stream, String> {
+        let (sender, queue) = commands;
+        let now = Instant::now();
+        let inner = Arc::new(Inner {
+            core: Mutex::new(Core::new(seq, timestamp)),
+            wake: Condvar::new(),
+            space: Condvar::new(),
+            commands: Mutex::new(sender),
+            wire,
+            setup,
+            lost: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            timing: Mutex::new(Timing {
+                started: now,
+                last: None,
+            }),
+        });
+        let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
+            thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(run)
+                .map(|_| ())
+                .map_err(|e| format!("could not start a thread: {e}"))
+        };
+        let pacer = inner.clone();
+        spawn("raop-pace", Box::new(move || pace(&pacer)))?;
+        let rtsp = inner.clone();
+        spawn(
+            "raop-rtsp",
+            Box::new(move || conduct(&rtsp, client, &uri, &queue)),
+        )?;
+        let control = inner.clone();
+        spawn("raop-control", Box::new(move || answer_resends(&control)))?;
+        let timing = inner.clone();
+        spawn("raop-timing", Box::new(move || answer_timing(&timing)))?;
+        Ok(Stream { inner })
+    }
+
+    /// The end the player's sink writes to.
+    pub fn pipe(&self) -> Pipe {
+        Pipe {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Why the stream is gone, once it is.
+    pub fn lost(&self) -> Option<String> {
+        locked(&self.inner.lost).clone()
+    }
+
+    /// The receiver's buffer, in milliseconds.
+    pub fn latency_ms(&self) -> u64 {
+        u64::from(self.inner.setup.latency) * 1000 / u64::from(SAMPLE_RATE)
+    }
+
+    /// The receiver's volume, 0 to 100 as the player's.
+    pub fn set_volume(&self, percent: u8) {
+        self.inner.command(Command::Volume(percent));
+    }
+
+    /// Tell the receiver where the song is (for the display on a receiver that shows it).
+    pub fn progress(&self, position_ms: u64, duration_ms: u64) {
+        let now = {
+            let core = self.inner.core();
+            core.next_timestamp
+        };
+        let frames = |ms: u64| ms * u64::from(SAMPLE_RATE) / 1000;
+        let start = now.wrapping_sub(frames(position_ms)) as u32;
+        let end = start.wrapping_add(frames(duration_ms) as u32);
+        self.inner
+            .command(Command::Progress(progress_text(start, now as u32, end)));
+    }
+
+    /// End the session: the receiver is told, the threads end.
+    pub fn close(&self) {
+        if self.inner.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.inner.command(Command::Close);
+        self.inner.wake.notify_all();
+        self.inner.space.notify_all();
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The body of a progress parameter.
+pub fn progress_text(start: u32, current: u32, end: u32) -> String {
+    format!("progress: {start}/{current}/{end}\r\n")
+}
+
+impl Pipe {
+    /// Take PCM (signed 16-bit little-endian stereo at 44.1 kHz); the frames taken. Waits a
+    /// little for room, so a caller that writes in a loop runs at the speed of the music.
+    pub fn write(&self, pcm: &[u8]) -> Result<usize, String> {
+        let inner = &self.inner;
+        let mut core = inner.core();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        loop {
+            if inner.stopped() {
+                drop(core);
+                // Nothing goes anywhere: the player learns why by the stream's `lost`.
+                thread::sleep(Duration::from_millis(20));
+                return Ok(0);
+            }
+            let now = Instant::now();
+            if core.queued_frames() < QUEUE_FRAMES || now >= deadline {
+                break;
+            }
+            core = inner
+                .space
+                .wait_timeout(core, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let room = QUEUE_FRAMES.saturating_sub(core.queued_frames());
+        let frames = (pcm.len() / 4).min(room);
+        core.pcm.extend(&pcm[..frames * 4]);
+        core.accepted += frames as u64;
+        core.last_write = Instant::now();
+        drop(core);
+        inner.wake.notify_all();
+        Ok(frames)
+    }
+
+    /// Frames written and not yet heard.
+    pub fn delay(&self) -> u64 {
+        self.inner
+            .core()
+            .delay(Instant::now(), self.inner.setup.latency)
+    }
+
+    /// Everything not heard yet is dropped, here and at the receiver.
+    pub fn discard(&self) {
+        let flush = self.inner.core().discard();
+        if let Some(at) = flush {
+            self.inner.flush(at);
+        }
+        self.inner.space.notify_all();
+    }
+
+    /// Pause: the receiver is flushed and nothing more is sent; resuming sends again what it had
+    /// buffered but not played.
+    pub fn pause(&self, on: bool) {
+        if on {
+            let at = {
+                let mut core = self.inner.core();
+                if core.paused {
+                    return;
+                }
+                core.pause(Instant::now(), self.inner.setup.latency)
+            };
+            self.inner.flush(at);
+        } else {
+            self.inner.core().paused = false;
+            self.inner.wake.notify_all();
+        }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// The pacer thread.
+fn pace(inner: &Inner) {
+    let mut core = inner.core();
+    loop {
+        if inner.stopped() {
+            return;
+        }
+        let poll = core.poll(Instant::now(), &inner.setup);
+        for out in &poll.out {
+            inner.send(out);
+        }
+        if !poll.out.is_empty() {
+            inner.space.notify_all();
+        }
+        if let Some(error) = poll.error {
+            drop(core);
+            inner.lose(error);
+            return;
+        }
+        core = inner
+            .wake
+            .wait_timeout(core, poll.wait)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
+
+/// The RTSP thread: commands to the receiver, the keepalive and the check on its timing
+/// requests; the session ends with a TEARDOWN.
+fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<Command>) {
+    let mut asked = Instant::now();
+    loop {
+        let command = match queue.recv_timeout(Duration::from_millis(500)) {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Command::Close),
+        };
+        if inner.stopped() && !matches!(command, Some(Command::Close)) {
+            if locked(&inner.lost).is_some() {
+                client.shutdown();
+                return;
+            }
+            if command.is_none() {
+                continue;
+            }
+        }
+        let result = match command {
+            Some(Command::Close) => {
+                let _ = client.call(rtsp::Request {
+                    method: "TEARDOWN",
+                    uri,
+                    headers: Vec::new(),
+                    body: None,
+                });
+                client.shutdown();
+                return;
+            }
+            Some(Command::Volume(percent)) => {
+                let text = format!("volume: {:.6}\r\n", volume_db(percent));
+                parameter(&mut client, uri, "text/parameters", text.into_bytes())
+            }
+            Some(Command::Progress(text)) => {
+                parameter(&mut client, uri, "text/parameters", text.into_bytes())
+            }
+            Some(Command::Flush {
+                seq,
+                timestamp,
+                done,
+            }) => {
+                let result = client
+                    .call(rtsp::Request {
+                        method: "FLUSH",
+                        uri,
+                        headers: vec![("RTP-Info", format!("seq={seq};rtptime={timestamp}"))],
+                        body: None,
+                    })
+                    .map(|_| ());
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                result
+            }
+            None if asked.elapsed() >= KEEPALIVE => client
+                .call(rtsp::Request {
+                    method: "OPTIONS",
+                    uri: "*",
+                    headers: Vec::new(),
+                    body: None,
+                })
+                .map(|_| ()),
+            None => Ok(()),
+        };
+        asked = Instant::now();
+        if let Err(error) = result {
+            inner.lose(format!("the receiver stopped answering: {error}"));
+            client.shutdown();
+            return;
+        }
+        if !client.alive() {
+            inner.lose("the receiver closed the connection".into());
+            client.shutdown();
+            return;
+        }
+        if timing_gone(&locked(&inner.timing), Instant::now()) {
+            inner.lose("the receiver stopped asking for the time".into());
+            client.shutdown();
+            return;
+        }
+    }
+}
+
+fn parameter(
+    client: &mut rtsp::Client,
+    uri: &str,
+    kind: &str,
+    body: Vec<u8>,
+) -> std::io::Result<()> {
+    client
+        .call(rtsp::Request {
+            method: "SET_PARAMETER",
+            uri,
+            headers: Vec::new(),
+            body: Some((kind, body)),
+        })
+        .map(|_| ())
+}
+
+/// A receiver that asked for the time and stopped for `TIMING_SILENCE` is gone; one that never
+/// asked gets twice that.
+fn timing_gone(timing: &Timing, now: Instant) -> bool {
+    match timing.last {
+        Some(last) => now.saturating_duration_since(last) > TIMING_SILENCE,
+        None => now.saturating_duration_since(timing.started) > TIMING_SILENCE * 2,
+    }
+}
+
+/// The control socket's thread: resend requests are answered from the history.
+fn answer_resends(inner: &Inner) {
+    let socket = &inner.wire.control;
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buffer = [0u8; 64];
+    while !inner.stopped() {
+        let Ok((length, from)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        let Some(request) = rtp::parse_resend(&buffer[..length]) else {
+            continue;
+        };
+        let core = inner.core();
+        for step in 0..request.count.min(RESEND_LIMIT) {
+            let seq = request.first.wrapping_add(step);
+            if let Some(sent) = core.history.iter().find(|sent| sent.seq == seq) {
+                let answer = rtp::resent([buffer[2], buffer[3]], &sent.packet);
+                let _ = socket.send_to(&answer, from);
+            }
+        }
+    }
+}
+
+/// The timing socket's thread: every request is answered with the time it came and the time
+/// the answer left.
+fn answer_timing(inner: &Inner) {
+    let socket = &inner.wire.timing;
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buffer = [0u8; 64];
+    while !inner.stopped() {
+        let Ok((length, from)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        let received = rtp::Ntp::now();
+        if let Some(reply) = rtp::timing_reply(&buffer[..length], received, rtp::Ntp::now()) {
+            locked(&inner.timing).last = Some(Instant::now());
+            let _ = socket.send_to(&reply, from);
+        }
+    }
+}
+
+/// Channels for the commands of a new stream.
+pub(super) fn command_channel() -> (Sender<Command>, Receiver<Command>) {
+    channel()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> Setup {
+        Setup {
+            latency: 88_200,
+            key: None,
+            ssrc: 7,
+        }
+    }
+
+    fn pcm_of(frames: usize, seed: u8) -> Vec<u8> {
+        (0..frames * 4)
+            .map(|i| (i as u8).wrapping_add(seed))
+            .collect()
+    }
+
+    fn core_with(frames: usize) -> Core {
+        let mut core = Core::new(100, 1_000);
+        core.pcm.extend(pcm_of(frames, 0));
+        core.accepted = frames as u64;
+        core
+    }
+
+    /// Poll as the pacer does, every 50 ms from `start`, until `until` after it.
+    fn run(core: &mut Core, start: Instant, until: Duration) -> Instant {
+        let mut at = Duration::ZERO;
+        while at < until {
+            at += Duration::from_millis(50);
+            core.poll(start + at, &setup());
+        }
+        start + until
+    }
+
+    fn audio_packets(poll: &Poll) -> Vec<&Vec<u8>> {
+        poll.out
+            .iter()
+            .filter_map(|out| match out {
+                Out::Audio(packet) => Some(packet),
+                Out::Control(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn volume_runs_from_minus_thirty_to_zero_and_mutes_at_nothing() {
+        assert_eq!(volume_db(0), -144.0);
+        assert_eq!(volume_db(100), 0.0);
+        assert_eq!(volume_db(50), -15.0);
+        assert_eq!(volume_db(1), -29.7);
+        assert_eq!(volume_db(200), 0.0);
+    }
+
+    #[test]
+    fn the_first_poll_starts_the_stream_with_a_sync_and_marked_packets() {
+        let mut core = core_with(FRAMES * 100);
+        let now = Instant::now();
+        let poll = core.poll(now, &setup());
+        let Some(Out::Control(sync)) = poll.out.first() else {
+            panic!("the first thing sent is the sync packet");
+        };
+        assert_eq!(sync[0], 0x90);
+        // The clock reads the first timestamp, so the one playing is a latency before it.
+        assert_eq!(&sync[4..8], &1_000u32.wrapping_sub(88_200).to_be_bytes());
+        let packets = audio_packets(&poll);
+        // 500 ms ahead of the clock is 22050 frames: 63 whole packets and the one at the edge.
+        assert_eq!(packets.len(), 22_050 / FRAMES + 1);
+        assert_eq!(packets[0][1], 0xe0);
+        assert_eq!(packets[1][1], 0x60);
+        assert_eq!(u16::from_be_bytes([packets[1][2], packets[1][3]]), 101);
+        assert_eq!(
+            u32::from_be_bytes([packets[1][4], packets[1][5], packets[1][6], packets[1][7]]),
+            1_000 + FRAMES as u32
+        );
+        assert_eq!(core.history.len(), packets.len());
+    }
+
+    #[test]
+    fn sync_goes_every_second_and_packets_follow_the_clock() {
+        let mut core = core_with(FRAMES * 400);
+        let start = Instant::now();
+        core.poll(start, &setup());
+        let sent = core.history.len();
+        let quiet = core.poll(start + Duration::from_millis(500), &setup());
+        assert!(quiet.out.iter().all(|o| matches!(o, Out::Audio(_))));
+        assert!(!audio_packets(&quiet).is_empty());
+        let later = core.poll(start + Duration::from_millis(1_100), &setup());
+        let syncs = later
+            .out
+            .iter()
+            .filter(|o| matches!(o, Out::Control(_)))
+            .count();
+        assert_eq!(syncs, 1);
+        if let Some(Out::Control(sync)) = later.out.first() {
+            assert_eq!(sync[0], 0x80);
+        }
+        assert!(core.history.len() > sent);
+    }
+
+    #[test]
+    fn what_is_heard_trails_the_clock_by_the_latency() {
+        let mut core = core_with(FRAMES * 400);
+        let start = Instant::now();
+        let latency = 88_200;
+        core.poll(start, &setup());
+        assert_eq!(core.delay(start, latency), core.accepted);
+        let three_seconds = run(&mut core, start, Duration::from_secs(3));
+        // One second of music has been heard by then: 3 s of clock less 2 s of latency.
+        let heard = core.heard_at(three_seconds, latency);
+        assert_eq!(heard, 44_100);
+    }
+
+    #[test]
+    fn a_part_of_a_frame_is_completed_with_silence_after_a_moment() {
+        let mut core = core_with(100);
+        let now = Instant::now();
+        let early = core.poll(now, &setup());
+        assert!(audio_packets(&early).is_empty());
+        let late = core.poll(now + Duration::from_millis(200), &setup());
+        assert_eq!(audio_packets(&late).len(), 1);
+        assert_eq!(core.accepted, FRAMES as u64);
+    }
+
+    #[test]
+    fn a_pause_hands_back_what_was_not_heard_and_resuming_sends_it_again() {
+        let mut core = core_with(FRAMES * 100);
+        let start = Instant::now();
+        core.poll(start, &setup());
+        let all = pcm_of(FRAMES * 100, 0);
+        // 2.5 s in, 0.5 s has been heard (clock 2.5 s less the 2 s latency).
+        let at = run(&mut core, start, Duration::from_millis(2_500));
+        let heard = core.heard_at(at, 88_200);
+        assert_eq!(heard, 22_050);
+        let flush = core.pause(at, 88_200);
+        assert_eq!(flush.0, core.next_seq);
+        assert_eq!(core.sent_index, heard);
+        // The queue starts at the first frame not heard.
+        let queued: Vec<u8> = core.pcm.iter().copied().collect();
+        assert_eq!(queued[..], all[heard as usize * 4..]);
+        assert!(core.paused);
+        assert!(core.poll(at, &setup()).out.is_empty());
+        // Resumed, the music starts a new run at the next timestamp with a marked packet.
+        core.paused = false;
+        let resumed = core.poll(at + Duration::from_secs(5), &setup());
+        let packets = audio_packets(&resumed);
+        assert_eq!(packets[0][1], 0xe0);
+        let first =
+            u32::from_be_bytes([packets[0][4], packets[0][5], packets[0][6], packets[0][7]]);
+        assert_eq!(first, flush.1);
+        let frame = alac::verbatim(&all[heard as usize * 4..][..alac::PCM_BYTES]);
+        assert_eq!(frame.as_deref(), Some(&packets[0][12..]));
+    }
+
+    #[test]
+    fn a_discard_forgets_everything_and_asks_for_a_flush_only_after_sending() {
+        let mut core = core_with(FRAMES * 4);
+        assert_eq!(core.discard(), None);
+        let mut core = core_with(FRAMES * 4);
+        core.poll(Instant::now(), &setup());
+        assert!(core.discard().is_some());
+        assert_eq!(
+            (core.accepted, core.queued_frames(), core.history.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(core.discard(), None);
+    }
+
+    #[test]
+    fn a_stream_that_fell_far_behind_starts_a_new_run_instead_of_bursting() {
+        let mut core = core_with(FRAMES * 10);
+        let start = Instant::now();
+        core.poll(start, &setup());
+        core.pcm.extend(pcm_of(FRAMES * 10, 1));
+        core.accepted += (FRAMES * 10) as u64;
+        let much_later = core.poll(start + Duration::from_secs(10), &setup());
+        let packets = audio_packets(&much_later);
+        assert_eq!(packets[0][1], 0xe0);
+        assert_eq!(
+            much_later
+                .out
+                .iter()
+                .filter(|o| matches!(o, Out::Control(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn old_packets_are_forgotten_but_recent_ones_can_be_asked_for() {
+        let mut core = core_with(FRAMES * 400);
+        let start = Instant::now();
+        core.poll(start, &setup());
+        let first = core.history.front().map(|s| s.seq);
+        run(&mut core, start, Duration::from_secs(6));
+        assert_ne!(core.history.front().map(|s| s.seq), first);
+        assert!(core.history.len() < HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn a_receiver_that_stops_asking_for_the_time_is_gone() {
+        let now = Instant::now();
+        let ago = |s| now.checked_sub(Duration::from_secs(s)).unwrap_or(now);
+        let timing = |started: u64, last: Option<u64>| Timing {
+            started: ago(started),
+            last: last.map(ago),
+        };
+        assert!(!timing_gone(&timing(100, Some(9)), now));
+        assert!(timing_gone(&timing(100, Some(11)), now));
+        assert!(!timing_gone(&timing(15, None), now));
+        assert!(timing_gone(&timing(25, None), now));
+    }
+
+    #[test]
+    fn the_progress_parameter_names_the_start_the_position_and_the_end() {
+        assert_eq!(progress_text(1, 2, 3), "progress: 1/2/3\r\n");
+    }
+}

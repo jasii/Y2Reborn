@@ -367,6 +367,11 @@ pub fn output_name(ui: &Ui, m: &AppModel) -> String {
             .find(|d| &d.address == address)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| output_label(&m.output)),
+        // The receiver's own name while it is the cast target (it is, whenever this output is).
+        reborn_core::AudioOutput::AirPlay(_) => match &m.cast_target {
+            reborn_core::CastTarget::AirPlay1(device) => device.name.clone(),
+            _ => output_label(&m.output),
+        },
     }
 }
 
@@ -582,7 +587,7 @@ fn output_line(ui: &Ui, m: &AppModel) -> String {
             .iter()
             .find(|d| &d.address == address)
             .and_then(|d| d.codec.clone()),
-        reborn_core::AudioOutput::Wired => None,
+        reborn_core::AudioOutput::Wired | reborn_core::AudioOutput::AirPlay(_) => None,
     };
     match codec {
         Some(codec) => format!("{} · {codec}", output_name(ui, m)),

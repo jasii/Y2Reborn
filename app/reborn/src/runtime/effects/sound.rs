@@ -47,6 +47,10 @@ impl Runtime {
         }
         self.model.settings.volume = volume;
         self.playback.set_volume(self.sink_volume());
+        // An AirPlay receiver holds its own volume; the PCM goes out at full level.
+        if matches!(self.model.output, AudioOutput::AirPlay(_)) {
+            self.airplay.set_volume(volume);
+        }
         self.send_bt_volume();
         self.ui.show_volume();
         self.dirty.mark_render();

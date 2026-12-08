@@ -41,6 +41,29 @@ pub struct SinkSpec {
     pub speaker: bool,
 }
 impl SinkSpec {
+    /// The sink of an AirPlay receiver: 44.1 kHz 16-bit stereo, which is what RAOP carries. It
+    /// has no device and no transport; the sender opens its own connection.
+    pub fn airplay(id: &str) -> SinkSpec {
+        SinkSpec {
+            output: AudioOutput::AirPlay(id.into()),
+            rate: WIRED_RATE,
+            format: PcmFormat::S16LE,
+            physical_bits: PcmFormat::S16LE.physical_bits(),
+            valid_bits: PcmFormat::S16LE.valid_bits(),
+            channels: 2,
+            layout: "stereo".into(),
+            device: String::new(),
+            codec: None,
+            transport_object: None,
+            transport_device: None,
+            transport: None,
+            mode: None,
+            transport_generation: 0,
+            fallback: false,
+            fallback_reason: String::new(),
+            speaker: false,
+        }
+    }
     pub fn validate_bluetooth_observation(&self, pcm: &BluetoothPcm) -> Result<(), String> {
         let AudioOutput::Bluetooth(address) = &self.output else {
             return Err("Bluetooth transport observation cannot validate a wired sink".into());

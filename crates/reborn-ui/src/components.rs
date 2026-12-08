@@ -35,6 +35,7 @@ pub fn output_label(output: &AudioOutput) -> String {
     match output {
         AudioOutput::Wired => "Headphone Jack".into(),
         AudioOutput::Bluetooth(_) => "Bluetooth".into(),
+        AudioOutput::AirPlay(_) => "AirPlay".into(),
     }
 }
 

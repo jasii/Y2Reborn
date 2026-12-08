@@ -73,7 +73,7 @@ impl Runtime {
         self.follow_output_eq();
         let bluetooth_pcm = match &output {
             AudioOutput::Bluetooth(address) => Some(self.bt_state.playback_pcm(address)?),
-            AudioOutput::Wired => None,
+            AudioOutput::Wired | AudioOutput::AirPlay(_) => None,
         };
         let generation = self.model.generation.wrapping_add(1);
         self.transition_generation = Some(generation);
@@ -124,13 +124,17 @@ impl Runtime {
             playback,
             generation,
             |kept| {
-                match bluetooth_pcm.as_ref() {
-                    Some(pcm) => keeps_bluetooth_sink(kept, &output, pcm),
-                    None => keeps_wired_sink(kept, &output) && kept.speaker == speaker,
+                match (&output, bluetooth_pcm.as_ref()) {
+                    (AudioOutput::AirPlay(id), _) => *kept == airplay::spec(id),
+                    (_, Some(pcm)) => keeps_bluetooth_sink(kept, &output, pcm),
+                    (_, None) => keeps_wired_sink(kept, &output) && kept.speaker == speaker,
                 }
                 .then(|| kept.clone())
             },
             || {
+                if let AudioOutput::AirPlay(id) = &plan_output {
+                    return Ok(airplay::spec(id));
+                }
                 match bluetooth_pcm.as_ref() {
                     Some(pcm) => reborn_audio::AlsaSink::plan_bluetooth(
                         &plan_output,

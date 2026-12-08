@@ -7,7 +7,7 @@ use crate::{
     theme::{alpha, color, fade, HEIGHT, WIDTH},
     Ui,
 };
-use reborn_core::{platform::SdCard, AppModel, PlaybackState, RepeatMode, Track};
+use reborn_core::{platform::SdCard, AppModel, AudioOutput, PlaybackState, RepeatMode, Track};
 use reborn_graphics::{Quad, Tex};
 
 /// "3 of 12": the song's place in the queue, when there is more than one song.
@@ -314,14 +314,23 @@ pub(crate) fn sleep_note(m: &AppModel) -> Option<String> {
     )
 }
 
-/// The Chromecast the music plays on, while it does.
+/// The receiver the music plays on, while it does: a Chromecast, or an AirPlay 1 receiver
+/// once the output is on it.
 pub(crate) fn casting_to(m: &AppModel) -> Option<&str> {
     match &m.cast_target {
         reborn_core::CastTarget::Chromecast(device) => Some(device.name.as_str()),
+        reborn_core::CastTarget::AirPlay1(device) if on_receiver(m, device) => {
+            Some(device.name.as_str())
+        }
         reborn_core::CastTarget::ThisPlayer
         | reborn_core::CastTarget::AirPlay1(_)
         | reborn_core::CastTarget::AirPlay2(_) => None,
     }
+}
+
+/// The output is the AirPlay receiver `device`.
+fn on_receiver(m: &AppModel, device: &reborn_core::CastDevice) -> bool {
+    matches!(&m.output, AudioOutput::AirPlay(id) if *id == device.id)
 }
 
 /// A song is being opened, so the info line says "Starting…". Not when the song on screen is
