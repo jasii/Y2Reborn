@@ -22,6 +22,7 @@ mod scrobbling;
 mod share;
 mod skins;
 mod sleep_timer;
+mod subwave;
 mod video;
 mod views;
 mod volume;
@@ -380,6 +381,8 @@ struct Runtime {
     /// (kept after a failed decode, so a broken logo is not retried).
     radio_art: Option<u64>,
     radio_art_pending: Option<u64>,
+    /// Saved SUB/WAVE stations and the playing one's feed (`subwave`).
+    subwave: subwave::SubWave,
     /// The key of the picture asked for the song restored at boot (see `track_art`).
     resume_art: Option<u64>,
     /// Playlist files are read and written on their own thread.

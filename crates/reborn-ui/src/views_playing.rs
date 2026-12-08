@@ -450,7 +450,34 @@ pub(crate) fn lines(ui: &Ui, t: &Track) -> (String, String, String) {
     let radio = t.is_radio();
     let station = ui.radio.now.as_ref().filter(|_| radio);
     let song = ui.radio.song.as_ref().filter(|_| radio);
+    // The DJ talks between songs (SUB/WAVE): who, then the show and the station.
+    if let (Some(s), Some(on_air)) = (station, ui.radio.segment.as_ref().filter(|_| radio)) {
+        let dj = if on_air.dj.is_empty() {
+            "The DJ is on air".to_owned()
+        } else {
+            format!("{} is on air", on_air.dj)
+        };
+        let show = if on_air.show.is_empty() {
+            s.name.clone()
+        } else {
+            on_air.show.clone()
+        };
+        return (dj, show, s.name.clone());
+    }
     match (station, song) {
+        (Some(s), Some((title, artist))) if !ui.radio.album.is_empty() => (
+            title.clone(),
+            if artist.is_empty() {
+                s.name.clone()
+            } else {
+                artist.clone()
+            },
+            [ui.radio.album.clone(), s.name.clone()]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
         (Some(s), Some((title, artist))) => (
             title.clone(),
             if artist.is_empty() {

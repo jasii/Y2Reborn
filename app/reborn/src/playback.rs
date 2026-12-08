@@ -124,7 +124,8 @@ impl BoundDecoder {
             });
         }
         if track.is_radio() {
-            let url = track.path.to_string_lossy();
+            // A saved SUB/WAVE station gets its password here, and only here.
+            let url = reborn_platform::subwave::playable_url(&track.path.to_string_lossy());
             let stream = reborn_platform::radio::Stream::start(&url)
                 .map_err(|e| format!("radio station could not start: {e}"))?;
             let decoder = Decoder::open_stream(stream.reader(), spec, dsp, cancel).map_err(
@@ -170,7 +171,10 @@ impl BoundDecoder {
                 })?;
                 Ok(Self {
                     decoder,
-                    _source: Source::Navidrome { piped: false, _hold: Box::new(keep) },
+                    _source: Source::Navidrome {
+                        piped: false,
+                        _hold: Box::new(keep),
+                    },
                     base_ms: 0,
                 })
             }
@@ -183,7 +187,10 @@ impl BoundDecoder {
                 })?;
                 Ok(Self {
                     decoder,
-                    _source: Source::Navidrome { piped: true, _hold: Box::new(stream) },
+                    _source: Source::Navidrome {
+                        piped: true,
+                        _hold: Box::new(stream),
+                    },
                     base_ms,
                 })
             }

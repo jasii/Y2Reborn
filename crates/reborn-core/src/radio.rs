@@ -34,6 +34,10 @@ pub struct RadioStation {
     pub votes: u32,
     #[serde(default)]
     pub clicks: u32,
+    /// A SUB/WAVE station saved from `SubWave.json`: its password is kept apart (never in
+    /// `url`) and the station can be removed from My Stations.
+    #[serde(default)]
+    pub subwave: bool,
 }
 impl RadioStation {
     /// An FM station of the player's own tuner (`fm:<kHz>`), not a stream.
@@ -130,6 +134,8 @@ pub enum RadioRequest {
     ToggleFavorite(usize),
     /// Add or remove the station playing now.
     ToggleFavoriteCurrent,
+    /// Remove the saved SUB/WAVE station at this index of the list on screen, with its password.
+    RemoveStation(usize),
     /// Play, or add or remove, the station Station Info shows.
     PlayStation(Box<RadioStation>),
     ToggleFavoriteStation(Box<RadioStation>),

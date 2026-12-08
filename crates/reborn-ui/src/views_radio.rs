@@ -397,14 +397,7 @@ pub(crate) fn station_facts(s: &reborn_core::RadioStation) -> Vec<(&'static str,
         facts.push(("Genres", genres));
     }
     if !s.homepage.is_empty() {
-        let host = s
-            .homepage
-            .split("://")
-            .nth(1)
-            .unwrap_or(&s.homepage)
-            .split('/')
-            .next()
-            .unwrap_or("")
+        let host = reborn_core::redact::host_of(&s.homepage)
             .trim_start_matches("www.")
             .to_owned();
         facts.push(("Homepage", host));

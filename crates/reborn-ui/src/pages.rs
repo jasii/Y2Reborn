@@ -485,7 +485,9 @@ fn navidrome(ui: &Ui) -> Page {
             "Copy a Navidrome.json file (url, user, password) to the player's storage. \
              It is read and deleted, and the password isn't kept.",
         )
-        .with_rows(vec![row("Sign In", "navidrome_sign_in", "").with_kind(RowKind::Chevron)]);
+        .with_rows(vec![
+            row("Sign In", "navidrome_sign_in", "").with_kind(RowKind::Chevron)
+        ]);
     }
     let test = if n.busy {
         "Testing…".to_owned()
@@ -1949,7 +1951,7 @@ fn track_info(m: &AppModel, tracks: &[Track]) -> Page {
     if !format.is_empty() {
         page = page.fact("Format", format);
     }
-    page = page.fact("File", t.filename.clone());
+    page = page.fact("File", reborn_core::redact::url_secrets(&t.filename));
     if !location.is_empty() {
         page = page.fact("Location", location);
     }

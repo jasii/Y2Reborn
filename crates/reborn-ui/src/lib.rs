@@ -423,6 +423,10 @@ pub struct RadioView {
     pub now: Option<reborn_core::RadioStation>,
     /// The song the station announces: (title, artist), artist possibly empty.
     pub song: Option<(String, String)>,
+    /// The album of the song, when the station's own feed names it (SUB/WAVE).
+    pub album: String,
+    /// The station's DJ is on the air between songs (SUB/WAVE): no song to show.
+    pub segment: Option<RadioSegment>,
     /// The station whose details Station Info shows.
     pub info: Option<reborn_core::RadioStation>,
     /// The list starts with this many stations ranked by popularity (the
@@ -488,6 +492,13 @@ pub fn sort_stations(stations: &mut [reborn_core::RadioStation]) {
     stations.sort_by_cached_key(|s| {
         reborn_core::sort::sort_key(&s.name, reborn_core::sort::SortAs::Title)
     });
+}
+
+/// A DJ segment of a station's own feed: who talks, and in which show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RadioSegment {
+    pub dj: String,
+    pub show: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

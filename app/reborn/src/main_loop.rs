@@ -352,6 +352,7 @@ pub(crate) fn run() -> Result<(), String> {
         },
         radio_art: None,
         radio_art_pending: None,
+        subwave: subwave::SubWave::load(&root),
         resume_art: None,
         art_owner: None,
         playlist_worker: playlists::Worker::spawn(Some(root.join("cache/playlists.json"))),
@@ -394,6 +395,7 @@ pub(crate) fn run() -> Result<(), String> {
     rt.lastfm_view();
     rt.navidrome_view();
     rt.navidrome_import();
+    rt.subwave_import();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
         // A skin on a missing SD card or a refused skin falls back to Reborn's
@@ -2131,6 +2133,7 @@ impl MainLoop {
                     let g = rt.model.generation;
                     rt.model.apply(Event::SourceChanged(sources.clone()));
                     rt.navidrome_import();
+                    rt.subwave_import();
                     rt.retry_saved_skin();
                     rt.ui.invalidate_catalog();
                     if let Some(worker) = &mut rt.thumbs {
