@@ -1083,7 +1083,7 @@ fn system(ui: &Ui, m: &AppModel) -> Page {
             free_text(&s.storage.internal).unwrap_or_default(),
         ),
         // Software Update is System's sub-page (9.2.10); "update" opens System.
-        row("Software Update", "software_update", update_summary(m)),
+        row("Software Update", "software_update", update_row_summary(m)),
         row("About", "about", short_version(reborn_core::VERSION)),
         row("Reset & Maintenance", "maintenance", ""),
         row(
@@ -1403,10 +1403,16 @@ fn storage(m: &AppModel) -> Page {
     page
 }
 
-pub fn update_summary(m: &AppModel) -> String {
-    if !reborn_core::OFFICIAL_UPDATES {
-        return reborn_core::UPDATES_OFF_TEXT.into();
+/// The Software Update row's summary: the fork's notice while official updates are off.
+fn update_row_summary(m: &AppModel) -> String {
+    if reborn_core::OFFICIAL_UPDATES {
+        update_summary(m)
+    } else {
+        reborn_core::UPDATES_OFF_TEXT.into()
     }
+}
+
+pub fn update_summary(m: &AppModel) -> String {
     let s = &m.platform.snapshot;
     // The live record also covers a download Reborn found running after a restart.
     if m.platform.busy.is_some_and(PlatformTask::is_update_stage)
@@ -1480,7 +1486,7 @@ pub(crate) fn sub_page(key: &str) -> Option<(Screen, String)> {
 /// version and a reset; the clock sat in Display).
 fn system_menu(ui: &Ui, m: &AppModel) -> Page {
     let mut rows =
-        vec![row("Software Update", "software_update", update_summary(m))
+        vec![row("Software Update", "software_update", update_row_summary(m))
             .with_kind(RowKind::Chevron)];
     // The player's Bluetooth name (#217), when the platform tells it: Settings v2 took it out of
     // About, where nobody looked for it.
@@ -1689,12 +1695,6 @@ fn update_page(ui: &Ui, m: &AppModel) -> Page {
     let s = &m.platform.snapshot;
     let u = &s.update;
     let busy = m.platform.busy;
-    if !reborn_core::OFFICIAL_UPDATES {
-        return Page::hero(
-            reborn_core::UPDATES_OFF_TEXT,
-            "This is a fork build. Rebuild it from source to update.",
-        );
-    }
     if busy == Some(PlatformTask::UpdateCheck) {
         return Page::hero("Checking for Updates…", "This takes a moment.");
     }

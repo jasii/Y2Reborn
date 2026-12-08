@@ -1,0 +1,22 @@
+# Linux check image for Reborn: pinned Rust (rust-toolchain.toml) plus the system libraries the
+# workspace links against. Built by tools/dev/check-docker.sh.
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl build-essential git cmake pkg-config libclang-dev \
+        libdbus-1-dev libdrm-dev libgbm-dev libegl-dev libgles-dev libasound2-dev \
+        libudev-dev libinput-dev libfreetype-dev libsqlite3-dev \
+        libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev \
+        libavfilter-dev libavdevice-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 \
+        --component clippy --component rustfmt \
+    && chmod -R a+rwX /usr/local/rustup /usr/local/cargo
+
+WORKDIR /src
