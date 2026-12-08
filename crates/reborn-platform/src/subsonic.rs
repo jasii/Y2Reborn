@@ -141,7 +141,7 @@ fn http_status(detail: &str) -> u16 {
         .unwrap_or(0)
 }
 
-fn io_error(error: io::Error) -> Error {
+pub(crate) fn io_error(error: io::Error) -> Error {
     Error::Io(error.to_string())
 }
 
@@ -406,7 +406,7 @@ pub struct StreamOptions {
 // -------------------------------------------------------------------- URLs
 
 /// Percent-encode everything except the RFC 3986 unreserved characters.
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -932,14 +932,25 @@ fn download(
     if !http_url(url) {
         return Err(Error::InvalidUrl);
     }
+    download_with_config(program, &url_config(url), dest, cancel, progress)
+}
+
+/// [`download`] for a curl config that holds the address and any credential header.
+pub(crate) fn download_with_config(
+    program: &str,
+    config: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, Error> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
     let part = part_path(dest);
-    let mut outcome = download_once(program, url, &part, cancel, progress);
+    let mut outcome = download_once(program, config, &part, cancel, progress);
     if matches!(&outcome, Err(error) if restart_wanted(error)) {
         let _ = fs::remove_file(&part);
-        outcome = download_once(program, url, &part, cancel, progress);
+        outcome = download_once(program, config, &part, cancel, progress);
     }
     let content_type = outcome?;
     if let Some(error) = error_reply(&part, &content_type) {
@@ -953,7 +964,7 @@ fn download(
 /// One curl run into `part`, resuming what is there. Returns the reply's content type.
 fn download_once(
     program: &str,
-    url: &str,
+    config: &str,
     part: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
@@ -968,7 +979,8 @@ fn download_once(
         .arg(part)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))?;
+    let mut child =
+        spawn_with_config(&mut command, config).map_err(|e| Error::Tool(e.to_string()))?;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();

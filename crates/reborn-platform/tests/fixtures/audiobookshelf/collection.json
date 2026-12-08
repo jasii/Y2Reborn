@@ -1,0 +1,1 @@
+{"id":"col_1","libraryId":"lib_books","userId":"usr_1","name":"Favorites","description":"Best ones","books":[{"id":"li_a","media":{"metadata":{"title":"The Hound of the Baskervilles"},"duration":25000.5}},{"id":"li_b","media":{"metadata":{"title":"Book One"}}}],"lastUpdate":1733000000000,"createdAt":1700000000000}
