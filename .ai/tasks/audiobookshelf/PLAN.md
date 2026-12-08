@@ -143,8 +143,8 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 
 | id | step | depends on | status | branch |
 |----|------|------------|--------|--------|
-| s1 | API client | - | building | audiobookshelf-s1 |
-| s2 | Account and settings | s1 | todo | |
+| s1 | API client | - | merged | audiobookshelf-s1 |
+| s2 | Account and settings | s1 | building | audiobookshelf-s2 |
 | s3 | Browse UI | s2 | todo | |
 | s4 | Streaming + progress sync | s3 | todo | |
 | s5 | Downloads + offline progress | s4 | todo | |
@@ -159,3 +159,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 ## Log
 
 - 2026-12-08 plan approved; scanner and old-server questions answered.
+- 2026-12-08 s1 merged (API client; checker FAIL on one test-only expect, fixed). Builds/tests run in Docker via tools/dev/check-docker.sh volumes; Mac lacks dbus.
