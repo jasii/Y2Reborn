@@ -1626,6 +1626,24 @@ fn the_cast_page_lists_this_player_then_the_receivers_and_chooses_one() {
 }
 
 #[test]
+fn an_airplay_output_is_named_by_its_receiver_and_the_player_says_it_casts() {
+    use reborn_core::{AudioOutput, CastKind, CastTarget};
+    let ui = radios();
+    let mut m = app(Screen::Cast);
+    let study = cast_device("5855ca1ae288", "Study", CastKind::AirPlay1);
+    m.cast_target = CastTarget::of(study);
+    // The target alone is not the output: the music is still on this player.
+    assert_eq!(crate::views_playing::casting_to(&m), None);
+    m.output = AudioOutput::AirPlay("5855ca1ae288".into());
+    assert_eq!(crate::views_playing::casting_to(&m), Some("Study"));
+    assert_eq!(crate::pages::output_name(&ui, &m), "Study");
+    assert_eq!(crate::components::output_label(&m.output), "AirPlay");
+    // Another receiver's output is not this target's.
+    m.output = AudioOutput::AirPlay("other".into());
+    assert_eq!(crate::views_playing::casting_to(&m), None);
+}
+
+#[test]
 fn the_cast_page_says_what_the_scan_is_doing() {
     use reborn_core::CastKind;
     let mut ui = radios();

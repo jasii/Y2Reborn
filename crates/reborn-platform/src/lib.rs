@@ -24,6 +24,7 @@ pub mod playlists;
 pub mod power;
 pub mod radio;
 mod radiod;
+pub mod raop;
 pub mod scrobble;
 pub mod share;
 pub mod storage;

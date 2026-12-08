@@ -2550,6 +2550,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.flash("Lost connection to Bedroom");
         }
     );
+    // Casting to an AirPlay 1 receiver: the player decodes and the receiver plays; and the
+    // receiver that wants a password.
+    let study = cast_device("5855ca1ae288", "Study", reborn_core::CastKind::AirPlay1).device;
+    let airplay = study.clone();
+    case!(
+        "96j-airplay-now-playing",
+        at(Screen::NowPlaying, ""),
+        move |ui, m| {
+            ui.accent = orange;
+            m.cast_target = reborn_core::CastTarget::of(airplay.clone());
+            m.output = AudioOutput::AirPlay(airplay.id.clone());
+        }
+    );
+    case!(
+        "96k-airplay-needs-password",
+        at(Screen::Cast, ""),
+        move |ui, _| {
+            ui.flash("This AirPlay device needs a password");
+        }
+    );
     // Playlists (Beta 6)
     let lists = || {
         let entry = |l: &str| reborn_core::playlist::PlaylistEntry {

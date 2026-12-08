@@ -411,3 +411,60 @@ Code: `reborn_platform::cast_http` (the server), `cast_play.rs::cast_local` (wha
 
 Previews: `target-previews/casting/{native,classic}/96g..96i` (Now Playing while casting, a refused-format note,
 the receiver-lost note).
+
+### AirPlay 1 output (step 4)
+
+Choosing an AirPlay 1 (RAOP) receiver on the Cast page makes it the player's output, like a Bluetooth switch:
+`AudioOutput::AirPlay(id)` beside Wired and Bluetooth. The player decodes, so ReplayGain, the equalizer and
+crossfade apply, and the receiver gets 44.1 kHz 16-bit stereo PCM. AirPlay 2 receivers stay listed but are not
+playable yet (a later step).
+
+- **Code:** `reborn-platform` `raop.rs` (the handshake) with `raop/{rtsp,sdp,rtp,alac,crypto,stream}.rs`; the app's
+  `airplay.rs` (the `Link`, the sink adapter and the runtime's cast rules); `SinkSpec::airplay` in `reborn-audio`.
+- **Handshake:** OPTIONS, ANNOUNCE (SDP: ALAC `352 0 16 40 10 14 2 255 0 0 44100`), SETUP (control and timing
+  ports), RECORD (RTP-Info, `Audio-Latency`), SET_PARAMETER (volume, progress), FLUSH, TEARDOWN, with an OPTIONS
+  keepalive every 15 s. No Apple-Challenge (receivers that insist on it are not used).
+- **Stream:** each 352-frame block is a verbatim ("escape") ALAC frame, 1412 bytes, so the sender does no
+  compression and the receiver's decoder gets the PCM bit for bit. RTP seq/timestamp, a sync packet every second,
+  a retransmit history answering resend requests, NTP timing replies. Encryption: unencrypted (`et` has 0) when the
+  receiver takes it; otherwise AES-128-CBC per packet under a key wrapped by RSA-OAEP with Apple's AirPort Express
+  public key (`et` 1). No other cipher is offered.
+- **Password:** a receiver whose TXT says `pw=true` (or the `sf` password bit), or that answers 401, is refused with
+  "This AirPlay device needs a password" and the player stays where it was.
+- **Latency:** receivers buffer about 2 s (the `Audio-Latency` they answer, else 88200 frames; limited to 0.25..5 s).
+  The sink's `delay()` is what was written and not yet heard (the pipe's queue and the receiver's buffer), so the
+  displayed position is what was sent minus the latency. Pause is a FLUSH with nothing sent after it; the PCM the
+  receiver had buffered but not played is kept and sent again on resume, so a pause loses no music. A skip flushes
+  the receiver, then sends the new frames. Gapless is one continuous RTP stream (the sink stays open between songs).
+- **Connection lives in the `Link`, not the sink:** a sink is opened and closed with every pause and stop; the
+  RTSP session stays up while the receiver is the output. The sink thread opens it (connecting takes a second or
+  two, within the sink open deadline); a failed open rolls the output back and says why.
+- **Volume:** the PCM is not scaled (`sink_volume()` is 100 and the sink `applies_volume`); the wheel sends
+  SET_PARAMETER `volume: <dB>` (0..100 maps to -30..0 dB, 0 is -144, mute). The receiver starts no louder than 40
+  (`START_VOLUME_CAP`) whatever the player's volume was; the player's own volume is saved at the start and restored
+  when the cast ends, however it ends.
+- **Equalizer:** an AirPlay output uses the Jack equalizer profile (`EqOutput::current`): there is no per-receiver
+  profile (a house has many receivers and none is headphones).
+- **Leaving:** Cast > This Player, a Bluetooth peer taking over, a failed start, or the receiver going. The output
+  returns to the automatic choice it had (Bluetooth headphones that are still ready, else the jack).
+- **Receiver lost:** the RTSP connection closed, or no timing request for 10 s (twice that when none ever came):
+  This Player, paused where it was, "Lost connection to <name>". Wi-Fi stays up while the output is a receiver
+  (`idle.rs`).
+- **Not saved:** a restart starts on the jack as ever; the target is not remembered across restarts.
+- **Host tool and real receiver test:** `cargo run -p reborn-platform --example raop_send -- <ip> <port> <file.wav>
+  [--rsa]` sends a 16-bit stereo 44.1 kHz WAV and waits for it to play out. Tested against shairport-sync 5.6.3
+  (classic, pipe backend, in a Docker container on a private network, never a household device): the 3-second
+  stereo tone came out as the same 529200 bytes, bit for bit, after 21973 frames of start silence; the receiver
+  logged the timing and sync traffic and the TEARDOWN.
+- **Not tried:** a real AirPort Express or Apple TV, a receiver with a password (401 is covered by the in-test
+  receiver), and the `--rsa` path against a receiver that insists on et=1 (the key wrapping is covered by an RSA
+  round trip with a generated key; Apple's public modulus is the published AirPort Express one and unverified here).
+- **Tests:** `raop/` unit tests (ALAC frame bit-exact against a string-of-bits reference, packet layouts, RTSP
+  parsing, SDP, the retransmit history, AES/RSA round trip, the latency math, the volume map) and the in-test fake
+  receiver (`fake_receiver_tests.rs`): handshake order, encryption key, 401 and 453, the music whole and in order
+  with syncs, delay, resend and timing replies, pause flush and rewind, skip discard, volume, progress, teardown and
+  a hang-up. App tests: `airplay.rs` (password and unsupported refusals, the session and its restore, which errors
+  end the cast, the sink spec); UI test for the output name and "Casting to".
+
+Previews: `target-previews/casting/{native,classic}/96j..96k` (Now Playing with an AirPlay output, the
+password-needed note).

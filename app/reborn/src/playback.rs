@@ -348,11 +348,18 @@ pub struct Playback {
  * are intentionally produced by FFmpeg as one transition result. */
 
 impl Playback {
-    pub fn spawn(log: Observer, cache: PathBuf) -> Result<Self, String> {
+    pub fn spawn(
+        log: Observer,
+        cache: PathBuf,
+        airplay: crate::airplay::Link,
+    ) -> Result<Self, String> {
         Self::with_sink(
             log,
             cache,
-            Box::new(|spec, log, id| {
+            Box::new(move |spec, log, id| {
+                if matches!(spec.output, AudioOutput::AirPlay(_)) {
+                    return Ok(Box::new(airplay.open()?) as Box<dyn AudioSink>);
+                }
                 let started = Instant::now();
                 let sink = open_with_retries(
                     || AlsaSink::open_spec(spec, log.clone(), id),

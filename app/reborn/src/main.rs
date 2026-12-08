@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod airplay;
 mod artwork;
 mod background;
 mod books;
@@ -358,6 +359,10 @@ struct Runtime {
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.
     remote: Option<cast_play::Remote>,
+    /// The AirPlay 1 receiver that is the output, shared with the sink thread.
+    airplay: airplay::Link,
+    /// When the AirPlay receiver was last told where the song is.
+    airplay_progress: Option<Instant>,
     radio_sequence: u64,
     /// What's New being fetched (Y2Linux #128), and whether it was asked for after an update.
     whats_new_reply:

@@ -56,8 +56,8 @@ pub(crate) struct Remote {
 
 /// Where the music was when the cast ended.
 pub(crate) struct Resume {
-    position_ms: u64,
-    playing: bool,
+    pub(crate) position_ms: u64,
+    pub(crate) playing: bool,
 }
 
 impl Remote {

@@ -206,6 +206,7 @@ fn output_name(output: &AudioOutput) -> Result<(String, bool), String> {
             }
             Ok((format!("bluealsa:DEV={address},PROFILE=a2dp"), false))
         }
+        AudioOutput::AirPlay(_) => Err("an AirPlay output has no ALSA device".into()),
     }
 }
 fn bluetooth_pcm_lease(

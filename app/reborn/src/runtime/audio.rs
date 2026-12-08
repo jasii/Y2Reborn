@@ -159,6 +159,9 @@ impl Runtime {
                     Some(pending.generation),
                 );
                 self.ui.flash(format!("Playback could not start: {error}"));
+                if airplay::receiver_error(&error) {
+                    self.airplay_start_failed(&error);
+                }
                 self.dirty.mark_render();
             }
         }
@@ -254,7 +257,8 @@ impl Runtime {
     }
     /// The software level: full for headphones that hold the volume.
     pub(crate) fn sink_volume(&self) -> u8 {
-        if self.bt_volume.device.is_some() {
+        // An AirPlay receiver holds the volume: the PCM goes out at full level.
+        if self.bt_volume.device.is_some() || matches!(self.model.output, AudioOutput::AirPlay(_)) {
             100
         } else {
             self.model.settings.volume

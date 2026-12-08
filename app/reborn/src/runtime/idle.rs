@@ -18,7 +18,9 @@ impl Runtime {
         let streaming = (playing
             && (self.model.current().is_some_and(|t| t.is_radio()) || self.navidrome_needs_wifi()))
             || self.navidrome_syncing()
-            || self.casting();
+            || self.casting()
+            // The receiver is on Wi-Fi for as long as the output is on it.
+            || matches!(self.model.output, AudioOutput::AirPlay(_));
         if streaming && self.wifi_idle_off {
             return self.wifi_idle_restore();
         }
@@ -247,6 +249,7 @@ impl Runtime {
             AudioOutput::Bluetooth(_) => "bluetooth",
             AudioOutput::Wired if self.speaker_route() => "speaker",
             AudioOutput::Wired => "wired",
+            AudioOutput::AirPlay(_) => "airplay",
         };
         if self.awake_published == Some((reason, output)) {
             return;

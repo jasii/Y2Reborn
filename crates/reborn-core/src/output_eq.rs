@@ -40,7 +40,10 @@ impl EqOutput {
                 name: name(address),
             },
             AudioOutput::Wired if speaker => Self::Speaker,
-            AudioOutput::Wired => Self::Jack,
+            // An AirPlay receiver plays the line-level (jack) equalizer: it is a receiver of
+            // its own that is not headphones, and a per-receiver equalizer would not be
+            // saved for the many receivers one house has.
+            AudioOutput::Wired | AudioOutput::AirPlay(_) => Self::Jack,
         }
     }
     /// The same output: Bluetooth by address in any letter case (`rebornctl output` takes what is

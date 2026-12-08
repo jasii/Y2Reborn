@@ -144,6 +144,10 @@ pub enum AudioOutput {
     #[default]
     Wired,
     Bluetooth(String),
+    /// An AirPlay 1 receiver on the network, by the id the Cast page lists it with. The player
+    /// decodes and applies the equalizer; the receiver gets 44.1 kHz stereo PCM over RAOP.
+    #[serde(rename = "airplay")]
+    AirPlay(String),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PcmFormat {
