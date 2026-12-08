@@ -1,6 +1,7 @@
 //! The sink thread ("audio"): opens, keeps and switches the sink and writes the PCM it is sent, with volume, balance, hold and the level meter.
 use super::click::{Click, CLICK_KEEP, LINGER};
 use super::*;
+use crate::airplay::AirPlaySink;
 use std::ops::ControlFlow;
 
 /// What the thread owns and shares with `Playback`.
@@ -21,6 +22,39 @@ pub(super) struct SinkWorker {
     pub(super) audio_state: Arc<Mutex<serde_json::Value>>,
     pub(super) meter: crate::meter::Meter,
     pub(super) factory: SinkFactory,
+    /// Opens the sink of a receiver on the network, which takes long: run on a thread of its own.
+    pub(super) remote_open: Option<RemoteOpener>,
+}
+
+/// How a sink for a receiver on the network is made.
+pub(crate) type RemoteOpener = Arc<dyn Fn() -> Result<AirPlaySink, String> + Send + Sync>;
+
+/// An open's number and what came of it.
+type Opened = (u64, Result<AirPlaySink, String>);
+
+/// What an Open command asked for, kept while the sink is being made.
+pub(super) struct Opening {
+    spec: SinkSpec,
+    id: u64,
+    fade_in: bool,
+    carried: Option<(f64, u32)>,
+    volume: u8,
+    wired: u64,
+    reply: SyncSender<Result<(), String>>,
+}
+
+/// The thread that makes a remote sink and says which open it was.
+struct RemoteOpen {
+    sequence: u64,
+    open: RemoteOpener,
+    done: SyncSender<Opened>,
+}
+
+impl RemoteOpen {
+    fn run(self) {
+        let result = (self.open)();
+        let _ = self.done.send((self.sequence, result));
+    }
 }
 
 impl SinkWorker {
@@ -68,6 +102,8 @@ impl SinkWorker {
             open_spec,
             kept,
             stop_seen: None,
+            opening: None,
+            sequence: 0,
         };
         while let ControlFlow::Continue(()) | ControlFlow::Break(Pass::Again) = self.pass(&mut st) {
         }
@@ -76,6 +112,7 @@ impl SinkWorker {
     /// One pass of the sink loop; `Break(Exit)` ends the thread, `Break(Again)` the pass.
     fn pass(&mut self, st: &mut Playing) -> ControlFlow<Pass> {
         self.wait_and_commands(st)?;
+        self.poll_opening(st);
         self.stopped(st);
         self.hold(st)?;
         self.receive(st)?;
@@ -102,9 +139,13 @@ impl SinkWorker {
         } else {
             None
         };
-        for cmd in idle_command.into_iter().chain(self.sr.try_iter()) {
+        // Drained first: handling a command may start an open, which needs `self` mutably.
+        let commands: Vec<SinkCommand> =
+            idle_command.into_iter().chain(self.sr.try_iter()).collect();
+        for cmd in commands {
             match cmd {
                 SinkCommand::Shutdown(reply) => {
+                    Self::cancel_opening(st);
                     drop(st.sink.take());
                     drop(st.kept.take());
                     let _ = reply.try_send(());
@@ -121,6 +162,7 @@ impl SinkWorker {
                         let _ = reply.try_send(Err("stale sink generation".into()));
                         continue;
                     }
+                    Self::cancel_opening(st);
                     if let Some(k) = keep_sink(
                         st.sink.take(),
                         st.open_spec.take(),
@@ -175,67 +217,25 @@ impl SinkWorker {
                                     }
                                 }
                             });
-                    let opened = match reused {
-                        Some(s) => reuse_kept(s, &spec),
-                        None => self.open_sink(&spec, id).map(|s| (s, false)),
+                    let open = Opening {
+                        spec,
+                        id,
+                        fade_in,
+                        carried,
+                        volume,
+                        wired,
+                        reply,
                     };
-                    match opened {
-                        Ok((s, reused)) => {
-                            let params = s.parameters();
-                            // A kept stream did not power the
-                            // amplifier up again: no level rise.
-                            let (ramp, fade) = opening_gain(
-                                volume,
-                                st.rate,
-                                params.level_raised && !reused,
-                                fade_in,
-                                carried,
-                            );
-                            st.gain = match fade {
-                                None if reused => {
-                                    VolumeRamp::fade_in(volume, st.rate, SWITCH_FADE_MS)
-                                }
-                                _ => ramp,
-                            };
-                            // #28: the speaker plays one channel.
-                            st.gain.mono(spec.speaker);
-                            if let Some((event, message, ms)) = fade {
-                                self.al.emit(
-                                    Level::Info,
-                                    "audio",
-                                    event,
-                                    message,
-                                    Some(id),
-                                    json!({"hp_level":params.hp_level_live,"fade_ms":ms}),
-                                );
-                            }
-                            if let Ok(mut value) = self.audio_state.lock() {
-                                if let Some(object) = value.as_object_mut() {
-                                    object.insert(
-                                        "alsa".into(),
-                                        serde_json::to_value(&params).unwrap_or_default(),
-                                    );
-                                    object.insert("output_rate".into(), json!(params.rate));
-                                    object.insert("output_format".into(), json!(params.format));
-                                }
-                            }
-                            if params.fallback && !reused {
-                                self.al.add("audio_sink_fallbacks", 1.);
-                            }
-                            st.open_spec = Some((spec, wired));
-                            st.sink = Some(s);
-                            self.al
-                                .health_set("audio", HealthState::Ok, true, "sink ready");
-                            let _ = reply.try_send(Ok(()));
+                    match reused {
+                        Some(s) => {
+                            let opened = reuse_kept(s, &open.spec);
+                            self.opened(st, open, opened);
                         }
-                        Err(e) => {
-                            self.al.health_set("audio", HealthState::Failed, true, &e);
-                            let _ = reply.try_send(Err(e));
-                        }
+                        None => self.begin_open(st, open),
                     }
-                    st.last_progress = Instant::now();
                 }
                 SinkCommand::Stop(reply) => {
+                    Self::cancel_opening(st);
                     st.sink = None;
                     st.kept = None;
                     st.pending = None;
@@ -248,6 +248,7 @@ impl SinkWorker {
                 }
                 SinkCommand::Click => {}
                 SinkCommand::Switch(reply) => {
+                    Self::cancel_opening(st);
                     if let Some(k) = keep_sink(
                         st.sink.take(),
                         st.open_spec.take(),
@@ -267,12 +268,168 @@ impl SinkWorker {
         ControlFlow::Continue(())
     }
 
+    /// The sink for an Open is made (or failed): the stream's state follows from it.
+    fn opened(
+        &mut self,
+        st: &mut Playing,
+        open: Opening,
+        opened: Result<(Box<dyn AudioSink>, bool), String>,
+    ) {
+        let Opening {
+            spec,
+            id,
+            fade_in,
+            carried,
+            volume,
+            wired,
+            reply,
+        } = open;
+        match opened {
+            Ok((s, reused)) => {
+                let params = s.parameters();
+                // A kept stream did not power the
+                // amplifier up again: no level rise.
+                let (ramp, fade) = opening_gain(
+                    volume,
+                    st.rate,
+                    params.level_raised && !reused,
+                    fade_in,
+                    carried,
+                );
+                st.gain = match fade {
+                    None if reused => VolumeRamp::fade_in(volume, st.rate, SWITCH_FADE_MS),
+                    _ => ramp,
+                };
+                // #28: the speaker plays one channel.
+                st.gain.mono(spec.speaker);
+                if let Some((event, message, ms)) = fade {
+                    self.al.emit(
+                        Level::Info,
+                        "audio",
+                        event,
+                        message,
+                        Some(id),
+                        json!({"hp_level":params.hp_level_live,"fade_ms":ms}),
+                    );
+                }
+                if let Ok(mut value) = self.audio_state.lock() {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "alsa".into(),
+                            serde_json::to_value(&params).unwrap_or_default(),
+                        );
+                        object.insert("output_rate".into(), json!(params.rate));
+                        object.insert("output_format".into(), json!(params.format));
+                    }
+                }
+                if params.fallback && !reused {
+                    self.al.add("audio_sink_fallbacks", 1.);
+                }
+                st.open_spec = Some((spec, wired));
+                st.sink = Some(s);
+                self.al
+                    .health_set("audio", HealthState::Ok, true, "sink ready");
+                let _ = reply.try_send(Ok(()));
+            }
+            Err(e) => {
+                self.al.health_set("audio", HealthState::Failed, true, &e);
+                let _ = reply.try_send(Err(e));
+            }
+        }
+        st.last_progress = Instant::now();
+    }
+
+    /// Open the sink for `open`. A receiver on the network (AirPlay) connects for a second or
+    /// two: that happens on a thread of its own and the answer is taken in `poll_opening`, so
+    /// the audio thread keeps answering Stop and Shutdown meanwhile. Anything else opens here.
+    fn begin_open(&mut self, st: &mut Playing, open: Opening) {
+        let remote = match (&open.spec.output, &self.remote_open) {
+            (AudioOutput::AirPlay(_), Some(remote)) => Some(Arc::clone(remote)),
+            _ => None,
+        };
+        let Some(remote) = remote else {
+            let opened = self
+                .open_sink(&open.spec, open.id)
+                .map(|sink| (sink, false));
+            self.opened(st, open, opened);
+            return;
+        };
+        let (done, answer) = sync_channel(1);
+        st.sequence += 1;
+        let sequence = st.sequence;
+        let worker = RemoteOpen {
+            sequence,
+            open: remote,
+            done,
+        };
+        if let Err(error) = thread::Builder::new()
+            .name("audio-open".into())
+            .spawn(move || worker.run())
+        {
+            let error = error.to_string();
+            self.al
+                .health_set("audio", HealthState::Failed, true, &error);
+            let _ = open.reply.try_send(Err(error));
+            return;
+        }
+        st.opening = Some((open, answer, sequence));
+    }
+
+    /// The answer of an open on its thread, when it is there. An answer to an open that was
+    /// replaced or stopped meanwhile (another sequence) is dropped.
+    fn poll_opening(&mut self, st: &mut Playing) {
+        let Some((_, answer, sequence)) = st.opening.as_ref() else {
+            return;
+        };
+        let (got, expected) = match answer.try_recv() {
+            Ok(got) => (got, *sequence),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                if let Some((open, _, _)) = st.opening.take() {
+                    let _ = open.reply.try_send(Err("audio worker unavailable".into()));
+                }
+                return;
+            }
+        };
+        if got.0 != expected {
+            return;
+        }
+        let Some((open, _, _)) = st.opening.take() else {
+            return;
+        };
+        if st.generation != self.se.load(Ordering::Acquire) {
+            let _ = open.reply.try_send(Err("stale sink generation".into()));
+            return;
+        }
+        let opened = got.1.map(|sink| {
+            (
+                super::dac_volume::engage(
+                    Box::new(sink) as Box<dyn AudioSink>,
+                    &self.sink_volume,
+                    &self.sink_balance,
+                    &self.al,
+                    open.id,
+                ),
+                false,
+            )
+        });
+        self.opened(st, open, opened);
+    }
+
+    /// An open still on its thread ends with the command that replaces or stops it.
+    fn cancel_opening(st: &mut Playing) {
+        if let Some((open, _, _)) = st.opening.take() {
+            let _ = open.reply.try_send(Err("stale sink generation".into()));
+        }
+    }
+
     /// Stopped or replaced: the sink waits for the next stream; a kept sink closes when its time is up.
     fn stopped(&mut self, st: &mut Playing) {
         // Stopped or replaced: the sink waits for the next stream
         // (a Stop closes it, as does the time running out).
         let current = self.se.load(Ordering::Acquire);
         if st.generation != current {
+            Self::cancel_opening(st);
             if let Some(k) = keep_sink(
                 st.sink.take(),
                 st.open_spec.take(),
@@ -845,6 +1002,10 @@ pub(super) struct Playing {
     correlation: u64,
     generation: u64,
     sink: Option<Box<dyn AudioSink>>,
+    /// A sink being made on a thread of its own: what was asked, where the answer comes, and
+    /// which open it is (an answer of another sequence is dropped).
+    opening: Option<(Opening, Receiver<Opened>, u64)>,
+    sequence: u64,
 }
 
 impl Playing {
@@ -852,6 +1013,9 @@ impl Playing {
     /// most a second, for the heartbeat), 10 ms while clicks play in it or while a kept Bluetooth
     /// sink needs its silence (`bridge`).
     fn idle_wait(&self) -> Duration {
+        if self.opening.is_some() {
+            return Duration::from_millis(10);
+        }
         let wait = self.kept.as_ref().map_or(Duration::from_secs(1), |k| {
             k.until
                 .saturating_duration_since(Instant::now())

@@ -7,17 +7,21 @@
 //! screen. A receiver that is lost or closed leaves the player paused on This Player.
 //!
 //! Local files are given to the receiver by `cast_http` (a small server on the Wi-Fi address);
-//! Navidrome songs and stations are given as the address the receiver fetches itself.
+//! so are Navidrome songs and their covers, which `cast_http` fetches from the server itself:
+//! the receiver never gets an address with the account's sign-in in it. Stations are given as
+//! the address the receiver fetches itself.
 use crate::runtime::{art_owner_of, keeps_art};
 use crate::*;
 use reborn_core::{CastDevice, CastTarget};
 use reborn_platform::cast_formats::{self, StreamPlan};
-use reborn_platform::cast_http::{Served, Server};
+use reborn_platform::cast_http::{Served, Server, COVER, COVER_PLAYABLE};
 use reborn_platform::chromecast::{
     Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Status, Timing,
     Worker,
 };
+use reborn_platform::navidrome::StreamQuality;
 use reborn_platform::navidrome_stream::{self, Song};
+use reborn_platform::subsonic::Client;
 use reborn_platform::subsonic::StreamOptions;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -124,7 +128,18 @@ impl Runtime {
         self.remote.is_some()
     }
 
-    fn cast_send(&mut self, request: Request) {
+    /// The player's own volume while a receiver (Chromecast or AirPlay) has the music: the
+    /// wheel's level is the receiver's, and this is what is kept.
+    pub(crate) fn cast_local_volume(&self) -> Option<u8> {
+        self.remote
+            .as_ref()
+            .map(|remote| remote.local_volume)
+            .or_else(|| self.airplay.local_volume())
+    }
+
+    /// Send to the receiver. Returns whether it is still the target: a worker that stopped ends
+    /// the cast (`cast_lost`) and the caller must not write the state of a cast that is over.
+    fn cast_send(&mut self, request: Request) -> bool {
         let failed = self
             .remote
             .as_ref()
@@ -132,6 +147,7 @@ impl Runtime {
         if failed {
             self.cast_lost(Loss::Disconnected("the cast worker stopped".into()));
         }
+        self.remote.is_some()
     }
 
     /// The receiver `device` is chosen: stop here, connect, and carry on there.
@@ -158,6 +174,7 @@ impl Runtime {
         let name = device.name.clone();
         let Some(remote) = Remote::spawn(device, address, volume) else {
             self.model.cast_target = CastTarget::ThisPlayer;
+            self.model.playback = PlaybackState::Paused;
             self.ui.flash(format!("Can't reach {name}"));
             self.dirty.mark_both();
             return;
@@ -280,7 +297,7 @@ impl Runtime {
         if track.is_radio() {
             self.cast_station(track, &mut media)?;
         } else if let Some(song) = Song::of(track) {
-            Self::cast_navidrome(track, &song, &mut media)?;
+            self.cast_navidrome(track, &song, entry, &mut media)?;
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
@@ -306,35 +323,30 @@ impl Runtime {
         Ok(())
     }
 
-    fn cast_navidrome(track: &Track, song: &Song, media: &mut Media) -> Result<(), String> {
+    /// A Navidrome song: the receiver is given `cast_http`'s address for it and for its cover;
+    /// the server's address (with the sign-in) stays here.
+    fn cast_navidrome(
+        &self,
+        track: &Track,
+        song: &Song,
+        entry: u64,
+        media: &mut Media,
+    ) -> Result<(), String> {
         let setup = navidrome_stream::setup().ok_or("Sign in to Navidrome to play this song")?;
-        let plan = cast_formats::navidrome(&song.suffix, track.bitrate, setup.quality);
-        let (options, content_type) = match plan {
-            StreamPlan::Original { content_type } => (
-                StreamOptions {
-                    format: Some("raw".into()),
-                    ..StreamOptions::default()
-                },
-                content_type,
-            ),
-            StreamPlan::Convert {
-                format,
-                kbps,
-                content_type,
-            } => (
-                StreamOptions {
-                    format: Some(format.into()),
-                    max_bit_rate: Some(kbps),
-                    ..StreamOptions::default()
-                },
-                content_type,
-            ),
-        };
-        media.url = setup.client.stream_url(&song.id, &options);
-        media.content_type = content_type.into();
-        media
-            .images
-            .push(setup.client.cover_art_url(&song.id, Some(COVER_SIZE)));
+        let server = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.server.as_ref())
+            .ok_or("Connect to Wi-Fi to cast this song")?;
+        navidrome_media(
+            &setup.client,
+            setup.quality,
+            server,
+            track,
+            song,
+            entry,
+            media,
+        );
         Ok(())
     }
 
@@ -349,10 +361,9 @@ impl Runtime {
                         id,
                         suffix: track.codec.clone(),
                     });
+                // Why the server's stream cannot be had (not signed in, no Wi-Fi) is said as it is.
                 return match song {
-                    Some(song) => {
-                        Self::cast_navidrome(track, &song, media).map_err(|_| refused.message())
-                    }
+                    Some(song) => self.cast_navidrome(track, &song, entry, media),
                     None => Err(refused.message()),
                 };
             }
@@ -365,13 +376,7 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this song")?;
-        server.add(
-            entry,
-            Served {
-                path: track.path.clone(),
-                playable,
-            },
-        );
+        server.add(entry, Served::file(track.path.clone(), playable));
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
         Ok(())
@@ -433,15 +438,17 @@ impl Runtime {
         remote.asks(autoplay);
         let epoch = remote.epoch;
         self.cast_retain();
-        self.cast_send(Request::Load {
+        let sent = self.cast_send(Request::Load {
             epoch,
             load: Box::new(load),
         });
-        self.model.playback = if autoplay {
-            PlaybackState::Buffering
-        } else {
-            PlaybackState::Paused
-        };
+        if sent {
+            self.model.playback = if autoplay {
+                PlaybackState::Buffering
+            } else {
+                PlaybackState::Paused
+            };
+        }
         self.model.reopening = false;
         self.paused_at = None;
         self.art &= !skipped && keeps_art(self.art_owner, art_owner_of(&self.model));
@@ -462,7 +469,7 @@ impl Runtime {
         remote.next = wanted;
         let epoch = remote.epoch;
         self.cast_retain();
-        self.cast_send(Request::Next { epoch, next });
+        let _ = self.cast_send(Request::Next { epoch, next });
     }
 
     // ---------------------------------------------------------------- the transport
@@ -472,7 +479,7 @@ impl Runtime {
         if let Some(remote) = self.remote.as_mut() {
             remote.asks(false);
         }
-        self.cast_send(Request::Pause);
+        let _ = self.cast_send(Request::Pause);
         self.model.playback = PlaybackState::Paused;
         self.dirty.mark_both();
         self.checkpoint();
@@ -488,8 +495,9 @@ impl Runtime {
         if let Some(remote) = self.remote.as_mut() {
             remote.asks(true);
         }
-        self.cast_send(Request::Play);
-        self.model.playback = PlaybackState::Buffering;
+        if self.cast_send(Request::Play) {
+            self.model.playback = PlaybackState::Buffering;
+        }
         self.dirty.mark_both();
         Ok(())
     }
@@ -503,7 +511,7 @@ impl Runtime {
                 *at = Instant::now();
             }
         }
-        self.cast_send(Request::Seek(position));
+        let _ = self.cast_send(Request::Seek(position));
     }
 
     /// The wheel while casting: the receiver's volume, not the player's.
@@ -513,7 +521,7 @@ impl Runtime {
         if let Some(remote) = self.remote.as_mut() {
             remote.volume_sent = Some(Instant::now());
         }
-        self.cast_send(Request::Volume(f32::from(volume) / 100.0));
+        let _ = self.cast_send(Request::Volume(f32::from(volume) / 100.0));
         self.ui.show_volume();
         self.dirty.mark_render();
         self.dirty.mark_persistence();
@@ -698,6 +706,61 @@ impl Runtime {
     }
 }
 
+/// What the receiver is told of a Navidrome song: `server`'s addresses for the stream and the
+/// cover, which it fetches from `client`'s server on the receiver's behalf.
+fn navidrome_media(
+    client: &Client,
+    quality: StreamQuality,
+    server: &Server,
+    track: &Track,
+    song: &Song,
+    entry: u64,
+    media: &mut Media,
+) {
+    // The scan's codec for a Navidrome song is the file's suffix: only a codec that is
+    // more than that says what is inside an `.m4a`.
+    let codec = if track.codec == song.suffix {
+        ""
+    } else {
+        track.codec.as_str()
+    };
+    let plan = cast_formats::navidrome(&song.suffix, codec, track.bitrate, quality);
+    let (options, content_type) = match plan {
+        StreamPlan::Original { content_type } => (
+            StreamOptions {
+                format: Some("raw".into()),
+                ..StreamOptions::default()
+            },
+            content_type,
+        ),
+        StreamPlan::Convert {
+            format,
+            kbps,
+            content_type,
+        } => (
+            StreamOptions {
+                format: Some(format.into()),
+                max_bit_rate: Some(kbps),
+                ..StreamOptions::default()
+            },
+            content_type,
+        ),
+    };
+    let playable = cast_formats::playable_of(content_type);
+    let stream = client.stream_url(&song.id, &options);
+    server.add(entry, Served::stream(client.clone(), stream, playable));
+    media.url = server.url(entry, &playable);
+    media.content_type = content_type.into();
+    let cover = client.cover_art_url(&song.id, Some(COVER_SIZE));
+    server.add(
+        COVER | entry,
+        Served::stream(client.clone(), cover, COVER_PLAYABLE),
+    );
+    media
+        .images
+        .push(server.url(COVER | entry, &COVER_PLAYABLE));
+}
+
 /// The address a receiver is reached at.
 pub(crate) fn socket_of(address: std::net::Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(address), port)
@@ -735,6 +798,52 @@ mod tests {
             entry: 1,
             state,
             position_ms,
+        }
+    }
+
+    #[test]
+    fn a_navidrome_song_reaches_the_receiver_without_the_sign_in() {
+        let client = Client::new("http://music.example", "joe", "slt123", "tok456").unwrap();
+        let upstream = client.stream_url("al-1", &StreamOptions::default());
+        assert!(upstream.contains("u=joe"));
+        let server = Server::start(std::net::Ipv4Addr::LOCALHOST).unwrap();
+        let track = Track {
+            codec: "flac".into(),
+            ..Track::default()
+        };
+        let song = Song {
+            id: "al-1".into(),
+            suffix: "flac".into(),
+        };
+        let mut media = Media::default();
+        navidrome_media(
+            &client,
+            StreamQuality::default(),
+            &server,
+            &track,
+            &song,
+            7,
+            &mut media,
+        );
+        let sent: Vec<&String> = std::iter::once(&media.url).chain(&media.images).collect();
+        assert_eq!(sent.len(), 2);
+        for url in sent {
+            assert!(
+                url.starts_with(&format!("http://{}/", server.address())),
+                "{url}"
+            );
+            for param in [
+                "u=",
+                "t=",
+                "s=",
+                "p=",
+                "joe",
+                "tok456",
+                "slt123",
+                "music.example",
+            ] {
+                assert!(!url.contains(param), "{param} in {url}");
+            }
         }
     }
 

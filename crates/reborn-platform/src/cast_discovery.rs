@@ -370,22 +370,64 @@ fn airplay2(features: u64) -> bool {
 }
 
 impl Directory {
-    /// Take in the records of a response; whether anything new was learnt.
-    pub fn absorb(&mut self, records: Vec<Record>) -> bool {
+    /// Take in the records of a response; whether anything new was learnt. Only what answers
+    /// our questions is kept: the pointers of the three services, then the service and text
+    /// records of the instances they name, then the addresses of the hosts those name. Whatever
+    /// else a response carries is dropped, so the directory cannot grow beyond the instances of
+    /// the three services.
+    pub fn absorb(&mut self, mut records: Vec<Record>) -> bool {
+        let rank = |data: &Data| match data {
+            Data::Ptr(_) => 0,
+            Data::Srv { .. } | Data::Txt(_) => 1,
+            Data::A(_) => 2,
+        };
+        records.sort_by_key(|record| rank(&record.data));
         let mut changed = false;
         for record in records {
             let key = record.name.key();
             changed |= match record.data {
                 Data::Ptr(instance) => self.absorb_ptr(&record.name, instance, record.ttl),
-                Data::Srv { port, target } => {
+                Data::Srv { port, target } if self.is_instance(&key) => {
                     let new = (target, port);
                     self.services.insert(key, new.clone()) != Some(new)
                 }
-                Data::Txt(txt) => self.texts.insert(key, txt.clone()) != Some(txt),
-                Data::A(address) => self.addresses.insert(key, address) != Some(address),
+                Data::Txt(txt) if self.is_instance(&key) => {
+                    self.texts.insert(key, txt.clone()) != Some(txt)
+                }
+                Data::A(address) if self.is_host(&key) => {
+                    self.addresses.insert(key, address) != Some(address)
+                }
+                Data::Srv { .. } | Data::Txt(_) | Data::A(_) => false,
             };
         }
+        self.prune();
         changed
+    }
+
+    fn is_instance(&self, key: &str) -> bool {
+        self.instances
+            .values()
+            .flatten()
+            .any(|instance| instance.key() == key)
+    }
+
+    fn is_host(&self, key: &str) -> bool {
+        self.services
+            .iter()
+            .any(|(instance, (target, _))| target.key() == key && self.is_instance(instance))
+    }
+
+    /// Forget what no instance heard of refers to any more (a goodbye, a host that changed).
+    fn prune(&mut self) {
+        let instances: Vec<String> = self.instances.values().flatten().map(Name::key).collect();
+        self.services.retain(|key, _| instances.contains(key));
+        self.texts.retain(|key, _| instances.contains(key));
+        let hosts: Vec<String> = self
+            .services
+            .values()
+            .map(|(target, _)| target.key())
+            .collect();
+        self.addresses.retain(|key, _| hosts.contains(key));
     }
 
     fn absorb_ptr(&mut self, service: &Name, instance: Name, ttl: u32) -> bool {
@@ -576,8 +618,43 @@ pub fn query_due(sent: u32, elapsed: Duration) -> bool {
     elapsed >= Duration::from_secs(at)
 }
 
+/// The length of the prefix of the network `bind` is on, from the routing table text
+/// (`/proc/net/route`: the on-link route with the longest mask that contains `bind`).
+pub fn prefix_of(table: &str, bind: Ipv4Addr) -> Option<u8> {
+    // The kernel writes each address as the number its bytes make on a little-endian machine.
+    let hex = |text: &str| u32::from_str_radix(text, 16).ok().map(u32::swap_bytes);
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            let (destination, gateway, mask) = (
+                hex(columns.get(1)?)?,
+                hex(columns.get(2)?)?,
+                hex(columns.get(7)?)?,
+            );
+            let on_link = gateway == 0 && mask != 0;
+            (on_link && u32::from(bind) & mask == destination & mask)
+                .then(|| mask.count_ones() as u8)
+        })
+        .max()
+}
+
+/// The prefix length used when the routing table cannot say: a home network.
+const DEFAULT_PREFIX: u8 = 24;
+
+/// Whether `sender` is on the network of `bind` (`prefix` bits of address in common).
+pub fn on_link(sender: Ipv4Addr, bind: Ipv4Addr, prefix: u8) -> bool {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(prefix.min(32)))
+        .unwrap_or(0);
+    u32::from(sender) & mask == u32::from(bind) & mask
+}
+
 /// An open scan: a socket on the Wi-Fi address and what it has heard.
 pub struct Scanner {
+    bind: Ipv4Addr,
+    prefix: u8,
     socket: UdpSocket,
     directory: Directory,
     started: Instant,
@@ -590,7 +667,13 @@ impl Scanner {
     pub fn open(bind: Ipv4Addr, now: Instant) -> io::Result<Scanner> {
         let socket = UdpSocket::bind(SocketAddrV4::new(bind, 0))?;
         socket.set_multicast_ttl_v4(255)?;
+        let prefix = std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .and_then(|table| prefix_of(&table, bind))
+            .unwrap_or(DEFAULT_PREFIX);
         Ok(Scanner {
+            bind,
+            prefix,
             socket,
             directory: Directory::default(),
             started: now,
@@ -638,7 +721,15 @@ impl Scanner {
             }
             self.socket.set_read_timeout(Some(left))?;
             match self.socket.recv_from(&mut buffer) {
-                Ok((length, _)) => {
+                Ok((length, from)) => {
+                    // A response from outside the network of the Wi-Fi interface is not one.
+                    let local = match from {
+                        SocketAddr::V4(from) => on_link(*from.ip(), self.bind, self.prefix),
+                        SocketAddr::V6(_) => false,
+                    };
+                    if !local {
+                        continue;
+                    }
                     if let Some(records) = buffer.get(..length).and_then(parse) {
                         changed |= self.directory.absorb(records);
                     }
@@ -1068,5 +1159,60 @@ mod tests {
         // Other receivers on the network may answer the query as well.
         let devices = scanner.directory().devices();
         assert!(devices.iter().any(|d| d.name == "Porch"));
+    }
+
+    #[test]
+    fn only_the_records_that_answer_the_questions_are_kept() {
+        let mut directory = Directory::default();
+        // Records of names nobody asked about, and a pointer of a service we do not look for.
+        for round in 0..20 {
+            let mut stray_packet = Packet::default();
+            for n in 0..20 {
+                let stray = Name::instance_for_test(CAST_SERVICE, &format!("S-{round}-{n}"));
+                stray_packet.srv(&stray, 1, &format!("s-{round}-{n}.local"));
+                stray_packet.txt(&stray, &[("fn", "Stray")]);
+                stray_packet.a(&format!("s-{round}-{n}.local"), [10, 0, 0, 1]);
+            }
+            assert!(!hear(&mut directory, stray_packet.finish()));
+        }
+        let mut p = Packet::default();
+        let other = Name::instance_for_test("_http._tcp.local", "Printer");
+        p.ptr("_http._tcp.local", &other);
+        // The addresses come before the pointer in the packet: the order does not matter.
+        let instance = Name::instance_for_test(CAST_SERVICE, "Cast-3");
+        p.a("cast-3.local", [10, 0, 0, 3]);
+        p.txt(&instance, &[("fn", "Den"), ("id", "def")]);
+        p.srv(&instance, 8009, "cast-3.local");
+        p.ptr(CAST_SERVICE, &instance);
+        assert!(hear(&mut directory, p.finish()));
+        assert!(directory.services.len() <= 1);
+        assert!(directory.texts.len() <= 1);
+        assert!(directory.addresses.len() <= 1);
+        let devices = directory.devices();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Den");
+        // A goodbye takes its records along.
+        let mut bye = Packet::default();
+        bye.record(&Name::dotted(CAST_SERVICE), TYPE_PTR, 0, |q| {
+            q.name(&instance)
+        });
+        assert!(hear(&mut directory, bye.finish()));
+        assert!(directory.services.is_empty() && directory.addresses.is_empty());
+    }
+
+    #[test]
+    fn a_sender_must_be_on_the_network_of_the_wi_fi_address() {
+        let bind = Ipv4Addr::new(192, 168, 1, 20);
+        assert!(on_link(Ipv4Addr::new(192, 168, 1, 77), bind, 24));
+        assert!(!on_link(Ipv4Addr::new(192, 168, 2, 77), bind, 24));
+        assert!(on_link(Ipv4Addr::new(192, 168, 2, 77), bind, 16));
+        assert!(!on_link(Ipv4Addr::new(8, 8, 8, 8), bind, 24));
+        assert!(on_link(Ipv4Addr::new(1, 2, 3, 4), bind, 0));
+        let table =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+            wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(prefix_of(table, bind), Some(24));
+        assert_eq!(prefix_of(table, Ipv4Addr::new(10, 0, 0, 5)), None);
     }
 }

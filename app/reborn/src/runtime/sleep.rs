@@ -79,9 +79,7 @@ impl Runtime {
             self.db.prepare_sleep(Duration::from_secs(2))?;
             self.model.platform.snapshot.sleep.phase =
                 reborn_core::platform::SleepPhase::SleepPreparing;
-            self.model
-                .checkpoint(&self.root.join("state/session.json"))
-                .map_err(|e| e.to_string())?;
+            self.write_session().map_err(|e| e.to_string())?;
             self.held_since = None;
             self.seek_until = None;
             self.playback.stop_and_wait(self.model.generation)?;

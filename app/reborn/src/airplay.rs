@@ -1,5 +1,5 @@
-//! The AirPlay output (1 and 2): the player decodes, applies the equalizer, ReplayGain and crossfade,
-//! and sends the PCM to a receiver over RAOP (`reborn_platform::raop`).
+//! The AirPlay output (1 and 2): the player decodes, applies the equalizer, ReplayGain and
+//! crossfade, and sends the PCM to a receiver over RAOP (`reborn_platform::raop`).
 //!
 //! The connection to the receiver lives in a [`Link`], not in the sink: a sink is opened and
 //! closed with every pause and stop, while the receiver stays connected for as long as it is the
@@ -11,6 +11,7 @@ use reborn_audio::{AudioSink, Parameters, SinkSpec};
 use reborn_core::{CastDevice, PcmFormat};
 use reborn_platform::raop::airplay2 as two;
 use reborn_platform::raop::{self, Pipe, Stream, Support, Target};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{MutexGuard, PoisonError};
 
 /// What the player says when a receiver wants a password.
@@ -60,6 +61,8 @@ impl Receiver {
 
 /// A receiver the player is connected to, or about to be.
 struct Session {
+    /// Which `begin` made it: a connection that finishes for an older session is not this one's.
+    generation: u64,
     device: CastDevice,
     target: Receiver,
     stream: Option<Arc<Stream>>,
@@ -76,6 +79,21 @@ pub(crate) struct Ended {
     pub(crate) before: AudioOutput,
 }
 
+/// Writes the AirPlay 2 pairings to their file.
+struct PairingWriter {
+    pairings: Arc<Mutex<two::Store>>,
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl PairingWriter {
+    fn run(self) {
+        let written = locked(&self.pairings).save();
+        if let Err(error) = written {
+            locked(&self.notes).push(format!("could not save the pairing: {error}"));
+        }
+    }
+}
+
 /// The receiver shared by the runtime and the sink thread.
 #[derive(Clone)]
 pub(crate) struct Link {
@@ -84,6 +102,8 @@ pub(crate) struct Link {
     pairings: Arc<Mutex<two::Store>>,
     /// Things worth a log line that happened on the sink thread.
     notes: Arc<Mutex<Vec<String>>>,
+    /// The number of the last session begun.
+    generations: Arc<AtomicU64>,
 }
 
 impl Default for Link {
@@ -107,12 +127,25 @@ impl Link {
             session: Arc::default(),
             pairings: Arc::new(Mutex::new(store)),
             notes: Arc::default(),
+            generations: Arc::default(),
         }
     }
 
-    /// Keep the pairing made with the receiver `id`.
-    pub(crate) fn keep_pairing(&self, id: &str, pairing: two::Pairing) -> std::io::Result<()> {
-        locked(&self.pairings).insert(id, pairing)
+    /// Keep the pairing made with the receiver `id`: it is known at once and written to the file
+    /// on a thread of its own, so the player does not wait for the card. A failed write is said
+    /// in the notes.
+    pub(crate) fn keep_pairing(&self, id: &str, pairing: two::Pairing) {
+        locked(&self.pairings).put(id, pairing);
+        let writer = PairingWriter {
+            pairings: Arc::clone(&self.pairings),
+            notes: Arc::clone(&self.notes),
+        };
+        let started = std::thread::Builder::new()
+            .name("airplay-pairings".into())
+            .spawn(move || writer.run());
+        if let Err(error) = started {
+            locked(&self.notes).push(format!("could not save the pairing: {error}"));
+        }
     }
 
     /// What the sink thread has to say, once.
@@ -138,7 +171,9 @@ impl Link {
         local_volume: u8,
         before: AudioOutput,
     ) {
+        let generation = self.generations.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         *locked(&self.session) = Some(Session {
+            generation,
             device,
             target,
             stream: None,
@@ -175,6 +210,13 @@ impl Link {
             .map(|session| session.device.clone())
     }
 
+    /// The player's own volume, while a session runs.
+    pub(crate) fn local_volume(&self) -> Option<u8> {
+        locked(&self.session)
+            .as_ref()
+            .map(|session| session.local_volume)
+    }
+
     /// The wheel: the receiver's volume, 0 to 100 (a receiver not connected yet starts at it).
     pub(crate) fn set_volume(&self, percent: u8) {
         if let Some(session) = locked(&self.session).as_mut() {
@@ -204,11 +246,12 @@ impl Link {
     /// A sink on the receiver, connecting first when there is no connection yet. Runs on the
     /// sink thread: connecting takes a second or two.
     pub(crate) fn open(&self) -> Result<AirPlaySink, String> {
-        let (id, target, existing) = {
+        let (id, generation, target, existing) = {
             let session = locked(&self.session);
             let session = session.as_ref().ok_or("AirPlay is not the output")?;
             (
                 session.device.id.clone(),
+                session.generation,
                 session.target.clone(),
                 session.stream.clone(),
             )
@@ -221,9 +264,15 @@ impl Link {
                     Receiver::One(one) => connect_one(one)?,
                     Receiver::Two(two) => self.connect_two(&id, two)?,
                 });
+                // The receiver may have been switched while this connected: the stream belongs to
+                // the session it was made for (same receiver, same `begin`) or to none.
                 match locked(&self.session).as_mut() {
-                    Some(session) => session.stream = Some(stream.clone()),
-                    None => {
+                    Some(session)
+                        if session.generation == generation && session.device.id == id =>
+                    {
+                        session.stream = Some(stream.clone());
+                    }
+                    _ => {
                         stream.close();
                         return Err("AirPlay is not the output".into());
                     }

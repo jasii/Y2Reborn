@@ -119,17 +119,11 @@ impl Saved {
             .unwrap_or_default()
     }
 
-    /// Write `.tmp`, then rename, so a power cut never leaves half a file.
+    /// Written the way the session is: a flushed temporary, renamed over the file, the folder
+    /// flushed, so a power cut leaves the old file or the new one.
     fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(
-            &tmp,
-            serde_json::to_vec(self).map_err(std::io::Error::other)?,
-        )?;
-        fs::rename(tmp, path)
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        reborn_core::atomic_write(path, &bytes)
     }
 }
 
@@ -392,6 +386,15 @@ impl Runtime {
                 self.fail("cast", error);
                 if let Err(error) = self.airplay_leave() {
                     self.fail("cast", error);
+                }
+                // The rollback of the failed switch may bring back the target of before, and
+                // a receiver that was left is gone: the music is on This Player, paused.
+                self.model.cast_target = CastTarget::ThisPlayer;
+                if let Some(resume) = resume {
+                    self.cast_resume_local(crate::cast_play::Resume {
+                        position_ms: resume.position_ms,
+                        playing: false,
+                    });
                 }
             }
             self.dirty.mark_both();

@@ -528,3 +528,25 @@ retransmit, latency, volume and loss handling (`raop/stream.rs` is shared; `Ciph
 
 Previews: `target-previews/casting/{native,classic}/96l..96o` (the code entry, a wrong code, pairing refused, Now
 Playing on an AirPlay 2 device).
+
+### Review fixes (casting)
+
+A review pass over the Chromecast, HTTP, discovery and AirPlay code.
+
+- **Credentials:** a Navidrome track and its cover are proxied through `cast_http` (a spawned curl) under the random
+  token path; the receiver never sees the Subsonic `u=`, `t=`, `s=` or `p=` parameters. A test checks the LOAD URL.
+- **Persistence:** the cast target file is written by `atomic_write` (temp, fsync, rename, directory fsync); a failed
+  `airplay_begin` rolls the target back; the receiver's volume is never saved into `settings.volume`; the AirPlay
+  pairing store is saved off the main loop and keeps entries it cannot parse verbatim.
+- **Chromecast:** a spawn failure leaves playback Paused; the Navidrome sign-in error is kept; Buffering and Paused are
+  written only while the remote is still there; `set_next` without a media session is queued; a LOAD times out with a
+  Failed event; the in-flight flag clears only on a status for the pending load. Bitrate 0 on m4a no longer chooses
+  the Original path (it could send ALAC).
+- **HTTP and discovery:** the 503 goes out on its own short-lived thread, the head is read under a total deadline,
+  `Interrupted` reads retry; discovery drops senders off the local subnet and records that do not answer a query, and
+  caps its maps.
+- **AirPlay:** bplist has a node budget and a depth limit; RTSP lines and header counts are bounded; a stream result
+  carries the device and a generation, so a stale one is dropped after a receiver switch; the pairing `Debug` redacts
+  keys; SRP rejects u = 0; the AP2 requests echo the Session header; a failed thread start stops and joins the
+  threads already running; a flush waits at most 100 ms; the pacer and resend answers send without holding the core
+  lock; the long open runs on its own worker with a request sequence, not on the audio thread.

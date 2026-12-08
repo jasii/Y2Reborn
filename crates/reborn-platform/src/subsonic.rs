@@ -761,6 +761,27 @@ impl Client {
         self.url("getCoverArt", &params)
     }
 
+    /// Start curl on a [`stream_url`](Self::stream_url) or
+    /// [`cover_art_url`](Self::cover_art_url): the body comes out of the child's stdout. The
+    /// address (and the sign-in in it) stays inside the player; the caller kills the child when
+    /// it is done with it.
+    pub fn open_stream(&self, url: &str) -> Result<Child, Error> {
+        if !http_url(url) {
+            return Err(Error::InvalidUrl);
+        }
+        let mut command = curl_command(&self.curl);
+        command
+            .arg("--fail")
+            .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
+            .args(["--speed-time", &STALL_SECONDS.to_string()])
+            .arg("--")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.spawn().map_err(|e| Error::Tool(e.to_string()))
+    }
+
     /// Fetch a [`stream_url`](Self::stream_url) or [`download_url`](Self::download_url) to
     /// `dest`: written as `<dest>.part` (resumed when one is left over), then renamed.
     /// `cancel` stops it early and keeps the partial file; `progress` gets the bytes so far.

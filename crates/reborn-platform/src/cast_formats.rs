@@ -51,6 +51,20 @@ fn by_extension(extension: &str) -> Option<Playable> {
     })
 }
 
+/// The `Playable` for a content type of a [`StreamPlan`]: what the server hands out is served
+/// under the extension that goes with it.
+pub fn playable_of(content_type: &'static str) -> Playable {
+    let extension = match content_type {
+        "audio/mp4" => "m4a",
+        "audio/aac" => "aac",
+        "audio/flac" => "flac",
+        "audio/ogg" => "ogg",
+        "audio/wav" => "wav",
+        _ => "mp3",
+    };
+    playable(content_type, extension)
+}
+
 /// How a format is named in "Can't cast <format> files".
 fn label_of(codec: &str, extension: &str) -> String {
     let name = match codec {
@@ -121,8 +135,14 @@ pub enum StreamPlan {
 const ALAC_FROM_KBPS: u64 = 400;
 
 /// The stream to ask for. The Navidrome quality setting applies; an original the receiver
-/// cannot play (ALAC, APE, WavPack, AIFF, anything unknown) becomes MP3 320.
-pub fn navidrome(suffix: &str, bitrate_bps: u64, quality: StreamQuality) -> StreamPlan {
+/// cannot play (ALAC, APE, WavPack, AIFF, anything unknown) becomes MP3 320. An `.m4a` whose
+/// bit rate is not known is converted too, unless `codec` (when the scan named one) says AAC.
+pub fn navidrome(
+    suffix: &str,
+    codec: &str,
+    bitrate_bps: u64,
+    quality: StreamQuality,
+) -> StreamPlan {
     if let Some((format, kbps)) = quality.transcode() {
         let content_type = if format == "mp3" {
             "audio/mpeg"
@@ -137,7 +157,9 @@ pub fn navidrome(suffix: &str, bitrate_bps: u64, quality: StreamQuality) -> Stre
     }
     let suffix = suffix.to_ascii_lowercase();
     let is_m4a = matches!(suffix.as_str(), "m4a" | "mp4" | "m4b");
-    let content_type = if is_m4a && bitrate_bps / 1000 <= ALAC_FROM_KBPS {
+    let aac = codec.eq_ignore_ascii_case("aac");
+    let known_low = codec.is_empty() && (1..=ALAC_FROM_KBPS * 1000).contains(&bitrate_bps);
+    let content_type = if is_m4a && (aac || known_low) {
         Some("audio/mp4")
     } else if is_m4a {
         None
@@ -229,7 +251,7 @@ mod tests {
     #[test]
     fn navidrome_songs_follow_the_quality_and_convert_what_a_receiver_cannot_play() {
         let q = StreamQuality::Original;
-        let plan = |suffix, kbps: u64, q| navidrome(suffix, kbps * 1000, q);
+        let plan = |suffix, kbps: u64, q| navidrome(suffix, "", kbps * 1000, q);
         assert_eq!(
             plan("flac", 900, q),
             StreamPlan::Original {
@@ -256,6 +278,15 @@ mod tests {
         ] {
             assert_eq!(plan(suffix, kbps, q), mp3, "{suffix}");
         }
+        // Without a bit rate an `.m4a` is converted, unless the scan says AAC.
+        assert_eq!(navidrome("m4a", "", 0, q), mp3);
+        assert_eq!(navidrome("m4a", "alac", 256_000, q), mp3);
+        assert_eq!(
+            navidrome("m4a", "aac", 0, q),
+            StreamPlan::Original {
+                content_type: "audio/mp4"
+            }
+        );
         assert_eq!(
             plan("flac", 900, StreamQuality::Mp3128),
             StreamPlan::Convert {

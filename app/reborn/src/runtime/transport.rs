@@ -3,6 +3,19 @@ use super::{art_owner_of, keeps_art};
 use crate::*;
 
 impl Runtime {
+    /// Write the session. While music goes to a receiver the wheel's level is the receiver's:
+    /// the player's own level is what is kept.
+    pub(crate) fn write_session(&mut self) -> std::io::Result<()> {
+        let path = self.root.join("state/session.json");
+        let Some(local) = self.cast_local_volume() else {
+            return self.model.checkpoint(&path);
+        };
+        let shown = std::mem::replace(&mut self.model.settings.volume, local);
+        let written = self.model.checkpoint(&path);
+        self.model.settings.volume = shown;
+        written
+    }
+
     pub(crate) fn checkpoint(&mut self) {
         // Where the playing audiobook is, with every session checkpoint.
         self.save_book();
@@ -11,7 +24,7 @@ impl Runtime {
         if self.playback.has_pending_start() || self.pending_reconfiguration.is_some() {
             return;
         }
-        if let Err(e) = self.model.checkpoint(&self.root.join("state/session.json")) {
+        if let Err(e) = self.write_session() {
             self.dirty.checkpoint_failed();
             self.log.emit(
                 Level::Warn,

@@ -324,6 +324,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             } else {
                 items_of(body)
             };
+            // A receiver that never answers the load.
+            if urls.iter().any(|u| u.contains("mute")) {
+                return true;
+            }
             if urls.iter().any(|u| u.contains("bad")) {
                 let failed = json!({"type": "LOAD_FAILED", "requestId": request});
                 return reply(stream, "web-1", ns, failed);
@@ -406,6 +410,7 @@ fn quick() -> Timing {
         missed_limit: 3,
         launch_timeout: Duration::from_secs(5),
         advance_timeout: Duration::from_millis(400),
+        load_timeout: Duration::from_secs(5),
     }
 }
 
@@ -607,6 +612,64 @@ fn a_different_next_song_starts_the_receiver_queue_again_where_it_is() {
     assert!((30.0..40.0).contains(&start), "start {start}");
     // The app is not launched twice.
     assert_eq!(h.fake.got("LAUNCH").len(), 1);
+}
+
+#[test]
+fn a_next_song_set_before_the_first_status_is_inserted_when_it_comes() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    // The app is not up yet: there is no media session to insert into.
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(2, "two")),
+    });
+    h.until(is_playing(1));
+    let inserts = h.fake.wait_for("QUEUE_INSERT", 1);
+    assert_eq!(inserts.len(), 1);
+    let items = inserts[0].body["items"].as_array().unwrap();
+    assert_eq!(items[0]["media"]["metadata"]["title"], json!("two"));
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+}
+
+#[test]
+fn a_load_the_receiver_never_answers_fails_after_the_timeout() {
+    let timing = Timing {
+        load_timeout: Duration::from_millis(300),
+        ..quick()
+    };
+    let h = Harness::start(timing);
+    h.send(load(item(4, "mute"), None, 0));
+    let event = h.until(|e| matches!(e, Event::Failed { .. }));
+    assert!(matches!(event, Event::Failed { entry: 4, .. }), "{event:?}");
+}
+
+#[test]
+fn a_status_of_the_old_media_does_not_answer_a_load_in_flight() {
+    let timing = Timing {
+        load_timeout: Duration::from_millis(600),
+        ..quick()
+    };
+    let h = Harness::start(timing);
+    h.send(load(item(1, "one"), Some(item(2, "two")), 0));
+    h.until(is_playing(1));
+    // The next song is loaded, but the receiver does not answer; the old song's status comes.
+    h.send(load(item(3, "mute"), Some(item(2, "two")), 0));
+    h.fake.wait_for("QUEUE_LOAD", 2);
+    let old = json!({"type": "MEDIA_STATUS", "requestId": 0, "status": [{
+        "mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 55.0,
+        "currentItemId": 1, "media": {"contentId": media("one").url}}]});
+    h.fake.act(Act::Raw(CastMessage::text(
+        "web-1",
+        msg::SENDER,
+        msg::NS_MEDIA,
+        old.to_string(),
+    )));
+    let quiet = h.none_within(Duration::from_millis(300), |e| {
+        matches!(e, Event::Status(_) | Event::Advanced { .. })
+    });
+    assert!(quiet, "the old media's status was taken for the answer");
+    let event = h.until(|e| matches!(e, Event::Failed { .. }));
+    assert!(matches!(event, Event::Failed { entry: 3, .. }), "{event:?}");
 }
 
 #[test]

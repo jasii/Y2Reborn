@@ -5,7 +5,7 @@ use super::pairing::Pairing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Where the file is, under the player's root.
@@ -54,17 +54,32 @@ impl Entry {
     }
 }
 
+/// The file. An entry that cannot be read (written by a newer player, or damaged) stays a plain
+/// value, so a save writes it back as it was.
 #[derive(Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
-    devices: BTreeMap<String, Entry>,
+    devices: BTreeMap<String, serde_json::Value>,
 }
 
 /// The pairings of this player.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Store {
     path: PathBuf,
     devices: BTreeMap<String, Pairing>,
+    /// The entries of the file that are not pairings this player can read, kept verbatim.
+    unread: BTreeMap<String, serde_json::Value>,
+}
+
+/// The keys are left out of a log or a panic message: only the ids are shown.
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("devices", &self.devices.keys().collect::<Vec<_>>())
+            .field("unread", &self.unread.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Store {
@@ -78,12 +93,26 @@ impl Store {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let devices = file
-            .devices
-            .iter()
-            .filter_map(|(id, entry)| Some((id.clone(), entry.pairing()?)))
-            .collect();
-        Store { path, devices }
+        let mut devices = BTreeMap::new();
+        let mut unread = BTreeMap::new();
+        for (id, value) in file.devices {
+            let pairing = serde_json::from_value::<Entry>(value.clone())
+                .ok()
+                .and_then(|entry| entry.pairing());
+            match pairing {
+                Some(pairing) => {
+                    devices.insert(id, pairing);
+                }
+                None => {
+                    unread.insert(id, value);
+                }
+            }
+        }
+        Store {
+            path,
+            devices,
+            unread,
+        }
     }
 
     /// The pairing with the receiver `id`.
@@ -91,52 +120,37 @@ impl Store {
         self.devices.get(id)
     }
 
+    /// Keep `pairing` for `id` (replacing one) without writing the file ([`Store::save`]).
+    pub fn put(&mut self, id: &str, pairing: Pairing) {
+        self.unread.remove(id);
+        self.devices.insert(id.to_owned(), pairing);
+    }
+
     /// Keep `pairing` for `id` (replacing one) and write the file.
     pub fn insert(&mut self, id: &str, pairing: Pairing) -> io::Result<()> {
-        self.devices.insert(id.to_owned(), pairing);
+        self.put(id, pairing);
         self.save()
     }
 
     /// Forget the pairing with `id` (it no longer verifies) and write the file.
     pub fn remove(&mut self, id: &str) -> io::Result<()> {
-        if self.devices.remove(id).is_some() {
+        if self.devices.remove(id).is_some() || self.unread.remove(id).is_some() {
             self.save()?;
         }
         Ok(())
     }
 
-    /// Write `.tmp` (readable by the owner only), then rename, so a power cut never leaves half
-    /// a file.
-    fn save(&self) -> io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+    /// Write the file the way the session is written: a private temporary, flushed, renamed
+    /// over it, the folder flushed, so a power cut never leaves half a file.
+    pub fn save(&self) -> io::Result<()> {
+        let mut devices: BTreeMap<String, serde_json::Value> = self.unread.clone();
+        for (id, pairing) in &self.devices {
+            let entry = serde_json::to_value(Entry::of(pairing)).map_err(io::Error::other)?;
+            devices.insert(id.clone(), entry);
         }
-        let file = File {
-            devices: self
-                .devices
-                .iter()
-                .map(|(id, pairing)| (id.clone(), Entry::of(pairing)))
-                .collect(),
-        };
-        let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut out = open_private(&tmp)?;
-            out.write_all(&bytes)?;
-            out.sync_all()?;
-        }
-        fs::rename(tmp, &self.path)
+        let bytes = serde_json::to_vec(&File { devices }).map_err(io::Error::other)?;
+        reborn_core::atomic_write(&self.path, &bytes)
     }
-}
-
-fn open_private(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
 }
 
 #[cfg(test)]
@@ -202,6 +216,31 @@ mod tests {
         )
         .unwrap();
         assert!(Store::load(&root).get("a").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_is_written_back_as_it_was() {
+        let root = scratch("verbatim");
+        fs::create_dir_all(root.join("state")).unwrap();
+        let odd = r#"{"identifier":"x","seed":"zz","future":[1,2]}"#;
+        fs::write(
+            root.join(FILE),
+            format!(r#"{{"devices":{{"old":{odd},"also":7}}}}"#),
+        )
+        .unwrap();
+        let mut store = Store::load(&root);
+        assert!(store.get("old").is_none());
+        assert!(!format!("{store:?}").contains("zz"));
+        store.insert("new", pairing(3)).unwrap();
+        let text = fs::read_to_string(root.join(FILE)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["devices"]["old"]["future"], serde_json::json!([1, 2]));
+        assert_eq!(value["devices"]["also"], serde_json::json!(7));
+        assert!(Store::load(&root).get("new").is_some());
+        store.remove("old").unwrap();
+        let text = fs::read_to_string(root.join(FILE)).unwrap();
+        assert!(!text.contains("future") && text.contains("also"));
         let _ = fs::remove_dir_all(&root);
     }
 

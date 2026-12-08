@@ -11,6 +11,10 @@ pub const ANSWER_TIME: Duration = Duration::from_secs(3);
 /// The largest answer body accepted.
 const MAX_BODY: usize = 64 * 1024;
 
+/// The longest line of an answer, and the most header lines.
+const MAX_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+
 /// A request, without its `CSeq` and `Session` (the client adds them).
 pub struct Request<'a> {
     pub method: &'a str,
@@ -69,10 +73,19 @@ fn bad(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.to_owned())
 }
 
+/// One line of at most [`MAX_LINE`] bytes (0 at the end of the stream).
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
+    let read = reader.by_ref().take(MAX_LINE as u64).read_line(line)?;
+    if read == MAX_LINE && !line.ends_with('\n') {
+        return Err(bad("a line of the answer is too long"));
+    }
+    Ok(read)
+}
+
 /// The next answer from `reader`: the status line, the headers and a body of `Content-Length`.
 pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    if read_line(reader, &mut line)? == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let mut parts = line.trim_end().splitn(3, ' ');
@@ -86,16 +99,18 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
         .ok_or_else(|| bad("no status code"))?;
     let reason = parts.next().unwrap_or("").to_owned();
     let mut headers = Vec::new();
+    let mut lines = 0;
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if read_line(reader, &mut line)? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let text = line.trim_end();
         if text.is_empty() {
             break;
         }
-        if headers.len() >= 64 {
+        lines += 1;
+        if lines > MAX_HEADERS {
             return Err(bad("too many headers"));
         }
         if let Some((name, value)) = text.split_once(':') {
@@ -262,5 +277,22 @@ mod tests {
         assert!(read_response(&mut BufReader::new(big.as_bytes())).is_err());
         let short = "RTSP/1.0 200 OK\r\nContent-Length: 9\r\n\r\nabc";
         assert!(read_response(&mut BufReader::new(short.as_bytes())).is_err());
+    }
+
+    #[test]
+    fn a_runaway_line_or_a_flood_of_header_lines_is_refused() {
+        // A line that never ends: refused at the limit instead of read to the end.
+        let endless = format!("RTSP/1.0 200 OK\r\nX: {}", "a".repeat(MAX_LINE * 4));
+        assert!(read_response(&mut BufReader::new(endless.as_bytes())).is_err());
+        let status_line = "a".repeat(MAX_LINE * 2);
+        assert!(read_response(&mut BufReader::new(status_line.as_bytes())).is_err());
+        // Lines with no colon count too.
+        let flood = format!(
+            "RTSP/1.0 200 OK\r\n{}\r\n",
+            "junk\r\n".repeat(MAX_HEADERS + 1)
+        );
+        assert!(read_response(&mut BufReader::new(flood.as_bytes())).is_err());
+        let fine = format!("RTSP/1.0 200 OK\r\n{}\r\n", "X: 1\r\n".repeat(MAX_HEADERS));
+        assert!(read_response(&mut BufReader::new(fine.as_bytes())).is_ok());
     }
 }

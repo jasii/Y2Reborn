@@ -44,7 +44,7 @@ pub trait Peer {
 }
 
 /// What a pairing with one receiver leaves: our identity and the receiver's key.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Pairing {
     /// Our name in the pairing: a UUID.
     pub identifier: String,
@@ -54,6 +54,17 @@ pub struct Pairing {
     pub accessory_public: [u8; 32],
     /// The receiver's name in the pairing (its `pi`, a UUID, or its device id).
     pub accessory_id: Vec<u8>,
+}
+
+/// The keys are left out: a pairing is never shown in a log or a panic message.
+impl std::fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairing")
+            .field("identifier", &self.identifier)
+            .field("seed", &"<redacted>")
+            .field("accessory_public", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 fn text(error: String) -> Error {

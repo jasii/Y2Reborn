@@ -30,7 +30,7 @@ mod sink;
 mod stream;
 use decode::DecodeWorker;
 use media_state::*;
-use output::SinkWorker;
+use output::{RemoteOpener, SinkWorker};
 use sink::*;
 use stream::*;
 const LEVEL_RAISE_FADE_MS: u32 = 2000;
@@ -353,9 +353,14 @@ impl Playback {
         cache: PathBuf,
         airplay: crate::airplay::Link,
     ) -> Result<Self, String> {
-        Self::with_sink(
+        let remote: RemoteOpener = {
+            let airplay = airplay.clone();
+            Arc::new(move || airplay.open())
+        };
+        Self::with_remote_sink(
             log,
             cache,
+            Some(remote),
             Box::new(move |spec, log, id| {
                 if matches!(spec.output, AudioOutput::AirPlay(_)) {
                     return Ok(Box::new(airplay.open()?) as Box<dyn AudioSink>);
@@ -389,9 +394,19 @@ impl Playback {
             }),
         )
     }
+
+    #[cfg(test)]
     pub(crate) fn with_sink(
         log: Observer,
         cache: PathBuf,
+        factory: SinkFactory,
+    ) -> Result<Self, String> {
+        Self::with_remote_sink(log, cache, None, factory)
+    }
+    fn with_remote_sink(
+        log: Observer,
+        cache: PathBuf,
+        remote_open: Option<RemoteOpener>,
         factory: SinkFactory,
     ) -> Result<Self, String> {
         let (dt, dr) = sync_channel::<DecodeCommand>(4);
@@ -473,6 +488,7 @@ impl Playback {
             audio_state,
             meter,
             factory,
+            remote_open,
         };
         thread::Builder::new()
             .name("audio".into())
