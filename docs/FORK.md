@@ -38,6 +38,10 @@ Reborn links Linux-only libraries (D-Bus, DRM, ALSA, FFmpeg), so it does not bui
 `rust-toolchain.toml` plus the dev libraries) and runs `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings -A clippy::unnecessary_cast` and `cargo test --workspace --locked --no-fail-fast`.
 
+The Y2Linux code-quality ratchet must also pass (no unsafe, unwrap/expect, allow or long-line regressions). It keys
+paths on a directory named `Y2Reborn`, so run it against this branch through that checkout, then restore main:
+`cd /Users/macserver/Y2Reborn && git checkout -q --detach feat/navidrome && cd /Users/macserver/Y2Linux && python3 tools/development/code-quality.py; cd /Users/macserver/Y2Reborn && git checkout -q main`.
+
 ## Known container test failures
 
 The clean upstream checkout (376aa2db) fails the same way in the container, so these are not caused by the fork.

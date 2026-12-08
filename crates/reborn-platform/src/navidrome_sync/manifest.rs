@@ -209,16 +209,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     while !at.exists() {
         at = at.parent()?;
     }
-    let c = std::ffi::CString::new(at.as_os_str().as_encoded_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `c` is a valid NUL-terminated path and `stat` is a properly sized, writable buffer.
-    let rc = unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: statvfs returned 0, so it filled the whole struct.
-    let stat = unsafe { stat.assume_init() };
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    crate::free_bytes(at).ok()
 }
 
 // ---------------------------------------------------------------------- index
