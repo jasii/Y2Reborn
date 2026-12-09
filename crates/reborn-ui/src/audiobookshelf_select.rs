@@ -1,6 +1,7 @@
 //! What Select does on the Audiobookshelf browse pages, their menus, search and paging.
 use crate::audiobookshelf_browse::{
-    named, AbsBook, AbsData, AbsEntry, AbsProgress, AbsRead, CONTINUE_LISTENING, OFFLINE,
+    named, AbsBook, AbsData, AbsEntry, AbsProgress, AbsRead, DownloadState, CONTINUE_LISTENING,
+    OFFLINE,
 };
 use crate::*;
 use reborn_core::{audiobookshelf_play, AbsSort, AudiobookshelfRequest as Request, BookStart};
@@ -110,6 +111,10 @@ impl Ui {
                 return self.abs_set_finished(m, None, key == "abs_finish")
             }
             "abs_hide" => return self.abs_hide(m, None),
+            "abs_download" | "abs_undownload" => {
+                return self.abs_download(m, None, key == "abs_download")
+            }
+            "abs_cancel_downloads" => return Effect::Audiobookshelf(Request::CancelDownloads),
             "abs_play" => return self.abs_play(m, None, BookStart::Resume),
             "abs_restart" => return self.abs_play(m, None, BookStart::Beginning),
             _ => {
@@ -166,12 +171,33 @@ impl Ui {
         let Some(item) = id else {
             return Effect::None;
         };
-        if !self.online() {
+        // A book on the player plays without the network.
+        let on_player = self.abs.downloads.state(&item) == DownloadState::Done;
+        if !on_player && !self.online() {
             self.flash(OFFLINE);
             return Effect::None;
         }
         Self::go(m, Screen::NowPlaying, "");
         Effect::PlayBook(audiobookshelf_play::book_key(&item), start)
+    }
+
+    /// Download a book, or take it (or its waiting download) off the player.
+    fn abs_download(&mut self, m: &mut AppModel, row: Option<&str>, download: bool) -> Effect {
+        let id = row
+            .and_then(book_id_of_key)
+            .or_else(|| book_id(&m.navigation.filter));
+        let Some(item) = id else {
+            return Effect::None;
+        };
+        if !download {
+            return Effect::Audiobookshelf(Request::RemoveDownload { item });
+        }
+        let title = self
+            .abs
+            .find_book(&item)
+            .map(|b| b.title.clone())
+            .unwrap_or_default();
+        Effect::Audiobookshelf(Request::Download { item, title })
     }
 
     /// Take a book off Continue Listening.
@@ -201,6 +227,7 @@ impl Ui {
             return Vec::new();
         };
         let mut rows = play_rows(book);
+        rows.extend(download_rows(self, book));
         let finished = book.progress.as_ref().is_some_and(|p| p.finished);
         rows.push(if finished {
             Item::new("Mark Not Finished", "abs_unfinish")
@@ -229,6 +256,9 @@ impl Ui {
                 self.abs_set_finished(m, Some(key), choice == "abs_finish")
             }
             "abs_hide" => self.abs_hide(m, Some(key)),
+            "abs_download" | "abs_undownload" => {
+                self.abs_download(m, Some(key), choice == "abs_download")
+            }
             "abs_play" => self.abs_play(m, Some(key), BookStart::Resume),
             "abs_restart" => self.abs_play(m, Some(key), BookStart::Beginning),
             _ => Effect::None,
@@ -365,6 +395,24 @@ pub(crate) fn play_rows(book: &AbsBook) -> Vec<Item> {
     rows
 }
 
+/// Download, or Remove Download for a book on the player, or Cancel Download for one on its way.
+/// A podcast downloads by its episodes.
+pub(crate) fn download_rows(ui: &Ui, book: &AbsBook) -> Vec<Item> {
+    if book.podcast {
+        return Vec::new();
+    }
+    vec![match ui.abs.downloads.state(&book.id) {
+        DownloadState::None => Item::new("Download", "abs_download"),
+        DownloadState::Waiting => {
+            Item::new("Cancel Download", "abs_undownload").with_secondary("Waiting")
+        }
+        DownloadState::Running(percent) => {
+            Item::new("Cancel Download", "abs_undownload").with_secondary(format!("{percent} %"))
+        }
+        DownloadState::Done => Item::new("Remove Download", "abs_undownload"),
+    }]
+}
+
 /// A book with progress that Continue Listening still shows.
 pub(crate) fn on_continue_listening(progress: Option<&AbsProgress>) -> bool {
     progress.is_some_and(|p| !p.hidden && !p.finished && p.percent > 0)
@@ -420,6 +468,7 @@ pub(crate) fn title(m: &AppModel) -> String {
         Some(AbsRead::Collections) => "Collections".into(),
         Some(AbsRead::Playlists) => "Playlists".into(),
         Some(AbsRead::Episodes) => "Latest Episodes".into(),
+        Some(AbsRead::Downloaded) => "Downloaded".into(),
         _ => "Audiobookshelf".into(),
     }
 }

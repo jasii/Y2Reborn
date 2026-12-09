@@ -336,6 +336,7 @@ pub(crate) fn run() -> Result<(), String> {
         navidrome: navidrome::Navidrome::load(&root),
         audiobookshelf: audiobookshelf::Audiobookshelf::load(&root),
         abs_play: audiobookshelf_play::AbsPlay::load(&root),
+        abs_local: audiobookshelf_local::AbsLocal::load(&root),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -1010,7 +1011,9 @@ impl MainLoop {
                         url.strip_prefix(reborn_ui::audiobookshelf_browse::COVER_PREFIX)
                     {
                         let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
-                        if let Some(file) = rt.audiobookshelf.cover(online, &cache, key, what) {
+                        let file = crate::audiobookshelf_downloads::local_cover(what)
+                            .or_else(|| rt.audiobookshelf.cover(online, &cache, key, what));
+                        if let Some(file) = file {
                             jobs.push(artwork::Job {
                                 thumb: key,
                                 art: artwork::Art::Logo(file),
@@ -1676,6 +1679,7 @@ impl MainLoop {
         rt.navidrome_tick();
         rt.audiobookshelf_tick();
         rt.abs_play_tick();
+        rt.abs_local_tick();
         rt.cast_tick();
         rt.cast_play_tick();
         rt.airplay_tick();

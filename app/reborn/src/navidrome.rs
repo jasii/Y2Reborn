@@ -338,7 +338,7 @@ pub struct Navidrome {
     sync: Option<sync::Handle>,
     sync_status: sync::Status,
     /// Songs or playlists changed: the library is to be scanned again.
-    rescan_wanted: bool,
+    pub(crate) rescan_wanted: bool,
     /// Plays reported to the server (`navidrome_plays`).
     pub(crate) plays: crate::navidrome_plays::Plays,
 }
@@ -729,6 +729,7 @@ impl Runtime {
             .sync
             .as_ref()
             .is_some_and(sync::Handle::active)
+            || self.abs_downloading()
     }
 
     /// What the sync worker said: the progress line, what is on the player, notices and the

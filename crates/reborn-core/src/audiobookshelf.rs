@@ -81,6 +81,8 @@ pub enum AbsRead {
     /// The bookmarks of a book.
     Bookmarks(String),
     Search(String),
+    /// The books on the player: read from the player, not the server.
+    Downloaded,
 }
 
 impl AbsRead {
@@ -105,6 +107,7 @@ impl AbsRead {
             Self::Book(id) => format!("book:{id}"),
             Self::Bookmarks(id) => format!("bookmarks:{id}"),
             Self::Search(query) => format!("search:{query}"),
+            Self::Downloaded => "downloaded".into(),
         }
     }
 
@@ -136,6 +139,7 @@ impl AbsRead {
             "book" => Self::Book(id()),
             "bookmarks" => Self::Bookmarks(id()),
             "search" => Self::Search(id()),
+            "downloaded" => Self::Downloaded,
             _ => return None,
         })
     }
@@ -189,6 +193,7 @@ mod tests {
             AbsRead::Book("li_1".into()),
             AbsRead::Bookmarks("li_1".into()),
             AbsRead::Search("dune: part".into()),
+            AbsRead::Downloaded,
         ];
         for read in reads {
             let key = read.key();
