@@ -152,7 +152,7 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | s7 | Podcasts | s5 | merged | audiobookshelf-s7 |
 | s8 | Playlists, collections, smart continue | s5 | merged | audiobookshelf-s8 |
 | s9 | Stats | s3 | merged | audiobookshelf-s9 |
-| s10 | Docs + device qualification | s1-s9 | todo | |
+| s10 | Docs + device qualification | s1-s9 | building | audiobookshelf-s10 |
 
 Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 
@@ -168,3 +168,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 - 2026-12-08 s9 merged (stats; days are UTC; numbers not yet compared with the web UI).
 - 2026-12-08 s7 merged. Episodes download to Podcasts/<Podcast>/<Episode>/; scanner treats Podcasts/Podcast folders as book folders (out of Music). Auto-download keeps newest 3 unplayed (constant), only prunes its own downloads.
 - 2026-12-08 s8 merged (fixes: superseded continue answers still save refreshed tokens; duplicate playlist entries no longer loop). Limits: remove from playlist only via picker toggle; failed list change not rolled back; runtime continue state machine has no automated test.
+- 2026-12-08 integration check: workspace fmt/clippy/tests clean except known container failures; previews render. Fix in s10: FORK.md section for s1, 3 long test lines. Joseph: live test against homelab read-only; device: I build the image, Joseph flashes.
