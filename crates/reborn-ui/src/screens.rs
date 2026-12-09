@@ -119,6 +119,10 @@ fn native_screen(
         | Screen::LastFm
         | Screen::Navidrome
         | Screen::Audiobookshelf
+        | Screen::JellyfinAccount
+        | Screen::PlexAccount
+        | Screen::ImmichAccount
+        | Screen::SubWaveAccount
         | Screen::ErrorReports
         | Screen::Update => views_settings::screen(c, ui, m, tracks, interactive),
         Screen::Playlists | Screen::Playlist => {
@@ -209,6 +213,10 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::LastFm => keys!("lastfm"),
         Screen::Navidrome => keys!("navidrome"),
         Screen::Audiobookshelf => keys!("audiobookshelf"),
+        Screen::JellyfinAccount => keys!("jellyfin"),
+        Screen::PlexAccount => keys!("plex"),
+        Screen::ImmichAccount => keys!("immich"),
+        Screen::SubWaveAccount => keys!("subwave_account"),
         Screen::NavidromeRoot => keys!("navidrome_library"),
         Screen::NavidromeArtists => keys!("navidrome_artists"),
         Screen::NavidromeArtist => keys!("navidrome_artist"),
@@ -826,6 +834,10 @@ fn in_settings(screen: Screen) -> bool {
             | Screen::LastFm
             | Screen::Navidrome
             | Screen::Audiobookshelf
+            | Screen::JellyfinAccount
+            | Screen::PlexAccount
+            | Screen::ImmichAccount
+            | Screen::SubWaveAccount
             | Screen::Update
             | Screen::TimeZone
             | Screen::DateTime
@@ -895,6 +907,10 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::Navidrome | Screen::NavidromeRoot => "Navidrome".into(),
         Screen::Audiobookshelf if filter == crate::ABS_LIBRARIES => "Libraries".into(),
         Screen::Audiobookshelf => "Audiobookshelf".into(),
+        Screen::JellyfinAccount => "Jellyfin".into(),
+        Screen::PlexAccount => "Plex".into(),
+        Screen::ImmichAccount => "Immich".into(),
+        Screen::SubWaveAccount => "SUB/WAVE".into(),
         Screen::NavidromeArtists => "Artists".into(),
         Screen::NavidromeAlbums => "Albums".into(),
         Screen::NavidromePlaylists => "Playlists".into(),

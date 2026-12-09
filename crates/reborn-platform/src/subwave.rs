@@ -531,6 +531,12 @@ struct FeedSong {
     /// When the song went on air (epoch milliseconds, seconds or an RFC 3339 text).
     #[serde(rename = "startedAt", deserialize_with = "started")]
     started_at: Option<u64>,
+    /// SubWave's own name for when the song went on air (epoch seconds).
+    #[serde(deserialize_with = "started")]
+    timestamp: Option<u64>,
+    /// The song's length in seconds.
+    #[serde(deserialize_with = "tolerant")]
+    duration: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -553,6 +559,8 @@ pub enum OnAir {
         song_id: Option<String>,
         /// When the song went on air, in milliseconds since 1970, when the feed says.
         started_at_ms: Option<u64>,
+        /// The song's length in milliseconds, when the feed says.
+        duration_ms: Option<u64>,
     },
     /// The DJ talks (a segment, a jingle): there is no song.
     Segment { dj: String, show: String },
@@ -580,7 +588,11 @@ pub fn parse_feed(station: &Saved, body: &[u8]) -> Result<Option<OnAir>, String>
             album: song.album.unwrap_or_default(),
             cover: song.subsonic_id.as_deref().map(|id| station.cover_url(id)),
             song_id: song.subsonic_id,
-            started_at_ms: song.started_at,
+            started_at_ms: song.started_at.or(song.timestamp),
+            duration_ms: song
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.)
+                .map(|d| (d * 1000.) as u64),
         })
     } else if !dj.is_empty() {
         Some(OnAir::Segment { dj, show })
@@ -809,8 +821,20 @@ mod tests {
                 cover: Some("https://radio.example.com/api/cover/0cT%20Z".into()),
                 song_id: Some("0cT Z".into()),
                 started_at_ms: Some(1_720_000_000_000),
+                duration_ms: Some(170_000),
             })
         );
+        // SubWave names the start `timestamp`, in seconds.
+        let subwave = br#"{"nowPlaying":{"title":"Baby","artist":"Breakbot","subsonic_id":"7K",
+            "timestamp":1796805839,"duration":410}}"#;
+        assert!(matches!(
+            parse_feed(&station(), subwave),
+            Ok(Some(OnAir::Song {
+                started_at_ms: Some(1_796_805_839_000),
+                duration_ms: Some(410_000),
+                ..
+            }))
+        ));
         let jingle = br#"{"nowPlaying":{"title":"station id"},"dj":{"name":"Indigo"},
             "activeShow":{"name":"Deep Field"}}"#;
         assert_eq!(

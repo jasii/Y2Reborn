@@ -1142,6 +1142,12 @@ pub enum ConfirmAction {
     NavidromeSignOut,
     /// Settings > Audiobookshelf > Sign Out.
     AudiobookshelfSignOut,
+    /// Settings > Jellyfin > Sign Out.
+    JellyfinSignOut,
+    /// Settings > Plex > Sign Out.
+    PlexSignOut,
+    /// Settings > Immich > Sign Out.
+    ImmichSignOut,
     DeletePlaylist,
     /// Take every song out of a playlist (Y2Linux #103).
     ClearPlaylist,

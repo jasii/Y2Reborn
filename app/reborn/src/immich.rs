@@ -124,6 +124,11 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 dest,
             } => {
                 let ok = client.fetch_thumb(&asset_id).is_ok_and(|bytes| {
+                    let dest = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+                        dest.with_extension("webp")
+                    } else {
+                        dest
+                    };
                     if let Some(parent) = dest.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -139,6 +144,15 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     }
 }
 
+/// The file holds a WebP picture (whatever its name says).
+fn is_webp(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; 12];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| &head[..4] == b"RIFF" && &head[8..] == b"WEBP")
+}
+
 impl Immich {
     pub(crate) fn has_photo_host(&self) -> bool {
         self.photo_host.is_some()
@@ -151,9 +165,18 @@ impl Immich {
         thumb: u64,
         asset_id: &str,
     ) -> Option<PathBuf> {
+        // Immich serves WebP thumbnails; the decoder goes by the name, so the file says so.
+        let webp = cache.join(format!("immich_{thumb:016x}.webp"));
+        if webp.is_file() {
+            return Some(webp);
+        }
         let dest = cache.join(format!("immich_{thumb:016x}.jpg"));
         if dest.is_file() {
-            return Some(dest);
+            if !is_webp(&dest) {
+                return Some(dest);
+            }
+            // Saved as .jpg by an earlier build: give it its real name.
+            return std::fs::rename(&dest, &webp).is_ok().then_some(webp);
         }
         if !online || self.thumbs_fetching.contains(&thumb) {
             return None;
@@ -176,7 +199,7 @@ impl Runtime {
     }
 
     pub(crate) fn immich_import(&mut self, root: &Path) {
-        match immich::import_if_present(root) {
+        match immich::import_if_present(root, &self.root) {
             Ok(Some(creds)) => {
                 self.immich.client = Client::from_credentials(&creds).ok();
                 self.immich.creds = Some(creds);

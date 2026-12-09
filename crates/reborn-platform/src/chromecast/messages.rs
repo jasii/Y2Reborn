@@ -35,8 +35,21 @@ pub struct Media {
 
 impl Media {
     /// The `media` object of LOAD and of a queue item: `GenericMediaMetadata` (type 0) for video,
-    /// `MusicTrackMediaMetadata` (type 3) for audio.
+    /// `MusicTrackMediaMetadata` (type 3) for audio, `PhotoMediaMetadata` (type 4) for a picture.
     pub fn json(&self) -> Value {
+        if self.content_type.starts_with("image/") {
+            // A picture: shown, not played (no stream, no length, no progress bar).
+            return json!({
+                "contentId": self.url,
+                "contentType": self.content_type,
+                "streamType": "NONE",
+                "metadata": {
+                    "metadataType": 4,
+                    "title": self.title,
+                    "images": [{"url": self.url}],
+                },
+            });
+        }
         let is_video = self.content_type.starts_with("video/")
             || self
                 .content_type

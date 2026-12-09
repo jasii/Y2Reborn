@@ -5416,7 +5416,11 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
             "wifi_share",
             "lastfm",
             "navidrome",
-            "audiobookshelf"
+            "audiobookshelf",
+            "jellyfin_account",
+            "plex_account",
+            "immich_account",
+            "subwave_account"
         ]
     );
     assert_eq!(select_key(&mut ui, &mut m, "wifi_share"), Effect::None);
@@ -7259,8 +7263,8 @@ fn lastfm_settings_follow_the_account_and_the_sign_in() {
     m.settings.scrobble_log = true;
     assert_eq!(row(&ui, &m).secondary, "Log file");
     // Library: Home Menu, Browsing, Scan for Music, Storage, Wi-Fi Share, Last.fm, Navidrome
-    // and Audiobookshelf.
-    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 8);
+    // Audiobookshelf, Jellyfin, Plex, Immich and SUB/WAVE.
+    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 12);
     assert_eq!(select_key(&mut ui, &mut m, "lastfm"), Effect::None);
     assert_eq!(m.screen, Screen::LastFm);
     // A build without the app key: the log still works.
@@ -10833,4 +10837,132 @@ fn home_shows_subwave_from_saved_stations() {
     ui.radio.subwave_stations = vec![saved];
     assert!(ui.radio.stations.is_empty());
     assert!(ui.accounts().subwave);
+}
+
+#[test]
+fn subwave_actions_stop_at_their_ends() {
+    let mut ui = Ui::default();
+    let mut on_air = station("JASWave", "");
+    on_air.subwave = true;
+    ui.radio.subwave_stations = vec![on_air.clone()];
+    ui.radio.now = Some(on_air);
+    ui.subwave.lyrics = true;
+    ui.subwave.request = true;
+    let mut m = app(Screen::SubWave);
+    m.settings.wrap_around = WrapAround::Everywhere;
+    let rows = crate::pages::page(&ui, &m, &[]).rows.len();
+    assert!(rows > 2);
+    for _ in 0..rows + 3 {
+        ui.model_action(&mut m, Action::WheelClockwise(1));
+    }
+    assert_eq!(m.navigation.focus, rows - 1, "the last row holds");
+    for _ in 0..rows + 3 {
+        ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+    }
+    assert_eq!(m.navigation.focus, 0, "the first row holds");
+}
+
+/// Settings > Library lists Jellyfin, Plex, Immich and SUB/WAVE; each opens its own page, shows
+/// the hero until the account exists and Back returns to Library.
+#[test]
+fn library_lists_the_media_services_and_each_opens_its_page() {
+    let cases = [
+        ("jellyfin_account", Screen::JellyfinAccount, "Jellyfin"),
+        ("plex_account", Screen::PlexAccount, "Plex"),
+        ("immich_account", Screen::ImmichAccount, "Immich"),
+        ("subwave_account", Screen::SubWaveAccount, "SUB/WAVE"),
+    ];
+    for (key, screen, name) in cases {
+        let mut ui = radios();
+        let mut m = app(Screen::SettingsLibrary);
+        let row = ui.rows(&m, &[]).into_iter().find(|r| r.key == key);
+        let row = row.unwrap_or_else(|| panic!("{key} on Library"));
+        assert_eq!(
+            (row.label.as_str(), row.secondary.as_str()),
+            (name, "Not set up")
+        );
+        assert_eq!(select_key(&mut ui, &mut m, key), Effect::None);
+        assert_eq!(m.screen, screen);
+        assert_eq!(
+            crate::screens::screen_title(&m),
+            format!("Library › {name}")
+        );
+        let page = crate::pages::page(&ui, &m, &[]);
+        assert_eq!(
+            page.hero.map(|h| h.title),
+            Some(format!("No {name} Account"))
+        );
+        let keys: Vec<String> = ui.rows(&m, &[]).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, ["web_setup"]);
+        ui.model_action(&mut m, Action::Back);
+        assert_eq!(m.screen, Screen::SettingsLibrary, "Back from {key}");
+    }
+}
+
+/// A signed-in service opens its root, Web Setup, and signs out after a confirm.
+#[test]
+fn media_service_pages_open_forget_and_set_up() {
+    let mut ui = radios();
+    ui.jf.signed_in = true;
+    ui.plex.signed_in = true;
+    ui.immich.signed_in = true;
+    let mut m = app(Screen::JellyfinAccount);
+    let keys: Vec<String> = ui.rows(&m, &[]).into_iter().map(|r| r.key).collect();
+    assert_eq!(
+        keys,
+        ["jellyfin_library", "web_setup", "confirm:jellyfin_sign_out"]
+    );
+    assert_eq!(select_key(&mut ui, &mut m, "web_setup"), Effect::None);
+    assert_eq!(m.screen, Screen::WebSetup);
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(
+        select_key(&mut ui, &mut m, "jellyfin_library"),
+        Effect::None
+    );
+    assert_eq!(m.screen, Screen::JellyfinRoot);
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(
+        select_key(&mut ui, &mut m, "confirm:jellyfin_sign_out"),
+        Effect::None
+    );
+    assert!(matches!(
+        m.navigation.modal,
+        Some(Modal::Confirm(ConfirmAction::JellyfinSignOut))
+    ));
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Jellyfin(reborn_core::video_cast::JellyfinRequest::Forget)
+    );
+    let mut m = app(Screen::PlexAccount);
+    select_key(&mut ui, &mut m, "confirm:plex_sign_out");
+    assert!(matches!(
+        m.navigation.modal,
+        Some(Modal::Confirm(ConfirmAction::PlexSignOut))
+    ));
+    let mut m = app(Screen::ImmichAccount);
+    select_key(&mut ui, &mut m, "confirm:immich_sign_out");
+    assert!(matches!(
+        m.navigation.modal,
+        Some(Modal::Confirm(ConfirmAction::ImmichSignOut))
+    ));
+}
+
+/// SUB/WAVE's page counts the stations and has no sign-out.
+#[test]
+fn subwave_page_lists_stations_open_and_web_setup() {
+    let mut ui = radios();
+    let mut saved = station("JASWave", "");
+    saved.subwave = true;
+    ui.radio.subwave_stations = vec![saved];
+    let mut m = app(Screen::SubWaveAccount);
+    let rows = ui.rows(&m, &[]);
+    let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["subwave_stations", "subwave_library", "web_setup"]);
+    assert_eq!(rows[0].secondary, "1 station");
+    assert_eq!(
+        select_key(&mut ui, &mut m, "subwave_stations"),
+        Effect::None
+    );
+    assert_eq!(m.screen, Screen::SubWaveStations);
 }

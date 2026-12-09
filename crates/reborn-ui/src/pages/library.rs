@@ -39,6 +39,21 @@ pub(super) fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
                 audiobookshelf_summary(ui),
             )
             .with_kind(RowKind::Chevron),
+            row(
+                "Jellyfin",
+                "jellyfin_account",
+                signed_summary(ui.jf.signed_in),
+            )
+            .with_kind(RowKind::Chevron),
+            row("Plex", "plex_account", signed_summary(ui.plex.signed_in))
+                .with_kind(RowKind::Chevron),
+            row(
+                "Immich",
+                "immich_account",
+                signed_summary(ui.immich.signed_in),
+            )
+            .with_kind(RowKind::Chevron),
+            row("SUB/WAVE", "subwave_account", subwave_summary(ui)).with_kind(RowKind::Chevron),
         ])
     }
 }

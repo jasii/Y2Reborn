@@ -339,6 +339,26 @@ const HELP: &[Help] = &[
         "",
     ),
     help(
+        "jellyfin_account",
+        "Browse and cast your Jellyfin server. Sign-in is in Web Setup.",
+        "",
+    ),
+    help(
+        "plex_account",
+        "Browse and cast your Plex server. Sign-in is in Web Setup.",
+        "",
+    ),
+    help(
+        "immich_account",
+        "Browse your Immich photos and show them. Sign-in is in Web Setup.",
+        "",
+    ),
+    help(
+        "subwave_account",
+        "Your SUB/WAVE stations. Add or remove them from Radio.",
+        "",
+    ),
+    help(
         "audiobookshelf",
         "Listen to and download audiobooks and podcasts from your Audiobookshelf server \
          over Wi-Fi.",
@@ -659,11 +679,11 @@ mod tests {
     use crate::text::{self, Face};
     use reborn_core::{Action, CodecPreference};
 
-    /// Rows a settings page holds: the root eight, Library seven (it scrolls), the rest six.
+    /// Rows a settings page holds: the root eight, Library twelve (it scrolls), the rest six.
     fn settings_page_rows(screen: Screen) -> usize {
         match screen {
             Screen::Settings => 9,
-            Screen::SettingsLibrary => 8,
+            Screen::SettingsLibrary => 12,
             Screen::Update => 7,
             _ => 6,
         }

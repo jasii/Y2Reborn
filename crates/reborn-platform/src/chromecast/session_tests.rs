@@ -191,3 +191,18 @@ fn volume_is_kept_between_zero_and_one() {
         Some(&serde_json::json!(1.0))
     );
 }
+
+#[test]
+fn a_photo_loads_as_photo_metadata_without_a_stream() {
+    let media = crate::chromecast::messages::Media {
+        url: "http://10.0.0.2:4000/photo-1.jpg".into(),
+        content_type: "image/jpeg".into(),
+        title: "IMG_1.JPG".into(),
+        duration_ms: 0,
+        ..Default::default()
+    };
+    let json = media.json();
+    assert_eq!(json["streamType"], serde_json::json!("NONE"));
+    assert_eq!(json["metadata"]["metadataType"], serde_json::json!(4));
+    assert!(json.get("duration").is_none());
+}

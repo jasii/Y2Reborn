@@ -356,6 +356,7 @@ impl Runtime {
     fn subwave_clear(&mut self) {
         let was = std::mem::take(&mut self.subwave.driving);
         self.ui.radio.album.clear();
+        self.ui.radio.song_time = None;
         self.ui.radio.segment = None;
         if was {
             self.ui.radio.song = None;
@@ -428,7 +429,13 @@ impl Runtime {
                 cover,
                 song_id,
                 started_at_ms,
+                duration_ms,
             }) => {
+                let song_time = started_at_ms.zip(duration_ms);
+                if self.ui.radio.song_time != song_time {
+                    self.ui.radio.song_time = song_time;
+                    self.dirty.mark_render();
+                }
                 self.subwave
                     .note_song((&title, &artist, song_id.as_deref()), started_at_ms);
                 let song = Some((title, artist));
@@ -449,6 +456,7 @@ impl Runtime {
                 }
                 self.ui.radio.song = None;
                 self.ui.radio.album.clear();
+                self.ui.radio.song_time = None;
                 self.subwave_cover(None);
             }
             None => {

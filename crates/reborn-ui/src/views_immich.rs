@@ -18,6 +18,9 @@ const ROWS: usize = 6;
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
     let page = pages::page(ui, m, tracks);
     match m.screen {
+        Screen::ImmichList if page.hero.is_none() && is_photo_grid(&page.rows) => {
+            grid(c, ui, m, &page.rows, interactive)
+        }
         Screen::ImmichList if page.hero.is_none() => list(c, ui, m, &page.rows, interactive),
         Screen::ImmichViewer => viewer(c, ui, m, &page.rows, interactive),
         _ => views_system::page(c, ui, m, tracks, interactive),
@@ -39,6 +42,16 @@ fn cover(c: &mut Canvas, ui: &Ui, asset_id: Option<&str>, label: &str, x: f32, y
     initials_tile(c, label, x, y, size);
 }
 
+/// The asset behind an `im_photo:<list>\u{1f}<idx>` row, once its list is loaded.
+fn photo_asset_id<'a>(ui: &'a Ui, row: &Item) -> Option<&'a str> {
+    let (list_key, idx_str) = row.key.strip_prefix("im_photo:")?.split_once('\u{1f}')?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    match ui.immich.lists.get(list_key) {
+        Some(Load::Ready(assets)) => assets.get(idx).map(|a| a.id.as_str()),
+        _ => None,
+    }
+}
+
 fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32, accent: u32) {
     if row.key == "im_slideshow_here" {
         components::icon_tile(c, x, y, 38., 8., accent, Icon::Play, 18.);
@@ -56,18 +69,169 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32, accent: u32) {
         cover(c, ui, thumb, &row.label, x, y, 38.);
         return;
     }
-    if let Some(rest) = row.key.strip_prefix("im_photo:") {
-        if let Some((list_key, idx_str)) = rest.split_once('\u{1f}') {
-            let idx = idx_str.parse::<usize>().ok();
-            let asset_id = idx.and_then(|i| match ui.immich.lists.get(list_key) {
-                Some(Load::Ready(assets)) => assets.get(i).map(|a| a.id.as_str()),
-                _ => None,
-            });
-            cover(c, ui, asset_id, &row.label, x, y, 38.);
-            return;
-        }
+    if row.key.starts_with("im_photo:") {
+        cover(c, ui, photo_asset_id(ui, row), &row.label, x, y, 38.);
+        return;
     }
     initials_tile(c, &row.label, x, y, 38.);
+}
+
+// Photo grid: square tiles in COLS columns under the status bar. Rows before the
+// first photo (the slideshow action) are full-width banner lines above the tiles, so
+// focus stays the index into `page.rows`.
+const COLS: usize = 4;
+const TILE: f32 = 100.;
+const GAP: f32 = 4.;
+const GRID_X: f32 = 16.;
+const GRID_TOP: f32 = 42.;
+const GRID_AREA: f32 = 360. - GRID_TOP;
+const BANNER_H: f32 = 48.;
+const SCREEN_H: f32 = 360.;
+
+fn is_photo_grid(rows: &[Item]) -> bool {
+    rows.iter().any(|r| r.key.starts_with("im_photo:"))
+}
+
+/// Line geometry of the grid: `headers` banner lines, then `photos` tiles, COLS a line.
+#[derive(Clone, Copy)]
+struct Grid {
+    headers: usize,
+    photos: usize,
+}
+
+impl Grid {
+    fn new(rows: &[Item]) -> Self {
+        let headers = rows
+            .iter()
+            .take_while(|r| !r.key.starts_with("im_photo:"))
+            .count();
+        Self {
+            headers,
+            photos: rows.len() - headers,
+        }
+    }
+
+    fn lines(self) -> usize {
+        self.headers + self.photos.div_ceil(COLS)
+    }
+
+    /// The (line, column) of row `index`; a banner is column 0 of its own line.
+    fn cell(self, index: usize) -> (usize, usize) {
+        if index < self.headers {
+            return (index, 0);
+        }
+        let n = index - self.headers;
+        (self.headers + n / COLS, n % COLS)
+    }
+
+    fn line_top(self, line: usize) -> f32 {
+        let banners = line.min(self.headers) as f32;
+        banners * (BANNER_H + GAP) + line.saturating_sub(self.headers) as f32 * (TILE + GAP)
+    }
+
+    fn line_height(self, line: usize) -> f32 {
+        if line < self.headers {
+            BANNER_H
+        } else {
+            TILE
+        }
+    }
+
+    /// First line shown so the focused line is in view: one line of context above it,
+    /// without leaving blank space under the last line.
+    fn first_line(self, focus_line: usize) -> usize {
+        let lines = self.lines();
+        let end = self.line_top(lines) - GAP;
+        let mut last_first = 0;
+        while last_first + 1 < lines && end - self.line_top(last_first) > GRID_AREA {
+            last_first += 1;
+        }
+        let mut first = focus_line.saturating_sub(1).min(last_first);
+        while first < focus_line
+            && self.line_top(focus_line) + self.line_height(focus_line) - self.line_top(first)
+                > GRID_AREA
+        {
+            first += 1;
+        }
+        first
+    }
+
+    /// Whole lines that fit the area from `first`.
+    fn visible_lines(self, first: usize) -> usize {
+        let mut n = 0;
+        while first + n < self.lines()
+            && self.line_top(first + n) + self.line_height(first + n) - self.line_top(first)
+                <= GRID_AREA
+        {
+            n += 1;
+        }
+        n.max(1)
+    }
+}
+
+fn grid(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
+    let accent = ui.accent();
+    components::status_bar(c, ui, m, &screen_title(m), true);
+    let g = Grid::new(rows);
+    let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
+    let first = g.first_line(g.cell(focus).0);
+    let width = COLS as f32 * TILE + (COLS - 1) as f32 * GAP;
+    let mut chosen = None;
+    for line in first..g.lines() {
+        let y = GRID_TOP + g.line_top(line) - g.line_top(first);
+        if y >= SCREEN_H {
+            break;
+        }
+        if line < g.headers {
+            let row = &rows[line];
+            let selected = interactive && line == focus;
+            if selected {
+                components::focus_row(c, GRID_X, y, width, BANNER_H);
+            }
+            components::icon_tile(c, GRID_X + 8., y + 5., 38., 8., accent, Icon::Play, 18.);
+            let face = if selected { Face::S15 } else { Face::R15 };
+            c.text_mid(
+                GRID_X + 58.,
+                y + BANNER_H / 2.,
+                220.,
+                &row.label,
+                face,
+                color::TEXT,
+            );
+            c.text_mid_right(
+                GRID_X + width - 12.,
+                y + BANNER_H / 2.,
+                &row.secondary,
+                Face::R11,
+                color::MUTED,
+            );
+            continue;
+        }
+        for col in 0..COLS {
+            let index = g.headers + (line - g.headers) * COLS + col;
+            let Some(row) = rows.get(index) else { break };
+            let x = GRID_X + col as f32 * (TILE + GAP);
+            if interactive && index == focus {
+                chosen = Some((x, y));
+                continue;
+            }
+            grid_tile(c, ui, row, x, y, TILE);
+        }
+    }
+    // The focused tile last: a little larger, with an accent outline, over its neighbours.
+    if let Some((x, y)) = chosen {
+        let row = &rows[focus];
+        grid_tile(c, ui, row, x - 2., y - 2., TILE + 4.);
+        c.rrect_outline(x - 3., y - 3., TILE + 6., TILE + 6., 12., 3., accent);
+    }
+    let visible = g.visible_lines(first);
+    if g.lines() > visible {
+        components::scroll_rail(c, 44., 286., first, g.lines(), visible, accent);
+    }
+}
+
+fn grid_tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32, size: f32) {
+    cover(c, ui, photo_asset_id(ui, row), &row.label, x, y, size);
 }
 
 fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
@@ -114,52 +278,103 @@ fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: boo
     let ss = &ui.immich.slideshow;
     let cur = ss.assets.get(ss.index);
     let title = cur.map_or("Slideshow", |a| a.title.as_str());
-    let size = 112.;
-    components::cover_shadow(c, 24., 48., size);
-    cover(c, ui, cur.map(|a| a.id.as_str()), title, 24., 48., size);
+    let size = 240.;
+    components::cover_shadow(c, 12., 46., size);
+    cover(c, ui, cur.map(|a| a.id.as_str()), title, 12., 46., size);
     let pos = if ss.assets.is_empty() {
         String::new()
     } else {
         format!("Photo {} of {}", ss.index + 1, ss.assets.len())
     };
     let status = if ss.paused { "Paused" } else { "Playing (10s)" };
-    c.text_mid(152., 62., WIDTH - 172., title, Face::S15, color::TEXT);
+    let (x, w) = (264., WIDTH - 264. - 12.);
+    c.text_mid(x, 62., w, title, Face::S15, color::TEXT);
+    c.text_mid(x, 86., w, &ss.target_name, Face::R11, color::MUTED);
     c.text_mid(
-        152.,
-        92.,
-        WIDTH - 172.,
-        &ss.target_name,
-        Face::R11,
-        color::MUTED,
-    );
-    c.text_mid(
-        152.,
-        116.,
-        WIDTH - 172.,
+        x,
+        106.,
+        w,
         &format!("{pos} · {status}"),
         Face::R11,
         color::DIM,
     );
 
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
-    let row_h = 34.;
-    let top = 176.;
+    let row_h = 40.;
+    let top = 130.;
     for (i, row) in rows.iter().enumerate().take(4) {
         let y = top + i as f32 * row_h;
         let selected = interactive && i == focus;
         if selected {
-            components::focus_row(c, 14., y + 1., WIDTH - 28., row_h - 2.);
+            components::focus_row(c, x - 8., y + 1., w + 12., row_h - 2.);
         }
         let face = if selected { Face::S15 } else { Face::R15 };
-        c.text_mid(26., y + row_h / 2., 240., &row.label, face, color::TEXT);
-        if !row.secondary.is_empty() {
-            c.text_mid_right(
-                WIDTH - 26.,
-                y + row_h / 2.,
-                &row.secondary,
-                Face::R11,
-                color::MUTED,
-            );
+        if row.secondary.is_empty() {
+            c.text_mid(x, y + row_h / 2., w - 8., &row.label, face, color::TEXT);
+        } else {
+            c.text_mid(x, y + 14., w - 8., &row.label, face, color::TEXT);
+            c.text_mid(x, y + 30., w - 8., &row.secondary, Face::R11, color::MUTED);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(key: &str) -> Item {
+        Item::new("x", key)
+    }
+
+    fn rows(headers: usize, photos: usize) -> Vec<Item> {
+        let mut v: Vec<Item> = (0..headers).map(|_| item("im_slideshow_here")).collect();
+        v.extend((0..photos).map(|i| item(&format!("im_photo:recent\u{1f}{i}"))));
+        v
+    }
+
+    #[test]
+    fn focus_maps_row_major_after_the_banner() {
+        let r = rows(1, 10);
+        assert!(is_photo_grid(&r));
+        let g = Grid::new(&r);
+        assert_eq!((g.headers, g.photos, g.lines()), (1, 10, 4));
+        assert_eq!(g.cell(0), (0, 0));
+        assert_eq!(g.cell(1), (1, 0));
+        assert_eq!(g.cell(4), (1, 3));
+        assert_eq!(g.cell(5), (2, 0));
+        assert_eq!(g.cell(10), (3, 1));
+        assert!(!is_photo_grid(&rows(1, 0)));
+    }
+
+    #[test]
+    fn window_keeps_the_focused_line_in_view_and_never_blank_at_the_end() {
+        let r = rows(1, 40);
+        let g = Grid::new(&r);
+        assert_eq!(g.first_line(0), 0);
+        assert_eq!(g.first_line(1), 0);
+        for focus in 0..r.len() {
+            let line = g.cell(focus).0;
+            let first = g.first_line(line);
+            assert!(first <= line);
+            let bottom = g.line_top(line) + g.line_height(line) - g.line_top(first);
+            assert!(bottom <= GRID_AREA, "focus {focus} below the screen");
+        }
+        let last = g.lines() - 1;
+        let first = g.first_line(last);
+        assert!(g.line_top(g.lines()) - GAP - g.line_top(first) <= GRID_AREA);
+        assert!(g.visible_lines(first) >= 2);
+        // Short lists never scroll.
+        assert_eq!(Grid::new(&rows(1, 4)).first_line(1), 0);
+    }
+
+    #[test]
+    fn viewer_draws_without_a_slideshow() {
+        let ui = Ui::default();
+        let m = AppModel {
+            screen: Screen::ImmichViewer,
+            ..Default::default()
+        };
+        let quads = ui.draw(&m, &[], false);
+        assert!(!quads.is_empty());
     }
 }

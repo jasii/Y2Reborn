@@ -39,20 +39,41 @@ pub fn home(
     if let Some(t) = current {
         c.glow(360., 172., 150., 160., alpha(cover, 0x46));
         art_quad(c, 266., 58., 180., has_art, Some(t));
+        // A station names its song (SUB/WAVE): the song, its artist and album, its own time.
+        let radio = t.is_radio() && ui.radio.song.is_some();
+        let (title, artist) = if radio {
+            let (title, artist, _) = crate::views_playing::lines(ui, t);
+            let artist = [artist, ui.radio.album.clone()]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            (title, artist)
+        } else {
+            (
+                crate::track_title(t).to_owned(),
+                crate::names_or_unknown(&t.artist).to_string(),
+            )
+        };
+        let (position, length) = home_time(ui, m, t);
         // As wide as the line below: a long title ran into the menu.
         c.text_center(
             356.,
             270. + Face::S15.mid_offset(),
-            &text::fit(Face::S15, crate::track_title(t), 200.),
+            &text::fit(Face::S15, &title, 200.),
             Face::S15,
             color::TEXT,
         );
-        let sub = format!(
-            "{}  ·  {} / {}",
-            crate::names_or_unknown(&t.artist),
-            components::time(m.position_ms),
-            components::time(t.duration_ms)
-        );
+        let clock = match length {
+            Some(length) => format!(
+                "{} / {}",
+                components::time(position),
+                components::time(length)
+            ),
+            // A broadcast without a song length: how long it has been heard.
+            None => components::time(position),
+        };
+        let sub = format!("{artist}  ·  {clock}");
         let shown = text::fit(Face::R11, &sub, 200.);
         c.text_center(
             356.,
@@ -77,7 +98,11 @@ pub fn home(
             272.,
             313.,
             168.,
-            components::progress(ui.shown_position(m), t.duration_ms),
+            match length {
+                Some(length) if t.is_radio() => components::progress(position, length),
+                Some(_) => components::progress(ui.shown_position(m), t.duration_ms),
+                None => 1.,
+            },
             cover,
             phase,
             amp,
@@ -89,6 +114,23 @@ pub fn home(
     }
     components::home_bar(c, ui, m);
     home_menu(c, ui, m, tracks, interactive);
+}
+
+/// The card's time: a track's position and length; a station's song by the feed's clock;
+/// otherwise a station's listening time and no length.
+fn home_time(ui: &Ui, m: &AppModel, t: &Track) -> (u64, Option<u64>) {
+    if !t.is_radio() {
+        return (m.position_ms, Some(t.duration_ms));
+    }
+    match ui.radio.song_time.filter(|_| ui.radio.song.is_some()) {
+        Some((started, length)) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            (now.saturating_sub(started).min(length), Some(length))
+        }
+        None => (m.position_ms, None),
+    }
 }
 
 /// Home's rows: a fixed pitch, so choosing a row moves none of the others, and
@@ -975,5 +1017,29 @@ trait AlbumName {
 impl AlbumName for Track {
     fn album_or_unknown(&self) -> String {
         crate::display_or_unknown(&self.album).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod home_time_tests {
+    use super::*;
+
+    #[test]
+    fn a_subwave_song_runs_by_the_feeds_clock_and_a_bare_station_has_no_length() {
+        let mut ui = Ui::default();
+        let m = AppModel::default();
+        let station = Track::radio(&Default::default());
+        assert_eq!(home_time(&ui, &m, &station).1, None, "no 0:00 length");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        ui.radio.song = Some(("Baby".into(), "Breakbot".into()));
+        ui.radio.song_time = Some((now - 43_000, 410_000));
+        let (at, length) = home_time(&ui, &m, &station);
+        assert_eq!(length, Some(410_000));
+        assert!((43_000..45_000).contains(&at), "{at}");
+        ui.radio.song_time = Some((now - 900_000, 410_000));
+        assert_eq!(home_time(&ui, &m, &station).0, 410_000, "held at the end");
     }
 }
