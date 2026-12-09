@@ -338,6 +338,7 @@ pub(crate) fn run() -> Result<(), String> {
         abs_play: audiobookshelf_play::AbsPlay::load(&root),
         abs_local: audiobookshelf_local::AbsLocal::load(&root),
         abs_continue: audiobookshelf_continue::AbsContinue::default(),
+        jellyfin: jellyfin::Jellyfin::load(&root),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -407,6 +408,9 @@ pub(crate) fn run() -> Result<(), String> {
     rt.navidrome_import();
     rt.audiobookshelf_view();
     rt.audiobookshelf_import();
+    rt.jellyfin_init_ui();
+    let jf_root = rt.model.settings.music_directory.clone();
+    rt.jellyfin_import(&jf_root);
     rt.subwave_import();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
@@ -1679,6 +1683,7 @@ impl MainLoop {
         }
         rt.navidrome_tick();
         rt.audiobookshelf_tick();
+        rt.jellyfin_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
         rt.abs_continue_tick();

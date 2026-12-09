@@ -41,6 +41,7 @@ pub mod audiobookshelf_stats;
 mod audiobookshelf_stats_tests;
 #[cfg(test)]
 mod audiobookshelf_tests;
+pub mod jellyfin;
 pub mod keyboard;
 mod light;
 pub mod lyrics;
@@ -705,6 +706,7 @@ pub struct Ui {
     /// search starts empty, #44).
     radio_query: String,
     search_filter: catalog::SearchFilter,
+    pub jf: jellyfin::JellyfinState,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
@@ -959,6 +961,7 @@ fn route(key: &str) -> Option<Screen> {
         reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
         reborn_core::AUDIOBOOKSHELF_PLACE => Screen::AudiobookshelfRoot,
         reborn_core::SUBWAVE_PLACE => Screen::SubWave,
+        reborn_core::JELLYFIN_PLACE => Screen::JellyfinRoot,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

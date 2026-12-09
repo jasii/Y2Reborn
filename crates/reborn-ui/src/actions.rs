@@ -94,6 +94,11 @@ impl Ui {
                 _ => Effect::None,
             };
         }
+        if m.screen == Screen::JellyfinRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.jellyfin_remote_action(action) {
+                return effect;
+            }
+        }
         match action {
             Action::ScreenSleep => return Effect::ScreenSleep,
             Action::ScreenWake => return Effect::ScreenWake,
@@ -176,6 +181,11 @@ impl Ui {
         // A playlist's song moving with the wheel (it ends when its page is left).
         if let Some(effect) = self.moving_action(m, tracks, action) {
             return effect;
+        }
+        if m.screen == Screen::JellyfinRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.jellyfin_remote_action(action) {
+                return effect;
+            }
         }
         match action {
             Action::Home => {
@@ -590,6 +600,17 @@ impl Ui {
         }
         if crate::navidrome_browse::is_navidrome_screen(m.screen) {
             return self.navidrome_select(m, key);
+        }
+        if matches!(
+            m.screen,
+            Screen::JellyfinRoot
+                | Screen::JellyfinList
+                | Screen::JellyfinItem
+                | Screen::JellyfinTargets
+                | Screen::JellyfinRemote
+                | Screen::JellyfinSearch
+        ) {
+            return self.jellyfin_select(m, key);
         }
         if key.starts_with("value:") {
             self.more_about = None;

@@ -641,6 +641,7 @@ impl Ui {
             navidrome: self.navidrome.signed_in,
             audiobookshelf: self.audiobookshelf.signed_in,
             subwave: self.radio.stations.iter().any(|s| s.subwave),
+            jellyfin: self.jf.signed_in,
         }
     }
 

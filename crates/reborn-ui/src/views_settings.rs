@@ -442,6 +442,12 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::AudiobookshelfBook
         | Screen::AudiobookshelfChapters
         | Screen::AudiobookshelfSearch => Mark::Icon(Icon::Book),
+        Screen::JellyfinRoot
+        | Screen::JellyfinList
+        | Screen::JellyfinItem
+        | Screen::JellyfinTargets
+        | Screen::JellyfinRemote
+        | Screen::JellyfinSearch => Mark::Icon(Icon::Broadcast),
         _ => Mark::Icon(Icon::Info),
     }
 }

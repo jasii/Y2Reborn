@@ -139,6 +139,7 @@ impl Runtime {
             Effect::LastFm(request) => self.lastfm_request(request)?,
             Effect::Navidrome(request) => self.navidrome_request(request)?,
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
+            Effect::Jellyfin(request) => self.jellyfin_request(request)?,
             Effect::Batch(effects) => {
                 for effect in effects {
                     self.effect(effect)?;
