@@ -1832,6 +1832,18 @@ fn system_menu(ui: &Ui, m: &AppModel) -> Page {
             .with_kind(RowKind::Chevron),
         );
     }
+    rows.push(
+        row(
+            "Remote Access",
+            "wifi_ssh",
+            if ui.wifi_ssh.enabled {
+                ui.wifi_ssh.address.as_str()
+            } else {
+                "Off"
+            },
+        )
+        .with_kind(RowKind::Chevron),
+    );
     rows.push(row("Reset & Maintenance", "maintenance", "").with_kind(RowKind::Chevron));
     rows.push(
         row("About", "about", short_version(reborn_core::VERSION)).with_kind(RowKind::Chevron),

@@ -367,6 +367,11 @@ const HELP: &[Help] = &[
         "",
     ),
     help(
+        "wifi_ssh",
+        "Turn remote access over Wi-Fi on or off.",
+        "",
+    ),
+    help(
         "maintenance",
         "Reset settings, forget networks or pairings, rebuild the library or clear the cache.",
         "",
@@ -659,6 +664,7 @@ mod tests {
         match screen {
             Screen::Settings => 9,
             Screen::SettingsLibrary => 8,
+            Screen::Update => 7,
             _ => 6,
         }
     }
