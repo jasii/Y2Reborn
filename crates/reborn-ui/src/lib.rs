@@ -648,6 +648,15 @@ pub struct RadioCategory {
     pub stations: u32,
 }
 
+/// Built-in HTTPS Web Setup state shown on `Screen::WebSetup`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebSetupView {
+    pub address: String,
+    pub code: String,
+    pub saved: u32,
+    pub error: Option<String>,
+}
+
 /// Presentation-owned transient state. Playback, queue, navigation, settings,
 /// and screen state remain authoritative in `AppModel`; services are reached
 /// only through the typed `Effect` returned by `action`.
@@ -709,6 +718,7 @@ pub struct Ui {
     search_filter: catalog::SearchFilter,
     pub jf: jellyfin::JellyfinState,
     pub plex: plex::PlexState,
+    pub web_setup: WebSetupView,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
@@ -965,6 +975,7 @@ fn route(key: &str) -> Option<Screen> {
         reborn_core::SUBWAVE_PLACE => Screen::SubWave,
         reborn_core::JELLYFIN_PLACE => Screen::JellyfinRoot,
         reborn_core::PLEX_PLACE => Screen::PlexRoot,
+        "web_setup" => Screen::WebSetup,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

@@ -50,6 +50,9 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
         Screen::SettingsLibrary if !ui.share.address.is_empty() => {
             share_code(c, ui, &page, focus, interactive)
         }
+        Screen::WebSetup if !ui.web_setup.address.is_empty() => {
+            web_setup_code(c, ui, &page, focus, interactive)
+        }
         Screen::Customize if m.navigation.filter == crate::fast_scrolling::FAST_SCROLLING => {
             crate::fast_scrolling::draw(c, ui, m, &page, focus, interactive)
         }
@@ -121,6 +124,36 @@ fn share_code(c: &mut Canvas, ui: &Ui, page: &Page, focus: usize, interactive: b
         code,
         208.,
         "Copy music over Wi-Fi",
+        &text,
+        page,
+        interactive && focus == 0,
+    );
+}
+
+fn web_setup_code(c: &mut Canvas, ui: &Ui, page: &Page, focus: usize, interactive: bool) {
+    let ws = &ui.web_setup;
+    let address = ws.address.trim_start_matches("https://");
+    let spaced = format!(
+        "{} {}",
+        &ws.code[..3.min(ws.code.len())],
+        &ws.code[3.min(ws.code.len())..]
+    );
+    let activity = page.rows.first().map_or("", |row| row.secondary.as_str());
+    let text = [
+        ("Scan or open HTTPS", Face::R13, color::MUTED),
+        (address, Face::S17, color::TEXT),
+        ("on the same Wi-Fi.", Face::R13, color::MUTED),
+        ("", Face::R13, color::MUTED),
+        ("Then enter the PIN", Face::R13, color::MUTED),
+        (spaced.as_str(), Face::S25, color::ACCENT),
+        (activity, Face::R13, color::SUCCESS),
+    ];
+    let code = crate::qr::encode(ws.address.as_bytes());
+    code_page(
+        c,
+        code,
+        208.,
+        "Configure Services",
         &text,
         page,
         interactive && focus == 0,
@@ -453,7 +486,8 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::PlexItem
         | Screen::PlexTargets
         | Screen::PlexRemote
-        | Screen::PlexSearch => Mark::Icon(Icon::Broadcast),
+        | Screen::PlexSearch
+        | Screen::WebSetup => Mark::Icon(Icon::Broadcast),
         _ => Mark::Icon(Icon::Info),
     }
 }

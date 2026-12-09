@@ -857,6 +857,12 @@ impl Ui {
             Self::go(m, Screen::RadioStations, "");
             return Effect::None;
         }
+        if key == "web_setup_start" {
+            return Effect::StartWebSetup;
+        }
+        if key == "web_setup_stop" {
+            return Effect::StopWebSetup;
+        }
         if let Some(screen) = route(key) {
             Self::go(m, screen, "");
             if screen == Screen::Balance {

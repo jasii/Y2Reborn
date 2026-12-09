@@ -2006,6 +2006,8 @@ pub enum Effect {
     Audiobookshelf(AudiobookshelfRequest),
     Jellyfin(video_cast::JellyfinRequest),
     Plex(video_cast::PlexRequest),
+    StartWebSetup,
+    StopWebSetup,
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
     SetUpdateNotices(bool),
