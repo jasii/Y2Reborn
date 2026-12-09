@@ -8,6 +8,7 @@ mod audiobookshelf_browse;
 mod audiobookshelf_downloads;
 mod audiobookshelf_local;
 mod audiobookshelf_play;
+mod audiobookshelf_stats;
 mod background;
 mod books;
 mod buttons;

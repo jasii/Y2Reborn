@@ -81,6 +81,8 @@ pub enum AbsRead {
     /// The bookmarks of a book.
     Bookmarks(String),
     Search(String),
+    /// The listener's listening stats (`/api/me/listening-stats`).
+    Stats,
     /// The books on the player: read from the player, not the server.
     Downloaded,
 }
@@ -107,6 +109,7 @@ impl AbsRead {
             Self::Book(id) => format!("book:{id}"),
             Self::Bookmarks(id) => format!("bookmarks:{id}"),
             Self::Search(query) => format!("search:{query}"),
+            Self::Stats => "stats".into(),
             Self::Downloaded => "downloaded".into(),
         }
     }
@@ -139,6 +142,7 @@ impl AbsRead {
             "book" => Self::Book(id()),
             "bookmarks" => Self::Bookmarks(id()),
             "search" => Self::Search(id()),
+            "stats" => Self::Stats,
             "downloaded" => Self::Downloaded,
             _ => return None,
         })
@@ -193,6 +197,7 @@ mod tests {
             AbsRead::Book("li_1".into()),
             AbsRead::Bookmarks("li_1".into()),
             AbsRead::Search("dune: part".into()),
+            AbsRead::Stats,
             AbsRead::Downloaded,
         ];
         for read in reads {

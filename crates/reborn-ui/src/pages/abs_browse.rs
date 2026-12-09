@@ -189,6 +189,7 @@ fn root(ui: &Ui) -> Page {
     if library.podcasts {
         rows.push(list_row("Podcasts", &AbsRead::Podcasts { offset: 0 }, ""));
         rows.push(list_row("Latest Episodes", &AbsRead::Episodes, ""));
+        rows.push(list_row("Stats", &AbsRead::Stats, ""));
     } else {
         rows.push(
             row(
@@ -214,6 +215,7 @@ fn root(ui: &Ui) -> Page {
             books_word(count as u32)
         };
         rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
+        rows.push(list_row("Stats", &AbsRead::Stats, ""));
     }
     rows.push(row("Search", "abs_search", ui.abs.query.clone()).with_kind(RowKind::Chevron));
     Page::rows(rows)
@@ -317,6 +319,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
                 .collect(),
             AbsData::Author(author) => author_rows(author),
             AbsData::Bookmarks(list) => crate::audiobookshelf_bookmarks::list_rows(ui, list),
+            AbsData::Stats(stats) => crate::audiobookshelf_stats::rows(stats),
             AbsData::Book(_) | AbsData::Found(_) => Vec::new(),
         };
         if rows.is_empty() {
@@ -359,6 +362,7 @@ fn empty_title(read: &AbsRead) -> &'static str {
         AbsRead::Episodes | AbsRead::Podcast(_) => "No Episodes",
         AbsRead::Podcasts { .. } => "No Podcasts",
         AbsRead::Bookmarks(_) => "No Bookmarks",
+        AbsRead::Stats => "No Listening Yet",
         AbsRead::Downloaded => "Nothing Downloaded",
         _ => "No Books",
     }
@@ -373,6 +377,7 @@ fn empty_body(read: &AbsRead) -> &'static str {
         AbsRead::Playlists | AbsRead::Collections => "This library has none yet.",
         AbsRead::Episodes | AbsRead::Podcast(_) => "There are no episodes yet.",
         AbsRead::Bookmarks(_) => crate::audiobookshelf_bookmarks::empty_body(),
+        AbsRead::Stats => "Listen to a book and your numbers appear here.",
         AbsRead::Downloaded => "Download a book from its page to listen without Wi-Fi.",
         _ => "This library has nothing here yet.",
     }

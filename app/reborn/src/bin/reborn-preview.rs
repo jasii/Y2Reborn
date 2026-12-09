@@ -13,6 +13,8 @@ use std::{fs, path::PathBuf};
 
 #[path = "preview/audiobookshelf.rs"]
 mod preview_audiobookshelf;
+#[path = "preview/audiobookshelf_stats.rs"]
+mod preview_audiobookshelf_stats;
 #[path = "preview/buttons.rs"]
 mod preview_buttons;
 #[path = "preview/radio.rs"]
@@ -2181,6 +2183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nd_on
     );
     cases.extend(preview_audiobookshelf::cases(at, home_focus));
+    cases.extend(preview_audiobookshelf_stats::cases(at));
     // Streaming playback: Now Playing says where the song comes from, and the menus play.
     fn nd_playing(cached: bool) -> impl Fn(&mut Ui, &mut AppModel) {
         move |ui, m| {

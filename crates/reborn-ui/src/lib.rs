@@ -30,6 +30,9 @@ mod audiobookshelf_downloads;
 #[cfg(test)]
 mod audiobookshelf_downloads_tests;
 mod audiobookshelf_select;
+pub mod audiobookshelf_stats;
+#[cfg(test)]
+mod audiobookshelf_stats_tests;
 #[cfg(test)]
 mod audiobookshelf_tests;
 pub mod keyboard;
