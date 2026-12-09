@@ -194,6 +194,9 @@ pub struct Header {
     pub request_id: u64,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The receiver's detailed error code on a failed load (e.g. 311 for a network error).
+    #[serde(default)]
+    pub detailed_error_code: Option<i64>,
 }
 
 pub fn header(payload: &str) -> Header {

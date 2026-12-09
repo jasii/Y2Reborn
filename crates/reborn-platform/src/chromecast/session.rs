@@ -467,7 +467,13 @@ impl Session {
             {
                 self.load_in_flight = false;
                 if let Some(item) = self.queue.front() {
-                    let why = header.reason.clone().unwrap_or_else(|| header.kind.clone());
+                    let mut why = header.kind.clone();
+                    if let Some(reason) = &header.reason {
+                        why = format!("{why}: {reason}");
+                    }
+                    if let Some(code) = header.detailed_error_code {
+                        why = format!("{why} (code {code})");
+                    }
                     events.push(Event::Failed {
                         entry: item.entry,
                         message: why,
