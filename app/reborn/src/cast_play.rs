@@ -16,7 +16,7 @@ use reborn_core::{CastDevice, CastTarget};
 use reborn_platform::cast_formats::{self, StreamPlan};
 use reborn_platform::cast_http::{Served, Server, COVER, COVER_PLAYABLE};
 use reborn_platform::chromecast::{
-    Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Status, Timing,
+    Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Seek, Status, Timing,
     Worker,
 };
 use reborn_platform::navidrome::StreamQuality;
@@ -438,11 +438,15 @@ impl Runtime {
         remote.asks(autoplay);
         let epoch = remote.epoch;
         self.cast_retain();
+        let entries: Vec<u64> = std::iter::once(load.current.entry)
+            .chain(load.next.as_ref().map(|item| item.entry))
+            .collect();
         let sent = self.cast_send(Request::Load {
             epoch,
             load: Box::new(load),
         });
         if sent {
+            self.cast_seek_modes(&entries);
             self.model.playback = if autoplay {
                 PlaybackState::Buffering
             } else {
@@ -469,7 +473,39 @@ impl Runtime {
         remote.next = wanted;
         let epoch = remote.epoch;
         self.cast_retain();
-        let _ = self.cast_send(Request::Next { epoch, next });
+        if self.cast_send(Request::Next { epoch, next }) {
+            self.cast_seek_modes(&wanted.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    /// How a seek reaches each served stream in `entries`: a transcoded Navidrome stream starts
+    /// part of the way in when asked, any other stream cannot seek, a file has ranges. Sent after
+    /// the load or the next song, which is when the receiver's queue knows the entries.
+    fn cast_seek_modes(&mut self, entries: &[u64]) {
+        let modes: Vec<(u64, Seek)> = {
+            let Some(server) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.server.as_ref())
+            else {
+                return;
+            };
+            entries
+                .iter()
+                .filter(|entry| server.is_stream(**entry))
+                .map(|entry| {
+                    let mode = if server.offset_seekable(*entry) {
+                        Seek::Offset
+                    } else {
+                        Seek::Unavailable
+                    };
+                    (*entry, mode)
+                })
+                .collect()
+        };
+        for (entry, mode) in modes {
+            let _ = self.cast_send(Request::SeekMode { entry, mode });
+        }
     }
 
     // ---------------------------------------------------------------- the transport
@@ -656,6 +692,10 @@ impl Runtime {
         let result = if more {
             self.cast_load(true)
         } else {
+            if let Some(remote) = self.remote.as_mut() {
+                remote.loaded = false;
+                remote.current = None;
+            }
             self.model.playback = PlaybackState::Paused;
             Ok(())
         };

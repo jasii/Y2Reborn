@@ -231,9 +231,12 @@ impl Reader {
             Ok(()) => self
                 .log
                 .emit(Level::Info, "video", "reader_stopped", "", None, fields),
-            Err(e) => self
-                .log
-                .emit(Level::Warn, "video", "reader_failed", &e, None, fields),
+            Err(e) => {
+                // The picture would freeze: tell the player so it stops waiting on this film.
+                self.link.lock().failed = true;
+                self.log
+                    .emit(Level::Warn, "video", "reader_failed", &e, None, fields);
+            }
         }
     }
 
@@ -576,8 +579,9 @@ impl Runtime {
             player.spare = Some(frame.rgba);
         }
         self.ui.film_running = playing && self.ui.video.width > 0;
-        if playing {
-            // A film keeps the screen on, as a hand on the wheel would.
+        if self.ui.film_running {
+            // Only a film on the screen keeps it on, as a hand on the wheel would; sound alone
+            // (a film with no picture yet or none at all) lets the display sleep.
             self.last_activity = Instant::now();
         }
     }

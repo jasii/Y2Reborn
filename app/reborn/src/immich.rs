@@ -5,6 +5,7 @@ use reborn_core::platform::ChargingState;
 use reborn_core::video_cast::{ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
 use reborn_core::Screen;
 use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
+use reborn_platform::subsonic::redact;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -19,6 +20,8 @@ enum Job {
         client: Client,
         asset_id: String,
         target_id: String,
+        /// Slideshow generation the fetch belongs to; `None` for a one-off photo.
+        generation: Option<u64>,
     },
     FetchThumb {
         client: Client,
@@ -33,6 +36,8 @@ enum Reply {
     Assets(String, Result<Vec<ImmichAsset>, String>),
     PhotoReady {
         target_id: String,
+        asset_id: String,
+        generation: Option<u64>,
         jpeg: Result<Vec<u8>, String>,
     },
     ThumbReady {
@@ -50,6 +55,8 @@ pub(crate) struct Immich {
     charging_active: bool,
     thumbs_fetching: HashSet<u64>,
     photo_host: Option<PhotoHost>,
+    /// Bumped for every slide request and on stop, so replies for older slides are dropped.
+    slide_gen: u64,
 }
 
 impl Immich {
@@ -72,6 +79,7 @@ impl Immich {
             charging_active: false,
             thumbs_fetching: HashSet::new(),
             photo_host: None,
+            slide_gen: 0,
         }
     }
 }
@@ -80,27 +88,34 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
             Job::Browse { client, read } => match read {
-                ImmichRead::Albums => Reply::Albums(client.albums().map_err(|e| e.to_string())),
+                ImmichRead::Albums => {
+                    Reply::Albums(client.albums().map_err(|e| redact(&e.to_string())))
+                }
                 ImmichRead::Recent => Reply::Assets(
                     "recent".into(),
-                    client.recent_photos(50).map_err(|e| e.to_string()),
+                    client.recent_photos(50).map_err(|e| redact(&e.to_string())),
                 ),
                 ImmichRead::Favorites => Reply::Assets(
                     "favorites".into(),
-                    client.favorites(50).map_err(|e| e.to_string()),
+                    client.favorites(50).map_err(|e| redact(&e.to_string())),
                 ),
                 ImmichRead::Album(id) => Reply::Assets(
                     format!("album:{id}"),
-                    client.album_assets(&id).map_err(|e| e.to_string()),
+                    client.album_assets(&id).map_err(|e| redact(&e.to_string())),
                 ),
             },
             Job::FetchPhoto {
                 client,
                 asset_id,
                 target_id,
+                generation,
             } => Reply::PhotoReady {
-                jpeg: client.fetch_preview(&asset_id).map_err(|e| e.to_string()),
+                jpeg: client
+                    .fetch_preview(&asset_id)
+                    .map_err(|e| redact(&e.to_string())),
                 target_id,
+                asset_id,
+                generation,
             },
             Job::FetchThumb {
                 client,
@@ -171,7 +186,8 @@ impl Runtime {
             }
             Ok(None) => {}
             Err(e) => {
-                self.ui.flash(format!("Immich sign-in failed: {e}"));
+                self.ui
+                    .flash(format!("Immich sign-in failed: {}", redact(&e.to_string())));
                 self.dirty.mark_render();
             }
         }
@@ -197,7 +213,7 @@ impl Runtime {
                 asset_id,
                 target_id,
             } => {
-                self.cast_immich_asset(&asset_id, &target_id);
+                self.cast_immich_asset(&asset_id, &target_id, None);
             }
             ImmichRequest::StartSlideshow { .. } => {
                 self.immich.last_slide = Instant::now();
@@ -227,22 +243,43 @@ impl Runtime {
             }
             ImmichRequest::SlideshowStop => {
                 self.ui.immich.slideshow.active = false;
+                self.immich.slide_gen += 1;
                 self.immich.photo_host = None;
-                self.video_cast_command(&reborn_core::video_cast::TransportCommand::Stop);
+                let target_id = self.ui.immich.slideshow.target_id.clone();
+                if self.video_cast_is_active(&target_id) {
+                    self.video_cast_command(
+                        &target_id,
+                        &reborn_core::video_cast::TransportCommand::Stop,
+                    );
+                }
             }
         }
         Ok(())
     }
 
     fn cast_current_slide(&mut self) {
+        self.immich.slide_gen += 1;
+        let generation = self.immich.slide_gen;
         let ss = &self.ui.immich.slideshow;
         if let Some(asset) = ss.assets.get(ss.index).cloned() {
             let target_id = ss.target_id.clone();
-            self.cast_immich_asset(&asset.id, &target_id);
+            self.cast_immich_asset(&asset.id, &target_id, Some(generation));
         }
     }
 
-    fn cast_immich_asset(&mut self, asset_id: &str, target_id: &str) {
+    /// Whether a fetched photo is still the slide the slideshow wants on screen.
+    fn slide_wanted(&self, target_id: &str, asset_id: &str, generation: Option<u64>) -> bool {
+        let Some(generation) = generation else {
+            return true;
+        };
+        let ss = &self.ui.immich.slideshow;
+        ss.active
+            && generation == self.immich.slide_gen
+            && ss.target_id == target_id
+            && ss.assets.get(ss.index).is_some_and(|a| a.id == asset_id)
+    }
+
+    fn cast_immich_asset(&mut self, asset_id: &str, target_id: &str, generation: Option<u64>) {
         let Some(client) = self.immich.client.clone() else {
             return;
         };
@@ -251,6 +288,7 @@ impl Runtime {
                 client,
                 asset_id: asset_id.to_owned(),
                 target_id: target_id.to_owned(),
+                generation,
             });
         }
     }
@@ -267,7 +305,13 @@ impl Runtime {
                     }
                     continue;
                 }
-                Reply::PhotoReady { target_id, jpeg } => match jpeg {
+                Reply::PhotoReady {
+                    target_id,
+                    asset_id,
+                    generation,
+                    jpeg,
+                } => match jpeg {
+                    _ if !self.slide_wanted(&target_id, &asset_id, generation) => {}
                     Ok(bytes) if target_id.starts_with("ap:") => {
                         self.video_cast_photo_airplay(&target_id, bytes)
                     }

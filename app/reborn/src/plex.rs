@@ -6,6 +6,7 @@ use reborn_core::video_cast::{
 };
 use reborn_core::Screen;
 use reborn_platform::plex::{self, Client, CompanionClient, Credentials};
+use reborn_platform::subsonic::redact;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -47,7 +48,13 @@ enum Reply {
     Item(String, Result<MediaItem, String>),
     Clients(Result<Vec<CompanionClient>, String>),
     CastDone(Result<(), String>),
-    Poll(Option<RemoteState>),
+    /// State of one companion client. `polled` is true for a `Job::Poll` reply, which ends the
+    /// outstanding poll.
+    Poll {
+        target_id: String,
+        remote: Option<RemoteState>,
+        polled: bool,
+    },
 }
 
 pub(crate) struct Plex {
@@ -57,6 +64,8 @@ pub(crate) struct Plex {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
     last_poll: Instant,
+    /// A `Job::Poll` is queued or running; at most one at a time.
+    poll_inflight: bool,
 }
 
 impl Plex {
@@ -77,6 +86,7 @@ impl Plex {
             jobs: jobs_tx,
             replies,
             last_poll: Instant::now(),
+            poll_inflight: false,
         }
     }
 
@@ -89,28 +99,36 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
             Job::Browse { client, read } => match &read {
-                PlexRead::ContinueWatching => {
-                    Reply::List(read, client.continue_watching().map_err(|e| e.to_string()))
-                }
+                PlexRead::ContinueWatching => Reply::List(
+                    read,
+                    client
+                        .continue_watching()
+                        .map_err(|e| redact(&e.to_string())),
+                ),
                 PlexRead::Libraries => {
-                    Reply::List(read, client.libraries().map_err(|e| e.to_string()))
+                    Reply::List(read, client.libraries().map_err(|e| redact(&e.to_string())))
                 }
                 PlexRead::Library(id) => Reply::List(
                     read.clone(),
-                    client.library_items(id).map_err(|e| e.to_string()),
+                    client.library_items(id).map_err(|e| redact(&e.to_string())),
                 ),
-                PlexRead::Children(id) => {
-                    Reply::List(read.clone(), client.children(id).map_err(|e| e.to_string()))
-                }
-                PlexRead::Search(q) => {
-                    Reply::List(read.clone(), client.search(q).map_err(|e| e.to_string()))
-                }
-                PlexRead::Item(id) => {
-                    Reply::Item(id.clone(), client.item(id).map_err(|e| e.to_string()))
-                }
-                PlexRead::Clients => {
-                    Reply::Clients(client.discover_clients().map_err(|e| e.to_string()))
-                }
+                PlexRead::Children(id) => Reply::List(
+                    read.clone(),
+                    client.children(id).map_err(|e| redact(&e.to_string())),
+                ),
+                PlexRead::Search(q) => Reply::List(
+                    read.clone(),
+                    client.search(q).map_err(|e| redact(&e.to_string())),
+                ),
+                PlexRead::Item(id) => Reply::Item(
+                    id.clone(),
+                    client.item(id).map_err(|e| redact(&e.to_string())),
+                ),
+                PlexRead::Clients => Reply::Clients(
+                    client
+                        .discover_clients()
+                        .map_err(|e| redact(&e.to_string())),
+                ),
                 PlexRead::Root => continue,
             },
             Job::Cast {
@@ -121,7 +139,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             } => Reply::CastDone(
                 client
                     .play_on_client(&target, &item_id, start_ms)
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| redact(&e.to_string())),
             ),
             Job::Command {
                 client,
@@ -130,12 +148,20 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 paused,
             } => {
                 if let Err(e) = client.send_command(&target, &command, paused) {
-                    Reply::CastDone(Err(e.to_string()))
+                    Reply::CastDone(Err(redact(&e.to_string())))
                 } else {
-                    Reply::Poll(client.poll_client(&target).ok())
+                    Reply::Poll {
+                        target_id: target.target.id.clone(),
+                        remote: client.poll_client(&target).ok(),
+                        polled: false,
+                    }
                 }
             }
-            Job::Poll { client, target } => Reply::Poll(client.poll_client(&target).ok()),
+            Job::Poll { client, target } => Reply::Poll {
+                remote: client.poll_client(&target).ok(),
+                target_id: target.target.id,
+                polled: true,
+            },
             Job::ReportProgress {
                 client,
                 item_id,
@@ -169,7 +195,8 @@ impl Runtime {
             }
             Ok(None) => {}
             Err(e) => {
-                self.ui.flash(format!("Plex sign-in failed: {e}"));
+                self.ui
+                    .flash(format!("Plex sign-in failed: {}", redact(&e.to_string())));
                 self.dirty.mark_render();
             }
         }
@@ -243,7 +270,7 @@ impl Runtime {
             }
             PlexRequest::Command { target_id, command } => {
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
-                    self.video_cast_command(&command);
+                    self.video_cast_command(&target_id, &command);
                     return Ok(());
                 }
                 let (Some(client), Some(target)) =
@@ -264,7 +291,10 @@ impl Runtime {
                 else {
                     return Ok(());
                 };
-                let _ = self.plex.jobs.send(Job::Poll { client, target });
+                if !self.plex.poll_inflight {
+                    self.plex.poll_inflight = true;
+                    let _ = self.plex.jobs.send(Job::Poll { client, target });
+                }
             }
         }
         Ok(())
@@ -294,8 +324,16 @@ impl Runtime {
                 Reply::List(read, res) => self.ui.plex.apply_list(&read, res),
                 Reply::Item(id, res) => self.ui.plex.apply_item(&id, res),
                 Reply::Clients(Ok(list)) => {
-                    let mut targets: Vec<CastTarget> =
-                        list.iter().map(|c| c.target.clone()).collect();
+                    let mut targets: Vec<CastTarget> = list
+                        .iter()
+                        .map(|c| {
+                            let mut target = c.target.clone();
+                            if !c.confirmed {
+                                target.client = format!("{} (not on server)", target.client);
+                            }
+                            target
+                        })
+                        .collect();
                     targets.extend(self.chromecast_cast_targets());
                     targets.extend(self.airplay_cast_targets());
                     self.plex.companions = list;
@@ -312,14 +350,26 @@ impl Runtime {
                 }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
                 Reply::CastDone(Ok(())) => {}
-                Reply::Poll(Some(mut remote)) => {
+                Reply::Poll {
+                    target_id,
+                    remote,
+                    polled,
+                } => {
+                    if polled {
+                        self.plex.poll_inflight = false;
+                    }
+                    if target_id != self.ui.plex.remote.target_id {
+                        continue;
+                    }
+                    let Some(mut remote) = remote else {
+                        continue;
+                    };
                     if remote.title.is_empty() {
                         remote.title = self.ui.plex.remote.title.clone();
                         remote.subtitle = self.ui.plex.remote.subtitle.clone();
                     }
                     self.ui.plex.remote = remote;
                 }
-                Reply::Poll(None) => {}
             }
             self.dirty.mark_both();
         }
@@ -332,7 +382,10 @@ impl Runtime {
                 self.plex.client.clone(),
                 self.plex.companion(&self.ui.plex.remote.target_id),
             ) {
-                let _ = self.plex.jobs.send(Job::Poll { client, target });
+                if !self.plex.poll_inflight {
+                    self.plex.poll_inflight = true;
+                    let _ = self.plex.jobs.send(Job::Poll { client, target });
+                }
             }
         }
     }
