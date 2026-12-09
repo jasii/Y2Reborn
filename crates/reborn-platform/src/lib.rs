@@ -21,6 +21,7 @@ pub mod contract;
 pub mod fm;
 pub mod geo;
 pub mod haptics;
+pub mod immich;
 pub mod input;
 pub mod jack;
 pub mod jellyfin;

@@ -168,3 +168,50 @@ pub enum PlexRead {
     Search(String),
     Clients,
 }
+
+/// An Immich album.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImmichAlbum {
+    pub id: String,
+    pub name: String,
+    pub count: u32,
+}
+
+/// An Immich photo asset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImmichAsset {
+    pub id: String,
+    pub title: String,
+    pub date: String,
+    pub is_favorite: bool,
+}
+
+/// A read against the Immich server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImmichRead {
+    Recent,
+    Favorites,
+    Albums,
+    Album(String),
+}
+
+/// What `reborn-ui` asks the Immich worker to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImmichRequest {
+    Browse(ImmichRead),
+    CastPhoto {
+        asset_id: String,
+        target_id: String,
+    },
+    StartSlideshow {
+        assets: Vec<ImmichAsset>,
+        start_index: usize,
+        target_id: String,
+        interval_secs: u64,
+    },
+    SlideshowNext,
+    SlideshowPrev,
+    SlideshowTogglePause,
+    SlideshowStop,
+    Forget,
+}

@@ -233,6 +233,10 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::PlexRemote => keys!("plex_remote"),
         Screen::PlexSearch => keys!("plex_search"),
         Screen::WebSetup => keys!("web_setup"),
+        Screen::ImmichRoot => keys!("immich_library"),
+        Screen::ImmichList => keys!("immich_list"),
+        Screen::ImmichViewer => keys!("immich_viewer"),
+        Screen::ImmichTargets => keys!("immich_targets"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -933,6 +937,15 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::PlexRemote => "Remote Control".into(),
         Screen::PlexSearch => format!("Search \u{201c}{filter}\u{201d}"),
         Screen::WebSetup => "Web Setup".into(),
+        Screen::ImmichRoot => "Immich".into(),
+        Screen::ImmichList => m
+            .navigation
+            .filter
+            .split_once('\u{1f}')
+            .map_or("Immich", |(_, t)| t)
+            .into(),
+        Screen::ImmichViewer => "Slideshow".into(),
+        Screen::ImmichTargets => "Cast Target".into(),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

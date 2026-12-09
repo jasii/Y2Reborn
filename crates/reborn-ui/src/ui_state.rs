@@ -643,6 +643,7 @@ impl Ui {
             subwave: self.radio.stations.iter().any(|s| s.subwave),
             jellyfin: self.jf.signed_in,
             plex: self.plex.signed_in,
+            immich: self.immich.signed_in,
         }
     }
 

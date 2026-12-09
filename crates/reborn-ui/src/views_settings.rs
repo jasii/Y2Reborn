@@ -487,7 +487,11 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::PlexTargets
         | Screen::PlexRemote
         | Screen::PlexSearch
-        | Screen::WebSetup => Mark::Icon(Icon::Broadcast),
+        | Screen::WebSetup
+        | Screen::ImmichRoot
+        | Screen::ImmichList
+        | Screen::ImmichViewer
+        | Screen::ImmichTargets => Mark::Icon(Icon::Broadcast),
         _ => Mark::Icon(Icon::Info),
     }
 }

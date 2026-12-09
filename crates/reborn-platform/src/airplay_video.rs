@@ -109,6 +109,12 @@ impl AirPlayVideo {
         Ok(())
     }
 
+    /// Display a JPEG photo on an AirPlay 1 or 2 receiver (`PUT /photo`).
+    pub fn show_photo(&mut self, jpeg: &[u8]) -> Result<(), String> {
+        self.send("PUT", "/photo", Some(("image/jpeg", jpeg)))?;
+        Ok(())
+    }
+
     pub fn playback_info(&mut self) -> Result<PlaybackInfo, String> {
         let body = self.send("GET", "/playback-info", None)?;
         Ok(parse_playback_info(&body))

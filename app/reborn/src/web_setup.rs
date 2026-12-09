@@ -16,6 +16,7 @@ impl Runtime {
             subwave: self.ui.radio.stations.iter().any(|s| s.subwave),
             jellyfin: self.ui.jf.signed_in,
             plex: self.ui.plex.signed_in,
+            immich: self.ui.immich.signed_in,
             lastfm: self.ui.lastfm.user.is_some(),
         }
     }
@@ -73,6 +74,7 @@ impl Runtime {
                         Service::SubWave => self.subwave_import(),
                         Service::Jellyfin => self.jellyfin_import(&import_root),
                         Service::Plex => self.plex_import(&import_root),
+                        Service::Immich => self.immich_import(&import_root),
                     }
                 }
                 WebSetupEvent::Forget(svc) => match svc {
@@ -93,6 +95,9 @@ impl Runtime {
                     }
                     Service::Plex => {
                         let _ = self.plex_request(reborn_core::video_cast::PlexRequest::Forget);
+                    }
+                    Service::Immich => {
+                        let _ = self.immich_request(reborn_core::video_cast::ImmichRequest::Forget);
                     }
                 },
             }
