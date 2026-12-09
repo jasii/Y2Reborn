@@ -52,6 +52,19 @@ pub struct Load {
     pub autoplay: bool,
 }
 
+/// How a seek reaches a song.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Seek {
+    /// The receiver seeks itself (a source with byte ranges, such as a file of the player).
+    #[default]
+    Receiver,
+    /// The source has no ranges but starts part of the way in when asked (a transcoded
+    /// Navidrome stream): a seek loads the song again from there.
+    Offset,
+    /// The source cannot seek: a seek changes nothing and the position stays the receiver's.
+    Unavailable,
+}
+
 /// What the player asks of the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
@@ -68,6 +81,11 @@ pub enum Request {
     Next {
         epoch: u64,
         next: Option<Item>,
+    },
+    /// How a seek reaches the song of queue entry `entry` (the default is [`Seek::Receiver`]).
+    SeekMode {
+        entry: u64,
+        mode: Seek,
     },
     Play,
     Pause,
@@ -249,6 +267,10 @@ impl Worker {
             Request::Play => session.play(),
             Request::Pause => session.pause(),
             Request::Seek(ms) => session.seek(ms),
+            Request::SeekMode { entry, mode } => {
+                session.set_seek_mode(entry, mode);
+                Ok(())
+            }
             Request::Volume(level) => session.set_volume(f64::from(level)),
             Request::Open { .. } | Request::Close { .. } => Ok(()),
         }

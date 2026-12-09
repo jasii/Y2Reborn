@@ -58,6 +58,10 @@ enum Act {
     Silent,
     /// Say the player's state with no media change.
     Raw(CastMessage),
+    /// The Default Media Receiver was already running before the player connected.
+    AppRunning,
+    /// Leave LAUNCH unanswered.
+    HoldLaunch,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +95,7 @@ struct State {
     volume: f64,
     silent: bool,
     finished: bool,
+    hold_launch: bool,
 }
 
 impl Fake {
@@ -234,6 +239,14 @@ fn serve(mut stream: SslStream<TcpStream>, log: &Arc<Mutex<Vec<Got>>>, acts: &Re
                     )
                 }
                 Act::Raw(message) => stream.write_all(&message.frame()).is_ok(),
+                Act::AppRunning => {
+                    state.app = true;
+                    true
+                }
+                Act::HoldLaunch => {
+                    state.hold_launch = true;
+                    true
+                }
             };
             if !alive {
                 return;
@@ -298,6 +311,7 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
         (msg::NS_RECEIVER, "GET_STATUS") => {
             reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
         }
+        (msg::NS_RECEIVER, "LAUNCH") if state.hold_launch => true,
         (msg::NS_RECEIVER, "LAUNCH") => {
             state.app = true;
             reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
@@ -367,6 +381,25 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 media_status(state, state_name(state), false, request),
             )
         }
+        (msg::NS_MEDIA, "QUEUE_GET_ITEM_IDS") => {
+            let ids: Vec<i64> = state.queue.iter().map(|(id, _)| *id).collect();
+            let body = json!({"type": "ITEM_IDS", "requestId": request, "itemIds": ids});
+            reply(stream, "web-1", ns, body)
+        }
+        (msg::NS_MEDIA, "QUEUE_REMOVE") => {
+            let gone: Vec<i64> = body
+                .get("itemIds")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            state.queue.retain(|(id, _)| !gone.contains(id));
+            reply(
+                stream,
+                "web-1",
+                ns,
+                media_status(state, state_name(state), false, request),
+            )
+        }
         (msg::NS_MEDIA, "PAUSE" | "PLAY") => {
             state.playing = kind == "PLAY";
             reply(
@@ -416,7 +449,15 @@ fn quick() -> Timing {
 
 impl Harness {
     fn start(timing: Timing) -> Harness {
+        Harness::start_with(timing, false)
+    }
+
+    /// `app_running`: the receiver already runs the Default Media Receiver.
+    fn start_with(timing: Timing, app_running: bool) -> Harness {
         let fake = Fake::start();
+        if app_running {
+            fake.act(Act::AppRunning);
+        }
         let (requests, rx) = channel();
         let (tx, replies) = channel();
         let worker = Worker {
@@ -594,7 +635,7 @@ fn when_the_receiver_moves_on_the_player_hears_it_and_preloads_the_next() {
 }
 
 #[test]
-fn a_different_next_song_starts_the_receiver_queue_again_where_it_is() {
+fn a_different_next_song_replaces_the_held_one_without_touching_the_current() {
     let h = Harness::start(Timing::default());
     h.send(load(item(1, "one"), Some(item(2, "two")), 30_000));
     h.until(is_playing(1));
@@ -602,16 +643,190 @@ fn a_different_next_song_starts_the_receiver_queue_again_where_it_is() {
         epoch: 1,
         next: Some(item(9, "nine")),
     });
+    let removes = h.fake.wait_for("QUEUE_REMOVE", 1);
+    assert_eq!(removes.len(), 1);
+    // The held next song has the receiver's item id 2 (the current one is 1).
+    assert_eq!(removes[0].body["itemIds"], json!([2]));
+    let inserts = h.fake.wait_for("QUEUE_INSERT", 1);
+    assert_eq!(
+        inserts[0].body["items"][0]["media"]["metadata"]["title"],
+        json!("nine")
+    );
+    // The current song was neither reloaded nor the app launched again.
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    // The receiver goes on to the new next song.
+    h.fake.act(Act::Advance);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Advanced { .. })),
+        Event::Advanced { entry: 9 }
+    );
+}
+
+#[test]
+fn a_next_song_that_goes_away_is_removed_and_the_current_one_plays_on() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 30_000));
+    h.until(is_playing(1));
+    h.send(Request::Next {
+        epoch: 1,
+        next: None,
+    });
+    let removes = h.fake.wait_for("QUEUE_REMOVE", 1);
+    assert_eq!(removes[0].body["itemIds"], json!([2]));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        h.fake.got("QUEUE_LOAD").len(),
+        1,
+        "no reload of the current song"
+    );
+    assert!(h.fake.got("QUEUE_INSERT").is_empty());
+    // With nothing queued, the song's end is the end of the queue.
+    h.fake.act(Act::Finish);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Ended { .. })),
+        Event::Ended { entry: 1 }
+    );
+}
+
+#[test]
+fn a_running_media_receiver_is_joined_without_a_launch() {
+    let h = Harness::start_with(Timing::default(), true);
+    // The player connects to the app and asks how its media is doing, on its own.
+    let connects = h.fake.wait_for("CONNECT", 2);
+    assert_eq!(connects.len(), 2);
+    assert!(connects.iter().any(|g| g.to == "web-1"));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !h
+        .fake
+        .got("GET_STATUS")
+        .iter()
+        .any(|g| g.namespace == msg::NS_MEDIA && g.to == "web-1")
+    {
+        assert!(Instant::now() < end, "no media GET_STATUS to the app");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    assert!(h.fake.got("LAUNCH").is_empty());
+}
+
+#[test]
+fn only_an_error_naming_the_launch_ends_it() {
+    let h = Harness::start(Timing::default());
+    h.fake.act(Act::HoldLaunch);
+    h.send(load(item(1, "one"), None, 0));
+    let launch = h.fake.wait_for("LAUNCH", 1);
+    let request = launch[0].body["requestId"].as_u64().unwrap();
+    let error = |kind: &str, id: u64| {
+        CastMessage::text(
+            msg::RECEIVER,
+            msg::SENDER,
+            msg::NS_RECEIVER,
+            json!({"type": kind, "requestId": id}).to_string(),
+        )
+    };
+    h.fake
+        .act(Act::Raw(error("INVALID_REQUEST", request + 1000)));
+    assert!(
+        h.none_within(Duration::from_millis(300), |e| matches!(e, Event::Lost(_))),
+        "an error of another request ended the launch"
+    );
+    h.fake.act(Act::Raw(error("LAUNCH_ERROR", request)));
+    let lost = h.until(|e| matches!(e, Event::Lost(_)));
+    assert!(matches!(lost, Event::Lost(Loss::Refused(_))), "{lost:?}");
+}
+
+#[test]
+fn an_error_of_the_old_media_is_not_the_answer_to_a_load_in_flight() {
+    let timing = Timing {
+        load_timeout: Duration::from_millis(900),
+        ..quick()
+    };
+    let h = Harness::start(timing);
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.send(load(item(3, "mute"), None, 0));
+    h.fake.wait_for("QUEUE_LOAD", 2);
+    let old = json!({"type": "MEDIA_STATUS", "requestId": 0, "status": [{
+        "mediaSessionId": 1, "playerState": "IDLE", "idleReason": "ERROR",
+        "media": {"contentId": media("one").url}}]});
+    h.fake.act(Act::Raw(CastMessage::text(
+        "web-1",
+        msg::SENDER,
+        msg::NS_MEDIA,
+        old.to_string(),
+    )));
+    let quiet = h.none_within(Duration::from_millis(300), |e| {
+        matches!(e, Event::Failed { .. })
+    });
+    assert!(quiet, "the old media's error failed the song being loaded");
+}
+
+#[test]
+fn a_status_with_the_loads_request_id_answers_it_without_a_content_id() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.send(load(item(3, "mute"), None, 0));
+    let loads = h.fake.wait_for("QUEUE_LOAD", 2);
+    let request = loads[1].body["requestId"].as_u64().unwrap();
+    let answer = json!({"type": "MEDIA_STATUS", "requestId": request, "status": [{
+        "mediaSessionId": 2, "playerState": "PLAYING", "currentTime": 1.0,
+        "currentItemId": 77}]});
+    h.fake.act(Act::Raw(CastMessage::text(
+        "web-1",
+        msg::SENDER,
+        msg::NS_MEDIA,
+        answer.to_string(),
+    )));
+    h.until(is_playing(3));
+}
+
+#[test]
+fn a_seek_on_an_offset_source_loads_it_again_from_there() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 0));
+    h.until(is_playing(1));
+    h.send(Request::SeekMode {
+        entry: 1,
+        mode: Seek::Offset,
+    });
+    h.send(Request::Seek(90_500));
     let loads = h.fake.wait_for("QUEUE_LOAD", 2);
     assert_eq!(loads.len(), 2);
     let items = loads[1].body["items"].as_array().unwrap();
-    assert_eq!(items[0]["media"]["metadata"]["title"], json!("one"));
-    assert_eq!(items[1]["media"]["metadata"]["title"], json!("nine"));
-    // It resumes near where it was (30 s plus the moment it took), not at the start.
-    let start = items[0]["startTime"].as_f64().unwrap();
-    assert!((30.0..40.0).contains(&start), "start {start}");
-    // The app is not launched twice.
-    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    assert_eq!(
+        items[0]["media"]["contentId"],
+        json!(format!("{}?t=90", media("one").url))
+    );
+    assert_eq!(items[0]["startTime"], json!(0.0));
+    assert_eq!(items[1]["media"]["contentId"], json!(media("two").url));
+    // The receiver counts from the start of the new stream; the player is told the song's.
+    h.until(|e| {
+        matches!(e, Event::Status(s)
+            if s.entry == 1 && s.state == PlayerState::Playing && s.position_ms >= 90_000)
+    });
+    assert!(h.fake.got("SEEK").is_empty());
+}
+
+#[test]
+fn a_seek_on_a_source_that_cannot_seek_changes_nothing() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.send(Request::SeekMode {
+        entry: 1,
+        mode: Seek::Unavailable,
+    });
+    h.send(Request::Seek(60_000));
+    let moved = h.none_within(
+        Duration::from_millis(400),
+        |e| matches!(e, Event::Status(s) if s.position_ms >= 59_000),
+    );
+    assert!(moved, "the position moved on a source that cannot seek");
+    assert!(h.fake.got("SEEK").is_empty());
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
 }
 
 #[test]

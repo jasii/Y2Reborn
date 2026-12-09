@@ -167,6 +167,40 @@ pub fn queue_insert(request: u64, media_session: i64, items: Vec<Value>) -> Stri
     .to_string()
 }
 
+/// Drop these queue items (receiver item ids) from the media session's queue.
+pub fn queue_remove(request: u64, media_session: i64, item_ids: &[i64]) -> String {
+    json!({
+        "type": "QUEUE_REMOVE",
+        "requestId": request,
+        "mediaSessionId": media_session,
+        "itemIds": item_ids,
+    })
+    .to_string()
+}
+
+/// Ask for the receiver's queue item ids, in queue order (answered by `ITEM_IDS`).
+pub fn queue_get_item_ids(request: u64, media_session: i64) -> String {
+    json!({
+        "type": "QUEUE_GET_ITEM_IDS",
+        "requestId": request,
+        "mediaSessionId": media_session,
+    })
+    .to_string()
+}
+
+/// The address of a song asking the player's own server to start `seconds` in (see
+/// [`crate::cast_http::OFFSET_PARAM`]).
+pub fn offset_url(url: &str, seconds: u64) -> String {
+    format!("{url}?{}={seconds}", crate::cast_http::OFFSET_PARAM)
+}
+
+/// An address without the offset [`offset_url`] adds: the song it names.
+pub fn base_url(url: &str) -> &str {
+    let marker = format!("?{}=", crate::cast_http::OFFSET_PARAM);
+    url.rsplit_once(marker.as_str())
+        .map_or(url, |(base, _)| base)
+}
+
 /// PLAY, PAUSE or STOP of the media session.
 pub fn transport(kind: &str, request: u64, media_session: i64) -> String {
     json!({"type": kind, "requestId": request, "mediaSessionId": media_session}).to_string()
@@ -266,6 +300,20 @@ pub struct MediaStatus {
 pub struct MediaInfo {
     #[serde(default)]
     pub content_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemIdsBody {
+    #[serde(default)]
+    item_ids: Vec<i64>,
+}
+
+/// The ids of an `ITEM_IDS` reply, in queue order.
+pub fn item_ids(payload: &str) -> Vec<i64> {
+    serde_json::from_str::<ItemIdsBody>(payload)
+        .map(|body| body.item_ids)
+        .unwrap_or_default()
 }
 
 pub fn receiver_status(payload: &str) -> ReceiverStatus {
