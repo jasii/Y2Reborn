@@ -342,8 +342,15 @@ impl Client {
         let base = &self.bases[0];
         let key = encode_component(rating_key);
         let tok = encode_component(&self.token);
+        let id = encode_component(CLIENT_ID);
+        let session = new_session_id();
         let stream = format!(
-            "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}&protocol=hls&directPlay=1&directStream=1&X-Plex-Token={tok}"
+            "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}\
+&mediaIndex=0&partIndex=0&protocol=hls&fastSeek=1&directPlay=1&directStream=1&location=lan\
+&session={session}&X-Plex-Session-Identifier={session}&X-Plex-Client-Identifier={id}\
+&X-Plex-Platform=Chromecast&X-Plex-Device=Chromecast&X-Plex-Product=Plex%20Cast\
+&X-Plex-Version={version}&X-Plex-Token={tok}",
+            version = env!("CARGO_PKG_VERSION"),
         );
         let thumb = format!(
             "{base}/photo/:/transcode?width=480&height=720&url=%2Flibrary%2Fmetadata%2F{key}%2Fthumb&X-Plex-Token={tok}"
@@ -776,6 +783,18 @@ fn trim_slash(s: &str) -> String {
     s.trim().trim_end_matches('/').to_owned()
 }
 
+/// A fresh 16-hex-digit id so each cast is its own transcode session.
+fn new_session_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(std::process::id());
+    format!("{mixed:016x}")
+}
+
 fn encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -791,6 +810,33 @@ fn encode_component(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cast_urls_carry_chromecast_identity() {
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            token: "tok en".into(),
+            machine_id: String::new(),
+            curl: String::new(),
+        };
+        let (url, ctype, _) = client.cast_urls("42");
+        assert_eq!(ctype, "application/x-mpegURL");
+        for part in [
+            "path=%2Flibrary%2Fmetadata%2F42",
+            "X-Plex-Platform=Chromecast",
+            "X-Plex-Device=Chromecast",
+            "X-Plex-Product=Plex%20Cast",
+            "X-Plex-Client-Identifier=y2reborn-plex-companion",
+            "X-Plex-Token=tok%20en",
+            "&session=",
+            "X-Plex-Session-Identifier=",
+            "X-Plex-Version=",
+        ] {
+            assert!(url.contains(part), "{part} missing in {url}");
+        }
+        let (other, _, _) = client.cast_urls("42");
+        assert_ne!(url, other, "each cast gets its own session");
+    }
 
     #[test]
     fn parses_gdm_plezy_and_plex_replies() {

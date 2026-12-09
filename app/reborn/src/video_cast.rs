@@ -2,12 +2,14 @@
 
 use crate::Runtime;
 use reborn_core::video_cast::{CastTarget, CastTargetKind, TransportCommand};
+use reborn_observability::Level;
 use reborn_platform::airplay_video::{AirPlayVideo, Mode as AirPlayMode, PlaybackInfo};
 use reborn_platform::cast_discovery::Kind;
 use reborn_platform::chromecast::{
     Event, Item, Load, Media, PlayerState, Reply, Request, Timing, Worker,
 };
 use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
+use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -76,6 +78,8 @@ pub(crate) struct VideoCast {
     last_ap_poll: Instant,
     position_ms: u64,
     paused: bool,
+    /// Content type of the last chromecast load, for failure logs.
+    content_type: String,
 }
 
 impl VideoCast {
@@ -107,6 +111,7 @@ impl VideoCast {
             last_ap_poll: Instant::now(),
             position_ms: 0,
             paused: false,
+            content_type: String::new(),
         }
     }
 }
@@ -277,6 +282,7 @@ impl Runtime {
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
         self.video_cast.source = Some(video.source);
+        self.video_cast.content_type = video.content_type.clone();
         self.video_cast.position_ms = video.start_ms;
         self.video_cast.paused = false;
         self.video_cast.last_report = Instant::now();
@@ -486,6 +492,24 @@ impl Runtime {
                     changed = true;
                 }
                 Event::Failed { message, .. } => {
+                    let kind = match &self.video_cast.source {
+                        Some(VideoSource::Plex { .. }) => "plex",
+                        Some(VideoSource::Jellyfin { .. }) => "jellyfin",
+                        Some(VideoSource::Photo) => "photo",
+                        None => "none",
+                    };
+                    self.log.emit(
+                        Level::Warn,
+                        "cast",
+                        "video_cast_failed",
+                        "The receiver could not play the video or photo",
+                        None,
+                        json!({
+                            "message": message,
+                            "source": kind,
+                            "content_type": self.video_cast.content_type,
+                        }),
+                    );
                     self.ui.flash(format!("Cast failed: {message}"));
                     changed = true;
                 }

@@ -263,6 +263,16 @@ struct AlbumRecord {
 pub struct PhotoHost {
     port: u16,
     current: std::sync::Arc<std::sync::Mutex<(u64, Vec<u8>)>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PhotoHost {
+    /// Stop the listener thread: without this a dropped host kept its port open forever.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the blocking accept so the thread sees the flag and closes the listener.
+        let _ = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port));
+    }
 }
 
 impl PhotoHost {
@@ -274,13 +284,25 @@ impl PhotoHost {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let current = std::sync::Arc::new(std::sync::Mutex::new((0u64, Vec::<u8>::new())));
         let state = std::sync::Arc::clone(&current);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
         std::thread::Builder::new()
             .name("immich-photo-host".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
                     let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut seen = Vec::new();
                     let mut buf = [0u8; 512];
-                    let _ = stream.read(&mut buf);
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 8192 {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
                     let bytes = state.lock().map(|g| g.1.clone()).unwrap_or_default();
                     if bytes.is_empty() {
                         let _ = stream
@@ -296,7 +318,11 @@ impl PhotoHost {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { port, current })
+        Ok(Self {
+            port,
+            current,
+            stop,
+        })
     }
 
     pub fn publish(&self, jpeg: Vec<u8>) -> Option<String> {
