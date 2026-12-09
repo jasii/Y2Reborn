@@ -12,7 +12,7 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 10] = [
+pub const HOME_HIDEABLE: [(&str, &str); 11] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
@@ -22,11 +22,12 @@ pub const HOME_HIDEABLE: [(&str, &str); 10] = [
     (SUBWAVE_PLACE, "SubWave"),
     (JELLYFIN_PLACE, "Jellyfin"),
     (PLEX_PLACE, "Plex"),
+    (IMMICH_PLACE, "Immich"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 16] = [
+pub const HOME_PLACES: [(&str, &str); 17] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -42,6 +43,7 @@ pub const HOME_PLACES: [(&str, &str); 16] = [
     (SUBWAVE_PLACE, "SubWave"),
     (JELLYFIN_PLACE, "Jellyfin"),
     (PLEX_PLACE, "Plex"),
+    (IMMICH_PLACE, "Immich"),
     ("search", "Search"),
 ];
 
@@ -62,6 +64,9 @@ pub const JELLYFIN_PLACE: &str = "jellyfin_library";
 /// Home's place for Plex & Plezy remote/casting, kept like Navidrome and Audiobookshelf.
 pub const PLEX_PLACE: &str = "plex_library";
 
+/// Home's place for Immich photo browsing, slideshows, and casting.
+pub const IMMICH_PLACE: &str = "immich_library";
+
 /// The online accounts on the player; each opens a place on Home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounts {
@@ -70,6 +75,7 @@ pub struct Accounts {
     pub subwave: bool,
     pub jellyfin: bool,
     pub plex: bool,
+    pub immich: bool,
 }
 
 /// A bare flag is the Navidrome account (how Home was asked before there was a second one).
@@ -81,6 +87,7 @@ impl From<bool> for Accounts {
             subwave: false,
             jellyfin: false,
             plex: false,
+            immich: false,
         }
     }
 }
@@ -148,6 +155,8 @@ impl Settings {
             accounts.jellyfin && self.home_shows(key)
         } else if key == PLEX_PLACE {
             accounts.plex && self.home_shows(key)
+        } else if key == IMMICH_PLACE {
+            accounts.immich && self.home_shows(key)
         } else if key == "audiobooks" {
             self.audiobooks_on_home && has_books
         } else if key == "videos" {
@@ -193,6 +202,7 @@ mod tests {
                 SUBWAVE_PLACE,
                 JELLYFIN_PLACE,
                 PLEX_PLACE,
+                IMMICH_PLACE,
                 "search"
             ]
         );

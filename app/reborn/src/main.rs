@@ -22,6 +22,7 @@ mod diagnostics;
 mod eq_files;
 mod fm;
 mod graphics_recovery;
+mod immich;
 mod jellyfin;
 mod lyrics;
 mod main_loop;
@@ -385,6 +386,7 @@ struct Runtime {
     plex: plex::Plex,
     video_cast: video_cast::VideoCast,
     web_setup: web_setup::WebSetup,
+    immich: immich::Immich,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

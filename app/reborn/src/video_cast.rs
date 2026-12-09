@@ -20,6 +20,7 @@ const TICKS_PER_MS: u64 = 10_000;
 pub(crate) enum VideoSource {
     Jellyfin { item_id: String },
     Plex { item_id: String, duration_ms: u64 },
+    Photo,
 }
 
 pub(crate) struct VideoLoad {
@@ -43,6 +44,14 @@ enum AirPlayJob {
         url: String,
         start_ms: u64,
         duration_ms: u64,
+    },
+    Photo {
+        epoch: u64,
+        mode: AirPlayMode,
+        address: Ipv4Addr,
+        port: u16,
+        pairing: Option<Pairing>,
+        jpeg: Vec<u8>,
     },
     Command(TransportCommand),
     Poll(u64),
@@ -137,6 +146,25 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     }
                 }
             }
+            AirPlayJob::Photo {
+                epoch,
+                mode,
+                address,
+                port,
+                pairing,
+                jpeg,
+            } => match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
+                Ok(mut client) => {
+                    if let Err(why) = client.show_photo(&jpeg) {
+                        let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                    } else {
+                        active = Some((epoch, client));
+                    }
+                }
+                Err(why) => {
+                    let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                }
+            },
             AirPlayJob::Command(cmd) => {
                 let Some((epoch, client)) = active.as_mut() else {
                     continue;
@@ -331,6 +359,41 @@ impl Runtime {
         });
     }
 
+    /// Display a JPEG photo on an AirPlay 1 or 2 receiver (`ap:<id>`).
+    pub(crate) fn video_cast_photo_airplay(&mut self, target_id: &str, jpeg: Vec<u8>) {
+        let raw_id = target_id.strip_prefix("ap:").unwrap_or(target_id);
+        let Some(dev) = self.cast.found_airplay(raw_id) else {
+            self.ui.flash("AirPlay receiver not found");
+            return;
+        };
+        let mode = match dev.kind {
+            Kind::AirPlay2 => AirPlayMode::AirPlay2,
+            _ => AirPlayMode::AirPlay1,
+        };
+        let port = match dev.kind {
+            Kind::AirPlay2 => dev.port,
+            _ => 7000,
+        };
+        let address = dev.address;
+        let pairing = if mode == AirPlayMode::AirPlay2 {
+            AirPlayStore::load(&self.root).get(raw_id).cloned()
+        } else {
+            None
+        };
+        self.video_cast.epoch += 1;
+        let epoch = self.video_cast.epoch;
+        self.video_cast.active_target = Some(target_id.to_owned());
+        self.video_cast.source = Some(VideoSource::Photo);
+        let _ = self.video_cast.ap_requests.send(AirPlayJob::Photo {
+            epoch,
+            mode,
+            address,
+            port,
+            pairing,
+            jpeg,
+        });
+    }
+
     pub(crate) fn video_cast_command(&mut self, command: &TransportCommand) {
         if self
             .video_cast
@@ -414,7 +477,7 @@ impl Runtime {
                     match &self.video_cast.source {
                         Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.volume = pct,
                         Some(VideoSource::Plex { .. }) => self.ui.plex.remote.volume = pct,
-                        None => {}
+                        Some(VideoSource::Photo) | None => {}
                     }
                     changed = true;
                 }
@@ -481,7 +544,7 @@ impl Runtime {
                 }) => {
                     self.plex_report_progress(&item_id, pos_ms, duration_ms, paused);
                 }
-                None => {}
+                Some(VideoSource::Photo) | None => {}
             }
         }
     }
@@ -502,7 +565,7 @@ impl Runtime {
                 }
                 self.ui.plex.remote.paused = paused;
             }
-            None => {}
+            Some(VideoSource::Photo) | None => {}
         }
     }
 
@@ -510,7 +573,7 @@ impl Runtime {
         match &self.video_cast.source {
             Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.active = false,
             Some(VideoSource::Plex { .. }) => self.ui.plex.remote.active = false,
-            None => {}
+            Some(VideoSource::Photo) | None => {}
         }
         self.video_cast.active_target = None;
         self.video_cast.source = None;

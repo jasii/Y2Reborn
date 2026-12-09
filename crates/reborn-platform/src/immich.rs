@@ -1,0 +1,400 @@
+//! Immich HTTP client and `Immich.json` account import.
+
+use crate::subsonic;
+use reborn_core::video_cast::{ImmichAlbum, ImmichAsset};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+pub const IMPORT_FILE: &str = "Immich.json";
+pub const STATE_FILE: &str = "state/immich.json";
+const TIMEOUT_SECONDS: u32 = 15;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Network(String),
+    Http(u16),
+    BadResponse(String),
+    SignInRequired,
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Network(s) => f.write_str(s),
+            Self::Http(code) => write!(f, "Immich HTTP {code}"),
+            Self::BadResponse(s) => write!(f, "Immich bad response: {s}"),
+            Self::SignInRequired => f.write_str("Sign in to Immich first"),
+            Self::Io(s) => f.write_str(s),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Credentials {
+    pub url: String,
+    #[serde(default)]
+    pub alt_url: Option<String>,
+    pub api_key: String,
+}
+
+#[derive(Deserialize)]
+struct ImportSpec {
+    url: String,
+    #[serde(default)]
+    alt_url: Option<String>,
+    api_key: String,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    bases: Vec<String>,
+    api_key: String,
+    curl: String,
+}
+
+impl Client {
+    pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
+        let mut bases = vec![trim_slash(&creds.url)];
+        if let Some(alt) = &creds.alt_url {
+            let trimmed = trim_slash(alt);
+            if !trimmed.is_empty() && !bases.contains(&trimmed) {
+                bases.push(trimmed);
+            }
+        }
+        if bases[0].is_empty() || creds.api_key.is_empty() {
+            return Err(Error::SignInRequired);
+        }
+        Ok(Self {
+            bases,
+            api_key: creds.api_key.clone(),
+            curl: "curl".to_owned(),
+        })
+    }
+
+    pub fn with_curl(mut self, curl: &str) -> Self {
+        self.curl = curl.to_owned();
+        self
+    }
+
+    fn send_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut last_err = Error::Network("no server URL".into());
+        for base in &self.bases {
+            let url = format!("{base}{path}");
+            let mut config = subsonic::config_line("url", &url);
+            config.push_str(&subsonic::config_line(
+                "header",
+                &format!("x-api-key: {}", self.api_key),
+            ));
+            if body.is_some() {
+                config.push_str(&subsonic::config_line(
+                    "header",
+                    "Content-Type: application/json",
+                ));
+            }
+            let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
+            cmd.args(["-X", method])
+                .args(["--max-time", &TIMEOUT_SECONDS.to_string()])
+                .args(["--write-out", "\n%{http_code}"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(json) = body {
+                cmd.args(["--data-raw", json]);
+            }
+            let mut child = match subsonic::spawn_with_config(&mut cmd, &config) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Error::Io(e.to_string());
+                    continue;
+                }
+            };
+            let mut out = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                let _ = stdout.take(max_bytes as u64 + 16).read_to_end(&mut out);
+            }
+            let stderr = subsonic::read_stderr(&mut child);
+            let status = match child.wait() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Error::Io(e.to_string());
+                    continue;
+                }
+            };
+            if !status.success() {
+                last_err = Error::Network(subsonic::curl_error(status.code(), &stderr).to_string());
+                continue;
+            }
+            let split = out.iter().rposition(|b| *b == b'\n');
+            let (raw_body, code) =
+                split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
+            let http = String::from_utf8_lossy(code)
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(0);
+            if http == 401 {
+                return Err(Error::SignInRequired);
+            }
+            if !(200..300).contains(&http) {
+                return Err(Error::Http(http));
+            }
+            return Ok(raw_body.to_vec());
+        }
+        Err(last_err)
+    }
+
+    pub fn albums(&self) -> Result<Vec<ImmichAlbum>, Error> {
+        let raw = self.send_raw("GET", "/api/albums", None, subsonic::JSON_MAX_BYTES)?;
+        let records: Vec<AlbumRecord> =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(records
+            .into_iter()
+            .map(|a| ImmichAlbum {
+                id: a.id,
+                name: a.album_name,
+                count: a.asset_count,
+            })
+            .collect())
+    }
+
+    pub fn album_assets(&self, album_id: &str) -> Result<Vec<ImmichAsset>, Error> {
+        let path = format!("/api/albums/{}", encode_component(album_id));
+        let raw = self.send_raw("GET", &path, None, subsonic::JSON_MAX_BYTES)?;
+        let record: AlbumDetailRecord =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(record
+            .assets
+            .into_iter()
+            .filter(|a| a.asset_type.eq_ignore_ascii_case("IMAGE"))
+            .map(AssetRecord::into_asset)
+            .collect())
+    }
+
+    pub fn recent_photos(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
+        let body = serde_json::json!({
+            "type": "IMAGE",
+            "size": limit,
+            "withExif": false,
+        })
+        .to_string();
+        self.search_metadata(&body)
+    }
+
+    pub fn favorites(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
+        let body = serde_json::json!({
+            "type": "IMAGE",
+            "isFavorite": true,
+            "size": limit,
+            "withExif": false,
+        })
+        .to_string();
+        self.search_metadata(&body)
+    }
+
+    fn search_metadata(&self, body: &str) -> Result<Vec<ImmichAsset>, Error> {
+        let raw = self.send_raw(
+            "POST",
+            "/api/search/metadata",
+            Some(body),
+            subsonic::JSON_MAX_BYTES,
+        )?;
+        let parsed: SearchWrap =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(parsed
+            .assets
+            .items
+            .into_iter()
+            .map(AssetRecord::into_asset)
+            .collect())
+    }
+
+    /// Fetch JPEG preview bytes (`size=preview`) for AirPlay `/photo` or local screensaver.
+    pub fn fetch_preview(&self, asset_id: &str) -> Result<Vec<u8>, Error> {
+        let path = format!(
+            "/api/assets/{}/thumbnail?size=preview",
+            encode_component(asset_id)
+        );
+        self.send_raw("GET", &path, None, 4 * 1024 * 1024)
+    }
+
+    /// Preview URL for Chromecast (`CC1AD845`).
+    pub fn cast_url(&self, asset_id: &str) -> String {
+        format!(
+            "{}/api/assets/{}/thumbnail?size=preview&apiKey={}",
+            self.bases[0],
+            encode_component(asset_id),
+            encode_component(&self.api_key)
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumRecord {
+    id: String,
+    #[serde(default)]
+    album_name: String,
+    #[serde(default)]
+    asset_count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumDetailRecord {
+    #[serde(default)]
+    assets: Vec<AssetRecord>,
+}
+
+#[derive(Deserialize)]
+struct SearchWrap {
+    assets: SearchItems,
+}
+
+#[derive(Deserialize)]
+struct SearchItems {
+    #[serde(default)]
+    items: Vec<AssetRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetRecord {
+    id: String,
+    #[serde(default, rename = "type")]
+    asset_type: String,
+    #[serde(default)]
+    original_file_name: String,
+    #[serde(default)]
+    file_created_at: String,
+    #[serde(default)]
+    is_favorite: bool,
+}
+
+impl AssetRecord {
+    fn into_asset(self) -> ImmichAsset {
+        let date = self
+            .file_created_at
+            .split('T')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let title = if self.original_file_name.is_empty() {
+            self.id.clone()
+        } else {
+            self.original_file_name
+        };
+        ImmichAsset {
+            id: self.id,
+            title,
+            date,
+            is_favorite: self.is_favorite,
+        }
+    }
+}
+
+pub fn load_credentials(root: &Path) -> Option<Credentials> {
+    let bytes = fs::read(root.join(STATE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_credentials(root: &Path, creds: &Credentials) -> Result<(), Error> {
+    let path = root.join(STATE_FILE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    let data = serde_json::to_vec_pretty(creds).map_err(|e| Error::Io(e.to_string()))?;
+    fs::write(&tmp, data).map_err(|e| Error::Io(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| Error::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub fn delete_credentials(root: &Path) {
+    let _ = fs::remove_file(root.join(STATE_FILE));
+}
+
+pub fn import_if_present(root: &Path) -> Result<Option<Credentials>, Error> {
+    let Some(file) = find_import_file(root) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
+    let spec: ImportSpec =
+        serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+    let creds = Credentials {
+        url: trim_slash(&spec.url),
+        alt_url: spec.alt_url.as_deref().map(trim_slash),
+        api_key: spec.api_key,
+    };
+    save_credentials(root, &creds)?;
+    let _ = fs::remove_file(&file);
+    Ok(Some(creds))
+}
+
+fn find_import_file(root: &Path) -> Option<PathBuf> {
+    let exact = root.join(IMPORT_FILE);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(IMPORT_FILE)
+        {
+            let p = entry.path();
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn trim_slash(s: &str) -> String {
+    s.trim().trim_end_matches('/').to_owned()
+}
+
+fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_albums_and_search_assets() {
+        let albums_json = r#"[{"id":"a1","albumName":"Japan 2026","assetCount":42}]"#;
+        let albums: Vec<AlbumRecord> = serde_json::from_str(albums_json).expect("albums");
+        assert_eq!(albums[0].album_name, "Japan 2026");
+
+        let search_json = r#"{"assets":{"items":[{"id":"img1","type":"IMAGE","originalFileName":"DSC001.JPG","fileCreatedAt":"2026-05-01T12:00:00Z","isFavorite":true}]}}"#;
+        let wrap: SearchWrap = serde_json::from_str(search_json).expect("search");
+        let asset = wrap.assets.items.into_iter().next().unwrap().into_asset();
+        assert_eq!(asset.title, "DSC001.JPG");
+        assert_eq!(asset.date, "2026-05-01");
+        assert!(asset.is_favorite);
+    }
+}

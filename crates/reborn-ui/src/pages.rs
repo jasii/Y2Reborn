@@ -4,6 +4,7 @@
 //! a few static facts, and the interactive rows the wheel moves through.
 //! Engineering detail is never placed here; it belongs to `diagnostics`.
 mod abs_browse;
+mod immich;
 mod jellyfin;
 mod library;
 mod navidrome;
@@ -115,6 +116,7 @@ fn home_menu(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
                 }
                 reborn_core::JELLYFIN_PLACE if !ui.jf.signed_in => "Not signed in",
                 reborn_core::PLEX_PLACE if !ui.plex.signed_in => "Not signed in",
+                reborn_core::IMMICH_PLACE if !ui.immich.signed_in => "Not signed in",
                 "audiobooks" if !has_books => "No books yet",
                 "videos" if !has_videos => "No videos yet",
                 _ => "",
@@ -267,6 +269,9 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::PlexRemote
         | Screen::PlexSearch => plex::page(ui, m),
         Screen::WebSetup => web_setup(ui),
+        Screen::ImmichRoot | Screen::ImmichList | Screen::ImmichViewer | Screen::ImmichTargets => {
+            immich::page(ui, m)
+        }
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),
         Screen::PcTransfer => pc_transfer(m),

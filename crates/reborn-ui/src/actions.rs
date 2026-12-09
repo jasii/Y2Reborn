@@ -104,6 +104,11 @@ impl Ui {
                 return effect;
             }
         }
+        if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
+            if let Some(effect) = self.immich_viewer_action(action) {
+                return effect;
+            }
+        }
         match action {
             Action::ScreenSleep => return Effect::ScreenSleep,
             Action::ScreenWake => return Effect::ScreenWake,
@@ -194,6 +199,11 @@ impl Ui {
         }
         if m.screen == Screen::PlexRemote && m.navigation.modal.is_none() {
             if let Some(effect) = self.plex_remote_action(action) {
+                return effect;
+            }
+        }
+        if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
+            if let Some(effect) = self.immich_viewer_action(action) {
                 return effect;
             }
         }
@@ -632,6 +642,12 @@ impl Ui {
                 | Screen::PlexSearch
         ) {
             return self.plex_select(m, key);
+        }
+        if matches!(
+            m.screen,
+            Screen::ImmichRoot | Screen::ImmichList | Screen::ImmichViewer | Screen::ImmichTargets
+        ) {
+            return self.immich_select(m, key);
         }
         if key.starts_with("value:") {
             self.more_about = None;

@@ -342,7 +342,10 @@ impl Runtime {
         let wanted = online
             && matches!(
                 self.model.screen,
-                Screen::Cast | Screen::JellyfinTargets | Screen::PlexTargets
+                Screen::Cast
+                    | Screen::JellyfinTargets
+                    | Screen::PlexTargets
+                    | Screen::ImmichTargets
             );
         self.cast.follow(wanted);
         self.cast.collect();

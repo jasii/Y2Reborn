@@ -20,8 +20,8 @@ pub use fast_scroll::FastScroll;
 pub mod home;
 pub mod video_cast;
 pub use home::{
-    Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, JELLYFIN_PLACE, NAVIDROME_PLACE,
-    PLEX_PLACE, SUBWAVE_PLACE,
+    Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, IMMICH_PLACE, JELLYFIN_PLACE,
+    NAVIDROME_PLACE, PLEX_PLACE, SUBWAVE_PLACE,
 };
 pub mod lyrics;
 mod names;
@@ -2008,6 +2008,7 @@ pub enum Effect {
     Plex(video_cast::PlexRequest),
     StartWebSetup,
     StopWebSetup,
+    Immich(video_cast::ImmichRequest),
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
     SetUpdateNotices(bool),

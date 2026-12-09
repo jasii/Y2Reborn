@@ -41,6 +41,7 @@ pub mod audiobookshelf_stats;
 mod audiobookshelf_stats_tests;
 #[cfg(test)]
 mod audiobookshelf_tests;
+pub mod immich;
 pub mod jellyfin;
 pub mod keyboard;
 mod light;
@@ -718,6 +719,7 @@ pub struct Ui {
     search_filter: catalog::SearchFilter,
     pub jf: jellyfin::JellyfinState,
     pub plex: plex::PlexState,
+    pub immich: immich::ImmichState,
     pub web_setup: WebSetupView,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
@@ -975,6 +977,7 @@ fn route(key: &str) -> Option<Screen> {
         reborn_core::SUBWAVE_PLACE => Screen::SubWave,
         reborn_core::JELLYFIN_PLACE => Screen::JellyfinRoot,
         reborn_core::PLEX_PLACE => Screen::PlexRoot,
+        reborn_core::IMMICH_PLACE => Screen::ImmichRoot,
         "web_setup" => Screen::WebSetup,
         "error_reports" => Screen::ErrorReports,
         _ => return None,

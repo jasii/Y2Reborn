@@ -342,6 +342,7 @@ pub(crate) fn run() -> Result<(), String> {
         plex: plex::Plex::load(&root),
         video_cast: video_cast::VideoCast::new(),
         web_setup: web_setup::WebSetup::default(),
+        immich: immich::Immich::load(&root),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -416,6 +417,8 @@ pub(crate) fn run() -> Result<(), String> {
     rt.jellyfin_import(&jf_root);
     rt.plex_init_ui();
     rt.plex_import(&jf_root);
+    rt.immich_init_ui();
+    rt.immich_import(&jf_root);
     rt.subwave_import();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
@@ -1692,6 +1695,7 @@ impl MainLoop {
         rt.plex_tick();
         rt.video_cast_tick();
         rt.web_setup_tick();
+        rt.immich_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
         rt.abs_continue_tick();

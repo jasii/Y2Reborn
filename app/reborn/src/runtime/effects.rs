@@ -143,6 +143,7 @@ impl Runtime {
             Effect::Plex(request) => self.plex_request(request)?,
             Effect::StartWebSetup => self.start_web_setup(),
             Effect::StopWebSetup => self.stop_web_setup(),
+            Effect::Immich(request) => self.immich_request(request)?,
             Effect::Batch(effects) => {
                 for effect in effects {
                     self.effect(effect)?;

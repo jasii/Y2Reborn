@@ -1,0 +1,227 @@
+//! Immich photo browsing, slideshow, charging screensaver, and Chromecast/AirPlay casting.
+
+use crate::navidrome_browse::Load;
+use crate::{Action, AppModel, Effect, Screen, Ui};
+use reborn_core::video_cast::{CastTarget, ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlideshowState {
+    pub active: bool,
+    pub paused: bool,
+    pub assets: Vec<ImmichAsset>,
+    pub index: usize,
+    pub target_name: String,
+    pub target_id: String,
+    pub interval_secs: u64,
+}
+
+pub struct ImmichState {
+    pub signed_in: bool,
+    pub target: Option<CastTarget>,
+    pub targets: Load<Vec<CastTarget>>,
+    pub albums: Load<Vec<ImmichAlbum>>,
+    pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
+    pub slideshow: SlideshowState,
+    pub charging_screensaver: bool,
+}
+
+impl Default for ImmichState {
+    fn default() -> Self {
+        Self {
+            signed_in: false,
+            target: None,
+            targets: Load::Loading,
+            albums: Load::Loading,
+            lists: HashMap::new(),
+            slideshow: SlideshowState::default(),
+            charging_screensaver: false,
+        }
+    }
+}
+
+pub(crate) fn list_key(read: &ImmichRead) -> String {
+    match read {
+        ImmichRead::Recent => "recent".into(),
+        ImmichRead::Favorites => "favorites".into(),
+        ImmichRead::Albums => "albums".into(),
+        ImmichRead::Album(id) => format!("album:{id}"),
+    }
+}
+
+impl ImmichState {
+    pub fn apply_albums(&mut self, result: Result<Vec<ImmichAlbum>, String>) {
+        self.albums = match result {
+            Ok(list) => Load::Ready(list),
+            Err(why) => Load::Failed(why),
+        };
+    }
+
+    pub fn apply_assets(&mut self, key: &str, result: Result<Vec<ImmichAsset>, String>) {
+        self.lists.insert(
+            key.to_owned(),
+            match result {
+                Ok(list) => Load::Ready(list),
+                Err(why) => Load::Failed(why),
+            },
+        );
+    }
+
+    pub fn apply_targets(&mut self, result: Result<Vec<CastTarget>, String>) {
+        match result {
+            Ok(list) => {
+                if self.target.is_none() {
+                    self.target = list.first().cloned();
+                }
+                self.targets = Load::Ready(list);
+            }
+            Err(why) => {
+                self.targets = Load::Failed(why);
+            }
+        }
+    }
+}
+
+impl Ui {
+    pub(crate) fn immich_ask(&mut self, read: ImmichRead) -> Effect {
+        match &read {
+            ImmichRead::Albums => self.immich.albums = Load::Loading,
+            _ => {
+                self.immich.lists.insert(list_key(&read), Load::Loading);
+            }
+        }
+        Effect::Immich(ImmichRequest::Browse(read))
+    }
+
+    pub(crate) fn immich_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        match key {
+            "im_recent" => {
+                Self::go(m, Screen::ImmichList, "recent\u{1f}Recent Photos");
+                return self.immich_ask(ImmichRead::Recent);
+            }
+            "im_favorites" => {
+                Self::go(m, Screen::ImmichList, "favorites\u{1f}Favorites");
+                return self.immich_ask(ImmichRead::Favorites);
+            }
+            "im_albums" => {
+                Self::go(m, Screen::ImmichList, "albums\u{1f}Albums");
+                return self.immich_ask(ImmichRead::Albums);
+            }
+            "im_targets" => {
+                Self::go(m, Screen::ImmichTargets, "");
+                return Effect::None;
+            }
+            "im_screensaver" => {
+                self.immich.charging_screensaver = !self.immich.charging_screensaver;
+                return Effect::None;
+            }
+            "im_slideshow_here" => {
+                let list_key = m
+                    .navigation
+                    .filter
+                    .split('\u{1f}')
+                    .next()
+                    .unwrap_or("recent")
+                    .to_owned();
+                let assets = match self.immich.lists.get(&list_key) {
+                    Some(Load::Ready(list)) => list.clone(),
+                    _ => Vec::new(),
+                };
+                if assets.is_empty() {
+                    self.flash("No photos loaded");
+                    return Effect::None;
+                }
+                return self.start_immich_slideshow(m, assets, 0);
+            }
+            "im_ss_pause" => {
+                self.immich.slideshow.paused = !self.immich.slideshow.paused;
+                return Effect::Immich(ImmichRequest::SlideshowTogglePause);
+            }
+            "im_ss_next" => return Effect::Immich(ImmichRequest::SlideshowNext),
+            "im_ss_prev" => return Effect::Immich(ImmichRequest::SlideshowPrev),
+            "im_ss_stop" => {
+                self.immich.slideshow.active = false;
+                Self::back(m);
+                return Effect::Immich(ImmichRequest::SlideshowStop);
+            }
+            _ => {}
+        }
+        if let Some(id) = key.strip_prefix("im_target:") {
+            if let Load::Ready(list) = &self.immich.targets {
+                if let Some(t) = list.iter().find(|t| t.id == id).cloned() {
+                    self.immich.target = Some(t);
+                    Self::back(m);
+                    return Effect::None;
+                }
+            }
+        }
+        if let Some(rest) = key.strip_prefix("im_album:") {
+            let (id, name) = rest.split_once('\u{1f}').unwrap_or((rest, "Album"));
+            Self::go(m, Screen::ImmichList, format!("album:{id}\u{1f}{name}"));
+            return self.immich_ask(ImmichRead::Album(id.to_owned()));
+        }
+        if let Some(rest) = key.strip_prefix("im_photo:") {
+            let (lkey, idx_str) = rest.split_once('\u{1f}').unwrap_or(("recent", "0"));
+            let idx = idx_str.parse::<usize>().unwrap_or(0);
+            let assets = match self.immich.lists.get(lkey) {
+                Some(Load::Ready(list)) => list.clone(),
+                _ => Vec::new(),
+            };
+            if assets.is_empty() {
+                return Effect::None;
+            }
+            return self.start_immich_slideshow(m, assets, idx);
+        }
+        Effect::None
+    }
+
+    fn start_immich_slideshow(
+        &mut self,
+        m: &mut AppModel,
+        assets: Vec<ImmichAsset>,
+        start_index: usize,
+    ) -> Effect {
+        let Some(target) = self.immich.target.clone() else {
+            self.flash("Pick a Cast Target first");
+            Self::go(m, Screen::ImmichTargets, "");
+            return Effect::None;
+        };
+        let interval_secs = if self.immich.slideshow.interval_secs == 0 {
+            10
+        } else {
+            self.immich.slideshow.interval_secs
+        };
+        self.immich.slideshow = SlideshowState {
+            active: true,
+            paused: false,
+            assets: assets.clone(),
+            index: start_index.min(assets.len().saturating_sub(1)),
+            target_name: target.name,
+            target_id: target.id.clone(),
+            interval_secs,
+        };
+        Self::go(m, Screen::ImmichViewer, "");
+        Effect::Immich(ImmichRequest::StartSlideshow {
+            assets,
+            start_index,
+            target_id: target.id,
+            interval_secs,
+        })
+    }
+
+    pub(crate) fn immich_viewer_action(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::NextTrack | Action::WheelClockwise(_) => {
+                Some(Effect::Immich(ImmichRequest::SlideshowNext))
+            }
+            Action::PreviousTrack | Action::WheelCounterClockwise(_) => {
+                Some(Effect::Immich(ImmichRequest::SlideshowPrev))
+            }
+            Action::PlayPause => {
+                self.immich.slideshow.paused = !self.immich.slideshow.paused;
+                Some(Effect::Immich(ImmichRequest::SlideshowTogglePause))
+            }
+            _ => None,
+        }
+    }
+}

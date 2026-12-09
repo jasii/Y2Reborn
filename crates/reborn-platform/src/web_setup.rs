@@ -34,6 +34,7 @@ pub enum Service {
     SubWave,
     Jellyfin,
     Plex,
+    Immich,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub struct ServiceStatus {
     pub subwave: bool,
     pub jellyfin: bool,
     pub plex: bool,
+    pub immich: bool,
     pub lastfm: bool,
 }
 
@@ -232,6 +234,7 @@ fn handle_client(
             "subwave": st.subwave,
             "jellyfin": st.jellyfin,
             "plex": st.plex,
+            "immich": st.immich,
             "lastfm": st.lastfm,
         })
         .to_string();
@@ -272,6 +275,7 @@ fn parse_service(name: &str) -> Option<Service> {
         "subwave" => Some(Service::SubWave),
         "jellyfin" => Some(Service::Jellyfin),
         "plex" => Some(Service::Plex),
+        "immich" => Some(Service::Immich),
         _ => None,
     }
 }
@@ -288,6 +292,7 @@ fn save_service(root: &Path, name: &str, body: &[u8]) -> Result<Service, String>
         Service::SubWave => "SubWave.json",
         Service::Jellyfin => "Jellyfin.json",
         Service::Plex => "Plex.json",
+        Service::Immich => "Immich.json",
     };
     let dest = root.join(file_name);
     let data = serde_json::to_vec_pretty(&val).map_err(|e| e.to_string())?;
@@ -480,7 +485,8 @@ const SVCS=[
   {id:'audiobookshelf',name:'Audiobookshelf',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
   {id:'subwave',name:'SubWave',fields:[['url','Station URL'],['password','Stream Password','password']]},
   {id:'jellyfin',name:'Jellyfin',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
-  {id:'plex',name:'Plex',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['token','X-Plex-Token','password']]}
+  {id:'plex',name:'Plex',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['token','X-Plex-Token','password']]},
+  {id:'immich',name:'Immich',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['api_key','API Key','password']]}
 ];
 async function refresh(){
   const st=await (await fetch('/status')).json();
