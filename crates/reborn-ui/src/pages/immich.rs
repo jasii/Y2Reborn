@@ -11,7 +11,7 @@ fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<St
 
 pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
-        Screen::ImmichRoot => root(ui),
+        Screen::ImmichRoot => root(ui, m),
         Screen::ImmichList => list(ui, &m.navigation.filter),
         Screen::ImmichViewer => viewer(ui),
         Screen::ImmichTargets => targets(ui),
@@ -19,7 +19,7 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
     }
 }
 
-fn root(ui: &Ui) -> Page {
+fn root(ui: &Ui, m: &AppModel) -> Page {
     if !ui.immich.signed_in {
         return pages::no_account("Immich");
     }
@@ -37,7 +37,13 @@ fn root(ui: &Ui) -> Page {
         row("Recent Photos", "im_recent", "").with_kind(RowKind::Chevron),
         row("Favorites", "im_favorites", "").with_kind(RowKind::Chevron),
         row("Albums", "im_albums", "").with_kind(RowKind::Chevron),
+        row("Videos", "im_videos", "").with_kind(RowKind::Chevron),
         row("Play On", "im_targets", target_name).with_kind(RowKind::Chevron),
+        row(
+            "Casting Mode",
+            "im_cast_mode",
+            m.settings.immich_cast_mode.label(),
+        ),
         row("Charging Screensaver", "im_screensaver", ss_on),
     ];
     if ui.immich.slideshow.active {
@@ -81,17 +87,37 @@ fn list(ui: &Ui, filter: &str) -> Page {
     match ui.immich.lists.get(key) {
         None | Some(Load::Loading) => Page::busy("Loading…", "Fetching photos from Immich."),
         Some(Load::Failed(why)) => pages::read_failed("Couldn't Reach Immich", why, "im_retry"),
-        Some(Load::Ready(assets)) if assets.is_empty() => {
-            Page::hero("No Photos", "This list has no photos.")
-        }
+        Some(Load::Ready(assets)) if assets.is_empty() => Page::hero(
+            if key == "videos" {
+                "No Videos"
+            } else {
+                "No Photos"
+            },
+            if key == "videos" {
+                "This list has no videos."
+            } else {
+                "This list has no photos."
+            },
+        ),
         Some(Load::Ready(assets)) => {
-            let mut rows = vec![row(
-                "Start Slideshow",
-                "im_slideshow_here",
-                crate::components::count(assets.len(), "photo", "photos"),
-            )];
+            let photo_count = assets.iter().filter(|a| !a.is_video).count();
+            let mut rows = Vec::new();
+            if photo_count > 0 {
+                rows.push(row(
+                    "Start Slideshow",
+                    "im_slideshow_here",
+                    crate::components::count(photo_count, "photo", "photos"),
+                ));
+            }
             rows.extend(assets.iter().enumerate().map(|(i, a)| {
                 let mut detail = a.date.clone();
+                if a.is_video {
+                    detail = if detail.is_empty() {
+                        "Video".into()
+                    } else {
+                        format!("{detail} · Video")
+                    };
+                }
                 if a.is_favorite {
                     detail = if detail.is_empty() {
                         "★".into()

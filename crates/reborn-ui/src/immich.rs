@@ -2,7 +2,9 @@
 
 use crate::navidrome_browse::Load;
 use crate::{Action, AppModel, Effect, Screen, Ui};
-use reborn_core::video_cast::{CastTarget, ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
+use reborn_core::video_cast::{
+    CastTarget, ImmichAlbum, ImmichAsset, ImmichCastMode, ImmichRead, ImmichRequest,
+};
 use std::collections::HashMap;
 
 pub const COVER_PREFIX: &str = "immich:";
@@ -52,6 +54,7 @@ pub(crate) fn list_key(read: &ImmichRead) -> String {
     match read {
         ImmichRead::Recent => "recent".into(),
         ImmichRead::Favorites => "favorites".into(),
+        ImmichRead::Videos => "videos".into(),
         ImmichRead::Albums => "albums".into(),
         ImmichRead::Album(id) => format!("album:{id}"),
     }
@@ -116,9 +119,22 @@ impl Ui {
                 Self::go(m, Screen::ImmichList, "albums\u{1f}Albums");
                 return self.immich_ask(ImmichRead::Albums);
             }
+            "im_videos" => {
+                Self::go(m, Screen::ImmichList, "videos\u{1f}Videos");
+                return self.immich_ask(ImmichRead::Videos);
+            }
             "im_targets" => {
                 Self::go(m, Screen::ImmichTargets, "");
                 return Effect::None;
+            }
+            "im_cast_mode" => {
+                let next = m.settings.immich_cast_mode.next();
+                m.settings.immich_cast_mode = next;
+                self.flash(match next {
+                    ImmichCastMode::Relay => "Relay: key stays on Y2",
+                    ImmichCastMode::Direct => "Direct: faster, puts key in TV URL",
+                });
+                return Effect::SetImmichCastMode(next);
             }
             "im_screensaver" => {
                 self.immich.charging_screensaver = !self.immich.charging_screensaver;
@@ -132,8 +148,10 @@ impl Ui {
                     .next()
                     .unwrap_or("recent")
                     .to_owned();
-                let assets = match self.immich.lists.get(&list_key) {
-                    Some(Load::Ready(list)) => list.clone(),
+                let assets: Vec<ImmichAsset> = match self.immich.lists.get(&list_key) {
+                    Some(Load::Ready(list)) => {
+                        list.iter().filter(|a| !a.is_video).cloned().collect()
+                    }
                     _ => Vec::new(),
                 };
                 if assets.is_empty() {
@@ -183,10 +201,15 @@ impl Ui {
                 Some(Load::Ready(list)) => list.clone(),
                 _ => Vec::new(),
             };
-            if assets.is_empty() {
+            let Some(chosen) = assets.get(idx).cloned() else {
                 return Effect::None;
+            };
+            if chosen.is_video {
+                return self.cast_immich_video(m, &chosen);
             }
-            return self.start_immich_slideshow(m, assets, idx);
+            let photos: Vec<ImmichAsset> = assets.into_iter().filter(|a| !a.is_video).collect();
+            let photo_idx = photos.iter().position(|a| a.id == chosen.id).unwrap_or(0);
+            return self.start_immich_slideshow(m, photos, photo_idx);
         }
         Effect::None
     }
@@ -197,6 +220,7 @@ impl Ui {
         let read = match key {
             "recent" => ImmichRead::Recent,
             "favorites" => ImmichRead::Favorites,
+            "videos" => ImmichRead::Videos,
             "albums" => ImmichRead::Albums,
             _ => match key.strip_prefix("album:") {
                 Some(id) => ImmichRead::Album(id.to_owned()),
@@ -204,6 +228,25 @@ impl Ui {
             },
         };
         self.immich_ask(read)
+    }
+
+    fn cast_immich_video(&mut self, m: &mut AppModel, asset: &ImmichAsset) -> Effect {
+        let Some(target) = self.immich.target.clone() else {
+            self.flash("Choose a device first");
+            Self::go(m, Screen::ImmichTargets, "");
+            return Effect::None;
+        };
+        self.immich.slideshow.active = false;
+        self.flash(if m.settings.immich_cast_mode == ImmichCastMode::Relay {
+            "Casting video (may stutter on weak Wi-Fi)"
+        } else {
+            "Casting video"
+        });
+        Effect::Immich(ImmichRequest::CastVideo {
+            asset_id: asset.id.clone(),
+            title: asset.title.clone(),
+            target_id: target.id,
+        })
     }
 
     fn start_immich_slideshow(
@@ -252,5 +295,56 @@ impl Ui {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reborn_core::video_cast::{CastTarget, CastTargetKind};
+
+    #[test]
+    fn casting_mode_toggles_between_relay_and_direct_and_videos_cast_individually() {
+        let mut ui = Ui::default();
+        let mut m = AppModel::default();
+        ui.immich.signed_in = true;
+        ui.immich.target = Some(CastTarget {
+            id: "cc:living".into(),
+            name: "Living Room TV".into(),
+            client: "Chromecast".into(),
+            kind: CastTargetKind::Chromecast,
+            supports_volume: false,
+        });
+        assert_eq!(m.settings.immich_cast_mode, ImmichCastMode::Relay);
+
+        let eff = ui.immich_select(&mut m, "im_cast_mode");
+        assert_eq!(eff, Effect::SetImmichCastMode(ImmichCastMode::Direct));
+        assert_eq!(m.settings.immich_cast_mode, ImmichCastMode::Direct);
+
+        let eff = ui.immich_select(&mut m, "im_videos");
+        assert_eq!(
+            eff,
+            Effect::Immich(ImmichRequest::Browse(ImmichRead::Videos))
+        );
+
+        ui.immich.apply_assets(
+            "videos",
+            Ok(vec![ImmichAsset {
+                id: "v1".into(),
+                title: "Clip".into(),
+                date: "2026-06-01".into(),
+                is_favorite: false,
+                is_video: true,
+            }]),
+        );
+        let eff = ui.immich_select(&mut m, "im_photo:videos\u{1f}0");
+        assert_eq!(
+            eff,
+            Effect::Immich(ImmichRequest::CastVideo {
+                asset_id: "v1".into(),
+                title: "Clip".into(),
+                target_id: "cc:living".into(),
+            })
+        );
     }
 }

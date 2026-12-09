@@ -2,7 +2,9 @@
 
 use crate::Runtime;
 use reborn_core::platform::ChargingState;
-use reborn_core::video_cast::{ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
+use reborn_core::video_cast::{
+    ImmichAlbum, ImmichAsset, ImmichCastMode, ImmichRead, ImmichRequest,
+};
 use reborn_core::Screen;
 use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
 use reborn_platform::subsonic::redact;
@@ -98,6 +100,10 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 ImmichRead::Favorites => Reply::Assets(
                     "favorites".into(),
                     client.favorites(50).map_err(|e| redact(&e.to_string())),
+                ),
+                ImmichRead::Videos => Reply::Assets(
+                    "videos".into(),
+                    client.recent_videos(50).map_err(|e| redact(&e.to_string())),
                 ),
                 ImmichRead::Album(id) => Reply::Assets(
                     format!("album:{id}"),
@@ -248,6 +254,13 @@ impl Runtime {
             } => {
                 self.cast_immich_asset(&asset_id, &target_id, None);
             }
+            ImmichRequest::CastVideo {
+                asset_id,
+                title,
+                target_id,
+            } => {
+                self.cast_immich_video(&asset_id, &title, &target_id);
+            }
             ImmichRequest::StartSlideshow { .. } => {
                 self.immich.last_slide = Instant::now();
                 self.cast_current_slide();
@@ -316,6 +329,32 @@ impl Runtime {
         let Some(client) = self.immich.client.clone() else {
             return;
         };
+        if target_id.starts_with("cc:")
+            && self.model.settings.immich_cast_mode == ImmichCastMode::Direct
+        {
+            let url = client.cast_url(asset_id);
+            let title = self
+                .ui
+                .immich
+                .slideshow
+                .assets
+                .get(self.ui.immich.slideshow.index)
+                .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
+            self.video_cast_chromecast(
+                target_id,
+                crate::video_cast::VideoLoad {
+                    url,
+                    content_type: "image/jpeg".into(),
+                    title,
+                    subtitle: "Immich".into(),
+                    thumb: String::new(),
+                    start_ms: 0,
+                    duration_ms: 0,
+                    source: crate::video_cast::VideoSource::Photo,
+                },
+            );
+            return;
+        }
         if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
             let _ = self.immich.jobs.send(Job::FetchPhoto {
                 client,
@@ -324,6 +363,53 @@ impl Runtime {
                 generation,
             });
         }
+    }
+
+    fn cast_immich_video(&mut self, asset_id: &str, title: &str, target_id: &str) {
+        let Some(client) = self.immich.client.clone() else {
+            return;
+        };
+        if !target_id.starts_with("cc:") {
+            self.ui.flash("Video casting requires a Chromecast");
+            return;
+        }
+        self.immich.slide_gen += 1;
+        let url = if self.model.settings.immich_cast_mode == ImmichCastMode::Direct {
+            client.cast_video_url(asset_id)
+        } else {
+            if self.immich.photo_host.is_none() {
+                match PhotoHost::start() {
+                    Ok(host) => self.immich.photo_host = Some(host),
+                    Err(why) => {
+                        self.ui.flash(why);
+                        return;
+                    }
+                }
+            }
+            let Some(url) = self
+                .immich
+                .photo_host
+                .as_ref()
+                .and_then(|host| host.publish_video(client.relay_video_source(asset_id)))
+            else {
+                self.ui.flash("No Wi-Fi IP for Chromecast video");
+                return;
+            };
+            url
+        };
+        self.video_cast_chromecast(
+            target_id,
+            crate::video_cast::VideoLoad {
+                url,
+                content_type: "video/mp4".into(),
+                title: title.to_owned(),
+                subtitle: "Immich".into(),
+                thumb: String::new(),
+                start_ms: 0,
+                duration_ms: 0,
+                source: crate::video_cast::VideoSource::ImmichVideo,
+            },
+        );
     }
 
     pub(crate) fn immich_tick(&mut self) {

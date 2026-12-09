@@ -465,6 +465,10 @@ impl Runtime {
                 self.follow_battery_saver(saver);
                 self.checkpoint();
             }
+            Effect::SetImmichCastMode(mode) => {
+                self.model.settings.immich_cast_mode = mode;
+                self.checkpoint();
+            }
             Effect::SetTimeZone(zone) => {
                 // A zone chosen by hand ends Automatic (Beta 7.1).
                 self.model.settings.time_zone = zone;

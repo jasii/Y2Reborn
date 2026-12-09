@@ -32,6 +32,7 @@ pub(crate) enum VideoSource {
         duration_ms: u64,
     },
     Photo,
+    ImmichVideo,
 }
 
 pub(crate) struct VideoLoad {
@@ -627,7 +628,7 @@ impl Runtime {
             }) => {
                 self.plex_report_progress(&item_id, pos_ms, duration_ms, paused);
             }
-            Some(VideoSource::Photo) | None => {}
+            Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
         }
     }
 
@@ -656,7 +657,7 @@ impl Runtime {
                     match &self.video_cast.source {
                         Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.volume = pct,
                         Some(VideoSource::Plex { .. }) => self.ui.plex.remote.volume = pct,
-                        Some(VideoSource::Photo) | None => {}
+                        Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
                     }
                     if self.ui.cast_video.active {
                         self.ui.cast_video.volume = pct;
@@ -683,6 +684,7 @@ impl Runtime {
                         Some(VideoSource::Plex { .. }) => "plex",
                         Some(VideoSource::Jellyfin { .. }) => "jellyfin",
                         Some(VideoSource::Photo) => "photo",
+                        Some(VideoSource::ImmichVideo) => "immich_video",
                         None => "none",
                     };
                     self.log.emit(
@@ -774,7 +776,7 @@ impl Runtime {
                 }
                 self.ui.plex.remote.paused = paused;
             }
-            Some(VideoSource::Photo) | None => {}
+            Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
         }
     }
 
@@ -782,7 +784,7 @@ impl Runtime {
         match &self.video_cast.source {
             Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.active = false,
             Some(VideoSource::Plex { .. }) => self.ui.plex.remote.active = false,
-            Some(VideoSource::Photo) | None => {}
+            Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
         }
         if self.video_cast.source.is_some() {
             self.ui.cast_video.active = false;

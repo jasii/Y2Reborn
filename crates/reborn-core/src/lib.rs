@@ -1369,6 +1369,9 @@ pub struct Settings {
     /// When Battery Saver is on (power plan 2026-11; Automatic until chosen).
     #[serde(default)]
     pub battery_saver: BatterySaver,
+    /// How Immich photos and videos reach Chromecast: Relay (default) or Direct.
+    #[serde(default)]
+    pub immich_cast_mode: video_cast::ImmichCastMode,
     /// How Albums and Audiobooks present their covers.
     #[serde(default)]
     pub album_view: AlbumView,
@@ -1796,6 +1799,7 @@ impl Default for Settings {
             codec_preference: CodecPreference::Auto,
             screen_timeout_seconds: 60,
             battery_saver: BatterySaver::Automatic,
+            immich_cast_mode: video_cast::ImmichCastMode::Relay,
             music_directory: "/data/music".into(),
             replay_gain: ReplayGainMode::Off,
             eq_enabled: false,
@@ -2287,6 +2291,7 @@ pub enum Effect {
     SetRepeat(RepeatMode),
     SetScreenTimeout(u32),
     SetBatterySaver(BatterySaver),
+    SetImmichCastMode(video_cast::ImmichCastMode),
     /// Switch to the skin with this id ("" = Reborn's own look).
     SetTheme(String),
     /// Look for installed skins again (the picker opened).
