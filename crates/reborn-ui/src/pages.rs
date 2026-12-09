@@ -766,8 +766,23 @@ fn playback_summary(m: &AppModel) -> String {
 /// what the scan is doing is the last row.
 fn cast(ui: &Ui, m: &AppModel) -> Page {
     let chosen = m.cast_target.device();
-    let mut rows =
-        vec![row("This Player", "cast_set:this", "").with_kind(RowKind::Check(chosen.is_none()))];
+    let mut rows = Vec::new();
+    let video_target = if ui.jf.remote.active {
+        Some(ui.jf.remote.target_name.as_str())
+    } else if ui.plex.remote.active {
+        Some(ui.plex.remote.target_name.as_str())
+    } else if ui.immich.slideshow.active {
+        Some(ui.immich.slideshow.target_name.as_str())
+    } else {
+        None
+    };
+    if let Some(target_name) = video_target {
+        rows.push(row("Stop Casting", "cast_stop_video", target_name));
+    }
+    let this_note = if chosen.is_some() { "Disconnect" } else { "" };
+    rows.push(
+        row("This Player", "cast_set:this", this_note).with_kind(RowKind::Check(chosen.is_none())),
+    );
     rows.extend(ui.cast.devices.iter().map(|entry| {
         let device = &entry.device;
         let current = chosen.is_some_and(|d| d.id == device.id);

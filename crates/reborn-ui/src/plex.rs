@@ -123,8 +123,15 @@ impl Ui {
             "px_stop" => {
                 let eff = self.px_cmd(TransportCommand::Stop);
                 self.plex.remote.active = false;
-                Self::back(m);
+                if m.screen == Screen::PlexRemote {
+                    Self::back(m);
+                }
                 return eff;
+            }
+            "px_target_clear" => {
+                self.plex.target = None;
+                Self::back(m);
+                return Effect::None;
             }
             _ => {}
         }
@@ -189,7 +196,7 @@ impl Ui {
         })
     }
 
-    fn px_cmd(&mut self, command: TransportCommand) -> Effect {
+    pub(crate) fn px_cmd(&mut self, command: TransportCommand) -> Effect {
         let target_id = self.plex.target.as_ref().map(|t| t.id.clone()).or_else(|| {
             (!self.plex.remote.target_id.is_empty()).then(|| self.plex.remote.target_id.clone())
         });

@@ -51,6 +51,7 @@ fn root(ui: &Ui) -> Page {
             )
             .with_kind(RowKind::Chevron),
         );
+        rows.push(row("Stop Casting", "jf_stop", &ui.jf.remote.target_name));
     }
     Page::rows(rows)
 }
@@ -138,17 +139,18 @@ fn targets(ui: &Ui) -> Page {
         ),
         Load::Ready(list) => {
             let current = ui.jf.target.as_ref().map(|t| t.id.as_str());
-            let rows = list
-                .iter()
-                .map(|t| {
-                    let mark = if current == Some(t.id.as_str()) {
-                        format!("{} · Active", t.client)
-                    } else {
-                        t.client.clone()
-                    };
-                    row(&t.name, format!("jf_target:{}", t.id), mark)
-                })
-                .collect();
+            let mut rows = Vec::new();
+            if let Some(t) = &ui.jf.target {
+                rows.push(row("Disconnect Target", "jf_target_clear", &t.name));
+            }
+            rows.extend(list.iter().map(|t| {
+                let mark = if current == Some(t.id.as_str()) {
+                    format!("{} · Active", t.client)
+                } else {
+                    t.client.clone()
+                };
+                row(&t.name, format!("jf_target:{}", t.id), mark)
+            }));
             Page::rows(rows)
         }
     }

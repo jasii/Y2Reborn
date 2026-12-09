@@ -149,8 +149,15 @@ impl Ui {
             "im_ss_prev" => return Effect::Immich(ImmichRequest::SlideshowPrev),
             "im_ss_stop" => {
                 self.immich.slideshow.active = false;
-                Self::back(m);
+                if m.screen == Screen::ImmichViewer {
+                    Self::back(m);
+                }
                 return Effect::Immich(ImmichRequest::SlideshowStop);
+            }
+            "im_target_clear" => {
+                self.immich.target = None;
+                Self::back(m);
+                return Effect::None;
             }
             _ => {}
         }
