@@ -823,3 +823,21 @@ download at a time, an engine over a `Remote` trait for tests, a manifest writte
   the manifest and made again, every 20 s, once the server answers. A manifest or local-sessions
   file that does not parse is renamed to `<name>.bad` (kept) and the player says so. At most 200
   offline sessions wait; past that the oldest is dropped and the player says so.
+
+## Audiobookshelf listening stats
+
+Code: `crates/reborn-ui/src/audiobookshelf_stats.rs` (the page: rows and text bars),
+`app/reborn/src/audiobookshelf_stats.rs` (the server's counts turned into the numbers),
+`AbsRead::Stats` (key `stats`), preview fixtures in
+`app/reborn/src/bin/preview/audiobookshelf_stats.rs` (cases `96t` to `96v`).
+
+- The Audiobookshelf root has a Stats row (podcast libraries too) before Search. It opens a list
+  page read from `GET /api/me/listening-stats`; the user's stats do not depend on the library.
+- Rows: Total Time (`totalTime`), Days Listened (days of `days` with any listening), This Year
+  (the sum of the `days` of the current year), Today (`today`). Then Last 7 Days: one row
+  a day, oldest first, ending today, each a weekday and a bar of `#` (up to 12, the busiest day of
+  the week fills it, a day with any listening keeps at least one) with the length on the right. Then
+  Top Books: up to 5 items by `timeListening`, longest first, with the length on the right.
+- Dates are the server's `YYYY-MM-DD` keys and the player's clock read as UTC, so a listener far
+  from UTC may see a day's bar one day off around midnight. A listener with no listening sees
+  "No Listening Yet". Offline the page shows the usual Connect to Wi-Fi row (stats need the server).

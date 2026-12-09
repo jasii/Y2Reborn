@@ -468,6 +468,7 @@ pub(crate) fn title(m: &AppModel) -> String {
         Some(AbsRead::Collections) => "Collections".into(),
         Some(AbsRead::Playlists) => "Playlists".into(),
         Some(AbsRead::Episodes) => "Latest Episodes".into(),
+        Some(AbsRead::Stats) => "Stats".into(),
         Some(AbsRead::Downloaded) => "Downloaded".into(),
         _ => "Audiobookshelf".into(),
     }

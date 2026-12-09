@@ -148,6 +148,7 @@ fn a_book_library_root_lists_the_shelves_and_the_lists() {
             "Collections",
             "Playlists",
             "Downloaded",
+            "Stats",
             "Search",
         ]
     );
@@ -157,7 +158,10 @@ fn a_book_library_root_lists_the_shelves_and_the_lists() {
 fn a_podcast_library_root_lists_podcasts_and_latest_episodes() {
     let ui = signed_in(vec![library("l2", "Shows", true)]);
     let m = at(Screen::AudiobookshelfRoot, "");
-    assert_eq!(labels(&ui, &m), ["Podcasts", "Latest Episodes", "Search"]);
+    assert_eq!(
+        labels(&ui, &m),
+        ["Podcasts", "Latest Episodes", "Stats", "Search"]
+    );
 }
 
 #[test]

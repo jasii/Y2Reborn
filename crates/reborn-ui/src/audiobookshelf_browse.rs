@@ -4,6 +4,8 @@
 pub use reborn_core::AbsRead;
 use std::collections::HashMap;
 
+pub use crate::audiobookshelf_stats::{AbsStatBook, AbsStatDay, AbsStats};
+
 pub use crate::audiobookshelf_bookmarks::AbsBookmark;
 pub use crate::audiobookshelf_downloads::{AbsDownloads, DownloadState};
 pub use crate::navidrome_browse::{named, OFFLINE};
@@ -184,6 +186,7 @@ pub enum AbsData {
     Author(AbsAuthorPage),
     Book(Box<AbsBookPage>),
     Bookmarks(Vec<AbsBookmark>),
+    Stats(AbsStats),
     Found(AbsFound),
 }
 

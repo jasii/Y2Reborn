@@ -315,7 +315,7 @@ fn progresses(client: &Client) -> Progresses {
 }
 
 /// Whole seconds of a length.
-fn whole(seconds: f64) -> u32 {
+pub(crate) fn whole(seconds: f64) -> u32 {
     if seconds.is_finite() && seconds > 0. {
         seconds.round().min(f64::from(u32::MAX)) as u32
     } else {
@@ -836,6 +836,7 @@ fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelive
                 AbsRead::Podcast(id) => podcast_page(client, id)?,
                 AbsRead::Book(id) => book_page(client, id)?,
                 AbsRead::Bookmarks(id) => bookmarks_page(client, id)?,
+                AbsRead::Stats => crate::audiobookshelf_stats::stats_page(client)?,
                 AbsRead::Search(query) => search_page(client, library, query)?,
                 AbsRead::Books { .. } | AbsRead::Podcasts { .. } => AbsData::Books(Vec::new()),
             },
