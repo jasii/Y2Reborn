@@ -273,9 +273,54 @@ impl Drop for PhotoHost {
     }
 }
 
+/// Most photo requests served at once; more are dropped (the receiver asks again).
+const MAX_PHOTO_CLIENTS: usize = 8;
+
+/// The request comes from a Chromecast (`CrKey`) or the Android TV client behind it.
+fn is_receiver_request(head: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(head);
+    head.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("user-agent").then_some(value)
+        })
+        .is_some_and(|agent| agent.contains("CrKey") || agent.contains("Dalvik"))
+}
+
+/// Answer one HTTP request with the current photo (404 until one is published).
+fn serve_photo(mut stream: std::net::TcpStream, state: &std::sync::Mutex<(u64, Vec<u8>)>) {
+    use std::io::{Read as _, Write as _};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 512];
+    while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 8192 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+    // The player's Wi-Fi is slow, so a photo goes only to the receiver and the TV client
+    // that shows it, not to anything else on the network that spots the cast and fetches it.
+    if !is_receiver_request(&seen) {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    let bytes = state.lock().map(|g| g.1.clone()).unwrap_or_default();
+    if bytes.is_empty() {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    } else {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&bytes);
+    }
+}
+
 impl PhotoHost {
     pub fn start() -> Result<Self, String> {
-        use std::io::{Read as _, Write as _};
         use std::net::{Ipv4Addr, TcpListener};
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|e| format!("Immich photo host bind failed: {e}"))?;
@@ -287,32 +332,27 @@ impl PhotoHost {
         std::thread::Builder::new()
             .name("immich-photo-host".into())
             .spawn(move || {
+                // Several clients fetch every photo (the receiver, its own TV client, home
+                // automation that watches it), so a slow one must not hold up the receiver.
+                let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 for stream in listener.incoming().flatten() {
                     if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
                     }
-                    let mut stream = stream;
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut seen = Vec::new();
-                    let mut buf = [0u8; 512];
-                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 8192 {
-                        match stream.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => seen.extend_from_slice(&buf[..n]),
-                        }
+                    if in_flight.load(std::sync::atomic::Ordering::SeqCst) >= MAX_PHOTO_CLIENTS {
+                        continue;
                     }
-                    let bytes = state.lock().map(|g| g.1.clone()).unwrap_or_default();
-                    if bytes.is_empty() {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                    } else {
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                            bytes.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&bytes);
+                    in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let state = std::sync::Arc::clone(&state);
+                    let counter = std::sync::Arc::clone(&in_flight);
+                    let spawned = std::thread::Builder::new()
+                        .name("immich-photo-conn".into())
+                        .spawn(move || {
+                            serve_photo(stream, &state);
+                            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        });
+                    if spawned.is_err() {
+                        in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             })
@@ -463,6 +503,18 @@ fn encode_component(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_chromecast_and_its_tv_client_get_photos() {
+        let chromecast = b"GET /photo-1.jpg HTTP/1.1\r\nUser-Agent: Mozilla/5.0 CrKey/1.56\r\n\r\n";
+        let tv =
+            b"GET /photo-1.jpg HTTP/1.1\r\nuser-agent: Dalvik/2.1.0 (Linux; Android 14)\r\n\r\n";
+        let other = b"GET /photo-1.jpg HTTP/1.1\r\nUser-Agent: Music Assistant/2.11\r\n\r\n";
+        assert!(is_receiver_request(chromecast));
+        assert!(is_receiver_request(tv));
+        assert!(!is_receiver_request(other));
+        assert!(!is_receiver_request(b"GET / HTTP/1.1\r\n\r\n"));
+    }
 
     #[test]
     fn parses_albums_and_search_assets() {

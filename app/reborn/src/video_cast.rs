@@ -140,6 +140,8 @@ impl VideoCast {
 
 fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
     let mut active: Option<(u64, AirPlayVideo)> = None;
+    // The open connection shows photos, so the next photo can reuse it.
+    let mut photo_session = false;
     let mut paused = false;
     let mut position_ms = 0u64;
     while let Ok(job) = jobs.recv() {
@@ -154,6 +156,7 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 start_ms,
                 duration_ms,
             } => {
+                photo_session = false;
                 if let Some((_, mut prev)) = active.take() {
                     let _ = prev.stop();
                 }
@@ -189,9 +192,19 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 pairing,
                 jpeg,
             } => {
+                // The next slide goes down the connection the last one used.
+                if photo_session {
+                    if let Some((at, client)) = active.as_mut() {
+                        if client.is_for(mode, address, port) && client.show_photo(&jpeg).is_ok() {
+                            *at = epoch;
+                            continue;
+                        }
+                    }
+                }
                 if let Some((_, mut prev)) = active.take() {
                     let _ = prev.stop();
                 }
+                photo_session = false;
                 match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
                     Ok(mut client) => {
                         if let Err(why) = client.show_photo(&jpeg) {
@@ -202,6 +215,7 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                             });
                         } else {
                             active = Some((epoch, client));
+                            photo_session = true;
                         }
                     }
                     Err(why) => {
@@ -326,7 +340,14 @@ impl Runtime {
         let addr = SocketAddr::new(std::net::IpAddr::V4(dev.address), dev.port);
         let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
         self.video_cast.pending_rate = None;
-        self.video_cast.epoch += 1;
+        // A slideshow swaps photos on the session it already has: reconnecting and
+        // relaunching the receiver app for every slide blanks the screen and stalls.
+        let reuse = matches!(video.source, VideoSource::Photo)
+            && matches!(self.video_cast.source, Some(VideoSource::Photo))
+            && self.video_cast.active_target.as_deref() == Some(target_id);
+        if !reuse {
+            self.video_cast.epoch += 1;
+        }
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
         self.video_cast_set_source(Some(video.source), video.start_ms);
@@ -335,10 +356,12 @@ impl Runtime {
         self.video_cast.paused = false;
         self.video_cast.last_report = Instant::now();
 
-        let _ = self.video_cast.requests.send(Request::Open {
-            epoch,
-            address: addr,
-        });
+        if !reuse {
+            let _ = self.video_cast.requests.send(Request::Open {
+                epoch,
+                address: addr,
+            });
+        }
         let media = Media {
             url: video.url,
             content_type: video.content_type,

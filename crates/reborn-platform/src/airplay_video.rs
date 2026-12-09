@@ -59,6 +59,11 @@ impl AirPlayVideo {
         })
     }
 
+    /// Whether this connection is to the receiver described by the arguments.
+    pub fn is_for(&self, mode: Mode, address: Ipv4Addr, port: u16) -> bool {
+        self.mode == mode && self.address == address && self.port == port
+    }
+
     pub fn play(&mut self, url: &str, start_ms: u64, duration_ms: u64) -> Result<(), String> {
         let start_fraction = if duration_ms > 0 {
             (start_ms as f64 / duration_ms as f64).clamp(0.0, 0.99)
