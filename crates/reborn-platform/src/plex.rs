@@ -140,10 +140,17 @@ pub struct Client {
 
 impl Client {
     pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
-        let bases: Vec<String> = connections::candidates(creds)
+        let mut bases: Vec<String> = connections::candidates(creds)
             .into_iter()
             .map(|(base, _)| base)
             .collect();
+        // The address the last probe chose is saved as `url`: try it first, so reads made
+        // before this start's probe finishes do not wait on unreachable addresses.
+        let last = trim_slash(&creds.url);
+        if let Some(at) = bases.iter().position(|b| *b == last) {
+            let base = bases.remove(at);
+            bases.insert(0, base);
+        }
         if bases.is_empty() || creds.token.is_empty() {
             return Err(Error::SignInRequired);
         }
@@ -156,11 +163,11 @@ impl Client {
         })
     }
 
-    /// The same client with `base` (a probe's choice) tried first and used for casts.
+    /// The same client using only `base` (a probe's choice, which answered), also for casts.
+    /// The other addresses are dropped: a dead one would cost a full timeout on every read
+    /// that fails, and a failed read makes the app probe again anyway.
     pub fn with_base(mut self, base: &str, reach: Reach) -> Self {
-        let base = trim_slash(base);
-        self.bases.retain(|b| *b != base);
-        self.bases.insert(0, base);
+        self.bases = vec![trim_slash(base)];
         self.reach = reach;
         self
     }

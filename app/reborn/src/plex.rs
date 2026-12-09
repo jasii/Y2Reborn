@@ -431,6 +431,13 @@ impl Runtime {
             .creds
             .as_ref()
             .and_then(|c| Client::from_credentials(c).ok());
+        // Keep the choice as `url`, so the next start tries it first.
+        if let (Some(creds), Some((base, _))) = (self.plex.creds.as_mut(), chosen.as_ref()) {
+            if creds.url != *base {
+                creds.url = base.clone();
+                let _ = plex::save_credentials(&self.root, creds);
+            }
+        }
         self.plex.client = match (fresh, chosen) {
             (Some(client), Some((base, reach))) => Some(client.with_base(&base, reach)),
             (fresh, _) => fresh,
