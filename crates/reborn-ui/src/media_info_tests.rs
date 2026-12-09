@@ -40,7 +40,10 @@ fn long_details() -> MediaDetails {
         overview: "A linguist works with the military to talk with aliens. ".repeat(12),
         directors: vec!["Denis Villeneuve".into()],
         studio: "Paramount".into(),
-        cast: vec!["Amy Adams".into(), "Jeremy Renner".into()],
+        cast: (1..=14)
+            .map(|n| format!("Cast Member Number {n}"))
+            .collect(),
+        seasons: Some(1),
         ..MediaDetails::default()
     }
 }

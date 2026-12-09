@@ -47,14 +47,23 @@ pub(crate) fn libraries(entry: Option<&Load<Vec<MediaItem>>>) -> Vec<SearchLibra
     }
 }
 
-/// A result row: the item's title, its source and what it is, opening as browsing does.
-pub(crate) fn result_item(source: &str, item: &MediaItem, key: String) -> Item {
-    let secondary = if item.subtitle.is_empty() {
-        source.to_owned()
-    } else {
-        format!("{source} · {}", item.subtitle)
-    };
-    Item::new(&item.title, key).with_secondary(secondary)
+/// What a result is, in a word: its source already heads the section.
+fn kind_word(kind: Option<MediaKind>) -> &'static str {
+    match kind {
+        Some(MediaKind::Movie) => "Movie",
+        Some(MediaKind::Series) => "Show",
+        Some(MediaKind::Season) => "Season",
+        Some(MediaKind::Episode) => "Episode",
+        Some(MediaKind::Library) => "Library",
+        Some(MediaKind::Other) | None => "",
+    }
+}
+
+/// A result row: the item's title, what it is and its year, opening as browsing does.
+pub(crate) fn result_item(item: &MediaItem, key: String) -> Item {
+    let parts = [kind_word(item.kind), item.subtitle.as_str()];
+    let parts: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+    Item::new(&item.title, key).with_secondary(parts.join(" · "))
 }
 
 impl Ui {
@@ -122,7 +131,7 @@ impl Ui {
                     .iter()
                     .map(|i| {
                         let key = crate::pages::jellyfin::media_key(i, None);
-                        result_item("Jellyfin", i, key)
+                        result_item(i, key)
                     })
                     .collect();
                 sections.push(("Jellyfin", items));
@@ -137,7 +146,7 @@ impl Ui {
             if let Some(Load::Ready(found)) = self.plex.entries.get(&key) {
                 let items = found
                     .iter()
-                    .map(|i| result_item("Plex", i, crate::pages::plex::media_key(i)))
+                    .map(|i| result_item(i, crate::pages::plex::media_key(i)))
                     .collect();
                 sections.push(("Plex", items));
             }
@@ -232,8 +241,8 @@ mod tests {
             kind: Some(MediaKind::Movie),
             ..MediaItem::default()
         };
-        let row = result_item("Plex", &movie, crate::pages::plex::media_key(&movie));
-        assert_eq!(row.secondary, "Plex · 1979");
+        let row = result_item(&movie, crate::pages::plex::media_key(&movie));
+        assert_eq!(row.secondary, "Movie · 1979");
         assert_eq!(row.key, "px_item:m1\u{1f}Alien");
         assert!(is_media_key(&row.key));
         let list = Load::Ready(vec![
