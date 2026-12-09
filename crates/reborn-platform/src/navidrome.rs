@@ -7,6 +7,7 @@
 //! a storage; [`import`] turns it into salt and token, saves the state and only
 //! then deletes the file.
 
+use crate::endpoints::ImportNet;
 use crate::subsonic::{Client, Credentials};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -186,6 +187,9 @@ struct ImportFile {
     url: String,
     user: String,
     password: String,
+    /// The optional `local`, `external`, `auto_switch` and `headers`.
+    #[serde(flatten)]
+    net: ImportNet,
 }
 
 /// What the import found.
@@ -250,13 +254,13 @@ fn read_import(path: &Path) -> Result<Credentials, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let file: ImportFile = serde_json::from_slice(&bytes)
         .map_err(|_| "expected {\"url\", \"user\", \"password\"}".to_string())?;
-    let url = file.url.trim().trim_end_matches('/');
     let user = file.user.trim();
     if user.is_empty() || file.password.is_empty() {
         return Err("user and password can't be empty".into());
     }
+    let net = file.net.checked(&file.url, None)?;
     let credentials =
-        Credentials::from_password(url, user, &file.password).map_err(|e| e.to_string())?;
+        Credentials::from_password_with(net, user, &file.password).map_err(|e| e.to_string())?;
     Client::from_credentials(&credentials).map_err(|e| e.to_string())?;
     Ok(credentials)
 }

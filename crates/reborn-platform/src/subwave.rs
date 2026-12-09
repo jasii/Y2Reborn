@@ -6,6 +6,7 @@
 //! appears in My Stations and in the queue has the plain `<url>/stream.<format>` address; the
 //! password is added when the stream starts (`playable_url`) and never leaves this module otherwise.
 
+use crate::endpoints::{self, Endpoints, ImportNet, Net};
 use crate::radio;
 use reborn_core::RadioStation;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -75,6 +76,10 @@ pub struct Saved {
     pub name: String,
     #[serde(default)]
     pub format: Format,
+    /// Local address, backup addresses and custom headers; `url` stays the station's identity
+    /// and is always its first external address.
+    #[serde(flatten)]
+    pub net: Endpoints,
 }
 
 // Written by hand so that a `{:?}` of a station can never print the password.
@@ -89,24 +94,73 @@ impl std::fmt::Debug for Saved {
 }
 
 impl Saved {
-    /// The address the station is known by, with no password in it.
+    /// The settings in use: the typed ones, or the `url` of an old file.
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, None)
+    }
+
+    /// The name this station's address memory is kept under (one per station).
+    fn service(&self) -> String {
+        format!("subwave:{}", self.url)
+    }
+
+    /// How this station is reached: its addresses, the one that answered last and its headers.
+    pub fn net(&self) -> Net {
+        Net::for_service(&self.service(), self.endpoints())
+    }
+
+    /// The address this station last answered on, if it has since the player started.
+    pub fn current_address(&self) -> Option<String> {
+        endpoints::current_address(&self.service())
+    }
+
+    /// Replace the networking settings. `url` becomes the first external address (and so the
+    /// station's identity); settings with no valid address are refused and nothing changes.
+    pub fn set_endpoints(&mut self, net: Endpoints) -> Result<(), String> {
+        net.validate()?;
+        let mut clean = net.clone();
+        for address in clean.external.iter_mut() {
+            *address = check_address(address)?;
+        }
+        if let Some(local) = clean.local.as_mut() {
+            local.url = check_address(&local.url)?;
+        }
+        let (url, _) = clean.legacy_pair();
+        if url.is_empty() {
+            return Err("the station needs an address".into());
+        }
+        self.url = url;
+        // Only the `url` is stored next to them: a second external address is kept typed.
+        self.net = clean.for_state_url_only();
+        Ok(())
+    }
+
+    /// The address the station is known by, with no password in it. It is the station's
+    /// identity (the queue and the default station name it), so it never follows the address
+    /// that happens to answer.
     pub fn stream_url(&self) -> String {
         format!("{}/stream.{}", self.url, self.format.extension())
     }
 
-    /// The address the stream is fetched from, with the password.
+    /// The address the stream is fetched from, with the password: on the address to try first.
     fn play_url(&self) -> String {
-        format!("{}?auth={}", self.stream_url(), encode(&self.password))
+        format!(
+            "{}/stream.{}?auth={}",
+            self.net().first(),
+            self.format.extension(),
+            encode(&self.password)
+        )
     }
 
-    /// What the station's own feed answers to.
+    /// What the station's own feed answers to (on the primary address).
     pub fn api_url(&self) -> String {
         format!("{}/api/now-playing", self.url)
     }
 
-    /// The cover of the song with this id (a public address: no password).
+    /// The cover of the song with this id (a public address: no password), on the address
+    /// to try first.
     pub fn cover_url(&self, id: &str) -> String {
-        format!("{}/api/cover/{}", self.url, encode(id))
+        format!("{}/api/cover/{}", self.net().first(), encode(id))
     }
 
     /// The station as My Stations lists it.
@@ -254,6 +308,26 @@ pub fn playable_url(url: &str) -> String {
     saved(url).map_or_else(|| url.to_owned(), |station| station.play_url())
 }
 
+/// The custom headers (`Name: value` lines) of the saved station `url` belongs to, if it is
+/// one of its addresses: for the code that fetches the stream and the covers through `curl`.
+pub fn headers_for(url: &str) -> Vec<String> {
+    let Some(path) = STATE_PATH.lock().ok().and_then(|slot| slot.clone()) else {
+        return Vec::new();
+    };
+    State::load(&path)
+        .stations
+        .iter()
+        .filter(|station| !station.net.headers.is_empty())
+        .find(|station| {
+            station.net().all().iter().any(|base| {
+                url.strip_prefix(base.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .map(|station| station.net().headers())
+        .unwrap_or_default()
+}
+
 /// Percent-encode everything but the unreserved characters of RFC 3986.
 fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -276,6 +350,9 @@ struct ImportFile {
     password: String,
     name: Option<String>,
     format: Option<String>,
+    /// The optional `local`, `external`, `auto_switch` and `headers`.
+    #[serde(flatten)]
+    net: ImportNet,
 }
 
 /// What the import found.
@@ -343,17 +420,17 @@ fn read_import(path: &Path) -> Result<Saved, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let file: ImportFile = serde_json::from_slice(&bytes)
         .map_err(|_| "expected {\"url\", \"password\", \"name\", \"format\"}".to_string())?;
-    let url = file.url.trim().trim_end_matches('/').to_owned();
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://"))
-        || url.len() > 512
-        || url.contains(|c: char| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
-    {
-        return Err("the address must be the station's http(s) address".into());
+    let mut net = file.net.checked(&file.url, None)?;
+    // Every address is held to the same rules as the station's own.
+    for address in net.external.iter_mut() {
+        *address = check_address(address)?;
     }
-    let authority = url.split_once("://").map_or("", |(_, rest)| rest);
-    if authority.split('/').next().unwrap_or("").contains('@') {
-        return Err("the address can't hold a user name; use \"password\"".into());
+    if let Some(local) = net.local.as_mut() {
+        local.url = check_address(&local.url)?;
+    }
+    let (url, _) = net.legacy_pair();
+    if url.is_empty() {
+        return Err(ADDRESS_RULE.into());
     }
     if file.password.is_empty() || file.password.len() > PASSWORD_MAX {
         return Err("the password can't be empty".into());
@@ -391,7 +468,27 @@ fn read_import(path: &Path) -> Result<Saved, String> {
         password: file.password,
         name,
         format,
+        net: net.for_state_url_only(),
     })
+}
+
+const ADDRESS_RULE: &str = "the address must be the station's http(s) address";
+
+/// `address` as a station address (no trailing slash), or why it is not one.
+fn check_address(address: &str) -> Result<String, String> {
+    let url = address.trim().trim_end_matches('/').to_owned();
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || url.len() > 512
+        || url.contains(|c: char| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
+    {
+        return Err(ADDRESS_RULE.into());
+    }
+    let authority = url.split_once("://").map_or("", |(_, rest)| rest);
+    if authority.split('/').next().unwrap_or("").contains('@') {
+        return Err("the address can't hold a user name; use \"password\"".into());
+    }
+    Ok(url)
 }
 
 // -------------------------------------------------------------- now playing
@@ -630,6 +727,7 @@ mod tests {
             password: "p@ss word&1".into(),
             name: "radio.example.com".into(),
             format: Format::Mp3,
+            net: Endpoints::default(),
         }
     }
 

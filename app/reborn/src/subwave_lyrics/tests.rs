@@ -268,6 +268,7 @@ fn a_question_with_no_worker_is_not_left_in_flight() {
         password: "pw".into(),
         name: "radio.example.com".into(),
         format: reborn_platform::subwave::Format::Mp3,
+        net: Default::default(),
     };
     assert!(!lyricist.send(&station, Call::Switches, Instant::now()));
     assert_eq!(lyricist.in_flight, None);

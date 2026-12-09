@@ -8,6 +8,7 @@
 //! reads the JSON and manages downloads. Nothing here logs or returns the
 //! token: every error text goes through [`redact`].
 
+use crate::endpoints::{Endpoints, Net};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -19,6 +20,8 @@ use std::time::Duration;
 
 /// Identifies Navidrome entries in the play queue (`Track::source_id`).
 pub const SOURCE_ID: &str = reborn_core::NAVIDROME_SOURCE;
+/// The service name of Navidrome's networking settings (`endpoints::current_address`).
+pub const SERVICE: &str = "navidrome";
 /// The Subsonic API level this client speaks.
 pub const API_VERSION: &str = "1.16.1";
 /// The `c` parameter every request carries.
@@ -101,6 +104,17 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// The server could not be reached (dns, connect, timeout, tls): another address may work.
+    /// An answer from the server, even an error, is not a network failure.
+    pub fn is_network(&self) -> bool {
+        matches!(
+            self,
+            Error::Dns | Error::Connect | Error::Timeout | Error::Tls
+        )
+    }
+}
 
 fn api_error(code: i32, message: &str) -> Error {
     match code {
@@ -201,6 +215,10 @@ pub struct Credentials {
     pub user: String,
     pub salt: String,
     pub token: String,
+    /// Local address, further external addresses and custom headers; `url` stays for older
+    /// builds and is always the first external address.
+    #[serde(flatten)]
+    pub net: Endpoints,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -236,7 +254,52 @@ impl Credentials {
             user: user.to_string(),
             salt,
             token,
+            net: Endpoints::default(),
         })
+    }
+
+    /// [`from_password`](Self::from_password) for settings with a local address, backup
+    /// addresses and custom headers.
+    pub fn from_password_with(
+        net: Endpoints,
+        user: &str,
+        password: &str,
+    ) -> Result<Credentials, Error> {
+        let mut credentials = Credentials::from_password("", user, password)?;
+        credentials.set_endpoints(net)?;
+        Ok(credentials)
+    }
+
+    /// The settings in use: the typed ones, or the `url` of an old file.
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, None)
+    }
+
+    /// Replace the networking settings. `url` becomes the first external address; settings with
+    /// no valid address are refused and nothing changes.
+    pub fn set_endpoints(&mut self, net: Endpoints) -> Result<(), Error> {
+        let (url, _) = net.legacy_pair();
+        let all = net.all();
+        if url.is_empty() || !all.iter().all(|address| http_url(address)) {
+            return Err(Error::InvalidUrl);
+        }
+        self.url = url;
+        // Only the `url` is stored next to them: a second external address is kept typed.
+        self.net = net.for_state_url_only();
+        Ok(())
+    }
+
+    /// Replace the primary address (the first external one), keeping every other setting.
+    pub fn set_url(&mut self, url: &str) -> Result<(), Error> {
+        let mut net = self.endpoints();
+        let second = net.external.get(1).cloned();
+        net.set_legacy(url, second.as_deref());
+        if net.external.first().map(String::as_str)
+            != Some(crate::endpoints::trim_url(url).as_str())
+        {
+            return Err(Error::InvalidUrl);
+        }
+        self.set_endpoints(net)
     }
 }
 
@@ -448,10 +511,10 @@ pub(crate) fn http_url(url: &str) -> bool {
 
 // ------------------------------------------------------------------ client
 
-/// A Navidrome account: server address plus salted-token credentials.
+/// A Navidrome account: the server's addresses plus salted-token credentials.
 #[derive(Clone)]
 pub struct Client {
-    base: String,
+    net: Net,
     user: String,
     salt: String,
     token: String,
@@ -461,7 +524,7 @@ pub struct Client {
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
-            .field("base", &self.base)
+            .field("net", &self.net)
             .finish_non_exhaustive()
     }
 }
@@ -578,12 +641,24 @@ fn parse_reply<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Error> {
 impl Client {
     /// An account from its stored parts. `url` is the server root, e.g. `https://music.example`.
     pub fn new(url: &str, user: &str, salt: &str, token: &str) -> Result<Client, Error> {
-        let base = url.trim().trim_end_matches('/');
-        if !http_url(base) || user.is_empty() || salt.is_empty() || token.is_empty() {
+        Client::with_endpoints(Endpoints::from_legacy(url, None), user, salt, token)
+    }
+
+    /// An account reached through `endpoints` (local address, external list, custom headers).
+    pub fn with_endpoints(
+        endpoints: Endpoints,
+        user: &str,
+        salt: &str,
+        token: &str,
+    ) -> Result<Client, Error> {
+        let net = Net::for_service(SERVICE, endpoints);
+        let valid = !net.endpoints().external.is_empty()
+            && net.all().iter().all(|address| http_url(address));
+        if !valid || user.is_empty() || salt.is_empty() || token.is_empty() {
             return Err(Error::InvalidUrl);
         }
         Ok(Client {
-            base: base.to_string(),
+            net,
             user: user.to_string(),
             salt: salt.to_string(),
             token: token.to_string(),
@@ -592,12 +667,22 @@ impl Client {
     }
 
     pub fn from_credentials(credentials: &Credentials) -> Result<Client, Error> {
-        Client::new(
-            &credentials.url,
+        Client::with_endpoints(
+            credentials.endpoints(),
             &credentials.user,
             &credentials.salt,
             &credentials.token,
         )
+    }
+
+    /// The addresses, the remembered one and the custom headers.
+    pub fn net(&self) -> &Net {
+        &self.net
+    }
+
+    /// The address that answered last, else the one a request would try first.
+    pub fn base(&self) -> String {
+        self.net.current().unwrap_or_else(|| self.net.first())
     }
 
     /// Run curl through another program (tests).
@@ -607,11 +692,25 @@ impl Client {
         self
     }
 
-    /// `redact` plus this account's own salt and token wherever they appear.
+    /// Where the Wi-Fi name comes from (tests).
+    #[cfg(test)]
+    pub(crate) fn with_ssid(mut self, ssid: crate::endpoints::SsidFn) -> Client {
+        self.net = self.net.with_ssid(ssid);
+        self
+    }
+
+    /// `redact` plus this account's own salt and token, and the values of its custom headers,
+    /// wherever they appear.
     fn scrub(&self, text: &str) -> String {
-        let text = redact(text);
-        text.replace(&self.token, "<redacted>")
-            .replace(&self.salt, "<redacted>")
+        let mut text = redact(text)
+            .replace(&self.token, "<redacted>")
+            .replace(&self.salt, "<redacted>");
+        for header in &self.net.endpoints().headers {
+            if !header.value.is_empty() {
+                text = text.replace(&header.value, "<redacted>");
+            }
+        }
+        text
     }
 
     fn scrub_error(&self, error: Error) -> Error {
@@ -641,11 +740,15 @@ impl Client {
         }
     }
 
-    /// `<base>/rest/<endpoint>?u=..&t=..&s=..&v=..&c=..&f=json&<params>`.
+    /// `url_at` the first address to try: for the URLs handed to the player and the downloader.
     fn url(&self, endpoint: &str, params: &[(&str, String)]) -> String {
+        self.url_at(&self.net.first(), endpoint, params)
+    }
+
+    /// `<base>/rest/<endpoint>?u=..&t=..&s=..&v=..&c=..&f=json&<params>`.
+    fn url_at(&self, base: &str, endpoint: &str, params: &[(&str, String)]) -> String {
         let mut url = format!(
-            "{}/rest/{endpoint}?u={}&t={}&s={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
-            self.base,
+            "{base}/rest/{endpoint}?u={}&t={}&s={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
             encode(&self.user),
             encode(&self.token),
             encode(&self.salt),
@@ -659,15 +762,41 @@ impl Client {
         url
     }
 
-    /// A call that returns JSON.
+    /// A call that returns JSON. A server that cannot be reached (dns, connect, timeout, tls)
+    /// hands the call to the next address; any answer, an error too, ends it.
     fn call<T: for<'de> Deserialize<'de>>(
         &self,
         endpoint: &str,
         params: &[(&str, String)],
     ) -> Result<T, Error> {
-        let url = self.url(endpoint, params);
-        let body = fetch_json(&self.curl, &url).map_err(|e| self.scrub_error(e))?;
-        parse_reply(&body).map_err(|e| self.scrub_error(e))
+        let headers = self.net.headers();
+        let mut unreachable = None;
+        for base in self.net.bases() {
+            let url = self.url_at(&base, endpoint, params);
+            match fetch_json(&self.curl, &url, &headers) {
+                Ok(body) => {
+                    self.net.good(&base);
+                    return parse_reply(&body).map_err(|e| self.scrub_error(e));
+                }
+                Err(error) if error.is_network() => unreachable = Some(error),
+                Err(error) => return Err(self.scrub_error(error)),
+            }
+        }
+        Err(unreachable.unwrap_or(Error::InvalidUrl))
+    }
+
+    /// The custom headers for `url`, when it is one of this server's addresses: they are meant
+    /// for it and for no other host.
+    fn headers_for(&self, url: &str) -> Vec<String> {
+        let ours = self.net.all().iter().any(|base| {
+            url.strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if ours {
+            self.net.headers()
+        } else {
+            Vec::new()
+        }
     }
 
     // ---- calls
@@ -796,7 +925,8 @@ impl Client {
             .args(["--speed-time", &STALL_SECONDS.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))
+        let config = url_config(url, &self.headers_for(url));
+        spawn_with_config(&mut command, &config).map_err(|e| Error::Tool(e.to_string()))
     }
 
     /// Fetch a [`stream_url`](Self::stream_url) or [`download_url`](Self::download_url) to
@@ -810,7 +940,15 @@ impl Client {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64, Error> {
-        download(&self.curl, url, dest, cancel, progress).map_err(|e| self.scrub_error(e))
+        download(
+            &self.curl,
+            url,
+            &self.headers_for(url),
+            dest,
+            cancel,
+            progress,
+        )
+        .map_err(|e| self.scrub_error(e))
     }
 }
 
@@ -860,16 +998,15 @@ pub(crate) fn config_line(key: &str, value: &str) -> String {
     format!("{key} = {}\n", quoted(value))
 }
 
-/// `url` as a curl config line (`url = "..."`).
-fn url_config(url: &str) -> String {
-    config_line("url", url)
-}
-
-/// Start `command` (a [`curl_command`] with its options) fetching `url`. The address carries
-/// the sign-in, so it goes to curl as a config on stdin (`-K -`), never on the command line
-/// where any local process could read it.
-fn spawn_with_url(command: &mut Command, url: &str) -> io::Result<Child> {
-    spawn_with_config(command, &url_config(url))
+/// The curl config for `url` and the custom `headers` (`Name: value` lines): the address
+/// carries the sign-in and a header is a secret, so they go to curl on stdin (`--config -`),
+/// never on the command line where any local process could read them.
+fn url_config(url: &str, headers: &[String]) -> String {
+    let mut config = config_line("url", url);
+    for header in headers {
+        config.push_str(&config_line("header", header));
+    }
+    config
 }
 
 /// Start `command` with `config` (lines from [`config_line`]) on stdin: the address, headers
@@ -896,14 +1033,15 @@ pub(crate) fn read_stderr(child: &mut Child) -> String {
 }
 
 /// GET a JSON reply, bounded in size and time.
-fn fetch_json(program: &str, url: &str) -> Result<Vec<u8>, Error> {
+fn fetch_json(program: &str, url: &str, headers: &[String]) -> Result<Vec<u8>, Error> {
     let mut command = curl_command(program);
     command
         .args(["--fail", "--max-time", "20"])
         .args(["--max-filesize", &JSON_MAX_BYTES.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = spawn_with_url(&mut command, url).map_err(|e| Error::Tool(e.to_string()))?;
+    let mut child = spawn_with_config(&mut command, &url_config(url, headers))
+        .map_err(|e| Error::Tool(e.to_string()))?;
     let mut body = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         // `--max-filesize` needs a Content-Length; this cap holds for chunked replies too.
@@ -945,6 +1083,7 @@ fn restart_wanted(error: &Error) -> bool {
 fn download(
     program: &str,
     url: &str,
+    headers: &[String],
     dest: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
@@ -952,7 +1091,7 @@ fn download(
     if !http_url(url) {
         return Err(Error::InvalidUrl);
     }
-    download_with_config(program, &url_config(url), dest, cancel, progress)
+    download_with_config(program, &url_config(url, headers), dest, cancel, progress)
 }
 
 /// [`download`] for a curl config that holds the address and any credential header.

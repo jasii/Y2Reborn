@@ -1031,8 +1031,9 @@ impl Runtime {
                     .credentials
                     .as_mut()
                     .ok_or("Sign in first")?;
-                credentials.url = url;
-                let valid = Client::from_credentials(credentials).map(|_| ());
+                let valid = credentials
+                    .set_url(&url)
+                    .and_then(|()| Client::from_credentials(credentials).map(|_| ()));
                 if let Err(e) = valid {
                     self.navidrome.state = State::load(&self.navidrome.path);
                     return Err(e.to_string());

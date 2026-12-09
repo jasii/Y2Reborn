@@ -126,6 +126,16 @@ impl Endpoints {
         }
     }
 
+    /// [`for_state`](Self::for_state) for a service that stores only a `url` (no `alt_url`):
+    /// there a second external address is typed state too and must be written.
+    pub fn for_state_url_only(&self) -> Endpoints {
+        if self.external.len() <= 1 {
+            self.for_state()
+        } else {
+            self.clone()
+        }
+    }
+
     /// The `url` and `alt_url` an older build reads: the first two external addresses.
     pub fn legacy_pair(&self) -> (String, Option<String>) {
         let mut it = self.external.iter();

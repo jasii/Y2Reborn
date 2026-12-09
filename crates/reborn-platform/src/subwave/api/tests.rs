@@ -41,6 +41,7 @@ fn client(dir: &Path, status: u16, body: &str) -> Client {
         password: PASSWORD.into(),
         name: "radio".into(),
         format: super::super::Format::Mp3,
+        net: crate::endpoints::Endpoints::default(),
     };
     Client::new(&station).with_curl(&fake_curl(dir, status, body))
 }
