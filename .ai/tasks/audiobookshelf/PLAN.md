@@ -151,7 +151,7 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | s6 | Bookmarks | s4 | merged | audiobookshelf-s6 |
 | s7 | Podcasts | s5 | building | audiobookshelf-s7 |
 | s8 | Playlists, collections, smart continue | s5 | building | audiobookshelf-s8 |
-| s9 | Stats | s3 | todo | |
+| s9 | Stats | s3 | building | audiobookshelf-s9 |
 | s10 | Docs + device qualification | s1-s9 | todo | |
 
 Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
