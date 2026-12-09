@@ -113,6 +113,18 @@ pub enum Screen {
     AudiobookshelfChapters,
     /// Searching Audiobookshelf (`filter`: the words).
     AudiobookshelfSearch,
+    /// Jellyfin remote/cast root: Continue Watching, Libraries, Target, Search.
+    JellyfinRoot,
+    /// A Jellyfin list (Continue Watching, Libraries, Library items, Series, Season).
+    JellyfinList,
+    /// One Jellyfin playable item: Resume, Play from Beginning, Target.
+    JellyfinItem,
+    /// Active Jellyfin /Sessions (and cast targets).
+    JellyfinTargets,
+    /// Dedicated remote control screen while casting.
+    JellyfinRemote,
+    /// Searching Jellyfin (`filter`: the query).
+    JellyfinSearch,
     /// The Navidrome library: Artists, Albums, Playlists, Search.
     NavidromeRoot,
     /// Navidrome's artists, A to Z.

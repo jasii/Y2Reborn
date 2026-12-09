@@ -22,6 +22,7 @@ mod diagnostics;
 mod eq_files;
 mod fm;
 mod graphics_recovery;
+mod jellyfin;
 mod lyrics;
 mod main_loop;
 mod meter;
@@ -377,6 +378,7 @@ struct Runtime {
     abs_local: audiobookshelf_local::AbsLocal,
     /// What plays after the Audiobookshelf book that ends.
     abs_continue: audiobookshelf_continue::AbsContinue,
+    jellyfin: jellyfin::Jellyfin,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

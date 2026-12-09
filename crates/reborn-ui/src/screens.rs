@@ -217,6 +217,12 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::AudiobookshelfBook => keys!("audiobookshelf_book"),
         Screen::AudiobookshelfChapters => keys!("audiobookshelf_chapters"),
         Screen::AudiobookshelfSearch => keys!("audiobookshelf_search"),
+        Screen::JellyfinRoot => keys!("jellyfin_library"),
+        Screen::JellyfinList => keys!("jellyfin_list"),
+        Screen::JellyfinItem => keys!("jellyfin_item"),
+        Screen::JellyfinTargets => keys!("jellyfin_targets"),
+        Screen::JellyfinRemote => keys!("jellyfin_remote"),
+        Screen::JellyfinSearch => keys!("jellyfin_search"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -890,6 +896,22 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::AudiobookshelfList
         | Screen::AudiobookshelfBook
         | Screen::AudiobookshelfChapters => crate::audiobookshelf_select::title(m),
+        Screen::JellyfinRoot => "Jellyfin".into(),
+        Screen::JellyfinList => m
+            .navigation
+            .filter
+            .split_once('\u{1f}')
+            .map_or("Jellyfin", |(_, t)| t)
+            .into(),
+        Screen::JellyfinItem => m
+            .navigation
+            .filter
+            .split_once('\u{1f}')
+            .map_or("Jellyfin", |(_, t)| t)
+            .into(),
+        Screen::JellyfinTargets => "Cast Target".into(),
+        Screen::JellyfinRemote => "Remote Control".into(),
+        Screen::JellyfinSearch => format!("Search \u{201c}{filter}\u{201d}"),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

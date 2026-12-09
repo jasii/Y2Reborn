@@ -1,0 +1,140 @@
+//! Shared types for Jellyfin, Plex & Plezy remote control and video casting.
+
+/// A kind of media item returned by Jellyfin or Plex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Library,
+    Movie,
+    Series,
+    Season,
+    Episode,
+    Other,
+}
+
+impl MediaKind {
+    /// Whether this item is directly playable (vs. a container to drill into).
+    pub fn is_playable(self) -> bool {
+        matches!(self, Self::Movie | Self::Episode | Self::Other)
+    }
+}
+
+/// A browsable or playable video item from Jellyfin or Plex.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub kind: Option<MediaKind>,
+    /// Resume position in 100-nanosecond ticks (Jellyfin) or converted from ms (Plex).
+    pub resume_ticks: u64,
+    pub duration_ticks: u64,
+    /// Series/season context when available.
+    pub series_id: Option<String>,
+}
+
+impl MediaItem {
+    /// Human-readable resume timestamp (`MM:SS` or `H:MM:SS`).
+    pub fn resume_clock(&self) -> String {
+        ticks_clock(self.resume_ticks)
+    }
+
+    pub fn duration_clock(&self) -> String {
+        ticks_clock(self.duration_ticks)
+    }
+}
+
+/// Format 100-nanosecond ticks as `M:SS` or `H:MM:SS`.
+pub fn ticks_clock(ticks: u64) -> String {
+    let total_secs = ticks / 10_000_000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Where video/audio can be cast from Jellyfin or Plex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CastTargetKind {
+    JellyfinSession,
+    PlexClient,
+    Plezy,
+    Chromecast,
+    AirPlay,
+}
+
+/// A selectable cast/remote target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CastTarget {
+    pub id: String,
+    pub name: String,
+    pub client: String,
+    pub kind: CastTargetKind,
+    pub supports_volume: bool,
+}
+
+/// Transport control sent to the active cast target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportCommand {
+    PlayPause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    SkipSeconds(i32),
+    SeekTicks(u64),
+    SetVolume(u8),
+}
+
+/// Live state of the active remote/cast session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteState {
+    pub target_name: String,
+    pub target_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub position_ticks: u64,
+    pub duration_ticks: u64,
+    pub paused: bool,
+    pub volume: u8,
+    pub active: bool,
+}
+
+/// What `reborn-ui` asks the Jellyfin background worker to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JellyfinRequest {
+    Browse(JellyfinRead),
+    Cast {
+        item_id: String,
+        target_id: String,
+        start_ticks: u64,
+    },
+    Command {
+        target_id: String,
+        command: TransportCommand,
+    },
+    PollSession(String),
+    Test,
+    Forget,
+}
+
+/// A read against the Jellyfin server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JellyfinRead {
+    Root,
+    ContinueWatching,
+    Libraries,
+    Library(String),
+    Series(String),
+    Season {
+        series_id: String,
+        season_id: String,
+    },
+    Item(String),
+    Search(String),
+    Sessions,
+}

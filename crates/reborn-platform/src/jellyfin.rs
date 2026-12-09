@@ -1,0 +1,731 @@
+//! Jellyfin HTTP client and `Jellyfin.json` account import.
+//!
+//! Uses `curl` (matching `audiobookshelf.rs` and `subsonic.rs`) so all TLS and
+//! network timeouts stay out of the render thread.
+
+use crate::subsonic;
+use reborn_core::video_cast::{
+    CastTarget, CastTargetKind, MediaItem, MediaKind, RemoteState, TransportCommand,
+};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+pub const IMPORT_FILE: &str = "Jellyfin.json";
+pub const STATE_FILE: &str = "state/jellyfin.json";
+const TIMEOUT_SECONDS: u32 = 15;
+const DEVICE_ID: &str = "y2reborn-jellyfin-remote";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Network(String),
+    Http(u16),
+    BadResponse(String),
+    SignInRequired,
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Network(s) => f.write_str(s),
+            Self::Http(code) => write!(f, "Jellyfin HTTP {code}"),
+            Self::BadResponse(s) => write!(f, "Jellyfin bad response: {s}"),
+            Self::SignInRequired => f.write_str("Sign in to Jellyfin first"),
+            Self::Io(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Persisted Jellyfin credentials (`state/jellyfin.json`, mode 0600).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Credentials {
+    pub url: String,
+    #[serde(default)]
+    pub alt_url: Option<String>,
+    pub user_id: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub username: String,
+}
+
+/// Format accepted in `Jellyfin.json` on Internal Storage / SD card.
+#[derive(Deserialize)]
+struct ImportSpec {
+    url: String,
+    #[serde(default)]
+    alt_url: Option<String>,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    user_id: String,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    bases: Vec<String>,
+    user_id: String,
+    token: String,
+    curl: String,
+}
+
+impl Client {
+    pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
+        let mut bases = vec![trim_slash(&creds.url)];
+        if let Some(alt) = &creds.alt_url {
+            let trimmed = trim_slash(alt);
+            if !trimmed.is_empty() && !bases.contains(&trimmed) {
+                bases.push(trimmed);
+            }
+        }
+        if bases[0].is_empty() || creds.access_token.is_empty() || creds.user_id.is_empty() {
+            return Err(Error::SignInRequired);
+        }
+        Ok(Self {
+            bases,
+            user_id: creds.user_id.clone(),
+            token: creds.access_token.clone(),
+            curl: "curl".to_owned(),
+        })
+    }
+
+    pub fn with_curl(mut self, curl: &str) -> Self {
+        self.curl = curl.to_owned();
+        self
+    }
+
+    /// Sign in with username + password via `POST /Users/AuthenticateByName`.
+    pub fn sign_in(
+        url: &str,
+        alt_url: Option<&str>,
+        username: &str,
+        password: &str,
+        curl: &str,
+    ) -> Result<Credentials, Error> {
+        let mut bases = vec![trim_slash(url)];
+        if let Some(alt) = alt_url {
+            let trimmed = trim_slash(alt);
+            if !trimmed.is_empty() && !bases.contains(&trimmed) {
+                bases.push(trimmed);
+            }
+        }
+        let body = serde_json::json!({
+            "Username": username,
+            "Pw": password,
+        })
+        .to_string();
+        let client = Self {
+            bases: bases.clone(),
+            user_id: String::new(),
+            token: String::new(),
+            curl: curl.to_owned(),
+        };
+        let raw = client.send_raw("POST", "/Users/AuthenticateByName", Some(&body))?;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct AuthReply {
+            access_token: String,
+            user: AuthUser,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct AuthUser {
+            id: String,
+            #[serde(default)]
+            name: String,
+        }
+        let auth: AuthReply =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(Credentials {
+            url: bases[0].clone(),
+            alt_url: bases.get(1).cloned(),
+            user_id: auth.user.id,
+            access_token: auth.access_token,
+            username: if auth.user.name.is_empty() {
+                username.to_owned()
+            } else {
+                auth.user.name
+            },
+        })
+    }
+
+    fn auth_header(&self) -> String {
+        let base = format!(
+            "MediaBrowser Client=\"Y2Reborn\", Device=\"Innioasis Y2\", DeviceId=\"{DEVICE_ID}\", Version=\"1.0\""
+        );
+        if self.token.is_empty() {
+            base
+        } else {
+            format!("{base}, Token=\"{}\"", self.token)
+        }
+    }
+
+    fn send_raw(&self, method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, Error> {
+        let mut last_err = Error::Network("no server URL".into());
+        for base in &self.bases {
+            let url = format!("{base}{path}");
+            let mut config = subsonic::config_line("url", &url);
+            config.push_str(&subsonic::config_line(
+                "header",
+                &format!("Authorization: {}", self.auth_header()),
+            ));
+            if body.is_some() {
+                config.push_str(&subsonic::config_line(
+                    "header",
+                    "Content-Type: application/json",
+                ));
+            }
+            let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
+            cmd.args(["-X", method])
+                .args(["--max-time", &TIMEOUT_SECONDS.to_string()])
+                .args(["--write-out", "\n%{http_code}"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(json) = body {
+                cmd.args(["--data-raw", json]);
+            }
+            let mut child = match subsonic::spawn_with_config(&mut cmd, &config) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Error::Io(e.to_string());
+                    continue;
+                }
+            };
+            let mut out = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                let _ = stdout
+                    .take(subsonic::JSON_MAX_BYTES as u64 + 16)
+                    .read_to_end(&mut out);
+            }
+            let stderr = subsonic::read_stderr(&mut child);
+            let status = match child.wait() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Error::Io(e.to_string());
+                    continue;
+                }
+            };
+            if !status.success() {
+                last_err = Error::Network(subsonic::curl_error(status.code(), &stderr).to_string());
+                continue;
+            }
+            let split = out.iter().rposition(|b| *b == b'\n');
+            let (raw_body, code) =
+                split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
+            let http = String::from_utf8_lossy(code)
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(0);
+            if http == 401 {
+                return Err(Error::SignInRequired);
+            }
+            if !(200..300).contains(&http) {
+                return Err(Error::Http(http));
+            }
+            return Ok(raw_body.to_vec());
+        }
+        Err(last_err)
+    }
+
+    pub fn continue_watching(&self) -> Result<Vec<MediaItem>, Error> {
+        let path = format!(
+            "/Users/{}/Items/Resume?Limit=24&Recursive=true&MediaTypes=Video",
+            self.user_id
+        );
+        self.fetch_items(&path)
+    }
+
+    pub fn libraries(&self) -> Result<Vec<MediaItem>, Error> {
+        let path = format!("/Users/{}/Views", self.user_id);
+        self.fetch_items(&path)
+    }
+
+    pub fn library_items(&self, parent_id: &str) -> Result<Vec<MediaItem>, Error> {
+        let path = format!(
+            "/Users/{}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending&Limit=100",
+            self.user_id,
+            encode_component(parent_id)
+        );
+        self.fetch_items(&path)
+    }
+
+    pub fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
+        let path = format!(
+            "/Shows/{}/Seasons?userId={}",
+            encode_component(series_id),
+            self.user_id
+        );
+        self.fetch_items(&path)
+    }
+
+    pub fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<MediaItem>, Error> {
+        let path = format!(
+            "/Shows/{}/Episodes?seasonId={}&userId={}",
+            encode_component(series_id),
+            encode_component(season_id),
+            self.user_id
+        );
+        self.fetch_items(&path)
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<MediaItem>, Error> {
+        let path = format!(
+            "/Users/{}/Items?searchTerm={}&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=30",
+            self.user_id,
+            encode_component(query)
+        );
+        self.fetch_items(&path)
+    }
+
+    pub fn item(&self, id: &str) -> Result<MediaItem, Error> {
+        let path = format!("/Users/{}/Items/{}", self.user_id, encode_component(id));
+        let raw = self.send_raw("GET", &path, None)?;
+        let record: ItemRecord =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(record.into_media_item())
+    }
+
+    pub fn fetch_thumbnail(&self, item_id: &str, max_width: u32) -> Result<Vec<u8>, Error> {
+        let path = format!(
+            "/Items/{}/Images/Primary?maxWidth={max_width}&quality=80",
+            encode_component(item_id)
+        );
+        self.send_raw("GET", &path, None)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>, Error> {
+        let raw = self.send_raw("GET", "/Sessions", None)?;
+        let records: Vec<SessionRecord> =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(records
+            .into_iter()
+            .filter(|s| s.supports_remote_control && s.device_id != DEVICE_ID)
+            .map(|s| s.into_session_info())
+            .collect())
+    }
+
+    pub fn play_on_session(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        start_ticks: u64,
+    ) -> Result<(), Error> {
+        let path = format!(
+            "/Sessions/{}/Playing?playCommand=PlayNow&itemIds={}&startPositionTicks={start_ticks}",
+            encode_component(session_id),
+            encode_component(item_id),
+        );
+        self.send_raw("POST", &path, None)?;
+        Ok(())
+    }
+
+    pub fn send_command(&self, session_id: &str, command: &TransportCommand) -> Result<(), Error> {
+        let sid = encode_component(session_id);
+        match command {
+            TransportCommand::PlayPause => {
+                self.send_raw("POST", &format!("/Sessions/{sid}/Playing/PlayPause"), None)?;
+            }
+            TransportCommand::Play => {
+                self.send_raw("POST", &format!("/Sessions/{sid}/Playing/Unpause"), None)?;
+            }
+            TransportCommand::Pause => {
+                self.send_raw("POST", &format!("/Sessions/{sid}/Playing/Pause"), None)?;
+            }
+            TransportCommand::Stop => {
+                self.send_raw("POST", &format!("/Sessions/{sid}/Playing/Stop"), None)?;
+            }
+            TransportCommand::Next => {
+                self.send_raw("POST", &format!("/Sessions/{sid}/Playing/NextTrack"), None)?;
+            }
+            TransportCommand::Previous => {
+                self.send_raw(
+                    "POST",
+                    &format!("/Sessions/{sid}/Playing/PreviousTrack"),
+                    None,
+                )?;
+            }
+            TransportCommand::SeekTicks(ticks) => {
+                self.send_raw(
+                    "POST",
+                    &format!("/Sessions/{sid}/Playing/Seek?seekPositionTicks={ticks}"),
+                    None,
+                )?;
+            }
+            TransportCommand::SkipSeconds(delta) => {
+                let sessions = self.sessions()?;
+                if let Some(s) = sessions.into_iter().find(|s| s.target.id == session_id) {
+                    let cur = i64::try_from(s.remote.position_ticks).unwrap_or(0);
+                    let next = (cur + i64::from(*delta) * 10_000_000).max(0) as u64;
+                    self.send_raw(
+                        "POST",
+                        &format!("/Sessions/{sid}/Playing/Seek?seekPositionTicks={next}"),
+                        None,
+                    )?;
+                }
+            }
+            TransportCommand::SetVolume(vol) => {
+                let body = serde_json::json!({
+                    "Name": "SetVolume",
+                    "Arguments": { "Volume": vol.to_string() }
+                })
+                .to_string();
+                self.send_raw("POST", &format!("/Sessions/{sid}/Command"), Some(&body))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_items(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
+        let raw = self.send_raw("GET", path, None)?;
+        let page: ItemsPage =
+            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        Ok(page
+            .items
+            .into_iter()
+            .map(ItemRecord::into_media_item)
+            .collect())
+    }
+}
+
+/// Active Jellyfin session + its live remote state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub target: CastTarget,
+    pub remote: RemoteState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemsPage {
+    #[serde(default)]
+    items: Vec<ItemRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemRecord {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "Type")]
+    item_type: String,
+    #[serde(default)]
+    series_name: String,
+    #[serde(default)]
+    series_id: Option<String>,
+    #[serde(default)]
+    production_year: Option<u32>,
+    #[serde(default)]
+    index_number: Option<u32>,
+    #[serde(default)]
+    parent_index_number: Option<u32>,
+    #[serde(default)]
+    run_time_ticks: Option<u64>,
+    #[serde(default)]
+    user_data: Option<UserDataRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserDataRecord {
+    #[serde(default)]
+    playback_position_ticks: u64,
+}
+
+impl ItemRecord {
+    fn into_media_item(self) -> MediaItem {
+        let kind = match self.item_type.as_str() {
+            "CollectionFolder" | "Folder" => MediaKind::Library,
+            "Movie" => MediaKind::Movie,
+            "Series" => MediaKind::Series,
+            "Season" => MediaKind::Season,
+            "Episode" => MediaKind::Episode,
+            _ => MediaKind::Other,
+        };
+        let subtitle = match kind {
+            MediaKind::Episode => {
+                let s = self.parent_index_number.unwrap_or(0);
+                let e = self.index_number.unwrap_or(0);
+                if !self.series_name.is_empty() && e > 0 {
+                    format!("{} · S{s:02}E{e:02}", self.series_name)
+                } else {
+                    self.series_name.clone()
+                }
+            }
+            MediaKind::Movie => self
+                .production_year
+                .map(|y| y.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        MediaItem {
+            id: self.id,
+            title: self.name,
+            subtitle,
+            kind: Some(kind),
+            resume_ticks: self
+                .user_data
+                .as_ref()
+                .map_or(0, |u| u.playback_position_ticks),
+            duration_ticks: self.run_time_ticks.unwrap_or(0),
+            series_id: self.series_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SessionRecord {
+    id: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    supports_remote_control: bool,
+    #[serde(default)]
+    now_playing_item: Option<ItemRecord>,
+    #[serde(default)]
+    play_state: Option<PlayStateRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlayStateRecord {
+    #[serde(default)]
+    position_ticks: u64,
+    #[serde(default)]
+    is_paused: bool,
+    #[serde(default)]
+    volume_level: Option<u8>,
+}
+
+impl SessionRecord {
+    fn into_session_info(self) -> SessionInfo {
+        let name = if self.device_name.is_empty() {
+            self.client.clone()
+        } else {
+            self.device_name.clone()
+        };
+        let (title, subtitle, duration_ticks) = match self.now_playing_item {
+            Some(item) => {
+                let m = item.into_media_item();
+                (m.title, m.subtitle, m.duration_ticks)
+            }
+            None => (String::new(), String::new(), 0),
+        };
+        let active = !title.is_empty();
+        let ps = self.play_state.as_ref();
+        SessionInfo {
+            target: CastTarget {
+                id: self.id.clone(),
+                name: name.clone(),
+                client: self.client,
+                kind: CastTargetKind::JellyfinSession,
+                supports_volume: true,
+            },
+            remote: RemoteState {
+                target_name: name,
+                target_id: self.id,
+                title,
+                subtitle,
+                position_ticks: ps.map_or(0, |p| p.position_ticks),
+                duration_ticks,
+                paused: ps.is_some_and(|p| p.is_paused),
+                volume: ps.and_then(|p| p.volume_level).unwrap_or(100),
+                active,
+            },
+        }
+    }
+}
+
+/// Load saved credentials from `<root>/state/jellyfin.json`.
+pub fn load_credentials(root: &Path) -> Option<Credentials> {
+    let bytes = fs::read(root.join(STATE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Save credentials to `<root>/state/jellyfin.json` (mode 0600).
+pub fn save_credentials(root: &Path, creds: &Credentials) -> Result<(), Error> {
+    let path = root.join(STATE_FILE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    let data = serde_json::to_vec_pretty(creds).map_err(|e| Error::Io(e.to_string()))?;
+    fs::write(&tmp, data).map_err(|e| Error::Io(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| Error::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub fn delete_credentials(root: &Path) {
+    let _ = fs::remove_file(root.join(STATE_FILE));
+}
+
+/// Import `Jellyfin.json` from `root`, sign in if needed, save `state/jellyfin.json`, and remove
+/// the import file.
+pub fn import_if_present(root: &Path, curl: &str) -> Result<Option<Credentials>, Error> {
+    let Some(file) = find_import_file(root) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
+    let spec: ImportSpec =
+        serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+    let creds = if !spec.api_key.is_empty() && !spec.user_id.is_empty() {
+        Credentials {
+            url: trim_slash(&spec.url),
+            alt_url: spec.alt_url.as_deref().map(trim_slash),
+            user_id: spec.user_id,
+            access_token: spec.api_key,
+            username: spec.user,
+        }
+    } else {
+        Client::sign_in(
+            &spec.url,
+            spec.alt_url.as_deref(),
+            &spec.user,
+            &spec.password,
+            curl,
+        )?
+    };
+    save_credentials(root, &creds)?;
+    let _ = fs::remove_file(&file);
+    Ok(Some(creds))
+}
+
+fn find_import_file(root: &Path) -> Option<PathBuf> {
+    let exact = root.join(IMPORT_FILE);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(IMPORT_FILE)
+        {
+            let p = entry.path();
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn trim_slash(s: &str) -> String {
+    s.trim().trim_end_matches('/').to_owned()
+}
+
+fn encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_items_and_sessions() {
+        let json = r#"{
+            "Items": [
+                {
+                    "Id": "m1",
+                    "Name": "Blade Runner",
+                    "Type": "Movie",
+                    "ProductionYear": 1982,
+                    "RunTimeTicks": 70000000000,
+                    "UserData": { "PlaybackPositionTicks": 12000000000 }
+                },
+                {
+                    "Id": "e1",
+                    "Name": "Pilot",
+                    "Type": "Episode",
+                    "SeriesName": "Severance",
+                    "SeriesId": "s1",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                    "RunTimeTicks": 30000000000
+                }
+            ]
+        }"#;
+        let page: ItemsPage = serde_json::from_str(json).expect("items");
+        assert_eq!(page.items.len(), 2);
+        let m = page.items[0].clone_for_test().into_media_item();
+        assert_eq!(m.title, "Blade Runner");
+        assert_eq!(m.subtitle, "1982");
+        assert_eq!(m.resume_clock(), "20:00");
+        let e = page.items[1].clone_for_test().into_media_item();
+        assert_eq!(e.subtitle, "Severance · S01E01");
+    }
+
+    impl ItemRecord {
+        fn clone_for_test(&self) -> Self {
+            Self {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                item_type: self.item_type.clone(),
+                series_name: self.series_name.clone(),
+                series_id: self.series_id.clone(),
+                production_year: self.production_year,
+                index_number: self.index_number,
+                parent_index_number: self.parent_index_number,
+                run_time_ticks: self.run_time_ticks,
+                user_data: self.user_data.as_ref().map(|u| UserDataRecord {
+                    playback_position_ticks: u.playback_position_ticks,
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_session_record() {
+        let json = r#"[{
+            "Id": "sess1",
+            "DeviceId": "appletv-1",
+            "DeviceName": "Living Room TV",
+            "Client": "Jellyfin Swiftfin",
+            "SupportsRemoteControl": true,
+            "NowPlayingItem": {
+                "Id": "m1",
+                "Name": "Dune",
+                "Type": "Movie",
+                "RunTimeTicks": 90000000000
+            },
+            "PlayState": {
+                "PositionTicks": 6000000000,
+                "IsPaused": false,
+                "VolumeLevel": 75
+            }
+        }]"#;
+        let records: Vec<SessionRecord> = serde_json::from_str(json).expect("sessions");
+        assert_eq!(records.len(), 1);
+        let info = records.into_iter().next().unwrap().into_session_info();
+        assert_eq!(info.target.name, "Living Room TV");
+        assert_eq!(info.remote.title, "Dune");
+        assert_eq!(info.remote.volume, 75);
+        assert!(info.remote.active);
+    }
+}

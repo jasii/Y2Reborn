@@ -18,8 +18,10 @@ pub mod eq;
 pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
+pub mod video_cast;
 pub use home::{
-    Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE, SUBWAVE_PLACE,
+    Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, JELLYFIN_PLACE, NAVIDROME_PLACE,
+    SUBWAVE_PLACE,
 };
 pub mod lyrics;
 mod names;
@@ -2002,6 +2004,7 @@ pub enum Effect {
     LastFm(LastFmRequest),
     Navidrome(NavidromeRequest),
     Audiobookshelf(AudiobookshelfRequest),
+    Jellyfin(video_cast::JellyfinRequest),
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).
     SetUpdateNotices(bool),

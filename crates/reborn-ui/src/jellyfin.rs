@@ -1,0 +1,273 @@
+//! Jellyfin remote/cast UI state and interactions.
+
+use crate::navidrome_browse::Load;
+use crate::{Action, AppModel, Effect, Screen, Ui};
+use reborn_core::video_cast::{
+    CastTarget, JellyfinRead, JellyfinRequest, MediaItem, RemoteState, TransportCommand,
+};
+use std::collections::HashMap;
+
+/// UI state for Jellyfin browsing and remote control.
+#[derive(Default)]
+pub struct JellyfinState {
+    pub signed_in: bool,
+    pub target: Option<CastTarget>,
+    pub targets: Load<Vec<CastTarget>>,
+    pub remote: RemoteState,
+    pub entries: HashMap<String, Load<Vec<MediaItem>>>,
+    pub items: HashMap<String, Load<MediaItem>>,
+    pub scrub_mode: bool,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for Load<Vec<CastTarget>> {
+    fn default() -> Self {
+        Self::Loading
+    }
+}
+
+pub(crate) fn read_key(read: &JellyfinRead) -> String {
+    match read {
+        JellyfinRead::Root => "root".into(),
+        JellyfinRead::ContinueWatching => "continue".into(),
+        JellyfinRead::Libraries => "libraries".into(),
+        JellyfinRead::Library(id) => format!("lib:{id}"),
+        JellyfinRead::Series(id) => format!("series:{id}"),
+        JellyfinRead::Season {
+            series_id,
+            season_id,
+        } => format!("season:{series_id}:{season_id}"),
+        JellyfinRead::Item(id) => format!("item:{id}"),
+        JellyfinRead::Search(q) => format!("search:{q}"),
+        JellyfinRead::Sessions => "sessions".into(),
+    }
+}
+
+impl JellyfinState {
+    pub fn apply_list(&mut self, read: &JellyfinRead, result: Result<Vec<MediaItem>, String>) {
+        let key = read_key(read);
+        match result {
+            Ok(list) => {
+                for item in &list {
+                    self.items
+                        .insert(item.id.clone(), Load::Ready(item.clone()));
+                }
+                self.entries.insert(key, Load::Ready(list));
+            }
+            Err(why) => {
+                self.entries.insert(key, Load::Failed(why));
+            }
+        }
+    }
+
+    pub fn apply_item(&mut self, id: &str, result: Result<MediaItem, String>) {
+        match result {
+            Ok(item) => {
+                self.items.insert(id.to_owned(), Load::Ready(item));
+            }
+            Err(why) => {
+                self.items.insert(id.to_owned(), Load::Failed(why));
+            }
+        }
+    }
+
+    pub fn apply_sessions(
+        &mut self,
+        result: Result<Vec<CastTarget>, String>,
+        active: Option<RemoteState>,
+    ) {
+        match result {
+            Ok(list) => {
+                if self.target.is_none() {
+                    self.target = list.first().cloned();
+                } else if let Some(cur) = &self.target {
+                    if let Some(updated) = list.iter().find(|t| t.id == cur.id) {
+                        self.target = Some(updated.clone());
+                    }
+                }
+                self.targets = Load::Ready(list);
+            }
+            Err(why) => {
+                self.targets = Load::Failed(why);
+            }
+        }
+        if let Some(state) = active {
+            self.remote = state;
+        }
+    }
+}
+
+impl Ui {
+    pub(crate) fn jellyfin_ask(&mut self, read: JellyfinRead) -> Effect {
+        match &read {
+            JellyfinRead::Sessions => self.jf.targets = Load::Loading,
+            JellyfinRead::Item(id) => {
+                self.jf.items.insert(id.clone(), Load::Loading);
+            }
+            _ => {
+                self.jf.entries.insert(read_key(&read), Load::Loading);
+            }
+        }
+        Effect::Jellyfin(JellyfinRequest::Browse(read))
+    }
+
+    pub(crate) fn jellyfin_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        match key {
+            "jf_continue" => {
+                Self::go(m, Screen::JellyfinList, "continue\u{1f}Continue Watching");
+                return self.jellyfin_ask(JellyfinRead::ContinueWatching);
+            }
+            "jf_libraries" => {
+                Self::go(m, Screen::JellyfinList, "libraries\u{1f}Libraries");
+                return self.jellyfin_ask(JellyfinRead::Libraries);
+            }
+            "jf_targets" => {
+                Self::go(m, Screen::JellyfinTargets, "");
+                return self.jellyfin_ask(JellyfinRead::Sessions);
+            }
+            "jf_remote" => {
+                Self::go(m, Screen::JellyfinRemote, "");
+                return Effect::None;
+            }
+            "jf_toggle_scrub" => {
+                self.jf.scrub_mode = !self.jf.scrub_mode;
+                return Effect::None;
+            }
+            "jf_play_pause" => return self.jf_cmd(TransportCommand::PlayPause),
+            "jf_skip_fwd" => return self.jf_cmd(TransportCommand::SkipSeconds(30)),
+            "jf_skip_back" => return self.jf_cmd(TransportCommand::SkipSeconds(-15)),
+            "jf_stop" => {
+                let eff = self.jf_cmd(TransportCommand::Stop);
+                self.jf.remote.active = false;
+                Self::back(m);
+                return eff;
+            }
+            _ => {}
+        }
+        if let Some(id) = key.strip_prefix("jf_target:") {
+            if let Load::Ready(list) = &self.jf.targets {
+                if let Some(t) = list.iter().find(|t| t.id == id).cloned() {
+                    self.jf.target = Some(t);
+                    Self::back(m);
+                    return Effect::None;
+                }
+            }
+        }
+        if let Some(rest) = key.strip_prefix("jf_lib:") {
+            let (id, title) = rest.split_once('\u{1f}').unwrap_or((rest, "Library"));
+            Self::go(m, Screen::JellyfinList, format!("lib:{id}\u{1f}{title}"));
+            return self.jellyfin_ask(JellyfinRead::Library(id.to_owned()));
+        }
+        if let Some(rest) = key.strip_prefix("jf_series:") {
+            let (id, title) = rest.split_once('\u{1f}').unwrap_or((rest, "Series"));
+            Self::go(m, Screen::JellyfinList, format!("series:{id}\u{1f}{title}"));
+            return self.jellyfin_ask(JellyfinRead::Series(id.to_owned()));
+        }
+        if let Some(rest) = key.strip_prefix("jf_season:") {
+            let mut parts = rest.splitn(3, '\u{1f}');
+            let sid = parts.next().unwrap_or("");
+            let seid = parts.next().unwrap_or("");
+            let title = parts.next().unwrap_or("Season");
+            Self::go(
+                m,
+                Screen::JellyfinList,
+                format!("season:{sid}:{seid}\u{1f}{title}"),
+            );
+            return self.jellyfin_ask(JellyfinRead::Season {
+                series_id: sid.to_owned(),
+                season_id: seid.to_owned(),
+            });
+        }
+        if let Some(rest) = key.strip_prefix("jf_item:") {
+            let (id, title) = rest.split_once('\u{1f}').unwrap_or((rest, "Item"));
+            Self::go(m, Screen::JellyfinItem, format!("{id}\u{1f}{title}"));
+            return self.jellyfin_ask(JellyfinRead::Item(id.to_owned()));
+        }
+        if let Some(id) = key.strip_prefix("jf_resume:") {
+            let ticks = match self.jf.items.get(id) {
+                Some(Load::Ready(item)) => item.resume_ticks,
+                _ => 0,
+            };
+            return self.jf_cast(m, id, ticks);
+        }
+        if let Some(id) = key.strip_prefix("jf_play:") {
+            return self.jf_cast(m, id, 0);
+        }
+        Effect::None
+    }
+
+    fn jf_cast(&mut self, m: &mut AppModel, item_id: &str, start_ticks: u64) -> Effect {
+        let Some(target) = self.jf.target.clone() else {
+            self.flash("Pick a Cast Target first");
+            Self::go(m, Screen::JellyfinTargets, "");
+            return self.jellyfin_ask(JellyfinRead::Sessions);
+        };
+        self.jf.remote.target_id = target.id.clone();
+        self.jf.remote.target_name = target.name.clone();
+        self.jf.remote.active = true;
+        if let Some(Load::Ready(item)) = self.jf.items.get(item_id) {
+            self.jf.remote.title = item.title.clone();
+            self.jf.remote.subtitle = item.subtitle.clone();
+            self.jf.remote.duration_ticks = item.duration_ticks;
+            self.jf.remote.position_ticks = start_ticks;
+            self.jf.remote.paused = false;
+        }
+        Self::go(m, Screen::JellyfinRemote, "");
+        Effect::Jellyfin(JellyfinRequest::Cast {
+            item_id: item_id.to_owned(),
+            target_id: target.id,
+            start_ticks,
+        })
+    }
+
+    fn jf_cmd(&mut self, command: TransportCommand) -> Effect {
+        let target_id = self.jf.target.as_ref().map(|t| t.id.clone()).or_else(|| {
+            (!self.jf.remote.target_id.is_empty()).then(|| self.jf.remote.target_id.clone())
+        });
+        let Some(target_id) = target_id else {
+            self.flash("No active cast target");
+            return Effect::None;
+        };
+        match &command {
+            TransportCommand::PlayPause => self.jf.remote.paused = !self.jf.remote.paused,
+            TransportCommand::Pause => self.jf.remote.paused = true,
+            TransportCommand::Play => self.jf.remote.paused = false,
+            TransportCommand::SetVolume(v) => self.jf.remote.volume = *v,
+            _ => {}
+        }
+        Effect::Jellyfin(JellyfinRequest::Command { target_id, command })
+    }
+
+    /// Handle hardware buttons on `Screen::JellyfinRemote` (wheel volume/scrub, skip, play/pause).
+    pub(crate) fn jellyfin_remote_action(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::WheelClockwise(n) => {
+                if self.jf.scrub_mode {
+                    let delta = i32::from(n.min(4)) * 15;
+                    Some(self.jf_cmd(TransportCommand::SkipSeconds(delta)))
+                } else {
+                    let next = self
+                        .jf
+                        .remote
+                        .volume
+                        .saturating_add(n.saturating_mul(3))
+                        .min(100);
+                    Some(self.jf_cmd(TransportCommand::SetVolume(next)))
+                }
+            }
+            Action::WheelCounterClockwise(n) => {
+                if self.jf.scrub_mode {
+                    let delta = -i32::from(n.min(4)) * 15;
+                    Some(self.jf_cmd(TransportCommand::SkipSeconds(delta)))
+                } else {
+                    let next = self.jf.remote.volume.saturating_sub(n.saturating_mul(3));
+                    Some(self.jf_cmd(TransportCommand::SetVolume(next)))
+                }
+            }
+            Action::NextTrack => Some(self.jf_cmd(TransportCommand::SkipSeconds(30))),
+            Action::PreviousTrack => Some(self.jf_cmd(TransportCommand::SkipSeconds(-15))),
+            Action::PlayPause => Some(self.jf_cmd(TransportCommand::PlayPause)),
+            _ => None,
+        }
+    }
+}

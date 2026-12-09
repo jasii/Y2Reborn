@@ -4,6 +4,7 @@
 //! a few static facts, and the interactive rows the wheel moves through.
 //! Engineering detail is never placed here; it belongs to `diagnostics`.
 mod abs_browse;
+mod jellyfin;
 mod library;
 mod navidrome;
 mod radio;
@@ -111,6 +112,7 @@ fn home_menu(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
                 reborn_core::SUBWAVE_PLACE if !ui.radio.stations.iter().any(|s| s.subwave) => {
                     "No station yet"
                 }
+                reborn_core::JELLYFIN_PLACE if !ui.jf.signed_in => "Not signed in",
                 "audiobooks" if !has_books => "No books yet",
                 "videos" if !has_videos => "No videos yet",
                 _ => "",
@@ -250,6 +252,12 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::AudiobookshelfBook
         | Screen::AudiobookshelfChapters
         | Screen::AudiobookshelfSearch => abs_browse::page(ui, m),
+        Screen::JellyfinRoot
+        | Screen::JellyfinList
+        | Screen::JellyfinItem
+        | Screen::JellyfinTargets
+        | Screen::JellyfinRemote
+        | Screen::JellyfinSearch => jellyfin::page(ui, m),
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),
         Screen::PcTransfer => pc_transfer(m),
