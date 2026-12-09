@@ -24,6 +24,31 @@ pub(crate) fn request(
     max_body: usize,
     timeout_seconds: u32,
 ) -> Result<(u16, Vec<u8>), Error> {
+    let cmd = subsonic::curl_command_no_redirects(curl);
+    exchange(cmd, method, url, headers, body, max_body, timeout_seconds)
+}
+
+/// A plain GET with no credential that follows redirects (at most 5, http(s) only): for a
+/// public picture whose address answers with a redirect, such as a plex.tv avatar.
+pub(crate) fn get_following(
+    curl: &str,
+    url: &str,
+    max_body: usize,
+    timeout_seconds: u32,
+) -> Result<(u16, Vec<u8>), Error> {
+    let cmd = subsonic::curl_command(curl);
+    exchange(cmd, "GET", url, &[], None, max_body, timeout_seconds)
+}
+
+fn exchange(
+    mut cmd: std::process::Command,
+    method: &str,
+    url: &str,
+    headers: &[String],
+    body: Option<&str>,
+    max_body: usize,
+    timeout_seconds: u32,
+) -> Result<(u16, Vec<u8>), Error> {
     let mut config = subsonic::config_line("url", url);
     for header in headers {
         config.push_str(&subsonic::config_line("header", header));
@@ -35,7 +60,6 @@ pub(crate) fn request(
         ));
         config.push_str(&subsonic::config_line("data-raw", json));
     }
-    let mut cmd = subsonic::curl_command_no_redirects(curl);
     cmd.args(["-X", method])
         .args(["--max-time", &timeout_seconds.to_string()])
         .args(["--write-out", "\n%{http_code}"])
