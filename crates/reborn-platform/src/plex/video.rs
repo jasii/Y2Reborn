@@ -102,15 +102,48 @@ impl Client {
             .map(|_| ())
     }
 
-    /// The video's poster picture.
+    /// The video's poster picture; an episode's is its show's (an episode's own picture is
+    /// a 16:9 still, not a poster).
     pub fn fetch_poster(&self, rating_key: &str) -> Result<Vec<u8>, Error> {
+        let key = self
+            .show_of_episode(rating_key)
+            .unwrap_or_else(|| rating_key.to_owned());
+        self.fetch_poster_sized(&key, 320, 480)
+    }
+
+    /// The show's rating key when `rating_key` is an episode.
+    fn show_of_episode(&self, rating_key: &str) -> Option<String> {
+        let path = format!("/library/metadata/{}", encode_component(rating_key));
+        let raw = self.send_server("GET", &path).ok()?;
+        show_key(&raw)
+    }
+
+    /// The item's poster scaled by the server to at most `width` x `height`.
+    pub fn fetch_poster_sized(
+        &self,
+        rating_key: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, Error> {
         let path = format!(
-            "/photo/:/transcode?width=320&height=480&minSize=1\
+            "/photo/:/transcode?width={width}&height={height}&minSize=1\
 &url=%2Flibrary%2Fmetadata%2F{}%2Fthumb",
             encode_component(rating_key)
         );
         self.send_server("GET", &path)
     }
+}
+
+/// An episode's `grandparentRatingKey` from a `/library/metadata/{id}` reply.
+fn show_key(raw: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let item = value.get("MediaContainer")?.get("Metadata")?.get(0)?;
+    if item.get("type")?.as_str()? != "episode" {
+        return None;
+    }
+    item.get("grandparentRatingKey")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// `PUT /library/parts/{id}`: the audio stream when chosen, the subtitle (0: none).
@@ -373,5 +406,19 @@ mod tests {
             {"ratingKey":"3"}]}}"#;
         let ids = parse_keys(leaves).unwrap();
         assert_eq!(neighbours(&ids, "2"), (Some("1".into()), Some("3".into())));
+    }
+}
+
+#[cfg(test)]
+mod show_key_tests {
+    use super::show_key;
+
+    #[test]
+    fn an_episode_names_its_show_and_a_movie_does_not() {
+        let ep =
+            br#"{"MediaContainer":{"Metadata":[{"type":"episode","grandparentRatingKey":"42"}]}}"#;
+        assert_eq!(show_key(ep).as_deref(), Some("42"));
+        let movie = br#"{"MediaContainer":{"Metadata":[{"type":"movie"}]}}"#;
+        assert_eq!(show_key(movie), None);
     }
 }

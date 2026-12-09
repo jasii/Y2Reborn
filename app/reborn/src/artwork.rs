@@ -110,6 +110,10 @@ pub enum Art {
     // The benchmark build shares this file and decodes covers only.
     #[allow(dead_code)]
     Logo(PathBuf),
+    /// A picture cropped from its centre to `aspect` (width, height) and filling the whole
+    /// square texture, so drawn into a box of that aspect it is undistorted (posters).
+    #[allow(dead_code)]
+    Fill(PathBuf, (u16, u16)),
 }
 impl From<Key> for Art {
     fn from(key: Key) -> Self {
@@ -129,19 +133,35 @@ impl Art {
                     .ok()
                     .and_then(|fitted| reborn_ui::art::logo_tile(&fitted))
             }
+            Self::Fill(path, aspect) => {
+                let _cpu_hint = reborn_platform::workload::CpuWorkloadLease::acquire_workload_hint(
+                    reborn_platform::workload::Class::ArtworkDecode,
+                );
+                let (w, h, rgba) = reborn_media::decode_image(path, 2048, 2048).ok()?;
+                fill_tile(w as usize, h as usize, &rgba, *aspect, side)
+            }
         }
     }
     /// The folder's covers (`Key::folder_revision`); a logo has no folder.
     fn folder_revision(&self) -> u64 {
         match self {
             Self::Track(key) => key.folder_revision(),
-            Self::Logo(_) => 0,
+            Self::Logo(_) | Self::Fill(..) => 0,
         }
     }
     /// Size and modification time of the source, part of a cache file's name.
     fn revision(&self) -> (u64, i64) {
         match self {
             Self::Track(key) => key.revision(),
+            // The aspect is part of a filled picture's revision, so a tile cut to another
+            // shape (or an old logo tile of the same file) is never reused.
+            Self::Fill(path, (aw, ah)) => {
+                let (len, modified) = Self::Logo(path.clone()).revision();
+                (
+                    len ^ (u64::from(*aw) << 48 | u64::from(*ah) << 32),
+                    modified,
+                )
+            }
             Self::Logo(path) => std::fs::metadata(path)
                 .map(|m| {
                     (
@@ -956,5 +976,77 @@ mod tests {
             tiles * 2 >= tried,
             "most popular stations have a usable logo"
         );
+    }
+}
+
+/// `w` x `h` RGBA cropped from its centre to `aspect` and scaled (box filter) to a `side` x
+/// `side` opaque square.
+pub(crate) fn fill_tile(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    aspect: (u16, u16),
+    side: usize,
+) -> Option<Vec<u8>> {
+    let (aw, ah) = (usize::from(aspect.0), usize::from(aspect.1));
+    if w == 0 || h == 0 || aw == 0 || ah == 0 || side == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    // The largest centred window of the wanted shape.
+    let (cw, ch) = if w * ah > h * aw {
+        ((h * aw / ah).max(1), h)
+    } else {
+        (w, (w * ah / aw).max(1))
+    };
+    let (x0, y0) = ((w - cw) / 2, (h - ch) / 2);
+    let mut out = vec![0u8; side * side * 4];
+    for ty in 0..side {
+        let sy0 = y0 + ty * ch / side;
+        let sy1 = (y0 + (ty + 1) * ch / side).max(sy0 + 1).min(h);
+        for tx in 0..side {
+            let sx0 = x0 + tx * cw / side;
+            let sx1 = (x0 + (tx + 1) * cw / side).max(sx0 + 1).min(w);
+            let mut sum = [0u32; 3];
+            let mut n = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let at = (sy * w + sx) * 4;
+                    for (c, total) in sum.iter_mut().enumerate() {
+                        *total += u32::from(rgba[at + c]);
+                    }
+                    n += 1;
+                }
+            }
+            let at = (ty * side + tx) * 4;
+            for c in 0..3 {
+                out[at + c] = (sum[c] / n.max(1)) as u8;
+            }
+            out[at + 3] = 255;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::fill_tile;
+
+    #[test]
+    fn a_wide_picture_is_cut_to_a_tall_poster_from_its_centre() {
+        // 4 x 2: left half black, middle white, right black; a 1:2 crop keeps the middle.
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 1..3 {
+                rgba[(y * 4 + x) * 4..(y * 4 + x) * 4 + 3].fill(255);
+            }
+        }
+        let tile = fill_tile(4, 2, &rgba, (1, 2), 2).unwrap();
+        assert!(tile.chunks(4).all(|p| p == [255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn nothing_to_fill_from_is_refused() {
+        assert!(fill_tile(0, 2, &[], (2, 3), 4).is_none());
+        assert!(fill_tile(2, 2, &[0; 4], (2, 3), 4).is_none());
     }
 }

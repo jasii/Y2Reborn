@@ -1,7 +1,7 @@
 use crate::navidrome_browse::Load;
 use crate::{Action, Effect, Screen, Ui};
 use reborn_core::video_cast::{MediaItem, MediaKind, PlexHomeUser, PlexRead, PlexRequest};
-use reborn_core::AppModel;
+use reborn_core::{AppModel, VideoView};
 
 fn signed_in() -> (Ui, AppModel) {
     let mut ui = Ui::default();
@@ -52,7 +52,16 @@ fn customize_switches_each_row() {
     let (mut ui, mut m) = signed_in();
     select(&mut ui, &mut m, "px_customize");
     assert_eq!(m.screen, Screen::PlexList);
-    assert_eq!(keys(&ui, &m).len(), 7);
+    assert_eq!(keys(&ui, &m).len(), 8);
+    assert_eq!(
+        select(&mut ui, &mut m, "px_view"),
+        Effect::SetPlexView(VideoView::Cover)
+    );
+    m.settings.plex_cover_view = true;
+    assert_eq!(
+        select(&mut ui, &mut m, "px_view"),
+        Effect::SetPlexView(VideoView::GridSmall)
+    );
     assert_eq!(
         select(&mut ui, &mut m, "px_show:servers"),
         Effect::ShowPlexRow("servers".into(), false)
@@ -144,4 +153,192 @@ fn home_shows_the_cast_video_beside_the_menu() {
     let text = crate::tests::drawn_text(&frame);
     assert!(text.contains("Blade Runner"), "{text}");
     assert!(text.contains("Playing"), "{text}");
+}
+
+fn movies(from: usize, count: usize) -> Vec<MediaItem> {
+    (from..from + count)
+        .map(|n| MediaItem {
+            id: n.to_string(),
+            title: format!("Film {n}"),
+            kind: Some(MediaKind::Movie),
+            ..MediaItem::default()
+        })
+        .collect()
+}
+
+fn in_library(m: &mut AppModel) {
+    m.screen = Screen::PlexList;
+    m.navigation.filter = "lib:1\u{1f}Movies".into();
+}
+
+#[test]
+fn a_large_library_shows_its_first_page_and_pages_on_near_the_end() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    let first = PlexRead::Library("1".into());
+    ui.plex.apply_page(&first, Ok((movies(0, 100), Some(250))));
+    let rows = ui.rows(&m, &[]);
+    assert_eq!(rows.len(), 101);
+    assert_eq!(rows[100].key, "px_more");
+    assert_eq!(rows[100].secondary, "100 of 250");
+    assert_eq!(ui.plex.next_page(&m), None, "focus is far from the end");
+    m.navigation.focus = 80;
+    let next = PlexRead::LibraryPage {
+        library: "1".into(),
+        start: 100,
+    };
+    assert_eq!(ui.plex.next_page(&m), Some(next.clone()));
+    assert_eq!(ui.plex.next_page(&m), None, "already on its way");
+    ui.plex.apply_page(&next, Ok((movies(100, 100), Some(250))));
+    // A page arriving twice (or late) is not appended again.
+    ui.plex.apply_page(&next, Ok((movies(100, 100), Some(250))));
+    m.navigation.focus = 190;
+    let last = PlexRead::LibraryPage {
+        library: "1".into(),
+        start: 200,
+    };
+    assert_eq!(ui.plex.next_page(&m), Some(last.clone()));
+    ui.plex.apply_page(&last, Ok((movies(200, 50), Some(250))));
+    let rows = ui.rows(&m, &[]);
+    assert_eq!(rows.len(), 250);
+    assert_eq!(rows[249].key, "px_item:249\u{1f}Film 249");
+    assert_eq!(ui.plex.next_page(&m), None, "all loaded");
+}
+
+#[test]
+fn a_failed_page_stops_paging_until_retried_and_keeps_the_list() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    ui.plex.apply_page(
+        &PlexRead::Library("1".into()),
+        Ok((movies(0, 100), Some(300))),
+    );
+    m.navigation.focus = 99;
+    let next = ui.plex.next_page(&m).expect("next page");
+    ui.plex.apply_page(&next, Err("timed out".into()));
+    assert_eq!(ui.plex.next_page(&m), None);
+    let rows = ui.rows(&m, &[]);
+    assert_eq!(rows.len(), 101);
+    assert_eq!(rows[100].label, "Couldn't Load More");
+    select(&mut ui, &mut m, "px_more");
+    assert_eq!(ui.plex.next_page(&m), Some(next));
+}
+
+#[test]
+fn a_loaded_library_opens_again_without_asking() {
+    let (mut ui, mut m) = signed_in();
+    ui.plex
+        .apply_page(&PlexRead::Library("1".into()), Ok((movies(0, 3), Some(3))));
+    assert_eq!(ui.plex_ask(PlexRead::Library("1".into())), Effect::None);
+    in_library(&mut m);
+    assert_eq!(keys(&ui, &m).len(), 3, "no paging row once all are loaded");
+}
+
+#[test]
+fn cover_view_asks_for_posters_of_drawn_rows_only() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    m.settings.plex_cover_view = true;
+    ui.plex.apply_page(
+        &PlexRead::Library("1".into()),
+        Ok((movies(0, 100), Some(100))),
+    );
+    let frame = ui.draw(&m, &[], true);
+    let text = crate::tests::drawn_text(&frame);
+    assert!(text.contains("Film 0"), "{text}");
+    let wanted = ui.take_wanted_logos();
+    let (first, _) = crate::views_plex::thumb_address("0", false);
+    let (far, _) = crate::views_plex::thumb_address("50", false);
+    assert!(wanted.iter().any(|(k, _)| *k == first), "{wanted:?}");
+    assert!(!wanted.iter().any(|(k, _)| *k == far));
+    assert!(wanted.len() <= 8, "{wanted:?}");
+}
+
+#[test]
+fn cover_view_stays_on_the_screen() {
+    for (x, y, w, h) in crate::views_plex::cover_layout() {
+        assert!(x >= 0. && y >= 0., "{x},{y}");
+        assert!(x + w <= 480. - 16., "{x}+{w} clears the scroll rail");
+        assert!(y + h <= 360., "{y}+{h}");
+    }
+    let [list, _, big] = crate::views_plex::cover_layout();
+    assert!(
+        list.0 + list.2 <= big.0,
+        "list and big poster do not overlap"
+    );
+}
+
+#[test]
+fn cover_view_is_off_for_plain_lists() {
+    let (mut ui, mut m) = signed_in();
+    m.settings.plex_cover_view = true;
+    m.screen = Screen::PlexList;
+    m.navigation.filter = "libraries\u{1f}Libraries".into();
+    let lib = MediaItem {
+        id: "1".into(),
+        title: "Movies".into(),
+        kind: Some(MediaKind::Library),
+        ..MediaItem::default()
+    };
+    ui.plex.apply_list(&PlexRead::Libraries, Ok(vec![lib]));
+    assert!(!crate::views_plex::is_covers(&ui, &m));
+    in_library(&mut m);
+    ui.plex
+        .apply_page(&PlexRead::Library("1".into()), Ok((movies(0, 2), None)));
+    assert!(crate::views_plex::is_covers(&ui, &m));
+    m.settings.plex_cover_view = false;
+    assert!(!crate::views_plex::is_covers(&ui, &m));
+}
+
+#[test]
+fn grid_view_moves_one_poster_a_click_and_asks_for_visible_posters_only() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    m.settings.set_plex_view(VideoView::GridSmall);
+    let first = PlexRead::Library("1".into());
+    ui.plex.apply_page(&first, Ok((movies(0, 100), Some(250))));
+    assert!(crate::views_plex::is_covers(&ui, &m));
+    let frame = ui.draw(&m, &[], true);
+    assert!(
+        crate::tests::drawn_text(&frame).contains("Film 0"),
+        "caption"
+    );
+    let wanted = ui.take_wanted_logos();
+    // Two rows of five drawn, one row of five ahead.
+    assert_eq!(wanted.len(), 15, "{wanted:?}");
+    let (ahead, _) = crate::views_plex::thumb_address("14", false);
+    let (far, _) = crate::views_plex::thumb_address("15", false);
+    assert!(wanted.iter().any(|(k, _)| *k == ahead));
+    assert!(!wanted.iter().any(|(k, _)| *k == far));
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(m.navigation.focus, 1, "the wheel moves one poster");
+    m.navigation.focus = 42;
+    let frame = ui.draw(&m, &[], true);
+    assert!(crate::tests::drawn_text(&frame).contains("Film 42"));
+    let wanted = ui.take_wanted_logos();
+    let (shown, _) = crate::views_plex::thumb_address("42", false);
+    let (top, _) = crate::views_plex::thumb_address("0", false);
+    assert!(wanted.iter().any(|(k, _)| *k == shown));
+    assert!(!wanted.iter().any(|(k, _)| *k == top), "scrolled off");
+    assert_eq!(ui.plex.next_page(&m), None, "focus is far from the end");
+    m.navigation.focus = 80;
+    let next = PlexRead::LibraryPage {
+        library: "1".into(),
+        start: 100,
+    };
+    assert_eq!(ui.plex.next_page(&m), Some(next), "pages by item index");
+}
+
+#[test]
+fn grid_view_selects_like_the_list() {
+    let choose = |view: VideoView| {
+        let (mut ui, mut m) = signed_in();
+        in_library(&mut m);
+        m.settings.set_plex_view(view);
+        ui.plex
+            .apply_page(&PlexRead::Library("1".into()), Ok((movies(0, 3), None)));
+        let effect = select(&mut ui, &mut m, "px_item:1\u{1f}Film 1");
+        (effect, m.screen, m.navigation.filter)
+    };
+    assert_eq!(choose(VideoView::List), choose(VideoView::GridLarge));
 }

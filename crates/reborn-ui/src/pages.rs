@@ -272,6 +272,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::PlexRemote
         | Screen::PlexSearch => plex::page(ui, m),
         Screen::PlezyHosts | Screen::PlezyRemote => plezy::page(ui, m),
+        Screen::MediaInfo => Page::rows(crate::media_info::rows(ui, m)),
         Screen::VideoOptions => crate::views_video_cast::options_page(ui, m),
         Screen::WebSetup => web_setup(ui),
         Screen::WifiSsh => wifi_ssh(ui),

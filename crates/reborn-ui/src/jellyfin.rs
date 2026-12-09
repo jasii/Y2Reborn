@@ -3,7 +3,7 @@
 use crate::navidrome_browse::Load;
 use crate::{Action, AppModel, Effect, Screen, Ui};
 use reborn_core::video_cast::{
-    CastTarget, JellyfinRead, JellyfinRequest, MediaItem, RemoteState, TransportCommand,
+    CastTarget, JellyfinRead, JellyfinRequest, MediaItem, RecentList, RemoteState, TransportCommand,
 };
 use std::collections::HashMap;
 
@@ -17,7 +17,12 @@ pub struct JellyfinState {
     pub entries: HashMap<String, Load<Vec<MediaItem>>>,
     pub items: HashMap<String, Load<MediaItem>>,
     pub scrub_mode: bool,
+    /// Where each paged library list stands.
+    pub pages: crate::media_paging::Paging,
 }
+
+/// The Customize list's filter on `Screen::JellyfinList`: which rows the main screen shows.
+pub(crate) const CUSTOMIZE_KEY: &str = "customize";
 
 #[allow(clippy::derivable_impls)]
 impl Default for Load<Vec<CastTarget>> {
@@ -31,7 +36,9 @@ pub(crate) fn read_key(read: &JellyfinRead) -> String {
         JellyfinRead::Root => "root".into(),
         JellyfinRead::ContinueWatching => "continue".into(),
         JellyfinRead::Libraries => "libraries".into(),
-        JellyfinRead::Library(id) => format!("lib:{id}"),
+        JellyfinRead::Library(id) | JellyfinRead::LibraryPage { library: id, .. } => {
+            format!("lib:{id}")
+        }
         JellyfinRead::Series(id) => format!("series:{id}"),
         JellyfinRead::Season {
             series_id,
@@ -41,6 +48,7 @@ pub(crate) fn read_key(read: &JellyfinRead) -> String {
         JellyfinRead::Search(q) => format!("search:{q}"),
         JellyfinRead::SearchIn { library, query } => format!("search:{library}:{query}"),
         JellyfinRead::Sessions => "sessions".into(),
+        JellyfinRead::Recent(list) => list.key().into(),
     }
 }
 
@@ -59,6 +67,31 @@ impl JellyfinState {
                 self.entries.insert(key, Load::Failed(why));
             }
         }
+    }
+
+    /// A page of a library list: the first replaces the list, a later one is appended
+    /// when it follows on from what is loaded.
+    pub fn apply_page(
+        &mut self,
+        read: &JellyfinRead,
+        result: Result<(Vec<MediaItem>, Option<usize>), String>,
+    ) {
+        let start = match read {
+            JellyfinRead::LibraryPage { start, .. } => *start,
+            _ => 0,
+        };
+        let lists = (&mut self.entries, &mut self.items);
+        self.pages.apply(lists, read_key(read), start, result);
+    }
+
+    /// The next library page to ask for: the list on screen has more on the server and
+    /// focus is near its loaded end. Marks it asked for.
+    pub fn next_page(&mut self, m: &AppModel) -> Option<JellyfinRead> {
+        if m.screen != Screen::JellyfinList {
+            return None;
+        }
+        let (library, start) = self.pages.next(&self.entries, m)?;
+        Some(JellyfinRead::LibraryPage { library, start })
     }
 
     pub fn apply_item(&mut self, id: &str, result: Result<MediaItem, String>) {
@@ -105,6 +138,15 @@ impl Ui {
             JellyfinRead::Item(id) => {
                 self.jf.items.insert(id.clone(), Load::Loading);
             }
+            // A library list stays for the session: going back in is instant.
+            JellyfinRead::Library(_) => {
+                let key = read_key(&read);
+                if let Some(Load::Ready(_)) = self.jf.entries.get(&key) {
+                    return Effect::None;
+                }
+                self.jf.pages.restart(&key);
+                self.jf.entries.insert(key, Load::Loading);
+            }
             _ => {
                 self.jf.entries.insert(read_key(&read), Load::Loading);
             }
@@ -134,6 +176,20 @@ impl Ui {
             }
             "jf_remote" => {
                 Self::go(m, Screen::JellyfinRemote, "");
+                return Effect::None;
+            }
+            "jf_customize" => {
+                Self::go(
+                    m,
+                    Screen::JellyfinList,
+                    format!("{CUSTOMIZE_KEY}\u{1f}Customize"),
+                );
+                return Effect::None;
+            }
+            "jf_view" => return Effect::SetJellyfinView(m.settings.jellyfin_view().next()),
+            "jf_more" => {
+                let key = m.navigation.filter.split('\u{1f}').next().unwrap_or("");
+                self.jf.pages.retry(key);
                 return Effect::None;
             }
             "jf_toggle_scrub" => {
@@ -166,6 +222,20 @@ impl Ui {
                     return Effect::None;
                 }
             }
+        }
+        if let Some(row) = key.strip_prefix("jf_show:") {
+            return Effect::ShowJellyfinRow(row.to_owned(), !m.settings.jellyfin_row_shown(row));
+        }
+        if let Some(list) = key
+            .strip_prefix("jf_recent:")
+            .and_then(RecentList::from_key)
+        {
+            Self::go(
+                m,
+                Screen::JellyfinList,
+                format!("{}\u{1f}{}", list.key(), list.title()),
+            );
+            return self.jellyfin_ask(JellyfinRead::Recent(list));
         }
         if let Some(rest) = key.strip_prefix("jf_lib:") {
             let (id, title) = rest.split_once('\u{1f}').unwrap_or((rest, "Library"));
@@ -295,3 +365,7 @@ impl Ui {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "jellyfin_tests.rs"]
+mod tests;

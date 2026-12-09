@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod info;
+mod playback;
+mod recent;
 mod video;
+
+pub use playback::{new_play_session, PlaybackEvent, PlaybackReport};
 pub use reborn_core::video_player::CastOptions;
 
 pub const IMPORT_FILE: &str = "Jellyfin.json";
@@ -215,7 +220,10 @@ impl Client {
             "/Users/{}/Items/Resume?Limit=24&Recursive=true&MediaTypes=Video",
             self.user_id
         );
-        self.fetch_items(&path)
+        let resume = self.fetch_items(&path)?;
+        // Plex's Continue Watching holds the next episodes too: Next Up joins it.
+        let next_up = self.next_up().unwrap_or_default();
+        Ok(playback::merge_next_up(resume, next_up))
     }
 
     pub fn libraries(&self) -> Result<Vec<MediaItem>, Error> {
@@ -226,14 +234,7 @@ impl Client {
     pub fn library_items(&self, parent_id: &str) -> Result<Vec<MediaItem>, Error> {
         let mut items = Vec::new();
         while items.len() < MAX_LIST_ITEMS {
-            let path = format!(
-                "/Users/{}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending\
-&Limit={PAGE_SIZE}&StartIndex={}",
-                self.user_id,
-                encode_component(parent_id),
-                items.len()
-            );
-            let (page, total) = self.fetch_items_page(&path)?;
+            let (page, total) = self.library_page(parent_id, items.len(), PAGE_SIZE)?;
             let got = page.len();
             items.extend(page);
             if got == 0 || total.is_none_or(|t| items.len() >= t) {
@@ -242,6 +243,16 @@ impl Client {
         }
         items.truncate(MAX_LIST_ITEMS);
         Ok(items)
+    }
+
+    /// One page of a library from item `start`, and the library's size when the server says.
+    pub fn library_page(
+        &self,
+        parent_id: &str,
+        start: usize,
+        size: usize,
+    ) -> Result<(Vec<MediaItem>, Option<usize>), Error> {
+        self.fetch_items_page(&library_page_path(&self.user_id, parent_id, start, size))
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
@@ -441,6 +452,8 @@ struct ItemRecord {
     #[serde(default)]
     series_id: Option<String>,
     #[serde(default)]
+    album_artist: String,
+    #[serde(default)]
     production_year: Option<u32>,
     #[serde(default)]
     index_number: Option<u32>,
@@ -484,6 +497,7 @@ impl ItemRecord {
                 .production_year
                 .map(|y| y.to_string())
                 .unwrap_or_default(),
+            MediaKind::Library if self.item_type == "MusicAlbum" => self.album_artist.clone(),
             _ => String::new(),
         };
         MediaItem {
@@ -661,6 +675,15 @@ fn encode_component(s: &str) -> String {
     out
 }
 
+/// A library page in name order, without image details the rows never read.
+fn library_page_path(user_id: &str, parent_id: &str, start: usize, size: usize) -> String {
+    format!(
+        "/Users/{user_id}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending\
+&Limit={size}&StartIndex={start}&EnableImages=false&ImageTypeLimit=0",
+        encode_component(parent_id)
+    )
+}
+
 /// The items search: every library, or one (`ParentId`), video and music alike.
 fn search_path(user_id: &str, query: &str, library: Option<&str>) -> String {
     let parent = library.map_or_else(String::new, |id| {
@@ -744,6 +767,7 @@ mod tests {
                 item_type: self.item_type.clone(),
                 series_name: self.series_name.clone(),
                 series_id: self.series_id.clone(),
+                album_artist: self.album_artist.clone(),
                 production_year: self.production_year,
                 index_number: self.index_number,
                 parent_index_number: self.parent_index_number,
@@ -819,6 +843,23 @@ mod tests {
         );
         let items = client_with(script).library_items("lib").expect("items");
         assert_eq!(items.len(), 230);
+    }
+
+    #[test]
+    fn library_page_asks_for_one_slim_page() {
+        let path = library_page_path("u1", "lib 1", 200, 100);
+        assert!(path.starts_with("/Users/u1/Items?ParentId=lib%201&SortBy=SortName&"));
+        assert!(path.contains("&Limit=100&StartIndex=200&"), "{path}");
+        assert!(path.contains("EnableImages=false"), "{path}");
+    }
+
+    #[test]
+    fn an_album_names_its_artist() {
+        let json = r#"{"Items":[{"Id":"a1","Name":"Kid A","Type":"MusicAlbum",
+            "AlbumArtist":"Radiohead"}]}"#;
+        let page: ItemsPage = serde_json::from_str(json).expect("items");
+        let album = page.items[0].clone_for_test().into_media_item();
+        assert_eq!(album.subtitle, "Radiohead");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 pub mod account;
 mod connections;
+mod info;
 mod recent;
 mod video;
 pub use connections::{probe, Connection, Reach};
@@ -28,7 +29,8 @@ const GDM_ADDR: &str = "255.255.255.255:32412";
 const GDM_MCAST: &str = "239.0.0.250:32412";
 const CLIENT_ID: &str = "y2reborn-plex-companion";
 const TICKS_PER_MS: u64 = 10_000;
-const PAGE_SIZE: usize = 100;
+/// Items one library page asks for.
+pub const PAGE_SIZE: usize = 100;
 /// Most items a library listing returns, however large the library.
 const MAX_LIST_ITEMS: usize = 5000;
 
@@ -320,13 +322,7 @@ impl Client {
     pub fn library_items(&self, section_id: &str) -> Result<Vec<MediaItem>, Error> {
         let mut items = Vec::new();
         while items.len() < MAX_LIST_ITEMS {
-            let path = format!(
-                "/library/sections/{}/all?X-Plex-Container-Start={}\
-&X-Plex-Container-Size={PAGE_SIZE}",
-                encode_component(section_id),
-                items.len()
-            );
-            let (page, total) = self.fetch_metadata_page(&path)?;
+            let (page, total) = self.library_page(section_id, items.len(), PAGE_SIZE)?;
             let got = page.len();
             items.extend(page);
             if got == 0 || total.is_none_or(|t| items.len() >= t) {
@@ -335,6 +331,17 @@ impl Client {
         }
         items.truncate(MAX_LIST_ITEMS);
         Ok(items)
+    }
+
+    /// One page of a library section from item `start`, and the section's `totalSize`.
+    /// Only the fields a list row needs are asked for, so a page of thousands stays small.
+    pub fn library_page(
+        &self,
+        section_id: &str,
+        start: usize,
+        size: usize,
+    ) -> Result<(Vec<MediaItem>, Option<usize>), Error> {
+        self.fetch_metadata_page(&library_page_path(section_id, start, size))
     }
 
     pub fn children(&self, rating_key: &str) -> Result<Vec<MediaItem>, Error> {
@@ -892,6 +899,21 @@ pub fn split_scoped(id: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// `/library/sections/{id}/all` for one page, leaving out the tags, media and long
+/// text a list row never shows (Plex ignores parameters it does not know).
+fn library_page_path(section_id: &str, start: usize, size: usize) -> String {
+    format!(
+        "/library/sections/{}/all?X-Plex-Container-Start={start}\
+&X-Plex-Container-Size={size}&excludeElements={LIST_EXCLUDED_ELEMENTS}\
+&excludeFields=summary,tagline",
+        encode_component(section_id)
+    )
+}
+
+/// The elements of a library listing that list rows never read.
+const LIST_EXCLUDED_ELEMENTS: &str =
+    "Media,Genre,Country,Director,Writer,Role,Producer,Collection,Label,Guid,Image,Field";
+
 fn trim_slash(s: &str) -> String {
     s.trim().trim_end_matches('/').to_owned()
 }
@@ -1137,6 +1159,36 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         let sent = fs::read_to_string(&log).expect("config");
         assert!(!sent.contains("SECRET"), "{sent}");
         assert!(!sent.contains("X-Plex-Token"), "{sent}");
+    }
+
+    #[test]
+    fn library_page_asks_for_one_slim_page() {
+        let path = library_page_path("1", 200, 100);
+        assert!(path.starts_with("/library/sections/1/all?X-Plex-Container-Start=200&"));
+        assert!(path.contains("X-Plex-Container-Size=100"));
+        assert!(path.contains("excludeElements=Media,Genre"));
+        assert!(path.contains("excludeFields=summary"));
+    }
+
+    #[test]
+    fn library_page_reads_one_page_and_the_total() {
+        let dir = sandbox("plex-one-page");
+        let body = concat!(
+            r#"{"MediaContainer":{"totalSize":4321,"Metadata":"#,
+            r#"[{"ratingKey":"7","title":"A","type":"movie","year":1999}]}}"#
+        );
+        let script = fake_curl(&dir, &format!("cat >/dev/null; printf '%s\\n200' '{body}'"));
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            token: "t".into(),
+            machine_id: String::new(),
+            curl: script,
+            reach: Reach::Unknown,
+        };
+        let (items, total) = client.library_page("1", 0, 100).expect("page");
+        assert_eq!(total, Some(4321));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subtitle, "1999");
     }
 
     #[test]

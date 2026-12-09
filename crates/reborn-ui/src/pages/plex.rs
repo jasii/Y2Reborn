@@ -94,9 +94,10 @@ fn customize(m: &AppModel) -> Page {
         .map(|(key, title)| {
             let on = m.settings.plex_row_shown(key);
             row(title, format!("px_show:{key}"), "").with_kind(RowKind::Toggle(on))
-        })
-        .collect();
-    Page::rows(rows)
+        });
+    // Selecting View cycles List, Cover and the three grid sizes.
+    let covers = row("View", "px_view", m.settings.plex_view().title());
+    Page::rows(std::iter::once(covers).chain(rows).collect())
 }
 
 /// The account's other servers: each opens its libraries.
@@ -127,7 +128,11 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
             Page::hero("Nothing Here", "This list is empty.")
         }
         Some(Load::Ready(items)) if key == PLEX_SERVERS_ROW => servers(items),
-        Some(Load::Ready(items)) => Page::rows(items.iter().map(media_row).collect()),
+        Some(Load::Ready(items)) => {
+            let mut rows: Vec<Item> = items.iter().map(media_row).collect();
+            rows.extend(ui.plex.pages.more_row(&ui.plex.entries, key, "px_more"));
+            Page::rows(rows)
+        }
     }
 }
 

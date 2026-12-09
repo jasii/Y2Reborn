@@ -3,7 +3,7 @@
 use crate::navidrome_browse::Load;
 use crate::pages::Page;
 use crate::{AppModel, Item, RowKind, Screen, Ui};
-use reborn_core::video_cast::{ticks_clock, MediaItem, MediaKind};
+use reborn_core::video_cast::{ticks_clock, MediaItem, MediaKind, RecentList};
 
 fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<String>) -> Item {
     Item::new(label, key).with_secondary(secondary)
@@ -11,8 +11,8 @@ fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<St
 
 pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
-        Screen::JellyfinRoot => root(ui),
-        Screen::JellyfinList => list(ui, &m.navigation.filter),
+        Screen::JellyfinRoot => root(ui, m),
+        Screen::JellyfinList => list(ui, m, &m.navigation.filter),
         Screen::JellyfinItem => item_page(ui, &m.navigation.filter),
         Screen::JellyfinTargets => targets(ui),
         Screen::JellyfinRemote => remote(ui),
@@ -20,7 +20,7 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
     }
 }
 
-fn root(ui: &Ui) -> Page {
+fn root(ui: &Ui, m: &AppModel) -> Page {
     if !ui.jf.signed_in {
         return Page::hero(
             "Jellyfin",
@@ -35,8 +35,17 @@ fn root(ui: &Ui) -> Page {
     let mut rows = vec![
         row("Continue Watching", "jf_continue", "").with_kind(RowKind::Chevron),
         row("Libraries", "jf_libraries", "").with_kind(RowKind::Chevron),
-        row("Cast Target", "jf_targets", target_name).with_kind(RowKind::Chevron),
     ];
+    rows.extend(
+        RecentList::ALL
+            .into_iter()
+            .filter(|list| m.settings.jellyfin_row_shown(list.key()))
+            .map(|list| {
+                row(list.title(), format!("jf_recent:{}", list.key()), "")
+                    .with_kind(RowKind::Chevron)
+            }),
+    );
+    rows.push(row("Cast Target", "jf_targets", target_name).with_kind(RowKind::Chevron));
     if ui.jf.remote.active {
         let state = if ui.jf.remote.paused {
             "Paused"
@@ -53,11 +62,26 @@ fn root(ui: &Ui) -> Page {
         );
         rows.push(row("Stop Casting", "jf_stop", &ui.jf.remote.target_name));
     }
+    rows.push(row("Customize", "jf_customize", "").with_kind(RowKind::Chevron));
     Page::rows(rows)
 }
 
-fn list(ui: &Ui, filter: &str) -> Page {
+/// Which rows the Jellyfin main screen shows: a switch each.
+fn customize(m: &AppModel) -> Page {
+    // Selecting View cycles List, Cover and the three grid sizes.
+    let covers = row("View", "jf_view", m.settings.jellyfin_view().title());
+    let rows = RecentList::ALL.into_iter().map(|list| {
+        let on = m.settings.jellyfin_row_shown(list.key());
+        row(list.title(), format!("jf_show:{}", list.key()), "").with_kind(RowKind::Toggle(on))
+    });
+    Page::rows(std::iter::once(covers).chain(rows).collect())
+}
+
+fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     let key = filter.split('\u{1f}').next().unwrap_or(filter);
+    if key == crate::jellyfin::CUSTOMIZE_KEY {
+        return customize(m);
+    }
     match ui.jf.entries.get(key) {
         None | Some(Load::Loading) => Page::hero("Loading…", "Asking the Jellyfin server."),
         Some(Load::Failed(why)) => Page::hero("Couldn't Reach Jellyfin", why.clone()),
@@ -66,7 +90,8 @@ fn list(ui: &Ui, filter: &str) -> Page {
         }
         Some(Load::Ready(items)) => {
             let series_ctx = key.strip_prefix("series:");
-            let rows = items.iter().map(|it| media_row(it, series_ctx)).collect();
+            let mut rows: Vec<Item> = items.iter().map(|it| media_row(it, series_ctx)).collect();
+            rows.extend(ui.jf.pages.more_row(&ui.jf.entries, key, "jf_more"));
             Page::rows(rows)
         }
     }

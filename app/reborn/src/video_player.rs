@@ -4,6 +4,7 @@
 
 use crate::video_cast::{VideoLoad, VideoSource};
 use crate::Runtime;
+use reborn_core::media_info::MediaDetails;
 use reborn_core::video_cast::TransportCommand;
 use reborn_core::video_player::{
     CastOptions, VideoCommand, VideoDetails, VideoService, VideoStart,
@@ -41,9 +42,21 @@ enum Job {
         client: jellyfin::Client,
         item_id: String,
     },
+    /// An item's details for its Info screen: `shown_id` is the id the UI knows it by.
+    PlexInfo {
+        client: plex::Client,
+        item_id: String,
+        shown_id: String,
+    },
+    JellyfinInfo {
+        client: jellyfin::Client,
+        item_id: String,
+    },
+    /// `small`: a list thumbnail (Cover View), asked for at thumbnail size.
     PlexPoster {
         client: plex::Client,
         item_id: String,
+        small: bool,
         thumb: u64,
         dest: PathBuf,
     },
@@ -56,6 +69,8 @@ enum Job {
     JellyfinPoster {
         client: jellyfin::Client,
         item_id: String,
+        /// A Cover View thumbnail of this size (the item's own picture), else the full poster.
+        small: Option<(u32, u32)>,
         thumb: u64,
         dest: PathBuf,
     },
@@ -71,6 +86,11 @@ enum Reply {
         warning: Option<String>,
     },
     Details(Result<VideoDetails, String>),
+    Info {
+        service: VideoService,
+        item_id: String,
+        result: Result<MediaDetails, String>,
+    },
     Poster {
         thumb: u64,
         ok: bool,
@@ -83,6 +103,8 @@ pub(crate) struct VideoPlayerWork {
     /// The newest Plex load; an older one's answer is dropped.
     load_seq: u64,
     posters_fetching: HashSet<u64>,
+    /// The play session of the Jellyfin stream last built.
+    jf_session: String,
     /// Local music was playing at the last tick (its start takes Now Playing).
     music_playing: bool,
 }
@@ -99,6 +121,7 @@ impl VideoPlayerWork {
             replies,
             load_seq: 0,
             posters_fetching: HashSet::new(),
+            jf_session: String::new(),
             music_playing: false,
         }
     }
@@ -120,24 +143,43 @@ impl VideoPlayerWork {
         if self.posters_fetching.contains(&thumb) {
             return None;
         }
+        // Cover View asks while scrolling: keep few in flight so rows scrolled past are
+        // not fetched and a video load is never stuck behind a queue of thumbnails.
+        let small = ["plexs:", "plexw:", "jfs:", "jfw:"]
+            .iter()
+            .any(|p| what.starts_with(p));
+        if small && self.posters_fetching.len() >= MAX_THUMBS_IN_FLIGHT {
+            return None;
+        }
         let job = match what.split_once(':') {
-            Some(("plex", _)) => clients.0.map(|(client, item_id)| Job::PlexPoster {
-                client,
-                item_id,
-                thumb,
-                dest,
-            }),
+            Some(("plex" | "plexs" | "plexw", _)) => {
+                clients.0.map(|(client, item_id)| Job::PlexPoster {
+                    client,
+                    item_id,
+                    small,
+                    thumb,
+                    dest,
+                })
+            }
             Some(("url", url)) if url.starts_with("https://") => Some(Job::Picture {
                 url: url.to_owned(),
                 thumb,
                 dest,
             }),
-            Some(("jf", id)) => clients.1.map(|client| Job::JellyfinPoster {
-                client,
-                item_id: id.to_owned(),
-                thumb,
-                dest,
-            }),
+            Some((kind @ ("jf" | "jfs" | "jfw"), id)) => {
+                let small = match kind {
+                    "jfs" => Some(SMALL_POSTER),
+                    "jfw" => Some(SMALL_STILL),
+                    _ => None,
+                };
+                clients.1.map(|client| Job::JellyfinPoster {
+                    client,
+                    item_id: id.to_owned(),
+                    small,
+                    thumb,
+                    dest,
+                })
+            }
             _ => None,
         };
         if let Some(job) = job {
@@ -147,6 +189,14 @@ impl VideoPlayerWork {
         None
     }
 }
+
+/// Cover View thumbnails fetched at once.
+const MAX_THUMBS_IN_FLIGHT: usize = 4;
+
+/// A Cover View thumbnail's size: the thumbnail atlas holds 128-pixel pictures.
+const SMALL_POSTER: (u32, u32) = (128, 192);
+/// A Cover View episode still (16:9) at the atlas' width.
+const SMALL_STILL: (u32, u32) = (128, 72);
 
 fn error_text(e: &impl std::fmt::Display) -> String {
     redact(&e.to_string())
@@ -211,31 +261,56 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 thumb,
                 ok: plex::account::avatar("curl", &url).is_ok_and(|bytes| save(&dest, &bytes)),
             },
+            Job::PlexInfo {
+                client,
+                item_id,
+                shown_id,
+            } => Reply::Info {
+                service: VideoService::Plex,
+                item_id: shown_id,
+                result: client.media_details(&item_id).map_err(|e| error_text(&e)),
+            },
+            Job::JellyfinInfo { client, item_id } => Reply::Info {
+                service: VideoService::Jellyfin,
+                result: client.media_details(&item_id).map_err(|e| error_text(&e)),
+                item_id,
+            },
             Job::JellyfinDetails { client, item_id } => {
                 Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
             }
             Job::PlexPoster {
                 client,
                 item_id,
+                small,
                 thumb,
                 dest,
-            } => Reply::Poster {
-                thumb,
-                ok: client
-                    .fetch_poster(&item_id)
-                    .is_ok_and(|bytes| save(&dest, &bytes)),
-            },
+            } => {
+                let bytes = if small {
+                    client.fetch_poster_sized(&item_id, SMALL_POSTER.0, SMALL_POSTER.1)
+                } else {
+                    client.fetch_poster(&item_id)
+                };
+                Reply::Poster {
+                    thumb,
+                    ok: bytes.is_ok_and(|bytes| save(&dest, &bytes)),
+                }
+            }
             Job::JellyfinPoster {
                 client,
                 item_id,
+                small,
                 thumb,
                 dest,
-            } => Reply::Poster {
-                thumb,
-                ok: client
-                    .fetch_poster(&item_id)
-                    .is_ok_and(|bytes| save(&dest, &bytes)),
-            },
+            } => {
+                let bytes = match small {
+                    Some((w, h)) => client.fetch_poster_sized(&item_id, w, h),
+                    None => client.fetch_poster(&item_id),
+                };
+                Reply::Poster {
+                    thumb,
+                    ok: bytes.is_ok_and(|bytes| save(&dest, &bytes)),
+                }
+            }
         };
         if replies.send(reply).is_err() {
             break;
@@ -340,7 +415,10 @@ impl Runtime {
                         item_id: item_id.clone(),
                     });
                 }
-                let stream = client.cast_urls_with(&item_id, &options);
+                // One play session per stream: the transcode and the reports share it.
+                let session = jellyfin::new_play_session();
+                let stream = client.cast_stream(&item_id, &options, start_ms, &session);
+                self.video_player.jf_session = session;
                 self.video_send(&item_id, start_ms, stream);
             }
         }
@@ -360,6 +438,7 @@ impl Runtime {
             },
             VideoService::Jellyfin => VideoSource::Jellyfin {
                 item_id: item_id.to_owned(),
+                play_session: self.video_player.jf_session.clone(),
             },
         };
         let target_id = v.target_id.clone();
@@ -444,6 +523,31 @@ impl Runtime {
         self.video_load(0);
     }
 
+    /// `Effect::MediaInfo`: fetch an item's details for its Info screen off the UI thread.
+    pub(crate) fn media_info_request(&mut self, service: VideoService, item_id: String) {
+        let job = match service {
+            VideoService::Plex => {
+                self.plex
+                    .client_for(&item_id)
+                    .map(|(client, bare)| Job::PlexInfo {
+                        client,
+                        item_id: bare,
+                        shown_id: item_id.clone(),
+                    })
+            }
+            VideoService::Jellyfin => self.jellyfin.client().map(|client| Job::JellyfinInfo {
+                client,
+                item_id: item_id.clone(),
+            }),
+        };
+        let sent = job.is_some_and(|job| self.video_player.jobs.send(job).is_ok());
+        if !sent {
+            let why = "Not signed in to the server.".to_owned();
+            self.ui.apply_media_info(service, &item_id, Err(why));
+            self.dirty.mark_render();
+        }
+    }
+
     /// The receiver finished the video: the next episode plays (Auto Play Next) or the player
     /// closes. `false`: the player is not showing a video (nothing to do).
     pub(crate) fn video_cast_finished(&mut self) -> bool {
@@ -501,6 +605,14 @@ impl Runtime {
                     self.dirty.mark_both();
                 }
                 Reply::Details(Err(_)) => {}
+                Reply::Info {
+                    service,
+                    item_id,
+                    result,
+                } => {
+                    self.ui.apply_media_info(service, &item_id, result);
+                    self.dirty.mark_render();
+                }
                 Reply::Poster { thumb, ok } => {
                     self.video_player.posters_fetching.remove(&thumb);
                     if ok {

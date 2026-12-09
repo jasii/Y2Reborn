@@ -141,6 +141,9 @@ pub enum Screen {
     PlexList,
     /// One Plex playable item: Resume, Play from Beginning, Target.
     PlexItem,
+    /// A Plex or Jellyfin movie's, show's or episode's details (`filter`: `px:` or `jf:`, `s:`
+    /// for a show or `v:` for a video, the id, `\u{1f}`, the title).
+    MediaInfo,
     /// Active Plex Companion & Plezy Companion targets.
     PlexTargets,
     /// Dedicated remote control screen while casting Plex.

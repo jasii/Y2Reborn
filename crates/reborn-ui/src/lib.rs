@@ -64,6 +64,8 @@ pub use playlists_ui::{is_favorites as playlists_is_favorites, PlaylistsView};
 mod actions;
 mod context_menus;
 mod drawing;
+pub mod media_info;
+mod media_paging;
 mod navigation;
 mod rows;
 mod screens;
@@ -85,6 +87,7 @@ mod views_books;
 mod views_buttons;
 mod views_coverflow;
 mod views_immich;
+mod views_jellyfin;
 mod views_library;
 mod views_navidrome;
 mod views_playing;
@@ -99,6 +102,7 @@ mod views_storage;
 mod views_subwave;
 mod views_system;
 pub mod views_video_cast;
+mod views_video_grid;
 pub mod views_videos;
 pub mod whats_new;
 
@@ -750,6 +754,8 @@ pub struct Ui {
     search_filter: catalog::SearchFilter,
     pub jf: jellyfin::JellyfinState,
     pub plex: plex::PlexState,
+    /// The Info screens' details, kept for the session.
+    pub media_info: media_info::InfoState,
     pub immich: immich::ImmichState,
     pub web_setup: WebSetupView,
     pub wifi_ssh: WifiSshView,

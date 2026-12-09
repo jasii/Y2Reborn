@@ -141,7 +141,17 @@ pub enum JellyfinRead {
         query: String,
     },
     Sessions,
+    /// A later page of a library (`JELLYFIN_PAGE` items), from item `start`.
+    LibraryPage {
+        library: String,
+        start: usize,
+    },
+    /// One of the Jellyfin main screen's "Recently …" lists, across every library.
+    Recent(RecentList),
 }
+
+/// Items asked for per page of a Jellyfin library.
+pub const JELLYFIN_PAGE: usize = 100;
 
 /// What `reborn-ui` asks the Plex & Plezy background worker to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,7 +260,13 @@ pub enum PlexRead {
     Root,
     ContinueWatching,
     Libraries,
+    /// A library section's first page (`PLEX_PAGE` items) and its total size.
     Library(String),
+    /// A later page of a library section, from item `start`.
+    LibraryPage {
+        library: String,
+        start: usize,
+    },
     Children(String),
     Item(String),
     Search(String),
@@ -268,9 +284,9 @@ pub enum PlexRead {
     ServerLibraries(String),
 }
 
-/// The Plex main screen's "Recently …" lists.
+/// The Plex and Jellyfin main screens' "Recently …" lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlexRecent {
+pub enum RecentList {
     TvAdded,
     MoviesAdded,
     TvReleased,
@@ -279,7 +295,10 @@ pub enum PlexRecent {
     AlbumsReleased,
 }
 
-impl PlexRecent {
+/// The Plex name of the "Recently …" lists.
+pub type PlexRecent = RecentList;
+
+impl RecentList {
     pub const ALL: [Self; 6] = [
         Self::TvAdded,
         Self::MoviesAdded,
@@ -337,6 +356,15 @@ impl PlexRecent {
     /// Newest by date added (otherwise by release date).
     pub fn by_added(self) -> bool {
         matches!(self, Self::TvAdded | Self::MoviesAdded | Self::AlbumsAdded)
+    }
+
+    /// Jellyfin's item type: episodes, movies or albums.
+    pub fn jellyfin_type(self) -> &'static str {
+        match self {
+            Self::TvAdded | Self::TvReleased => "Episode",
+            Self::MoviesAdded | Self::MoviesReleased => "Movie",
+            Self::AlbumsAdded | Self::AlbumsReleased => "MusicAlbum",
+        }
     }
 }
 
