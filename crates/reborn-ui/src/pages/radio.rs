@@ -86,6 +86,7 @@ pub(super) fn radio_info(ui: &Ui) -> Page {
         hero: Some(Hero {
             title: station.name.clone(),
             body: state.join(" · "),
+            ..Default::default()
         }),
         facts,
         ..Page::rows(vec![
@@ -306,7 +307,11 @@ pub(super) fn subwave(ui: &Ui) -> Page {
     let current_name = r.now.as_ref().map_or("", |s| s.name.as_str());
     rows.push(row("Stations", "subwave_stations", current_name).with_kind(RowKind::Chevron));
     Page {
-        hero: Some(Hero { title, body }),
+        hero: Some(Hero {
+            title,
+            body,
+            ..Default::default()
+        }),
         ..Page::rows(rows)
     }
 }
@@ -371,7 +376,11 @@ pub(super) fn subwave_request(ui: &Ui) -> Page {
         ),
     };
     let mut page = Page {
-        hero: Some(Hero { title, body }),
+        hero: Some(Hero {
+            title,
+            body,
+            ..Default::default()
+        }),
         ..Page::rows(vec![
             row("Request another", "subwave_request", ""),
             row("Back", "radio_back", ""),

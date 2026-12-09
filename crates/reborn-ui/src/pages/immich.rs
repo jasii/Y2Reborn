@@ -1,8 +1,9 @@
 //! Immich photo browsing, slideshow, and casting pages.
 
 use crate::navidrome_browse::Load;
-use crate::pages::Page;
+use crate::pages::{self, Page};
 use crate::{AppModel, Item, RowKind, Screen, Ui};
+use reborn_core::video_cast::{CastTarget, CastTargetKind};
 
 fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<String>) -> Item {
     Item::new(label, key).with_secondary(secondary)
@@ -20,16 +21,13 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
 
 fn root(ui: &Ui) -> Page {
     if !ui.immich.signed_in {
-        return Page::hero(
-            "Immich",
-            "Configure Immich in Settings → Web Setup or copy Immich.json.",
-        );
+        return pages::no_account("Immich");
     }
     let target_name = ui
         .immich
         .target
         .as_ref()
-        .map_or("None selected", |t| t.name.as_str());
+        .map_or("Choose a device", |t| t.name.as_str());
     let ss_on = if ui.immich.charging_screensaver {
         "On"
     } else {
@@ -39,23 +37,19 @@ fn root(ui: &Ui) -> Page {
         row("Recent Photos", "im_recent", "").with_kind(RowKind::Chevron),
         row("Favorites", "im_favorites", "").with_kind(RowKind::Chevron),
         row("Albums", "im_albums", "").with_kind(RowKind::Chevron),
-        row("Cast Target", "im_targets", target_name).with_kind(RowKind::Chevron),
+        row("Play On", "im_targets", target_name).with_kind(RowKind::Chevron),
         row("Charging Screensaver", "im_screensaver", ss_on),
     ];
     if ui.immich.slideshow.active {
         rows.push(
             row(
-                "Active Slideshow",
+                format!("Playing on {}", ui.immich.slideshow.target_name),
                 "im_slideshow_here",
-                &ui.immich.slideshow.target_name,
+                "Slideshow",
             )
             .with_kind(RowKind::Chevron),
         );
-        rows.push(row(
-            "Stop Casting",
-            "im_ss_stop",
-            &ui.immich.slideshow.target_name,
-        ));
+        rows.push(row("Stop Casting", "im_ss_stop", ""));
     }
     Page::rows(rows)
 }
@@ -64,8 +58,8 @@ fn list(ui: &Ui, filter: &str) -> Page {
     let key = filter.split('\u{1f}').next().unwrap_or(filter);
     if key == "albums" {
         return match &ui.immich.albums {
-            Load::Loading => Page::hero("Loading…", "Asking Immich for albums."),
-            Load::Failed(why) => Page::hero("Couldn't Reach Immich", why.clone()),
+            Load::Loading => Page::busy("Loading…", "Asking Immich for albums."),
+            Load::Failed(why) => pages::read_failed("Couldn't Reach Immich", why, "im_retry"),
             Load::Ready(albums) if albums.is_empty() => {
                 Page::hero("No Albums", "Your Immich library has no albums.")
             }
@@ -85,8 +79,8 @@ fn list(ui: &Ui, filter: &str) -> Page {
         };
     }
     match ui.immich.lists.get(key) {
-        None | Some(Load::Loading) => Page::hero("Loading…", "Fetching photos from Immich."),
-        Some(Load::Failed(why)) => Page::hero("Couldn't Reach Immich", why.clone()),
+        None | Some(Load::Loading) => Page::busy("Loading…", "Fetching photos from Immich."),
+        Some(Load::Failed(why)) => pages::read_failed("Couldn't Reach Immich", why, "im_retry"),
         Some(Load::Ready(assets)) if assets.is_empty() => {
             Page::hero("No Photos", "This list has no photos.")
         }
@@ -112,23 +106,33 @@ fn list(ui: &Ui, filter: &str) -> Page {
     }
 }
 
+/// A screen a slideshow can show on: Chromecast and AirPlay, not a Plex player.
+fn shows_photos(target: &CastTarget) -> bool {
+    matches!(
+        target.kind,
+        CastTargetKind::Chromecast | CastTargetKind::AirPlay
+    )
+}
+
 fn targets(ui: &Ui) -> Page {
+    let wifi = || row("Connect to Wi-Fi", "svc_wifi", "").with_kind(RowKind::Chevron);
     match &ui.immich.targets {
-        Load::Loading => Page::hero("Searching…", "Looking for Chromecast and AirPlay screens."),
-        Load::Failed(why) => Page::hero("Couldn't List Targets", why.clone()),
-        Load::Ready(list) if list.is_empty() => Page::hero(
+        Load::Loading => Page::busy("Searching…", "Looking for Chromecast and AirPlay screens."),
+        Load::Failed(why) => Page::failed("Couldn't List Screens", why.clone()).with_rows(vec![wifi()]),
+        Load::Ready(list) if !list.iter().any(shows_photos) => Page::hero(
             "No Screens Found",
             "Make sure your Chromecast or AirPlay TV is on the same Wi-Fi.",
-        ),
+        )
+        .with_rows(vec![wifi()]),
         Load::Ready(list) => {
             let current = ui.immich.target.as_ref().map(|t| t.id.as_str());
             let mut rows = Vec::new();
             if let Some(t) = &ui.immich.target {
-                rows.push(row("Disconnect Target", "im_target_clear", &t.name));
+                rows.push(row("Clear Selection", "im_target_clear", &t.name));
             }
-            rows.extend(list.iter().map(|t| {
+            rows.extend(list.iter().filter(|t| shows_photos(t)).map(|t| {
                 let mark = if current == Some(t.id.as_str()) {
-                    format!("{} · Active", t.client)
+                    format!("{} \u{b7} Selected", t.client)
                 } else {
                     t.client.clone()
                 };
@@ -161,7 +165,7 @@ fn viewer(ui: &Ui) -> Page {
         ),
         row("Next Photo", "im_ss_next", pos.clone()),
         row("Previous Photo", "im_ss_prev", ""),
-        row("Stop Casting", "im_ss_stop", &ss.target_name),
+        row("Stop Casting", "im_ss_stop", ""),
     ];
-    Page::hero(title, format!("{} · {}", ss.target_name, pos)).with_rows(rows)
+    Page::hero(title, format!("Playing on {} \u{b7} {}", ss.target_name, pos)).with_rows(rows)
 }

@@ -3,7 +3,7 @@
 use crate::{
     canvas::{Canvas, Icon, Moving},
     components::{self, signal_bars},
-    pages::{self, Page},
+    pages::{self, HeroKind, Page},
     screens::{screen_title, wrap_lines},
     text::{self, Face},
     theme::{alpha, color, mix, HEIGHT, WIDTH},
@@ -399,7 +399,12 @@ pub(crate) fn group_page(
 ) {
     let mut y = top;
     if let Some(h) = &page.hero {
-        y = components::empty_state(c, y + 58., hero_mark(m), &h.title, &h.body) + 10.;
+        let mark = match h.kind {
+            HeroKind::Info => hero_mark(m),
+            HeroKind::Error => components::Mark::Icon(Icon::Warning),
+            HeroKind::Busy => components::Mark::Busy(ui.spin_phase()),
+        };
+        y = components::empty_state(c, y + 58., mark, &h.title, &h.body) + 10.;
     }
     for (label, value) in &page.facts {
         c.text_mid(28., y + 12., 150., label, Face::R13, color::MUTED);

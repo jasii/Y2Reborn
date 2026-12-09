@@ -75,7 +75,9 @@ fn native_screen(
         Screen::Lyrics => crate::lyrics::draw(c, ui, m),
         Screen::SubWaveLyrics => crate::lyrics::draw_station(c, ui, m),
         Screen::WhatsNew => crate::whats_new::draw(c, ui),
-        Screen::NowPlaying if ui.video_takeover(m) => crate::views_video_cast::player(c, ui, m),
+        Screen::NowPlaying if ui.video_takeover(m) => {
+            crate::views_video_cast::player(c, ui, m, interactive)
+        }
         Screen::PlexList if crate::views_plex::is_users(m) => {
             crate::views_plex::users(c, ui, m, tracks, interactive)
         }
@@ -326,6 +328,7 @@ fn skin_page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Option<Page> {
                 hero: Some(crate::pages::Hero {
                     title: title.to_owned(),
                     body: value.to_owned(),
+                    ..Default::default()
                 }),
                 rows: vec![Item::new("Back", "back")],
                 ..Default::default()
@@ -962,8 +965,8 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .split_once('\u{1f}')
             .map_or("Jellyfin", |(_, t)| t)
             .into(),
-        Screen::JellyfinTargets => "Cast Target".into(),
-        Screen::JellyfinRemote => "Remote Control".into(),
+        Screen::JellyfinTargets => "Play On".into(),
+        Screen::JellyfinRemote => "Now Playing".into(),
         Screen::JellyfinSearch => format!("Search \u{201c}{filter}\u{201d}"),
         Screen::PlexRoot => "Plex".into(),
         Screen::PlexList | Screen::PlexItem => m
@@ -973,8 +976,8 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .map_or("Plex", |(_, t)| t)
             .into(),
         Screen::MediaInfo => "Info".into(),
-        Screen::PlexTargets => "Cast Target".into(),
-        Screen::PlexRemote => "Remote Control".into(),
+        Screen::PlexTargets => "Play On".into(),
+        Screen::PlexRemote => "Now Playing".into(),
         Screen::VideoOptions => crate::views_video_cast::options_title(filter).into(),
         Screen::PlexSearch => format!("Search \u{201c}{filter}\u{201d}"),
         Screen::PlezyHosts | Screen::PlezyRemote => "Plezy Remote".into(),
@@ -988,7 +991,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .map_or("Immich", |(_, t)| t)
             .into(),
         Screen::ImmichViewer => "Slideshow".into(),
-        Screen::ImmichTargets => "Cast Target".into(),
+        Screen::ImmichTargets => "Play On".into(),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

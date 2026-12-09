@@ -23,10 +23,20 @@ use reborn_core::{
     AppModel, MediaSource, PlatformTask, Screen, Settings, Track, HOME_HIDEABLE, HOME_PINNABLE,
 };
 
+/// What a hero's mark says: plain information, a problem, or work in progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeroKind {
+    #[default]
+    Info,
+    Error,
+    Busy,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hero {
     pub title: String,
     pub body: String,
+    pub kind: HeroKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,9 +59,25 @@ impl Page {
             hero: Some(Hero {
                 title: title.into(),
                 body: body.into(),
+                kind: HeroKind::Info,
             }),
             ..Default::default()
         }
+    }
+    /// A hero for a problem: the mark is a warning.
+    pub(crate) fn failed(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self::hero_of(HeroKind::Error, title, body)
+    }
+    /// A hero for work in progress: the mark is the spinner.
+    pub(crate) fn busy(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self::hero_of(HeroKind::Busy, title, body)
+    }
+    fn hero_of(kind: HeroKind, title: impl Into<String>, body: impl Into<String>) -> Self {
+        let mut page = Self::hero(title, body);
+        if let Some(hero) = &mut page.hero {
+            hero.kind = kind;
+        }
+        page
     }
     pub(crate) fn with_rows(mut self, rows: Vec<Item>) -> Self {
         self.rows = rows;
@@ -755,8 +781,9 @@ impl MediaAccount {
     }
 }
 
-/// The hero a service shows until its account is added in Web Setup.
-fn no_account(name: &str) -> Page {
+/// The hero a service shows until its account is added in Web Setup: the same words and the
+/// same one action on Settings and on the service's own screen.
+pub(crate) fn no_account(name: &str) -> Page {
     Page::hero(
         format!("No {name} Account"),
         "Add your server in Settings \u{203a} Web Setup.",
@@ -766,14 +793,46 @@ fn no_account(name: &str) -> Page {
     ])
 }
 
+/// A media service's list or item that could not be read: why, and the way on (Wi-Fi when the
+/// player is offline, else another try with the service's own `retry` key).
+pub(crate) fn read_failed(title: &str, why: &str, retry: &str) -> Page {
+    // "Sign in to <service> first": the server turned the saved login away.
+    if why.starts_with("Sign in to ") {
+        return Page::failed("Sign-in Ended", "The server no longer accepts this account.")
+            .with_rows(vec![
+                row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron)
+            ]);
+    }
+    let rows = if why == crate::navidrome_browse::OFFLINE {
+        vec![row("Connect to Wi-Fi", "svc_wifi", "").with_kind(RowKind::Chevron)]
+    } else {
+        vec![row("Try Again", retry, "")]
+    };
+    Page::failed(title, why).with_rows(rows)
+}
+
+/// The screen a media service's shortcut row opens (Web Setup, Wi-Fi), whichever service's
+/// screen it stands on.
+pub(crate) fn service_shortcut(key: &str) -> Option<Screen> {
+    match key {
+        "web_setup" => Some(Screen::WebSetup),
+        "svc_wifi" => Some(Screen::Wifi),
+        _ => None,
+    }
+}
+
 /// Settings > Jellyfin / Plex / Immich: Open, Web Setup and Sign Out, or how to add the account.
 fn media_account(ui: &Ui, service: MediaAccount) -> Page {
     let name = service.name();
     if !service.signed_in(ui) {
         return no_account(name);
     }
+    let detail = match service {
+        MediaAccount::Plex => ui.plex.server_name.clone(),
+        _ => String::new(),
+    };
     Page::rows(vec![
-        row(&format!("Open {name}"), service.place(), "").with_kind(RowKind::Chevron),
+        row(&format!("Open {name}"), service.place(), detail).with_kind(RowKind::Chevron),
         row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
         row("Sign Out", service.sign_out(), ""),
     ])

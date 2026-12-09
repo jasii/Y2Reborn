@@ -6,7 +6,7 @@ use crate::{
     navidrome_browse::Load,
     pages,
     screens::screen_title,
-    text::Face,
+    text::{self, Face},
     theme::{color, WIDTH},
     views_system, Item, Ui,
 };
@@ -289,14 +289,16 @@ fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: boo
     let status = if ss.paused { "Paused" } else { "Playing (10s)" };
     let (x, w) = (264., WIDTH - 264. - 12.);
     c.text_mid(x, 62., w, title, Face::S15, color::TEXT);
-    c.text_mid(x, 86., w, &ss.target_name, Face::R11, color::MUTED);
+    // One caption size, 13 px, so the lines read from across a table.
+    c.text_mid(x, 86., w, &ss.target_name, Face::R13, color::MUTED);
+    let state = format!("{pos} \u{b7} {status}");
     c.text_mid(
         x,
         106.,
         w,
-        &format!("{pos} · {status}"),
-        Face::R11,
-        color::DIM,
+        &text::fit(Face::R13, &state, w),
+        Face::R13,
+        color::MUTED,
     );
 
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
@@ -306,14 +308,15 @@ fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: boo
         let y = top + i as f32 * row_h;
         let selected = interactive && i == focus;
         if selected {
-            components::focus_row(c, x - 8., y + 1., w + 12., row_h - 2.);
+            // The focus keeps 12 px from the screen's edge, the text 8 px inside it.
+            components::focus_row(c, x - 8., y + 1., w + 8., row_h - 2.);
         }
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
             c.text_mid(x, y + row_h / 2., w - 8., &row.label, face, color::TEXT);
         } else {
-            c.text_mid(x, y + 14., w - 8., &row.label, face, color::TEXT);
-            c.text_mid(x, y + 30., w - 8., &row.secondary, Face::R11, color::MUTED);
+            c.text_mid(x, y + 13., w - 8., &row.label, face, color::TEXT);
+            c.text_mid(x, y + 29., w - 8., &row.secondary, Face::R13, color::MUTED);
         }
     }
 }
