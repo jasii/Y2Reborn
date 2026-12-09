@@ -22,7 +22,7 @@ fn root(ui: &Ui) -> Page {
     if !ui.immich.signed_in {
         return Page::hero(
             "Immich",
-            "Configure Immich in Settings → Library → Web Setup or copy Immich.json.",
+            "Configure Immich in Settings → Web Setup or copy Immich.json.",
         );
     }
     let target_name = ui

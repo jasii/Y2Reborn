@@ -446,6 +446,16 @@ fn settings(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
     Page::rows(vec![
         row("Bluetooth", "bluetooth", ui.bluetooth_summary()).with_kind(RowKind::Chevron),
         row("Wi-Fi", "wifi", ui.wifi_summary()).with_kind(RowKind::Chevron),
+        row(
+            "Web Setup",
+            "web_setup",
+            if ui.web_setup.address.is_empty() {
+                "Sign into services over HTTPS"
+            } else {
+                "Active"
+            },
+        )
+        .with_kind(RowKind::Chevron),
         row("Sound", "audio", eq).with_kind(RowKind::Chevron),
         row("Display & Skin", "display", skin_name(ui)).with_kind(RowKind::Chevron),
         row(

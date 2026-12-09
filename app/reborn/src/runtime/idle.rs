@@ -3,6 +3,14 @@ use crate::*;
 use reborn_platform::power::AwakeReason;
 
 impl Runtime {
+    fn any_casting_active(&self) -> bool {
+        self.casting()
+            || self.ui.jf.remote.active
+            || self.ui.plex.remote.active
+            || self.ui.immich.slideshow.active
+            || self.immich.has_photo_host()
+    }
+
     /// Block Wi-Fi at runtime once the player has been dark and idle on battery
     /// long enough. The saved preference is untouched; wake restores the radio.
     pub(crate) fn wifi_idle_tick(&mut self) {
@@ -20,7 +28,8 @@ impl Runtime {
                 || self.navidrome_needs_wifi()
                 || self.abs_needs_wifi()))
             || self.navidrome_syncing()
-            || self.casting()
+            || self.any_casting_active()
+            || self.web_setup.is_running()
             // The receiver is on Wi-Fi for as long as the output is on it.
             || matches!(self.model.output, AudioOutput::AirPlay(_));
         if streaming && self.wifi_idle_off {
@@ -179,6 +188,8 @@ impl Runtime {
             || self.pending_reconfiguration.is_some()
             || self.model.library.scanning
             || self.navidrome_syncing()
+            || self.any_casting_active()
+            || self.web_setup.is_running()
             || self.query.is_some();
         // Headphones connected: a pause stays awake a while, so their own
         // play button can continue (asleep, the radio is off). The hold

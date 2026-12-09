@@ -125,6 +125,10 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
 }
 
 impl Immich {
+    pub(crate) fn has_photo_host(&self) -> bool {
+        self.photo_host.is_some()
+    }
+
     pub(crate) fn thumb(
         &mut self,
         cache: &Path,
@@ -223,6 +227,7 @@ impl Runtime {
             }
             ImmichRequest::SlideshowStop => {
                 self.ui.immich.slideshow.active = false;
+                self.immich.photo_host = None;
                 self.video_cast_command(&reborn_core::video_cast::TransportCommand::Stop);
             }
         }

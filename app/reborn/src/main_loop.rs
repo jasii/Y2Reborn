@@ -2289,6 +2289,8 @@ impl MainLoop {
                             | reborn_core::PlatformTask::UpdateRollback
                     )
                 )
+                && !rt.web_setup.is_running()
+                && rt.model.screen != Screen::WebSetup
                 && rt.model.effective_screen_timeout() != 0
                 && rt.last_activity.elapsed().as_secs()
                     >= rt.model.effective_screen_timeout() as u64

@@ -2124,6 +2124,7 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
         [
             "Bluetooth",
             "Wi-Fi",
+            "Web Setup",
             "Sound",
             "Display & Skin",
             "Buttons & Wheel",
@@ -2132,7 +2133,7 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
             "System"
         ]
     );
-    m.navigation.focus = 7;
+    m.navigation.focus = 8;
     let text = visible_text(&ui, &m);
     assert!(
         text.contains("Bluetooth") && text.contains("System"),
@@ -5414,8 +5415,7 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
             "wifi_share",
             "lastfm",
             "navidrome",
-            "audiobookshelf",
-            "web_setup"
+            "audiobookshelf"
         ]
     );
     assert_eq!(select_key(&mut ui, &mut m, "wifi_share"), Effect::None);
@@ -7253,7 +7253,7 @@ fn lastfm_settings_follow_the_account_and_the_sign_in() {
     assert_eq!(row(&ui, &m).secondary, "Log file");
     // Library: Home Menu, Browsing, Scan for Music, Storage, Wi-Fi Share, Last.fm, Navidrome
     // and Audiobookshelf.
-    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 9);
+    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 8);
     assert_eq!(select_key(&mut ui, &mut m, "lastfm"), Effect::None);
     assert_eq!(m.screen, Screen::LastFm);
     // A build without the app key: the log still works.

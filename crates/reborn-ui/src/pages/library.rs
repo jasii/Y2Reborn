@@ -39,16 +39,6 @@ pub(super) fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
                 audiobookshelf_summary(ui),
             )
             .with_kind(RowKind::Chevron),
-            row(
-                "Web Setup",
-                "web_setup",
-                if ui.web_setup.address.is_empty() {
-                    "Sign into services over HTTPS"
-                } else {
-                    "Active"
-                },
-            )
-            .with_kind(RowKind::Chevron),
         ])
     }
 }

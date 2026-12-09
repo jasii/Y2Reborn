@@ -657,8 +657,8 @@ mod tests {
     /// Rows a settings page holds: the root eight, Library seven (it scrolls), the rest six.
     fn settings_page_rows(screen: Screen) -> usize {
         match screen {
-            Screen::Settings => 8,
-            Screen::SettingsLibrary => 9,
+            Screen::Settings => 9,
+            Screen::SettingsLibrary => 8,
             _ => 6,
         }
     }
