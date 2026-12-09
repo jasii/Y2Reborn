@@ -270,6 +270,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::PlexRemote
         | Screen::PlexSearch => plex::page(ui, m),
         Screen::WebSetup => web_setup(ui),
+        Screen::WifiSsh => wifi_ssh(ui),
         Screen::ImmichRoot | Screen::ImmichList | Screen::ImmichViewer | Screen::ImmichTargets => {
             immich::page(ui, m)
         }
@@ -490,6 +491,31 @@ fn web_setup(ui: &Ui) -> Page {
         "Open an HTTPS setup page on Wi-Fi to sign into Navidrome, Audiobookshelf, SubWave, Jellyfin, and Plex from your phone.".into()
     });
     Page::hero("Web Setup", body).with_rows(vec![row("Start Web Setup", "web_setup_start", "")])
+}
+
+fn wifi_ssh(ui: &Ui) -> Page {
+    let s = &ui.wifi_ssh;
+    let body = if let Some(err) = &s.error {
+        err.clone()
+    } else if s.enabled {
+        if s.password_enabled {
+            format!("{} · Password: {}", s.address, s.password)
+        } else {
+            format!("{} · Key-only (~/.ssh/y2linux_ed25519)", s.address)
+        }
+    } else {
+        "Off — enable to SSH over Wi-Fi. Stays awake while connected.".into()
+    };
+    let pw_note = if s.password_enabled {
+        s.password.as_str()
+    } else {
+        "Key only"
+    };
+    Page::hero("Wi-Fi SSH", body).with_rows(vec![
+        row("Wi-Fi SSH", "wifi_ssh_toggle", "").with_kind(RowKind::Toggle(s.enabled)),
+        row("Allow Password", "wifi_ssh_pw_toggle", pw_note)
+            .with_kind(RowKind::Toggle(s.password_enabled)),
+    ])
 }
 
 /// Settings > Last.fm: sign-in (a QR code while it runs), the account's
@@ -1368,6 +1394,16 @@ fn system(ui: &Ui, m: &AppModel) -> Page {
         row("Software Update", "software_update", update_row_summary(m)),
         row("About", "about", short_version(reborn_core::VERSION)),
         row("Reset & Maintenance", "maintenance", ""),
+        row(
+            "Remote Access",
+            "wifi_ssh",
+            if ui.wifi_ssh.enabled {
+                ui.wifi_ssh.address.as_str()
+            } else {
+                "Off"
+            },
+        )
+        .with_kind(RowKind::Chevron),
         row(
             "Diagnostics",
             "diagnostics",

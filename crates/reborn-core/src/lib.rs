@@ -2008,6 +2008,8 @@ pub enum Effect {
     Plex(video_cast::PlexRequest),
     StartWebSetup,
     StopWebSetup,
+    WifiSshToggle,
+    WifiSshPasswordToggle,
     Immich(video_cast::ImmichRequest),
     SetScrobbleLog(bool),
     /// Settings → System → Software Update → Update Notifications (Y2Reborn #97).

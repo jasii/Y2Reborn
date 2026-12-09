@@ -46,6 +46,7 @@ pub mod subwave;
 pub mod web_setup;
 pub mod whats_new;
 pub mod wifi;
+pub mod wifi_ssh;
 pub mod workload;
 
 /// How a thread is scheduled against the rest of the player.
