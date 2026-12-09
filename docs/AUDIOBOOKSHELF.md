@@ -1,0 +1,117 @@
+# Audiobookshelf on the Y2
+
+Reborn can browse and play a self-hosted Audiobookshelf server over Wi-Fi: books, podcasts, series,
+authors, narrators, collections and playlists. You can stream them or download them to listen with
+Wi-Fi off. Your place, finished marks and bookmarks stay in step with the server and its web player.
+
+Your server must be Audiobookshelf 2.26 or newer. Older servers are refused with a message saying
+so.
+
+## Setting up
+
+Typing a password on the wheel is slow, so Reborn reads a small file instead. Make a file named
+`Audiobookshelf.json` and copy it to the top folder of Internal Storage or the SD card:
+
+    {"url": "https://abs.example.com", "alt_url": "http://100.64.0.5:13378",
+     "user": "luca", "password": "secret"}
+
+- `url` is the address of your server.
+- `alt_url` is optional. Reborn tries it when `url` can't be reached, for example a home-network
+  address as the first and a Tailscale address as the second. Whichever works is used first next
+  time.
+- `user` and `password` are your Audiobookshelf account.
+
+Reborn signs in when it sees the file (it waits for Wi-Fi if needed), keeps a sign-in token on the
+player, and then deletes the file. The password is not stored. If the sign-in fails, the file stays
+where it is and the Audiobookshelf page tells you why ("Wrong user name or password.", "Couldn't
+reach ...").
+
+You can also sign in with the on-screen keyboard: Settings, Library, Audiobookshelf.
+
+Sign-in through a single-sign-on provider (OIDC) is not supported, because it needs a web browser.
+Use an account that has a password.
+
+## What Home, Audiobookshelf offers
+
+The entry is hidden until you sign in. Then it shows, for the library you picked (a switcher appears
+when the server has more than one):
+
+- Continue Listening, Recently Added and Continue Series.
+- Books, sortable by title, author, date added or length.
+- Authors, Narrators, Series, Collections and Playlists.
+- Downloaded, the books and episodes saved on the player.
+- Search, with the on-screen keyboard.
+- For a podcast library: Podcasts and Latest Episodes.
+
+A book page shows the cover, author, narrator, series number, length and where you are ("Chapter 3
+of 12, 45 %"). From it you can continue or play, start over, open the chapters and bookmarks,
+download or remove the download, mark the book finished or not finished, take it off Continue
+Listening, and add it to a playlist or collection.
+
+## Streaming and downloading
+
+Streaming starts a play session on the server and plays the book file by file, with the next file
+fetched ahead. Wi-Fi stays on while a book streams. Without Wi-Fi a streamed book says "Connect to
+Wi-Fi to stream". Chapters, speed, the sleep timer and smart rewind work the same as for any
+audiobook on the player.
+
+A download saves the book's files to the player, so it plays with Wi-Fi off. Books go to
+`Audiobooks/<Author>/<Title>/` and podcast episodes to `Podcasts/<Podcast>/`, on Internal Storage or
+the SD card (your choice in settings). Downloaded books also show up in the normal Audiobooks
+screen, with their chapters. Downloads run one file at a time, carry on after a break, and stop when
+less than 200 MB would be left. Remove Download deletes the files again.
+
+## Progress and bookmarks
+
+While you listen to a streamed book, your place is sent to the server about every 15 seconds and
+when you pause, change chapter or stop. When you open a book, the newer of the server's place and
+the player's place wins, so pausing on the player and opening the web player picks up at the same
+spot.
+
+Downloaded books work offline too: what you listen to is kept on the player and sent to the server
+the next time Wi-Fi is up. Bookmarks do the same. Hold Select on Now Playing to add one (named after
+the chapter and time, and editable); the book page lists them for jumping, renaming and deleting.
+Bookmarks made on the server or in the web player show up on the player, and the other way round.
+
+## Podcasts
+
+A podcast page lists episodes newest first, with a marker for the ones you've played. You can stream
+or download an episode and mark it played. Latest Episodes gathers the newest across all your
+podcasts.
+
+Podcasts can download new episodes by themselves. Turn on Auto-download Podcasts in settings: when
+the player is on Wi-Fi and the charger, it fetches the newest 3 episodes of the podcasts you chose.
+
+## Playlists, collections and the next book
+
+Playlists and collections play in order. Add or remove books from a book page. When a book ends,
+Reborn carries on with the next book in its series, or else the next in the playlist or collection
+it was started from (this can be turned off in settings). A book that was started earlier resumes
+where you left it.
+
+## Stats
+
+Listening stats show total time, days listened, minutes this year, a seven-day bar row and your top
+books, as the server reports them.
+
+## Settings
+
+Settings, Library, Audiobookshelf:
+
+- Server, Alternate Address and User.
+- Test Connection, which checks the server and your sign-in.
+- Libraries: switch off any library you don't want to see.
+- Cache Size (256 MB to 4 GB) and Clear Cache, for streamed files.
+- Download Location: Internal Storage or SD Card.
+- Keep Next Books Offline (0 to 3): after you finish a book, download the next ones in its series or
+  playlist.
+- Auto-download Podcasts (Wi-Fi and charger).
+- Sign Out removes the sign-in from the player; your settings stay.
+
+## Limits
+
+- You can only seek inside a streamed file once it has been fully fetched; downloaded books seek
+  freely.
+- No sign-in through single sign-on (OIDC).
+- Server 2.26 or newer only.
+- No ebooks, PDF reading or read-along; this is for listening.

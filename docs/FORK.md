@@ -21,6 +21,9 @@ Point Y2Linux at this checkout:
 
     Y2_REBORN_SOURCE=/path/to/Y2Reborn.navidrome <the usual Y2Linux build command>
 
+The Audiobookshelf client lives on branch `feat/audiobookshelf`; its checkout is
+`Y2_REBORN_SOURCE=/Users/macserver/Y2Reborn.audiobookshelf`.
+
 Without it Y2Linux builds `../Y2Reborn`.
 
 ## Pulling upstream
@@ -616,6 +619,30 @@ A review pass over the Chromecast, HTTP, discovery and AirPlay code.
   keys; SRP rejects u = 0; the AP2 requests echo the Session header; a failed thread start stops and joins the
   threads already running; a flush waits at most 100 ms; the pacer and resend answers send without holding the core
   lock; the long open runs on its own worker with a request sequence, not on the audio thread.
+
+## Audiobookshelf API client
+
+Code: `crates/reborn-platform/src/audiobookshelf.rs` (client), `audiobookshelf/records.rs` and `lists.rs`
+(typed serde records; fields a server omits default instead of failing), `audiobookshelf/tests.rs` (unit
+tests on JSON fixtures). Live test: `crates/reborn-platform/tests/audiobookshelf_live.rs`.
+
+- **Transport:** the spawned `/usr/bin/curl`, as the Navidrome client does. The address, the bearer token and
+  any request body go to curl as a config on stdin, never on the command line, so no local process can read
+  them from `ps`. Error text is scrubbed of tokens. The client name sent to the server is `Reborn Y2`.
+- **Sign-in:** `POST /login` with `x-return-tokens: true` returns an access token and a refresh token. The
+  password is sent once and never kept. A `401` refreshes the access token once (`POST /auth/refresh`, header
+  `x-refresh-token`) and retries; if that fails too the error is "Sign in again".
+- **Minimum server:** 2.26.0 (refresh tokens), checked from `/status`; an older server is refused with a
+  message naming the version. There is no legacy token path.
+- **Alternate address:** when `alt_url` is set and the main address can't be reached, the alternate is tried;
+  the one that worked is used first from then on.
+- **Rate limit:** a `429` makes the client refuse further calls for 30 seconds and reports "rate limited"
+  rather than hammering the server.
+- **Covers and downloads** use the same stdin config; downloads resume with `--continue-at` and give up on a
+  stalled transfer.
+- **Live test:** ignored by default. With `ABS_URL`, `ABS_USER` and `ABS_PASS` only the read-only tests run.
+  Tests that write (play sessions, progress, bookmarks) skip unless `ABS_WRITE=1` is set; use that only on a
+  scratch server.
 
 ## Audiobookshelf account (Settings > Library > Audiobookshelf)
 
