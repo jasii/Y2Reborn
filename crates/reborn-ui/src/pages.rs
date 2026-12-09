@@ -310,11 +310,11 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::PcTransfer => pc_transfer(m),
         Screen::SettingsAudio => sound(ui, m),
         Screen::LastFm => lastfm(ui, m),
-        Screen::Navidrome => navidrome(ui),
+        Screen::Navidrome => navidrome(ui, &m.navigation.filter),
         Screen::Audiobookshelf => audiobookshelf(ui, m),
-        Screen::JellyfinAccount => media_account(ui, MediaAccount::Jellyfin),
-        Screen::PlexAccount => media_account(ui, MediaAccount::Plex),
-        Screen::ImmichAccount => media_account(ui, MediaAccount::Immich),
+        Screen::JellyfinAccount => media_account(ui, MediaAccount::Jellyfin, &m.navigation.filter),
+        Screen::PlexAccount => media_account(ui, MediaAccount::Plex, &m.navigation.filter),
+        Screen::ImmichAccount => media_account(ui, MediaAccount::Immich, &m.navigation.filter),
         Screen::SubWaveAccount => subwave_account(ui),
         Screen::Equalizer => equalizer(ui, m),
         Screen::Crossfade => crossfade(m),
@@ -612,9 +612,77 @@ fn lastfm(ui: &Ui, m: &AppModel) -> Page {
     ])
 }
 
+fn header_rows(ui: &Ui, service: reborn_core::NetService) -> Page {
+    let slug = service.state_name();
+    let net = &ui.net_views[service.index()];
+    let mut rows: Vec<Item> = net
+        .headers
+        .iter()
+        .map(|h| {
+            row(
+                &format!("Remove {h}"),
+                &format!("svc_hdr_del:{slug}\u{1f}{h}"),
+                "Saved",
+            )
+        })
+        .collect();
+    rows.push(row("Add Header", &format!("svc_hdr_add:{slug}"), "").with_kind(RowKind::Chevron));
+    Page::rows(rows)
+}
+
+fn net_extra_rows(ui: &Ui, service: reborn_core::NetService, with_backup: bool) -> Vec<Item> {
+    let slug = service.state_name();
+    let net = &ui.net_views[service.index()];
+    let none = |s: &str| {
+        if s.is_empty() {
+            "None".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let hdr_summary = if net.headers.is_empty() {
+        "None".to_owned()
+    } else {
+        crate::components::count(net.headers.len(), "header", "headers")
+    };
+    let mut rows = Vec::new();
+    if with_backup {
+        rows.push(
+            row(
+                "Backup Address",
+                &format!("svc_bak:{slug}"),
+                none(&net.backup),
+            )
+            .with_kind(RowKind::Chevron),
+        );
+    }
+    rows.extend([
+        row("Custom Headers", &format!("svc_hdrs:{slug}"), hdr_summary).with_kind(RowKind::Chevron),
+        row(
+            "Local Switching",
+            &format!("svc_sw:{slug}"),
+            if net.auto_switch { "On" } else { "Off" },
+        ),
+        row(
+            "Local Address",
+            &format!("svc_lurl:{slug}"),
+            none(&net.local_url),
+        )
+        .with_kind(RowKind::Chevron),
+        row(
+            "Local Wi-Fi",
+            &format!("svc_lssid:{slug}"),
+            none(&net.local_ssid),
+        )
+        .with_kind(RowKind::Chevron),
+        row("Use Current Wi-Fi", &format!("svc_wifi:{slug}"), ""),
+    ]);
+    rows
+}
+
 /// Settings > Navidrome: the account, a connection test, the quality settings and the cache.
 /// Without an account the page says how to add one.
-fn navidrome(ui: &Ui) -> Page {
+fn navidrome(ui: &Ui, filter: &str) -> Page {
     let n = &ui.navidrome;
     if !n.signed_in {
         return Page::hero(
@@ -626,15 +694,21 @@ fn navidrome(ui: &Ui) -> Page {
             row("Sign In", "navidrome_sign_in", "").with_kind(RowKind::Chevron)
         ]);
     }
+    if filter == "headers" {
+        return header_rows(ui, reborn_core::NetService::Navidrome);
+    }
     let test = if n.busy {
         "Testing…".to_owned()
     } else {
         n.status.clone().unwrap_or_default()
     };
-    Page::rows(vec![
+    let mut rows = vec![
         row("Server", "navidrome_server", n.server.clone()).with_kind(RowKind::Chevron),
         row("User", "navidrome_user", n.user.clone()).with_kind(RowKind::Chevron),
         row("Test Connection", "navidrome_test", test),
+    ];
+    rows.extend(net_extra_rows(ui, reborn_core::NetService::Navidrome, true));
+    rows.extend([
         row("Streaming Quality", "navidrome_quality", n.quality.clone()),
         row(
             "Sync Format",
@@ -646,7 +720,8 @@ fn navidrome(ui: &Ui) -> Page {
         row("Cache Size", "navidrome_cache_size", n.cache_size.clone()),
         row("Clear Cache", "navidrome_clear_cache", ""),
         row("Sign Out", "confirm:navidrome_sign_out", ""),
-    ])
+    ]);
+    Page::rows(rows)
 }
 
 /// Settings > Audiobookshelf: the account, a connection test, the libraries to show, the
@@ -655,6 +730,9 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
     let a = &ui.audiobookshelf;
     if m.navigation.filter == crate::ABS_LIBRARIES && a.signed_in {
         return abs_libraries(a);
+    }
+    if m.navigation.filter == "headers" && a.signed_in {
+        return header_rows(ui, reborn_core::NetService::Audiobookshelf);
     }
     if !a.signed_in {
         let how = if a.busy {
@@ -686,7 +764,7 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
     };
     let mut user = row("User", "audiobookshelf_user", a.user.clone());
     user.enabled = false;
-    Page::rows(vec![
+    let mut rows = vec![
         row("Server", "audiobookshelf_server", a.server.clone()).with_kind(RowKind::Chevron),
         row("Alternate Address", "audiobookshelf_alt_server", alt).with_kind(RowKind::Chevron),
         user,
@@ -697,6 +775,13 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
             format!("{shown} of {}", a.libraries.len()),
         )
         .with_kind(RowKind::Chevron),
+    ];
+    rows.extend(net_extra_rows(
+        ui,
+        reborn_core::NetService::Audiobookshelf,
+        false,
+    ));
+    rows.extend([
         row(
             "Cache Size",
             "audiobookshelf_cache_size",
@@ -718,7 +803,8 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
         row("Auto-download Podcasts", "audiobookshelf_auto_podcasts", "")
             .with_kind(RowKind::Toggle(a.auto_podcasts)),
         row("Sign Out", "confirm:audiobookshelf_sign_out", ""),
-    ])
+    ]);
+    Page::rows(rows)
 }
 
 /// Which libraries the browse pages show: one switch each.
@@ -769,6 +855,14 @@ impl MediaAccount {
             Self::Jellyfin => reborn_core::JELLYFIN_PLACE,
             Self::Plex => reborn_core::PLEX_PLACE,
             Self::Immich => reborn_core::IMMICH_PLACE,
+        }
+    }
+
+    fn net_service(self) -> reborn_core::NetService {
+        match self {
+            Self::Jellyfin => reborn_core::NetService::Jellyfin,
+            Self::Plex => reborn_core::NetService::Plex,
+            Self::Immich => reborn_core::NetService::Immich,
         }
     }
 
@@ -824,39 +918,123 @@ pub(crate) fn service_shortcut(key: &str) -> Option<Screen> {
     }
 }
 
-/// Settings > Jellyfin / Plex / Immich: Open, Web Setup and Sign Out, or how to add the account.
-fn media_account(ui: &Ui, service: MediaAccount) -> Page {
+/// Settings > Jellyfin / Plex / Immich: on-device setup, Radarr-style networking, Web Setup
+/// and Sign Out.
+fn media_account(ui: &Ui, service: MediaAccount, filter: &str) -> Page {
     let name = service.name();
+    let ns = service.net_service();
+    let slug = ns.state_name();
     if !service.signed_in(ui) {
-        return no_account(name);
+        let sign_in_label = match service {
+            MediaAccount::Plex => "Sign In (URL & Token)",
+            _ => "Sign In",
+        };
+        return Page::rows(vec![
+            row(sign_in_label, &format!("svc_signin:{slug}"), "").with_kind(RowKind::Chevron),
+            row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
+        ]);
+    }
+    let net = &ui.net_views[ns.index()];
+    if filter == "headers" {
+        let mut rows: Vec<Item> = net
+            .headers
+            .iter()
+            .map(|h| {
+                row(
+                    &format!("Remove {h}"),
+                    &format!("svc_hdr_del:{slug}\u{1f}{h}"),
+                    "Saved",
+                )
+            })
+            .collect();
+        rows.push(
+            row("Add Header", &format!("svc_hdr_add:{slug}"), "").with_kind(RowKind::Chevron),
+        );
+        return Page::rows(rows);
     }
     let detail = match service {
         MediaAccount::Plex => ui.plex.server_name.clone(),
         _ => String::new(),
     };
+    let none = |s: &str| {
+        if s.is_empty() {
+            "None".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let hdr_summary = if net.headers.is_empty() {
+        "None".to_owned()
+    } else {
+        crate::components::count(net.headers.len(), "header", "headers")
+    };
+    let test_detail = if net.test_status.is_empty() {
+        "Tap to test".to_owned()
+    } else {
+        net.test_status.clone()
+    };
+    let cred_label = match service {
+        MediaAccount::Jellyfin => "Update Sign-In",
+        MediaAccount::Plex => "Update Token",
+        MediaAccount::Immich => "Update API Key",
+    };
     Page::rows(vec![
         row(&format!("Open {name}"), service.place(), detail).with_kind(RowKind::Chevron),
+        row(
+            "Primary Address",
+            &format!("svc_pri:{slug}"),
+            net.primary.clone(),
+        )
+        .with_kind(RowKind::Chevron),
+        row(
+            "Backup Address",
+            &format!("svc_bak:{slug}"),
+            none(&net.backup),
+        )
+        .with_kind(RowKind::Chevron),
+        row("Custom Headers", &format!("svc_hdrs:{slug}"), hdr_summary).with_kind(RowKind::Chevron),
+        row("Test Connection", &format!("svc_test:{slug}"), test_detail),
+        row(
+            "Local Switching",
+            &format!("svc_sw:{slug}"),
+            if net.auto_switch { "On" } else { "Off" },
+        ),
+        row(
+            "Local Address",
+            &format!("svc_lurl:{slug}"),
+            none(&net.local_url),
+        )
+        .with_kind(RowKind::Chevron),
+        row(
+            "Local Wi-Fi",
+            &format!("svc_lssid:{slug}"),
+            none(&net.local_ssid),
+        )
+        .with_kind(RowKind::Chevron),
+        row("Use Current Wi-Fi", &format!("svc_wifi:{slug}"), ""),
+        row(cred_label, &format!("svc_signin:{slug}"), "").with_kind(RowKind::Chevron),
         row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
         row("Sign Out", service.sign_out(), ""),
     ])
 }
 
-/// Settings > SUB/WAVE: the stations, Open and Web Setup. Stations are removed from Radio.
+/// Settings > SUB/WAVE: add a station on-device, manage stations, Open and Web Setup.
 fn subwave_account(ui: &Ui) -> Page {
     let stations = &ui.radio.subwave_stations;
-    if stations.is_empty() {
-        return no_account("SUB/WAVE");
+    let mut rows = vec![row("Add Station", "sw_add_station", "").with_kind(RowKind::Chevron)];
+    if !stations.is_empty() {
+        rows.push(
+            row(
+                "Stations",
+                "subwave_stations",
+                crate::components::count(stations.len(), "station", "stations"),
+            )
+            .with_kind(RowKind::Chevron),
+        );
+        rows.push(row("Open SUB/WAVE", reborn_core::SUBWAVE_PLACE, "").with_kind(RowKind::Chevron));
     }
-    Page::rows(vec![
-        row(
-            "Stations",
-            "subwave_stations",
-            crate::components::count(stations.len(), "station", "stations"),
-        )
-        .with_kind(RowKind::Chevron),
-        row("Open SUB/WAVE", reborn_core::SUBWAVE_PLACE, "").with_kind(RowKind::Chevron),
-        row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
-    ])
+    rows.push(row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron));
+    Page::rows(rows)
 }
 
 /// A service's row on Settings > Library: Signed in, or Not set up.

@@ -283,6 +283,35 @@ impl State {
         }
         self.stations.len() != before
     }
+
+    /// Add or update a station entered by hand (matching Web Setup's SubWave card), returning its
+    /// display name.
+    pub fn add_manual(&mut self, name: &str, url: &str, password: &str) -> Result<String, String> {
+        let url = check_address(url)?;
+        if password.is_empty() || password.len() > PASSWORD_MAX {
+            return Err("the password can't be empty".into());
+        }
+        if password.chars().any(char::is_control) {
+            return Err("the password has characters that can't be used".into());
+        }
+        let name = Some(name.trim()).filter(|n| !n.is_empty()).map_or_else(
+            || reborn_core::redact::host_of(&url).to_owned(),
+            |n| {
+                reborn_core::redact::url_secrets(n)
+                    .chars()
+                    .take(80)
+                    .collect()
+            },
+        );
+        self.add(Saved {
+            url,
+            password: password.to_owned(),
+            name: name.clone(),
+            format: Format::default(),
+            net: Endpoints::default(),
+        })?;
+        Ok(name)
+    }
 }
 
 // ------------------------------------------------------------------ playing

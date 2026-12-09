@@ -7419,6 +7419,12 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
             "navidrome_server",
             "navidrome_user",
             "navidrome_test",
+            "svc_bak:navidrome",
+            "svc_hdrs:navidrome",
+            "svc_sw:navidrome",
+            "svc_lurl:navidrome",
+            "svc_lssid:navidrome",
+            "svc_wifi:navidrome",
             "navidrome_quality",
             "navidrome_sync_format",
             "navidrome_send_plays",
@@ -7440,8 +7446,8 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
         select_key(&mut ui, &mut m, "navidrome_send_plays"),
         Effect::Navidrome(NavidromeRequest::ToggleSendPlays)
     );
-    assert_eq!(rows[5].label, "Send plays to Navidrome");
-    assert_eq!(rows[5].kind, RowKind::Toggle(true));
+    assert_eq!(rows[11].label, "Send plays to Navidrome");
+    assert_eq!(rows[11].kind, RowKind::Toggle(true));
     assert_eq!(
         select_key(&mut ui, &mut m, "navidrome_clear_cache"),
         Effect::Navidrome(NavidromeRequest::ClearCache)
@@ -10887,13 +10893,23 @@ fn library_lists_the_media_services_and_each_opens_its_page() {
             crate::screens::screen_title(&m),
             format!("Library › {name}")
         );
-        let page = crate::pages::page(&ui, &m, &[]);
-        assert_eq!(
-            page.hero.map(|h| h.title),
-            Some(format!("No {name} Account"))
-        );
+        let expected = if key == "subwave_account" {
+            vec!["sw_add_station", "web_setup"]
+        } else {
+            let slug = key.strip_suffix("_account").unwrap();
+            vec![
+                if slug == "jellyfin" {
+                    "svc_signin:jellyfin"
+                } else if slug == "plex" {
+                    "svc_signin:plex"
+                } else {
+                    "svc_signin:immich"
+                },
+                "web_setup",
+            ]
+        };
         let keys: Vec<String> = ui.rows(&m, &[]).into_iter().map(|r| r.key).collect();
-        assert_eq!(keys, ["web_setup"]);
+        assert_eq!(keys, expected);
         ui.model_action(&mut m, Action::Back);
         assert_eq!(m.screen, Screen::SettingsLibrary, "Back from {key}");
     }
@@ -10910,7 +10926,20 @@ fn media_service_pages_open_forget_and_set_up() {
     let keys: Vec<String> = ui.rows(&m, &[]).into_iter().map(|r| r.key).collect();
     assert_eq!(
         keys,
-        ["jellyfin_library", "web_setup", "confirm:jellyfin_sign_out"]
+        [
+            "jellyfin_library",
+            "svc_pri:jellyfin",
+            "svc_bak:jellyfin",
+            "svc_hdrs:jellyfin",
+            "svc_test:jellyfin",
+            "svc_sw:jellyfin",
+            "svc_lurl:jellyfin",
+            "svc_lssid:jellyfin",
+            "svc_wifi:jellyfin",
+            "svc_signin:jellyfin",
+            "web_setup",
+            "confirm:jellyfin_sign_out",
+        ]
     );
     assert_eq!(select_key(&mut ui, &mut m, "web_setup"), Effect::None);
     assert_eq!(m.screen, Screen::WebSetup);
@@ -10958,8 +10987,16 @@ fn subwave_page_lists_stations_open_and_web_setup() {
     let mut m = app(Screen::SubWaveAccount);
     let rows = ui.rows(&m, &[]);
     let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
-    assert_eq!(keys, ["subwave_stations", "subwave_library", "web_setup"]);
-    assert_eq!(rows[0].secondary, "1 station");
+    assert_eq!(
+        keys,
+        [
+            "sw_add_station",
+            "subwave_stations",
+            "subwave_library",
+            "web_setup"
+        ]
+    );
+    assert_eq!(rows[1].secondary, "1 station");
     assert_eq!(
         select_key(&mut ui, &mut m, "subwave_stations"),
         Effect::None

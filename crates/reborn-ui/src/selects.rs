@@ -493,6 +493,14 @@ impl Ui {
                 self.keyboard = Some(keyboard::Keyboard::new(keyboard::Purpose::LastFmUser, ""));
                 Effect::None
             }
+            "sw_add_station" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::SubWaveStationName,
+                    "",
+                ));
+                Effect::None
+            }
+            k if k.starts_with("svc_") => self.service_setup_select(m, k),
             k if k.starts_with("set:") => crate::customize::chosen(m, k)?,
             "wrap_around" => Effect::SetWrapAround(m.settings.wrap_around.next()),
             "home_audiobooks" => Effect::SetAudiobooksOnHome(!m.settings.audiobooks_on_home),
@@ -825,4 +833,189 @@ fn auto_rate(m: &AppModel, key: &str) -> Option<Effect> {
         _ => return None,
     };
     Some(Effect::Platform(task))
+}
+
+impl Ui {
+    fn service_setup_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        use reborn_core::{NetService, ServiceSetupRequest};
+        let Some((prefix, rest)) = key.split_once(':') else {
+            return Effect::None;
+        };
+        let (slug, extra) = rest.split_once('\u{1f}').unwrap_or((rest, ""));
+        let Some(service) = NetService::from_name(slug) else {
+            return Effect::None;
+        };
+        let view = self.net_views[service.index()].clone();
+        match prefix {
+            "svc_signin" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServicePrimary {
+                        service,
+                        next: true,
+                    },
+                    &view.primary,
+                ));
+                Effect::None
+            }
+            "svc_pri" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServicePrimary {
+                        service,
+                        next: false,
+                    },
+                    &view.primary,
+                ));
+                Effect::None
+            }
+            "svc_bak" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServiceBackup(service),
+                    &view.backup,
+                ));
+                Effect::None
+            }
+            "svc_lurl" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServiceLocalUrl(service),
+                    &view.local_url,
+                ));
+                Effect::None
+            }
+            "svc_lssid" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServiceLocalSsid(service),
+                    &view.local_ssid,
+                ));
+                Effect::None
+            }
+            "svc_sw" => Effect::ServiceSetup(ServiceSetupRequest::ToggleAutoSwitch(service)),
+            "svc_wifi" => Effect::ServiceSetup(ServiceSetupRequest::UseCurrentWifi(service)),
+            "svc_test" => {
+                self.net_views[service.index()].test_status = "Testing…".into();
+                Effect::ServiceSetup(ServiceSetupRequest::TestConnection(service))
+            }
+            "svc_hdrs" => {
+                let screen = match service {
+                    NetService::Jellyfin => Screen::JellyfinAccount,
+                    NetService::Plex => Screen::PlexAccount,
+                    NetService::Immich => Screen::ImmichAccount,
+                    NetService::Navidrome => Screen::Navidrome,
+                    NetService::Audiobookshelf => Screen::Audiobookshelf,
+                };
+                Self::go(m, screen, "headers");
+                Effect::None
+            }
+            "svc_hdr_add" => {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::ServiceHeaderName(service),
+                    "",
+                ));
+                Effect::None
+            }
+            "svc_hdr_del" if !extra.is_empty() => {
+                Effect::ServiceSetup(ServiceSetupRequest::RemoveHeader {
+                    service,
+                    name: extra.to_owned(),
+                })
+            }
+            _ => Effect::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_setup_tests {
+    use super::*;
+    use reborn_core::{NetService, ServiceSetupRequest};
+
+    #[test]
+    fn signed_out_jellyfin_and_subwave_show_on_device_sign_in_and_add_station() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::JellyfinAccount,
+            ..Default::default()
+        };
+        let page = crate::pages::page(&ui, &m, &[]);
+        assert!(page.rows.iter().any(|r| r.key == "svc_signin:jellyfin"));
+        assert!(page.rows.iter().any(|r| r.key == "web_setup"));
+
+        let eff = ui.setting(&mut m, "svc_signin:jellyfin");
+        assert_eq!(eff, Some(Effect::None));
+        assert!(matches!(
+            ui.keyboard.as_ref().map(|k| &k.purpose),
+            Some(keyboard::Purpose::ServicePrimary {
+                service: NetService::Jellyfin,
+                next: true
+            })
+        ));
+
+        m.screen = Screen::SubWaveAccount;
+        let page = crate::pages::page(&ui, &m, &[]);
+        assert!(page.rows.iter().any(|r| r.key == "sw_add_station"));
+        ui.setting(&mut m, "sw_add_station");
+        assert!(matches!(
+            ui.keyboard.as_ref().map(|k| &k.purpose),
+            Some(keyboard::Purpose::SubWaveStationName)
+        ));
+    }
+
+    #[test]
+    fn signed_in_service_shows_networking_rows_and_emits_setup_requests() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::ImmichAccount,
+            ..Default::default()
+        };
+        ui.immich.signed_in = true;
+        ui.net_views[NetService::Immich.index()] = crate::ServiceNetView {
+            primary: "https://im.example".into(),
+            backup: "https://bak.example".into(),
+            auto_switch: true,
+            local_url: "http://10.0.0.5:2283".into(),
+            local_ssid: "Home".into(),
+            headers: vec!["CF-Access".into()],
+            test_status: String::new(),
+        };
+        let page = crate::pages::page(&ui, &m, &[]);
+        for key in [
+            "svc_pri:immich",
+            "svc_bak:immich",
+            "svc_hdrs:immich",
+            "svc_test:immich",
+            "svc_sw:immich",
+            "svc_lurl:immich",
+            "svc_lssid:immich",
+            "svc_wifi:immich",
+        ] {
+            assert!(page.rows.iter().any(|r| r.key == key), "missing {key}");
+        }
+
+        assert_eq!(
+            ui.setting(&mut m, "svc_sw:immich"),
+            Some(Effect::ServiceSetup(ServiceSetupRequest::ToggleAutoSwitch(
+                NetService::Immich
+            )))
+        );
+        assert_eq!(
+            ui.setting(&mut m, "svc_wifi:immich"),
+            Some(Effect::ServiceSetup(ServiceSetupRequest::UseCurrentWifi(
+                NetService::Immich
+            )))
+        );
+        assert_eq!(
+            ui.setting(&mut m, "svc_test:immich"),
+            Some(Effect::ServiceSetup(ServiceSetupRequest::TestConnection(
+                NetService::Immich
+            )))
+        );
+
+        ui.setting(&mut m, "svc_hdrs:immich");
+        assert_eq!(m.navigation.filter, "headers");
+        let hdr_page = crate::pages::page(&ui, &m, &[]);
+        assert!(hdr_page
+            .rows
+            .iter()
+            .any(|r| r.key == "svc_hdr_del:immich\u{1f}CF-Access"));
+        assert!(hdr_page.rows.iter().any(|r| r.key == "svc_hdr_add:immich"));
+    }
 }

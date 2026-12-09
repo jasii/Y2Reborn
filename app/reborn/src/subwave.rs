@@ -215,6 +215,21 @@ impl Runtime {
 
     /// Look for `SubWave.json` on the storages and save the station in it. At start and whenever
     /// a storage comes or goes.
+    pub(crate) fn subwave_add_manual(&mut self, name: &str, url: &str, password: &str) {
+        match self.subwave.state.add_manual(name, url, password) {
+            Ok(display) => {
+                if let Err(e) = self.subwave.state.save(&self.subwave.path) {
+                    self.ui.flash(format!("Couldn't save station: {e}"));
+                } else {
+                    self.show_own_stations();
+                    self.ui.flash(format!("{display} added to My Stations"));
+                }
+                self.dirty.mark_both();
+            }
+            Err(why) => self.ui.flash(why),
+        }
+    }
+
     pub(crate) fn subwave_import(&mut self) {
         let roots = self.storage_roots();
         let remove = self.import_remover();

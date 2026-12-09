@@ -661,6 +661,24 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
+/// Sign in with a server URL and API key, verifying `/api/albums` and saving `state/immich.json`.
+pub fn sign_in(state: &Path, url: &str, api_key: &str, curl: &str) -> Result<Credentials, Error> {
+    let url = crate::endpoints::trim_url(url);
+    let api_key = api_key.trim();
+    if url.is_empty() || api_key.is_empty() {
+        return Err(Error::SignInRequired);
+    }
+    let creds = Credentials {
+        url,
+        alt_url: None,
+        api_key: api_key.to_owned(),
+        net: Endpoints::default(),
+    };
+    Client::from_credentials(&creds)?.with_curl(curl).albums()?;
+    save_credentials(state, &creds)?;
+    Ok(creds)
+}
+
 pub fn import_if_present(root: &Path, state: &Path) -> Result<Option<Credentials>, Error> {
     let Some(file) = find_import_file(root) else {
         return Ok(None);

@@ -888,6 +888,36 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
+/// Sign in manually with a server URL and X-Plex-Token, verifying `/identity` and saving
+/// `state/plex.json`.
+pub fn sign_in_manual(
+    state: &Path,
+    url: &str,
+    token: &str,
+    curl: &str,
+) -> Result<Credentials, Error> {
+    let url = trim_slash(url);
+    let token = token.trim();
+    if url.is_empty() || token.is_empty() {
+        return Err(Error::SignInRequired);
+    }
+    let machine_id = Client::fetch_machine_id_with(&url, token, &Endpoints::default(), curl)?;
+    let creds = Credentials {
+        url,
+        alt_url: None,
+        token: token.to_owned(),
+        machine_id,
+        account_token: String::new(),
+        connections: Vec::new(),
+        server_name: String::new(),
+        user_uuid: String::new(),
+        user_title: String::new(),
+        net: Endpoints::default(),
+    };
+    save_credentials(state, &creds)?;
+    Ok(creds)
+}
+
 pub fn import_if_present(
     root: &Path,
     state: &Path,

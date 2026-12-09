@@ -221,7 +221,7 @@ fn every_service_can_say_its_version() {
     for (name, body, version) in cases {
         let value: Value = serde_json::from_str(body).unwrap();
         assert_eq!(
-            probe_request(name).1(&value).as_deref(),
+            net_state::probe_request(name).1(&value).as_deref(),
             Some(version),
             "{name}"
         );

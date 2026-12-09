@@ -37,6 +37,7 @@ mod plex;
 mod plezy;
 mod runtime;
 mod scrobbling;
+mod service_setup;
 mod share;
 mod skins;
 mod sleep_timer;
@@ -390,6 +391,7 @@ struct Runtime {
     video_player: video_player::VideoPlayerWork,
     web_setup: web_setup::WebSetup,
     immich: immich::Immich,
+    service_setup: service_setup::ServiceSetup,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

@@ -5,11 +5,15 @@
 //! Every service keeps its [`Endpoints`] flattened into its credentials object, next to the
 //! legacy `url`/`alt_url` pair. This module edits that object as plain JSON.
 
-use crate::curl_exchange::write_private;
-use crate::endpoints::{Endpoints, Header};
+use crate::curl_exchange::{self, write_private};
+use crate::endpoints::{self, Endpoints, Header};
+use crate::subsonic::Error;
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::Path;
+
+const PROBE_TIMEOUT_SECONDS: u32 = 4;
+const PROBE_MAX_BYTES: usize = 64 * 1024;
 
 /// Where a service keeps its credentials: the state file, and the key of the credentials
 /// object inside it (`None`: the file is the credentials).
@@ -116,6 +120,111 @@ pub fn merge_headers(saved: &[Header], edits: &[HeaderEdit]) -> Result<Vec<Heade
             Ok(Header { name, value })
         })
         .collect()
+}
+
+/// Result of probing a service's ordered addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub ok: bool,
+    pub address: Option<String>,
+    pub kind: Option<endpoints::Kind>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+    pub tried: Vec<Value>,
+}
+
+/// Probe `ep`'s addresses in order from this player, returning the first working one and its
+/// server version.
+pub fn probe_endpoints(curl: &str, name: &str, ep: &Endpoints, ssid: Option<&str>) -> ProbeOutcome {
+    let headers = ep.header_lines();
+    let mut tried = Vec::new();
+    for url in ep.ordered(ssid) {
+        match probe_one(curl, name, &url, &headers) {
+            Ok(version) => {
+                let kind = ep.kind(&url);
+                tried.push(serde_json::json!({ "url": url, "ok": true }));
+                return ProbeOutcome {
+                    ok: true,
+                    address: Some(url),
+                    kind,
+                    version: Some(version),
+                    error: None,
+                    tried,
+                };
+            }
+            Err(why) => tried.push(serde_json::json!({ "url": url, "ok": false, "error": why })),
+        }
+    }
+    let error = tried
+        .last()
+        .and_then(|t| t.get("error").and_then(Value::as_str))
+        .unwrap_or("No address to try")
+        .to_owned();
+    ProbeOutcome {
+        ok: false,
+        address: None,
+        kind: None,
+        version: None,
+        error: Some(error),
+        tried,
+    }
+}
+
+/// What a service answers without signing in, and how to read its version.
+pub(crate) fn probe_request(name: &str) -> (&'static str, fn(&Value) -> Option<String>) {
+    fn text(v: Option<&Value>) -> Option<String> {
+        v.and_then(Value::as_str).map(str::to_owned)
+    }
+    match name {
+        "plex" => ("/identity", |v| {
+            text(v.get("MediaContainer").and_then(|m| m.get("version")))
+        }),
+        "jellyfin" => ("/System/Info/Public", |v| text(v.get("Version"))),
+        "immich" => ("/api/server/version", |v| {
+            let n = |k: &str| v.get(k).and_then(Value::as_u64);
+            Some(format!("{}.{}.{}", n("major")?, n("minor")?, n("patch")?))
+        }),
+        "audiobookshelf" => ("/status", |v| text(v.get("serverVersion"))),
+        _ => ("/rest/ping?u=y2&v=1.16.1&c=y2reborn&f=json", |v| {
+            let r = v.get("subsonic-response")?;
+            text(r.get("serverVersion")).or_else(|| text(r.get("version")))
+        }),
+    }
+}
+
+fn why_not(error: &Error) -> &'static str {
+    match error {
+        Error::Dns => "Could not find that host",
+        Error::Timeout => "Timed out",
+        Error::Tls => "Secure connection failed",
+        _ => "Could not connect",
+    }
+}
+
+/// Ask one address who it is. The reason it failed never carries an address or a header.
+fn probe_one(curl: &str, name: &str, base: &str, headers: &[String]) -> Result<String, String> {
+    let (path, version) = probe_request(name);
+    let mut all = vec!["Accept: application/json".to_owned()];
+    all.extend(headers.iter().cloned());
+    let url = format!("{base}{path}");
+    let (status, body) = curl_exchange::request(
+        curl,
+        "GET",
+        &url,
+        &all,
+        None,
+        PROBE_MAX_BYTES,
+        PROBE_TIMEOUT_SECONDS,
+    )
+    .map_err(|e| why_not(&e).to_owned())?;
+    match status {
+        200..=299 => serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| version(&v))
+            .ok_or_else(|| "That address answered, but not with this service".to_owned()),
+        401 | 403 => Err("The address refused access. Check the custom headers".into()),
+        other => Err(format!("The server answered with error {other}")),
+    }
 }
 
 #[cfg(test)]
