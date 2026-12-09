@@ -103,6 +103,7 @@ impl Ui {
 
     pub(crate) fn immich_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         match key {
+            "im_retry" => return self.immich_retry(m),
             "im_recent" => {
                 Self::go(m, Screen::ImmichList, "recent\u{1f}Recent Photos");
                 return self.immich_ask(ImmichRead::Recent);
@@ -190,6 +191,21 @@ impl Ui {
         Effect::None
     }
 
+    /// Try the list on screen again: Albums, Recent Photos, Favorites or one album.
+    fn immich_retry(&mut self, m: &AppModel) -> Effect {
+        let key = m.navigation.filter.split('\u{1f}').next().unwrap_or("");
+        let read = match key {
+            "recent" => ImmichRead::Recent,
+            "favorites" => ImmichRead::Favorites,
+            "albums" => ImmichRead::Albums,
+            _ => match key.strip_prefix("album:") {
+                Some(id) => ImmichRead::Album(id.to_owned()),
+                None => return Effect::None,
+            },
+        };
+        self.immich_ask(read)
+    }
+
     fn start_immich_slideshow(
         &mut self,
         m: &mut AppModel,
@@ -197,7 +213,7 @@ impl Ui {
         start_index: usize,
     ) -> Effect {
         let Some(target) = self.immich.target.clone() else {
-            self.flash("Pick a Cast Target first");
+            self.flash("Choose a device first");
             Self::go(m, Screen::ImmichTargets, "");
             return Effect::None;
         };

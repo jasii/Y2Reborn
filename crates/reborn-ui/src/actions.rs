@@ -618,6 +618,16 @@ impl Ui {
         }
     }
 
+    /// Open the library search; the playlists are searched too, so read them if not yet.
+    fn start_library_search(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
+        self.open_library_search(m, tracks);
+        if !self.playlists.loaded && !self.playlists.loading {
+            self.playlists.loading = true;
+            return Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Refresh));
+        }
+        Effect::None
+    }
+
     pub(crate) fn select_row(&mut self, m: &mut AppModel, tracks: &[Track], key: &str) -> Effect {
         if key == "back" {
             Self::back(m);
@@ -649,6 +659,13 @@ impl Ui {
         if key == "home" {
             Self::home(m);
             return Effect::None;
+        }
+        if let Some(screen) = pages::service_shortcut(key) {
+            Self::go(m, screen, "");
+            return Effect::None;
+        }
+        if key == "svc_search" {
+            return self.start_library_search(m, tracks);
         }
         if crate::audiobookshelf_select::is_abs_screen(m.screen) {
             return self.abs_select(m, key);
@@ -882,13 +899,7 @@ impl Ui {
             return self.playlist_select(m, tracks, key);
         }
         if key == "search" || key == catalog::SEARCH_FIELD {
-            self.open_library_search(m, tracks);
-            // The playlists are searched too: read them if not yet.
-            if !self.playlists.loaded && !self.playlists.loading {
-                self.playlists.loading = true;
-                return Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Refresh));
-            }
-            return Effect::None;
+            return self.start_library_search(m, tracks);
         }
         if key == catalog::SEARCH_PLAY_ALL {
             return self.play_page(m, tracks, play_options::Choice::Play);

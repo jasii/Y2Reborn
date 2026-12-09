@@ -86,6 +86,7 @@ fn share(ui: &Ui) -> Page {
         hero: Some(Hero {
             title: share.address.clone(),
             body: format!("Code {}", share.code),
+            ..Default::default()
         }),
         ..Page::rows(vec![row("Stop Sharing", "share_stop", activity)])
     }
