@@ -5,10 +5,8 @@
 //! value empty keeps the saved one.
 
 use super::{json_error, Request, Service, Shared, WebSetupEvent};
-use crate::curl_exchange;
 use crate::endpoints::{self, Endpoints, Local};
 use crate::net_state::{self, HeaderEdit};
-use crate::subsonic::Error;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::mpsc::Sender;
@@ -16,8 +14,6 @@ use std::time::{Duration, Instant};
 
 /// Least time between two connection tests, however often the page asks.
 const TEST_GAP: Duration = Duration::from_secs(2);
-const PROBE_TIMEOUT_SECONDS: u32 = 4;
-const PROBE_MAX_BYTES: usize = 64 * 1024;
 
 pub(super) const NAMES: [&str; 5] = ["plex", "jellyfin", "immich", "audiobookshelf", "navidrome"];
 
@@ -186,86 +182,23 @@ fn test(shared: &Shared, name: &str, ep: &Endpoints, now: Instant) -> (u16, Stri
         *last = Some(now);
     }
     let ssid = crate::wifi::current_ssid();
-    let headers = ep.header_lines();
-    let mut tried = Vec::new();
-    for url in ep.ordered(ssid.as_deref()) {
-        match probe(shared.curl(), name, &url, &headers) {
-            Ok(version) => {
-                let kind = ep.kind(&url).map(endpoints::Kind::as_str);
-                tried.push(json!({ "url": url, "ok": true }));
-                let reply = json!({
-                    "ok": true, "address": url, "kind": kind,
-                    "version": version, "tried": tried,
-                });
-                return (200, reply.to_string());
-            }
-            Err(why) => tried.push(json!({ "url": url, "ok": false, "error": why })),
-        }
-    }
-    let error = tried
-        .last()
-        .and_then(|t| t.get("error").and_then(Value::as_str))
-        .unwrap_or("No address to try")
-        .to_owned();
-    let reply = json!({ "ok": false, "error": error, "tried": tried });
+    let res = net_state::probe_endpoints(shared.curl(), name, ep, ssid.as_deref());
+    let reply = if res.ok {
+        json!({
+            "ok": true,
+            "address": res.address,
+            "kind": res.kind.map(endpoints::Kind::as_str),
+            "version": res.version,
+            "tried": res.tried,
+        })
+    } else {
+        json!({
+            "ok": false,
+            "error": res.error,
+            "tried": res.tried,
+        })
+    };
     (200, reply.to_string())
-}
-
-/// What a service answers without signing in, and how to read its version.
-fn probe_request(name: &str) -> (&'static str, fn(&Value) -> Option<String>) {
-    fn text(v: Option<&Value>) -> Option<String> {
-        v.and_then(Value::as_str).map(str::to_owned)
-    }
-    match name {
-        "plex" => ("/identity", |v| {
-            text(v.get("MediaContainer").and_then(|m| m.get("version")))
-        }),
-        "jellyfin" => ("/System/Info/Public", |v| text(v.get("Version"))),
-        "immich" => ("/api/server/version", |v| {
-            let n = |k: &str| v.get(k).and_then(Value::as_u64);
-            Some(format!("{}.{}.{}", n("major")?, n("minor")?, n("patch")?))
-        }),
-        "audiobookshelf" => ("/status", |v| text(v.get("serverVersion"))),
-        _ => ("/rest/ping?u=y2&v=1.16.1&c=y2reborn&f=json", |v| {
-            let r = v.get("subsonic-response")?;
-            text(r.get("serverVersion")).or_else(|| text(r.get("version")))
-        }),
-    }
-}
-
-fn why_not(error: &Error) -> &'static str {
-    match error {
-        Error::Dns => "Could not find that host",
-        Error::Timeout => "Timed out",
-        Error::Tls => "Secure connection failed",
-        _ => "Could not connect",
-    }
-}
-
-/// Ask one address who it is. The reason it failed never carries an address or a header.
-fn probe(curl: &str, name: &str, base: &str, headers: &[String]) -> Result<String, String> {
-    let (path, version) = probe_request(name);
-    let mut all = vec!["Accept: application/json".to_owned()];
-    all.extend(headers.iter().cloned());
-    let url = format!("{base}{path}");
-    let (status, body) = curl_exchange::request(
-        curl,
-        "GET",
-        &url,
-        &all,
-        None,
-        PROBE_MAX_BYTES,
-        PROBE_TIMEOUT_SECONDS,
-    )
-    .map_err(|e| why_not(&e).to_owned())?;
-    match status {
-        200..=299 => serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| version(&v))
-            .ok_or_else(|| "That address answered, but not with this service".to_owned()),
-        401 | 403 => Err("The address refused access. Check the custom headers".into()),
-        other => Err(format!("The server answered with error {other}")),
-    }
 }
 
 #[cfg(test)]

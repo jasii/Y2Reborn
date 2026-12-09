@@ -772,6 +772,176 @@ impl Ui {
                             password,
                         })
                     }
+                    Purpose::ServicePrimary { service, next } => {
+                        let url = text;
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        if next {
+                            let next_purpose = match service {
+                                reborn_core::NetService::Jellyfin => Purpose::JellyfinUser { url },
+                                reborn_core::NetService::Plex => Purpose::PlexToken { url },
+                                reborn_core::NetService::Immich => Purpose::ImmichApiKey { url },
+                                reborn_core::NetService::Navidrome => {
+                                    Purpose::NavidromeUser { url }
+                                }
+                                reborn_core::NetService::Audiobookshelf => {
+                                    Purpose::AudiobookshelfUser { url }
+                                }
+                            };
+                            self.keyboard = Some(keyboard::Keyboard::new(next_purpose, ""));
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SetPrimary(
+                            service, url,
+                        ))
+                    }
+                    Purpose::JellyfinUser { url } => {
+                        if text.is_empty() {
+                            self.flash("Type your Jellyfin username");
+                            return Effect::None;
+                        }
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::JellyfinPassword { url, user: text },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::JellyfinPassword { url, user } => {
+                        if k.text.is_empty() {
+                            self.flash("Type your Jellyfin password");
+                            return Effect::None;
+                        }
+                        let password = std::mem::take(&mut k.text);
+                        self.keyboard = None;
+                        self.flash("Signing in…");
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SignInJellyfin {
+                            url,
+                            user,
+                            password,
+                        })
+                    }
+                    Purpose::PlexToken { url } => {
+                        let token = std::mem::take(&mut k.text);
+                        let token = token.trim().to_owned();
+                        if token.is_empty() {
+                            self.flash("Type your X-Plex-Token");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        self.flash("Signing in…");
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SignInPlex {
+                            url,
+                            token,
+                        })
+                    }
+                    Purpose::ImmichApiKey { url } => {
+                        let api_key = std::mem::take(&mut k.text);
+                        let api_key = api_key.trim().to_owned();
+                        if api_key.is_empty() {
+                            self.flash("Type your Immich API key");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        self.flash("Signing in…");
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SignInImmich {
+                            url,
+                            api_key,
+                        })
+                    }
+                    Purpose::SubWaveStationName => {
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::SubWaveStationUrl { name: text },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::SubWaveStationUrl { name } => {
+                        let url = text;
+                        if !url.starts_with("http://") && !url.starts_with("https://") {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::SubWaveStationPassword { name, url },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::SubWaveStationPassword { name, url } => {
+                        let password = std::mem::take(&mut k.text);
+                        if password.is_empty() {
+                            self.flash("Type the stream password");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::AddSubWave {
+                            name,
+                            url,
+                            password,
+                        })
+                    }
+                    Purpose::ServiceBackup(service) => {
+                        if !text.is_empty()
+                            && !text.starts_with("http://")
+                            && !text.starts_with("https://")
+                        {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SetBackup(
+                            service, text,
+                        ))
+                    }
+                    Purpose::ServiceLocalUrl(service) => {
+                        if !text.is_empty()
+                            && !text.starts_with("http://")
+                            && !text.starts_with("https://")
+                        {
+                            self.flash("Start with http:// or https://");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SetLocalUrl(
+                            service, text,
+                        ))
+                    }
+                    Purpose::ServiceLocalSsid(service) => {
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::SetLocalSsid(
+                            service, text,
+                        ))
+                    }
+                    Purpose::ServiceHeaderName(service) => {
+                        if text.is_empty() {
+                            self.flash("Type the header name");
+                            return Effect::None;
+                        }
+                        self.keyboard = Some(keyboard::Keyboard::new(
+                            Purpose::ServiceHeaderValue {
+                                service,
+                                name: text,
+                            },
+                            "",
+                        ));
+                        Effect::None
+                    }
+                    Purpose::ServiceHeaderValue { service, name } => {
+                        let value = std::mem::take(&mut k.text);
+                        if value.is_empty() {
+                            self.flash("Type the header value");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::ServiceSetup(reborn_core::ServiceSetupRequest::AddHeader {
+                            service,
+                            name,
+                            value,
+                        })
+                    }
                     Purpose::RadioSearch => {
                         if text.chars().count() < 2 {
                             self.flash("Type at least two letters");

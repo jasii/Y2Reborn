@@ -344,6 +344,7 @@ pub(crate) fn run() -> Result<(), String> {
         video_player: video_player::VideoPlayerWork::new(),
         web_setup: web_setup::WebSetup::default(),
         immich: immich::Immich::load(&root),
+        service_setup: service_setup::ServiceSetup::spawn(),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -422,6 +423,7 @@ pub(crate) fn run() -> Result<(), String> {
     rt.immich_import(&jf_root);
     rt.subwave_import();
     rt.sync_subwave_ui();
+    rt.refresh_net_views();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
         // A skin on a missing SD card or a refused skin falls back to Reborn's
@@ -1737,6 +1739,7 @@ impl MainLoop {
         rt.video_player_tick();
         rt.web_setup_tick();
         rt.immich_tick();
+        rt.service_setup_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
         rt.abs_continue_tick();

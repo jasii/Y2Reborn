@@ -131,6 +131,11 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
             "audiobookshelf_user",
             "audiobookshelf_test",
             "audiobookshelf_libraries",
+            "svc_hdrs:audiobookshelf",
+            "svc_sw:audiobookshelf",
+            "svc_lurl:audiobookshelf",
+            "svc_lssid:audiobookshelf",
+            "svc_wifi:audiobookshelf",
             "audiobookshelf_cache_size",
             "audiobookshelf_clear_cache",
             "audiobookshelf_location",
@@ -144,8 +149,8 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
     assert_eq!(rows[3].secondary, "OK, Audiobookshelf 2.26.0");
     assert_eq!(rows[4].secondary, "1 of 2");
     assert_eq!(rows[1].secondary, "None");
-    assert_eq!(rows[9].kind, RowKind::Toggle(true));
-    assert_eq!(rows[10].kind, RowKind::Toggle(true));
+    assert_eq!(rows[14].kind, RowKind::Toggle(true));
+    assert_eq!(rows[15].kind, RowKind::Toggle(true));
     for (key, request) in [
         ("audiobookshelf_test", Request::TestConnection),
         ("audiobookshelf_cache_size", Request::NextCacheSize),

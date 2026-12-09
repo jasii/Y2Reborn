@@ -237,6 +237,7 @@ impl Runtime {
                 },
             }
         }
+        self.refresh_net_views();
         let next_status = self.web_setup_status();
         if let Some(server) = &self.web_setup.server {
             server.update_status(next_status);

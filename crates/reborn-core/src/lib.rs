@@ -2152,6 +2152,104 @@ pub enum BookStart {
 
 /// Effects are requests to the application/service boundary. They carry no
 /// platform handles and can be asserted in host tests without hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetService {
+    Jellyfin,
+    Plex,
+    Immich,
+    Navidrome,
+    Audiobookshelf,
+}
+
+impl NetService {
+    pub const ALL: [Self; 5] = [
+        Self::Jellyfin,
+        Self::Plex,
+        Self::Immich,
+        Self::Navidrome,
+        Self::Audiobookshelf,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Jellyfin => 0,
+            Self::Plex => 1,
+            Self::Immich => 2,
+            Self::Navidrome => 3,
+            Self::Audiobookshelf => 4,
+        }
+    }
+
+    pub fn state_name(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin",
+            Self::Plex => "plex",
+            Self::Immich => "immich",
+            Self::Navidrome => "navidrome",
+            Self::Audiobookshelf => "audiobookshelf",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "Jellyfin",
+            Self::Plex => "Plex",
+            Self::Immich => "Immich",
+            Self::Navidrome => "Navidrome",
+            Self::Audiobookshelf => "Audiobookshelf",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "jellyfin" => Some(Self::Jellyfin),
+            "plex" => Some(Self::Plex),
+            "immich" => Some(Self::Immich),
+            "navidrome" => Some(Self::Navidrome),
+            "audiobookshelf" => Some(Self::Audiobookshelf),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceSetupRequest {
+    SignInJellyfin {
+        url: String,
+        user: String,
+        password: String,
+    },
+    SignInPlex {
+        url: String,
+        token: String,
+    },
+    SignInImmich {
+        url: String,
+        api_key: String,
+    },
+    AddSubWave {
+        name: String,
+        url: String,
+        password: String,
+    },
+    SetPrimary(NetService, String),
+    SetBackup(NetService, String),
+    ToggleAutoSwitch(NetService),
+    SetLocalUrl(NetService, String),
+    SetLocalSsid(NetService, String),
+    UseCurrentWifi(NetService),
+    AddHeader {
+        service: NetService,
+        name: String,
+        value: String,
+    },
+    RemoveHeader {
+        service: NetService,
+        name: String,
+    },
+    TestConnection(NetService),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
@@ -2309,6 +2407,7 @@ pub enum Effect {
         album: Option<video_cast::ImmichScreensaverAlbum>,
     },
     SetImmichScreensaverOrder(video_cast::ImmichScreensaverOrder),
+    ServiceSetup(ServiceSetupRequest),
     /// Switch to the skin with this id ("" = Reborn's own look).
     SetTheme(String),
     /// Look for installed skins again (the picker opened).

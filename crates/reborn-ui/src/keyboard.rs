@@ -103,6 +103,40 @@ pub enum Purpose {
     SubWaveRequest,
     /// The name a SUB/WAVE request goes under (optional).
     SubWaveName,
+    /// On-device setup & networking for Jellyfin, Plex, Immich and SubWave.
+    ServicePrimary {
+        service: reborn_core::NetService,
+        next: bool,
+    },
+    JellyfinUser {
+        url: String,
+    },
+    JellyfinPassword {
+        url: String,
+        user: String,
+    },
+    PlexToken {
+        url: String,
+    },
+    ImmichApiKey {
+        url: String,
+    },
+    SubWaveStationName,
+    SubWaveStationUrl {
+        name: String,
+    },
+    SubWaveStationPassword {
+        name: String,
+        url: String,
+    },
+    ServiceBackup(reborn_core::NetService),
+    ServiceLocalUrl(reborn_core::NetService),
+    ServiceLocalSsid(reborn_core::NetService),
+    ServiceHeaderName(reborn_core::NetService),
+    ServiceHeaderValue {
+        service: reborn_core::NetService,
+        name: String,
+    },
 }
 
 /// The longest request text a SUB/WAVE station takes, in characters.
@@ -138,6 +172,18 @@ impl Purpose {
             Self::PlexPin { .. } => 4,
             Self::SubWaveRequest => REQUEST_MAX,
             Self::SubWaveName => REQUESTER_MAX,
+            Self::ServicePrimary { .. }
+            | Self::ServiceBackup(_)
+            | Self::ServiceLocalUrl(_)
+            | Self::SubWaveStationUrl { .. } => 512,
+            Self::JellyfinUser { .. } | Self::SubWaveStationName => 64,
+            Self::JellyfinPassword { .. }
+            | Self::PlexToken { .. }
+            | Self::ImmichApiKey { .. }
+            | Self::SubWaveStationPassword { .. } => 128,
+            Self::ServiceLocalSsid(_) => 32,
+            Self::ServiceHeaderName(_) => 64,
+            Self::ServiceHeaderValue { .. } => 256,
         }
     }
     /// Wi-Fi limits are in bytes (a 32 byte SSID, a 63 byte passphrase), and so is the
@@ -156,6 +202,11 @@ impl Purpose {
                 | Self::NavidromePassword { .. }
                 | Self::AudiobookshelfPassword { .. }
                 | Self::PlexPin { .. }
+                | Self::JellyfinPassword { .. }
+                | Self::PlexToken { .. }
+                | Self::ImmichApiKey { .. }
+                | Self::SubWaveStationPassword { .. }
+                | Self::ServiceHeaderValue { .. }
         )
     }
     pub fn done_label(&self) -> &'static str {
@@ -172,14 +223,28 @@ impl Purpose {
             Self::LastFmUser => "Next",
             Self::LastFmPassword { .. }
             | Self::NavidromePassword { .. }
-            | Self::AudiobookshelfPassword { .. } => "Sign In",
+            | Self::AudiobookshelfPassword { .. }
+            | Self::JellyfinPassword { .. }
+            | Self::PlexToken { .. }
+            | Self::ImmichApiKey { .. } => "Sign In",
             Self::NavidromeServer { next: true }
             | Self::NavidromeUser { .. }
             | Self::AudiobookshelfServer { next: true }
-            | Self::AudiobookshelfUser { .. } => "Next",
+            | Self::AudiobookshelfUser { .. }
+            | Self::ServicePrimary { next: true, .. }
+            | Self::JellyfinUser { .. }
+            | Self::SubWaveStationName
+            | Self::SubWaveStationUrl { .. }
+            | Self::ServiceHeaderName(_) => "Next",
             Self::NavidromeServer { next: false }
             | Self::AudiobookshelfServer { next: false }
-            | Self::AudiobookshelfAltServer => "Save",
+            | Self::AudiobookshelfAltServer
+            | Self::ServicePrimary { next: false, .. }
+            | Self::ServiceBackup(_)
+            | Self::ServiceLocalUrl(_)
+            | Self::ServiceLocalSsid(_)
+            | Self::SubWaveStationPassword { .. }
+            | Self::ServiceHeaderValue { .. } => "Save",
             Self::DeviceName => "Save",
             Self::AirPlayPin { .. } => "Pair",
             Self::PlexPin { .. } => "Switch",
@@ -215,6 +280,21 @@ impl Purpose {
             Self::PlexPin { .. } => "Plex PIN".into(),
             Self::SubWaveRequest => "Request a Song".into(),
             Self::SubWaveName => "Your Name".into(),
+            Self::ServicePrimary { service, .. } => format!("{} Primary Address", service.label()),
+            Self::JellyfinUser { .. } => "Jellyfin Username".into(),
+            Self::JellyfinPassword { .. } => "Jellyfin Password".into(),
+            Self::PlexToken { .. } => "X-Plex-Token".into(),
+            Self::ImmichApiKey { .. } => "Immich API Key".into(),
+            Self::SubWaveStationName => "Station Name".into(),
+            Self::SubWaveStationUrl { .. } => "Station URL".into(),
+            Self::SubWaveStationPassword { .. } => "Stream Password".into(),
+            Self::ServiceBackup(s) => format!("{} Backup Address", s.label()),
+            Self::ServiceLocalUrl(s) => format!("{} Local Address", s.label()),
+            Self::ServiceLocalSsid(s) => format!("{} Local Wi-Fi", s.label()),
+            Self::ServiceHeaderName(s) => format!("{} Header Name", s.label()),
+            Self::ServiceHeaderValue { service, .. } => {
+                format!("{} Header Value", service.label())
+            }
         }
     }
     fn prompt(&self) -> String {
@@ -252,6 +332,19 @@ impl Purpose {
             Self::PlexPin { name, .. } => format!("PIN for “{name}”"),
             Self::SubWaveRequest => "A song, an artist or a mood".into(),
             Self::SubWaveName => "Shown to the DJ with a request (empty: none)".into(),
+            Self::ServicePrimary { .. } => "Server address (http:// or https://)".into(),
+            Self::JellyfinUser { .. } => "Username".into(),
+            Self::JellyfinPassword { user, .. } => format!("Password for “{user}”"),
+            Self::PlexToken { .. } => "X-Plex-Token".into(),
+            Self::ImmichApiKey { .. } => "Immich API key".into(),
+            Self::SubWaveStationName => "Station name (optional)".into(),
+            Self::SubWaveStationUrl { .. } => "Station URL (http:// or https://)".into(),
+            Self::SubWaveStationPassword { .. } => "Stream password".into(),
+            Self::ServiceBackup(_) => "Backup address (empty: none)".into(),
+            Self::ServiceLocalUrl(_) => "Local address (empty: none)".into(),
+            Self::ServiceLocalSsid(_) => "Home Wi-Fi name (empty: none)".into(),
+            Self::ServiceHeaderName(_) => "Header name (e.g. CF-Access-Token)".into(),
+            Self::ServiceHeaderValue { name, .. } => format!("Value for “{name}”"),
         }
     }
 }

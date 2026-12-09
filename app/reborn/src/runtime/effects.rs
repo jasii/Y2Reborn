@@ -481,6 +481,9 @@ impl Runtime {
                 self.model.settings.immich_screensaver_order = order;
                 self.checkpoint();
             }
+            Effect::ServiceSetup(req) => {
+                self.service_setup_request(req);
+            }
             Effect::SetTimeZone(zone) => {
                 // A zone chosen by hand ends Automatic (Beta 7.1).
                 self.model.settings.time_zone = zone;

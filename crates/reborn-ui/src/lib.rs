@@ -688,6 +688,17 @@ pub struct WifiSshView {
 /// Presentation-owned transient state. Playback, queue, navigation, settings,
 /// and screen state remain authoritative in `AppModel`; services are reached
 /// only through the typed `Effect` returned by `action`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceNetView {
+    pub primary: String,
+    pub backup: String,
+    pub auto_switch: bool,
+    pub local_url: String,
+    pub local_ssid: String,
+    pub headers: Vec<String>,
+    pub test_status: String,
+}
+
 #[derive(Default)]
 pub struct Ui {
     /// The cast video player Now Playing can show.
@@ -759,6 +770,7 @@ pub struct Ui {
     pub immich: immich::ImmichState,
     pub web_setup: WebSetupView,
     pub wifi_ssh: WifiSshView,
+    pub net_views: [ServiceNetView; 5],
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
