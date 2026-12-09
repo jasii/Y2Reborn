@@ -976,6 +976,7 @@ fn photos() -> Vec<ImmichAsset> {
             title: (*title).into(),
             date: format!("2026-{:02}-{:02}", 3 + i / 4, 5 + i * 2),
             is_favorite: i % 4 == 0,
+            is_video: false,
         })
         .collect()
 }

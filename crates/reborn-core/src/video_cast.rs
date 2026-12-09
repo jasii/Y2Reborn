@@ -1,5 +1,7 @@
 //! Shared types for Jellyfin, Plex & Plezy Remote control and video casting.
 
+use serde::{Deserialize, Serialize};
+
 /// A kind of media item returned by Jellyfin or Plex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -380,13 +382,41 @@ pub struct ImmichAlbum {
     pub thumb_id: Option<String>,
 }
 
-/// An Immich photo asset.
+/// How Immich photos and videos are sent to Chromecast (`CC1AD845`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImmichCastMode {
+    /// Fetch on the Y2 and serve over the player's local HTTP host (API key stays on Y2).
+    #[default]
+    Relay,
+    /// Pass the Immich URL with `?apiKey=` straight to Chromecast (faster; smoother video).
+    Direct,
+}
+
+impl ImmichCastMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Relay => Self::Direct,
+            Self::Direct => Self::Relay,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relay => "Relay",
+            Self::Direct => "Direct",
+        }
+    }
+}
+
+/// An Immich photo or video asset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImmichAsset {
     pub id: String,
     pub title: String,
     pub date: String,
     pub is_favorite: bool,
+    pub is_video: bool,
 }
 
 /// A read against the Immich server.
@@ -394,6 +424,7 @@ pub struct ImmichAsset {
 pub enum ImmichRead {
     Recent,
     Favorites,
+    Videos,
     Albums,
     Album(String),
 }
@@ -404,6 +435,11 @@ pub enum ImmichRequest {
     Browse(ImmichRead),
     CastPhoto {
         asset_id: String,
+        target_id: String,
+    },
+    CastVideo {
+        asset_id: String,
+        title: String,
         target_id: String,
     },
     StartSlideshow {
