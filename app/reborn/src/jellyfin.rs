@@ -6,6 +6,7 @@ use reborn_core::video_cast::{
 };
 use reborn_core::Screen;
 use reborn_platform::jellyfin::{self, Client, Credentials};
+use reborn_platform::subsonic::redact;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -45,7 +46,13 @@ enum Reply {
     Item(String, Result<MediaItem, String>),
     Sessions(Result<Vec<CastTarget>, String>, Option<RemoteState>),
     CastDone(Result<(), String>),
-    Poll(Option<RemoteState>),
+    /// State of one session. `polled` is true for a `Job::Poll` reply, which ends the
+    /// outstanding poll.
+    Poll {
+        target_id: String,
+        remote: Option<RemoteState>,
+        polled: bool,
+    },
 }
 
 pub(crate) struct Jellyfin {
@@ -54,6 +61,8 @@ pub(crate) struct Jellyfin {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
     last_poll: Instant,
+    /// A `Job::Poll` is queued or running; at most one at a time.
+    poll_inflight: bool,
 }
 
 impl Jellyfin {
@@ -73,6 +82,7 @@ impl Jellyfin {
             jobs: jobs_tx,
             replies,
             last_poll: Instant::now(),
+            poll_inflight: false,
         }
     }
 }
@@ -81,19 +91,23 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
             Job::Browse { client, read } => match &read {
-                JellyfinRead::ContinueWatching => {
-                    Reply::List(read, client.continue_watching().map_err(|e| e.to_string()))
-                }
+                JellyfinRead::ContinueWatching => Reply::List(
+                    read,
+                    client
+                        .continue_watching()
+                        .map_err(|e| redact(&e.to_string())),
+                ),
                 JellyfinRead::Libraries => {
-                    Reply::List(read, client.libraries().map_err(|e| e.to_string()))
+                    Reply::List(read, client.libraries().map_err(|e| redact(&e.to_string())))
                 }
                 JellyfinRead::Library(id) => Reply::List(
                     read.clone(),
-                    client.library_items(id).map_err(|e| e.to_string()),
+                    client.library_items(id).map_err(|e| redact(&e.to_string())),
                 ),
-                JellyfinRead::Series(id) => {
-                    Reply::List(read.clone(), client.seasons(id).map_err(|e| e.to_string()))
-                }
+                JellyfinRead::Series(id) => Reply::List(
+                    read.clone(),
+                    client.seasons(id).map_err(|e| redact(&e.to_string())),
+                ),
                 JellyfinRead::Season {
                     series_id,
                     season_id,
@@ -101,14 +115,16 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     read.clone(),
                     client
                         .episodes(series_id, season_id)
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| redact(&e.to_string())),
                 ),
-                JellyfinRead::Search(q) => {
-                    Reply::List(read.clone(), client.search(q).map_err(|e| e.to_string()))
-                }
-                JellyfinRead::Item(id) => {
-                    Reply::Item(id.clone(), client.item(id).map_err(|e| e.to_string()))
-                }
+                JellyfinRead::Search(q) => Reply::List(
+                    read.clone(),
+                    client.search(q).map_err(|e| redact(&e.to_string())),
+                ),
+                JellyfinRead::Item(id) => Reply::Item(
+                    id.clone(),
+                    client.item(id).map_err(|e| redact(&e.to_string())),
+                ),
                 JellyfinRead::Sessions => match client.sessions() {
                     Ok(sessions) => {
                         let active = sessions
@@ -118,7 +134,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                         let targets = sessions.into_iter().map(|s| s.target).collect();
                         Reply::Sessions(Ok(targets), active)
                     }
-                    Err(e) => Reply::Sessions(Err(e.to_string()), None),
+                    Err(e) => Reply::Sessions(Err(redact(&e.to_string())), None),
                 },
                 JellyfinRead::Root => continue,
             },
@@ -130,7 +146,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             } => Reply::CastDone(
                 client
                     .play_on_session(&target_id, &item_id, start_ticks)
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| redact(&e.to_string())),
             ),
             Job::Command {
                 client,
@@ -138,14 +154,18 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 command,
             } => {
                 if let Err(e) = client.send_command(&target_id, &command) {
-                    Reply::CastDone(Err(e.to_string()))
+                    Reply::CastDone(Err(redact(&e.to_string())))
                 } else {
                     let remote = client
                         .sessions()
                         .ok()
                         .and_then(|ss| ss.into_iter().find(|s| s.target.id == target_id))
                         .map(|s| s.remote);
-                    Reply::Poll(remote)
+                    Reply::Poll {
+                        target_id,
+                        remote,
+                        polled: false,
+                    }
                 }
             }
             Job::Poll { client, target_id } => {
@@ -154,7 +174,11 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     .ok()
                     .and_then(|ss| ss.into_iter().find(|s| s.target.id == target_id))
                     .map(|s| s.remote);
-                Reply::Poll(remote)
+                Reply::Poll {
+                    target_id,
+                    remote,
+                    polled: true,
+                }
             }
             Job::ReportProgress {
                 client,
@@ -188,7 +212,10 @@ impl Runtime {
             }
             Ok(None) => {}
             Err(e) => {
-                self.ui.flash(format!("Jellyfin sign-in failed: {e}"));
+                self.ui.flash(format!(
+                    "Jellyfin sign-in failed: {}",
+                    redact(&e.to_string())
+                ));
                 self.dirty.mark_render();
             }
         }
@@ -256,7 +283,7 @@ impl Runtime {
             }
             JellyfinRequest::Command { target_id, command } => {
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
-                    self.video_cast_command(&command);
+                    self.video_cast_command(&target_id, &command);
                     return Ok(());
                 }
                 let Some(client) = self.jellyfin.client.clone() else {
@@ -272,7 +299,10 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
-                let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
+                if !self.jellyfin.poll_inflight {
+                    self.jellyfin.poll_inflight = true;
+                    let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
+                }
             }
         }
         Ok(())
@@ -314,8 +344,21 @@ impl Runtime {
                 }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
                 Reply::CastDone(Ok(())) => {}
-                Reply::Poll(Some(remote)) => self.ui.jf.remote = remote,
-                Reply::Poll(None) => {}
+                Reply::Poll {
+                    target_id,
+                    remote,
+                    polled,
+                } => {
+                    if polled {
+                        self.jellyfin.poll_inflight = false;
+                    }
+                    if target_id != self.ui.jf.remote.target_id {
+                        continue;
+                    }
+                    if let Some(remote) = remote {
+                        self.ui.jf.remote = remote;
+                    }
+                }
             }
             self.dirty.mark_both();
         }
@@ -326,7 +369,8 @@ impl Runtime {
             self.jellyfin.last_poll = Instant::now();
             if let Some(client) = self.jellyfin.client.clone() {
                 let target_id = self.ui.jf.remote.target_id.clone();
-                if !target_id.is_empty() {
+                if !target_id.is_empty() && !self.jellyfin.poll_inflight {
+                    self.jellyfin.poll_inflight = true;
                     let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
                 }
             }

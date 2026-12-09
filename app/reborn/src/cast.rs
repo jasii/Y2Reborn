@@ -10,7 +10,7 @@ use reborn_core::{CastDevice, CastKind, CastTarget};
 use reborn_platform::cast_discovery::{self as discovery, Kind, Scanner};
 use reborn_ui::{CastEntry, CastPhase, CastView};
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{channel, Sender, TryRecvError};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender, TryRecvError};
 
 /// Where the last-used receiver is kept, under the player's root.
 pub(crate) const STATE_FILE: &str = "state/cast.json";
@@ -20,6 +20,9 @@ const NOTHING_AFTER: Duration = Duration::from_secs(6);
 
 /// How long the worker listens between looks at its requests.
 const LISTEN: Duration = Duration::from_millis(100);
+
+/// How long a wanted scan that has no socket waits before it tries to open one again.
+const RETRY_OPEN: Duration = Duration::from_secs(1);
 
 /// What the worker is asked.
 enum Request {
@@ -52,12 +55,21 @@ struct Worker {
 impl Worker {
     fn run(self) {
         let mut scan: Option<(u64, Scanner)> = None;
+        // The scan the page wants; it has no scanner while Wi-Fi has no address or the socket
+        // would not open, and the worker tries again until the page stops it.
+        let mut wanted: Option<u64> = None;
         loop {
             let request = if scan.is_some() {
                 match self.requests.try_recv() {
                     Ok(request) => Some(request),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => return,
+                }
+            } else if wanted.is_some() {
+                match self.requests.recv_timeout(RETRY_OPEN) {
+                    Ok(request) => Some(request),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             } else {
                 match self.requests.recv() {
@@ -67,13 +79,21 @@ impl Worker {
             };
             match request {
                 Some(Request::Scan { sequence }) => {
+                    wanted = Some(sequence);
                     scan = Self::open(sequence);
                     if scan.is_none() && self.say(sequence, Answer::Unavailable).is_err() {
                         return;
                     }
                 }
-                Some(Request::Stop) => scan = None,
-                None => {}
+                Some(Request::Stop) => {
+                    wanted = None;
+                    scan = None;
+                }
+                None => {
+                    if let (None, Some(sequence)) = (&scan, wanted) {
+                        scan = Self::open(sequence);
+                    }
+                }
             }
             let Some((sequence, scanner)) = &mut scan else {
                 continue;
@@ -311,7 +331,10 @@ impl Cast {
             }
             changed = true;
             match reply.answer {
-                Answer::Devices(devices) => self.found = devices,
+                Answer::Devices(devices) => {
+                    self.found = devices;
+                    self.unavailable = false;
+                }
                 Answer::Unavailable => self.unavailable = true,
             }
         }
@@ -349,6 +372,10 @@ impl Runtime {
             );
         self.cast.follow(wanted);
         self.cast.collect();
+        if !online {
+            // Receivers heard on a network the player has left cannot be reached.
+            self.cast.found.clear();
+        }
         let scanning = self.cast.scan.as_ref().map(|scan| scan.started.elapsed());
         // Nothing to look with counts as a scan that found nothing, at once.
         let scanning = scanning.map(|elapsed| {
@@ -569,6 +596,28 @@ mod tests {
         cast.follow(false);
         assert!(replies_tx.send(said(2, Vec::new())).is_ok());
         assert!(!cast.collect());
+        assert_eq!(cast.found.len(), 1);
+    }
+
+    #[test]
+    fn devices_after_an_unavailable_scan_clear_it() {
+        let dir = std::env::temp_dir().join(format!("reborn-cast-retry-{}", std::process::id()));
+        let (replies_tx, replies) = channel();
+        let mut cast = cast_in(&dir);
+        cast.replies = replies;
+        cast.follow(true);
+        let said = |answer| Reply {
+            sequence: 1,
+            answer,
+        };
+        assert!(replies_tx.send(said(Answer::Unavailable)).is_ok());
+        assert!(cast.collect());
+        assert!(cast.unavailable);
+        // The worker opened its socket on a retry and heard a receiver.
+        let heard = vec![found("a", "Den", Kind::AirPlay1)];
+        assert!(replies_tx.send(said(Answer::Devices(heard))).is_ok());
+        assert!(cast.collect());
+        assert!(!cast.unavailable);
         assert_eq!(cast.found.len(), 1);
     }
 

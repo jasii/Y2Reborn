@@ -102,6 +102,11 @@ impl Served {
         }
     }
 
+    /// Whether the song is a server stream (a file has byte ranges of its own).
+    pub fn is_stream(&self) -> bool {
+        matches!(self.source, Source::Stream { .. })
+    }
+
     /// Whether the song can be started part of the way in with `?t=`: a Navidrome stream the
     /// server transcodes (`timeOffset` is for transcoded streams only; the original file has
     /// no ranges here either).
@@ -184,6 +189,15 @@ impl Server {
         if let Ok(mut files) = self.files.lock() {
             files.insert(entry, song);
         }
+    }
+
+    /// Whether the song of `entry` is a server stream (not a file of the player).
+    pub fn is_stream(&self, entry: u64) -> bool {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(&entry).map(Served::is_stream))
+            .unwrap_or(false)
     }
 
     /// Whether the song of `entry` can be started part of the way in (see

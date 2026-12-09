@@ -9,6 +9,7 @@ use reborn_platform::chromecast::{
     Event, Item, Load, Media, PlayerState, Reply, Request, Timing, Worker,
 };
 use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
+use reborn_platform::subsonic::redact;
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -61,9 +62,19 @@ enum AirPlayJob {
 }
 
 enum AirPlayReply {
-    Info { epoch: u64, info: PlaybackInfo },
-    Failed { epoch: u64, why: String },
-    Stopped { epoch: u64 },
+    Info {
+        epoch: u64,
+        info: PlaybackInfo,
+    },
+    /// `fatal` when the session never started (play or photo); a failed command is not.
+    Failed {
+        epoch: u64,
+        why: String,
+        fatal: bool,
+    },
+    Stopped {
+        epoch: u64,
+    },
 }
 
 pub(crate) struct VideoCast {
@@ -143,11 +154,19 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                             active = Some((epoch, client));
                         }
                         Err(why) => {
-                            let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                            let _ = replies.send(AirPlayReply::Failed {
+                                epoch,
+                                why,
+                                fatal: true,
+                            });
                         }
                     },
                     Err(why) => {
-                        let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                        let _ = replies.send(AirPlayReply::Failed {
+                            epoch,
+                            why,
+                            fatal: true,
+                        });
                     }
                 }
             }
@@ -158,18 +177,31 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 port,
                 pairing,
                 jpeg,
-            } => match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
-                Ok(mut client) => {
-                    if let Err(why) = client.show_photo(&jpeg) {
-                        let _ = replies.send(AirPlayReply::Failed { epoch, why });
-                    } else {
-                        active = Some((epoch, client));
+            } => {
+                if let Some((_, mut prev)) = active.take() {
+                    let _ = prev.stop();
+                }
+                match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
+                    Ok(mut client) => {
+                        if let Err(why) = client.show_photo(&jpeg) {
+                            let _ = replies.send(AirPlayReply::Failed {
+                                epoch,
+                                why,
+                                fatal: true,
+                            });
+                        } else {
+                            active = Some((epoch, client));
+                        }
+                    }
+                    Err(why) => {
+                        let _ = replies.send(AirPlayReply::Failed {
+                            epoch,
+                            why,
+                            fatal: true,
+                        });
                     }
                 }
-                Err(why) => {
-                    let _ = replies.send(AirPlayReply::Failed { epoch, why });
-                }
-            },
+            }
             AirPlayJob::Command(cmd) => {
                 let Some((epoch, client)) = active.as_mut() else {
                     continue;
@@ -209,7 +241,11 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     | TransportCommand::Previous => Ok(()),
                 };
                 if let Err(why) = res {
-                    let _ = replies.send(AirPlayReply::Failed { epoch: *epoch, why });
+                    let _ = replies.send(AirPlayReply::Failed {
+                        epoch: *epoch,
+                        why,
+                        fatal: false,
+                    });
                 }
             }
             AirPlayJob::Poll(epoch) => {
@@ -340,10 +376,11 @@ impl Runtime {
         } else {
             None
         };
+        // Switching device stops the film on the old Chromecast too.
         let _ = self
             .video_cast
             .requests
-            .send(Request::Close { stop_app: false });
+            .send(Request::Close { stop_app: true });
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
@@ -386,6 +423,10 @@ impl Runtime {
         } else {
             None
         };
+        let _ = self
+            .video_cast
+            .requests
+            .send(Request::Close { stop_app: true });
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
@@ -400,7 +441,16 @@ impl Runtime {
         });
     }
 
-    pub(crate) fn video_cast_command(&mut self, command: &TransportCommand) {
+    /// Whether `target_id` is the device a cast is currently running on.
+    pub(crate) fn video_cast_is_active(&self, target_id: &str) -> bool {
+        self.video_cast.active_target.as_deref() == Some(target_id)
+    }
+
+    pub(crate) fn video_cast_command(&mut self, target_id: &str, command: &TransportCommand) {
+        if !self.video_cast_is_active(target_id) {
+            self.ui.flash("Nothing playing on that device");
+            return;
+        }
         if self
             .video_cast
             .active_target
@@ -492,6 +542,7 @@ impl Runtime {
                     changed = true;
                 }
                 Event::Failed { message, .. } => {
+                    let message = redact(&message);
                     let kind = match &self.video_cast.source {
                         Some(VideoSource::Plex { .. }) => "plex",
                         Some(VideoSource::Jellyfin { .. }) => "jellyfin",
@@ -525,8 +576,11 @@ impl Runtime {
                     self.sync_remote_ui(info.position_ms * TICKS_PER_MS, dur, info.paused);
                     changed = true;
                 }
-                AirPlayReply::Failed { epoch, why } if epoch == self.video_cast.epoch => {
-                    self.ui.flash(why);
+                AirPlayReply::Failed { epoch, why, fatal } if epoch == self.video_cast.epoch => {
+                    self.ui.flash(redact(&why));
+                    if fatal {
+                        self.clear_remote_ui();
+                    }
                     changed = true;
                 }
                 AirPlayReply::Stopped { epoch } if epoch == self.video_cast.epoch => {
