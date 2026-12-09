@@ -204,7 +204,7 @@ fn test(shared: &Shared, name: &str, ep: &Endpoints, now: Instant) -> (u16, Stri
     }
     let error = tried
         .last()
-        .and_then(|t| t["error"].as_str())
+        .and_then(|t| t.get("error").and_then(Value::as_str))
         .unwrap_or("No address to try")
         .to_owned();
     let reply = json!({ "ok": false, "error": error, "tried": tried });
@@ -213,20 +213,22 @@ fn test(shared: &Shared, name: &str, ep: &Endpoints, now: Instant) -> (u16, Stri
 
 /// What a service answers without signing in, and how to read its version.
 fn probe_request(name: &str) -> (&'static str, fn(&Value) -> Option<String>) {
-    fn text(v: &Value) -> Option<String> {
-        v.as_str().map(str::to_owned)
+    fn text(v: Option<&Value>) -> Option<String> {
+        v.and_then(Value::as_str).map(str::to_owned)
     }
     match name {
-        "plex" => ("/identity", |v| text(&v["MediaContainer"]["version"])),
-        "jellyfin" => ("/System/Info/Public", |v| text(&v["Version"])),
+        "plex" => ("/identity", |v| {
+            text(v.get("MediaContainer").and_then(|m| m.get("version")))
+        }),
+        "jellyfin" => ("/System/Info/Public", |v| text(v.get("Version"))),
         "immich" => ("/api/server/version", |v| {
-            let n = |k: &str| v[k].as_u64();
+            let n = |k: &str| v.get(k).and_then(Value::as_u64);
             Some(format!("{}.{}.{}", n("major")?, n("minor")?, n("patch")?))
         }),
-        "audiobookshelf" => ("/status", |v| text(&v["serverVersion"])),
+        "audiobookshelf" => ("/status", |v| text(v.get("serverVersion"))),
         _ => ("/rest/ping?u=y2&v=1.16.1&c=y2reborn&f=json", |v| {
-            let r = &v["subsonic-response"];
-            text(&r["serverVersion"]).or_else(|| text(&r["version"]))
+            let r = v.get("subsonic-response")?;
+            text(r.get("serverVersion")).or_else(|| text(r.get("version")))
         }),
     }
 }
