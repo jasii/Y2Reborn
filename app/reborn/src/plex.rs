@@ -200,7 +200,7 @@ impl Runtime {
                 let Some(client) = self.plex.client.clone() else {
                     return Ok(());
                 };
-                if target_id.starts_with("cc:") {
+                if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     let (url, ctype, thumb) = client.cast_urls(&item_id);
                     let (title, subtitle, dur) = match self.ui.plex.items.get(&item_id) {
                         Some(reborn_ui::navidrome_browse::Load::Ready(it)) => (
@@ -210,22 +210,24 @@ impl Runtime {
                         ),
                         _ => (String::new(), String::new(), 0),
                     };
-                    self.video_cast_chromecast(
-                        &target_id,
-                        crate::video_cast::VideoLoad {
-                            url,
-                            content_type: ctype,
-                            title,
-                            subtitle,
-                            thumb,
-                            start_ms,
+                    let video = crate::video_cast::VideoLoad {
+                        url,
+                        content_type: ctype,
+                        title,
+                        subtitle,
+                        thumb,
+                        start_ms,
+                        duration_ms: dur,
+                        source: crate::video_cast::VideoSource::Plex {
+                            item_id,
                             duration_ms: dur,
-                            source: crate::video_cast::VideoSource::Plex {
-                                item_id,
-                                duration_ms: dur,
-                            },
                         },
-                    );
+                    };
+                    if target_id.starts_with("ap:") {
+                        self.video_cast_airplay(&target_id, video);
+                    } else {
+                        self.video_cast_chromecast(&target_id, video);
+                    }
                     return Ok(());
                 }
                 let Some(target) = self.plex.companion(&target_id) else {
@@ -240,7 +242,7 @@ impl Runtime {
                 });
             }
             PlexRequest::Command { target_id, command } => {
-                if target_id.starts_with("cc:") {
+                if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     self.video_cast_command(&command);
                     return Ok(());
                 }
@@ -295,15 +297,17 @@ impl Runtime {
                     let mut targets: Vec<CastTarget> =
                         list.iter().map(|c| c.target.clone()).collect();
                     targets.extend(self.chromecast_cast_targets());
+                    targets.extend(self.airplay_cast_targets());
                     self.plex.companions = list;
                     self.ui.plex.apply_clients(Ok(targets));
                 }
                 Reply::Clients(Err(why)) => {
-                    let cc = self.chromecast_cast_targets();
-                    if cc.is_empty() {
+                    let mut extra = self.chromecast_cast_targets();
+                    extra.extend(self.airplay_cast_targets());
+                    if extra.is_empty() {
                         self.ui.plex.apply_clients(Err(why));
                     } else {
-                        self.ui.plex.apply_clients(Ok(cc));
+                        self.ui.plex.apply_clients(Ok(extra));
                     }
                 }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),

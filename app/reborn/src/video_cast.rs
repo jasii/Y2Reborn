@@ -1,15 +1,19 @@
-//! Chromecast video casting controller shared by Jellyfin and Plex.
+//! Chromecast and AirPlay 1/2 video casting controller shared by Jellyfin and Plex.
 
 use crate::Runtime;
 use reborn_core::video_cast::{CastTarget, CastTargetKind, TransportCommand};
+use reborn_platform::airplay_video::{AirPlayVideo, Mode as AirPlayMode, PlaybackInfo};
+use reborn_platform::cast_discovery::Kind;
 use reborn_platform::chromecast::{
     Event, Item, Load, Media, PlayerState, Reply, Request, Timing, Worker,
 };
-use std::net::SocketAddr;
+use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const AIRPLAY_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const TICKS_PER_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,13 +33,38 @@ pub(crate) struct VideoLoad {
     pub source: VideoSource,
 }
 
+enum AirPlayJob {
+    Play {
+        epoch: u64,
+        mode: AirPlayMode,
+        address: Ipv4Addr,
+        port: u16,
+        pairing: Option<Pairing>,
+        url: String,
+        start_ms: u64,
+        duration_ms: u64,
+    },
+    Command(TransportCommand),
+    Poll(u64),
+    Stop,
+}
+
+enum AirPlayReply {
+    Info { epoch: u64, info: PlaybackInfo },
+    Failed { epoch: u64, why: String },
+    Stopped { epoch: u64 },
+}
+
 pub(crate) struct VideoCast {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
+    ap_requests: Sender<AirPlayJob>,
+    ap_replies: Receiver<AirPlayReply>,
     epoch: u64,
     active_target: Option<String>,
     source: Option<VideoSource>,
     last_report: Instant,
+    last_ap_poll: Instant,
     position_ms: u64,
     paused: bool,
 }
@@ -52,15 +81,123 @@ impl VideoCast {
         let _ = std::thread::Builder::new()
             .name("video-cast".into())
             .spawn(move || worker.run());
+        let (ap_tx, ap_rx) = channel();
+        let (ap_rep_tx, ap_rep_rx) = channel();
+        let _ = std::thread::Builder::new()
+            .name("airplay-video".into())
+            .spawn(move || airplay_worker(ap_rx, ap_rep_tx));
         Self {
             requests: req_tx,
             replies: rep_rx,
+            ap_requests: ap_tx,
+            ap_replies: ap_rep_rx,
             epoch: 0,
             active_target: None,
             source: None,
             last_report: Instant::now(),
+            last_ap_poll: Instant::now(),
             position_ms: 0,
             paused: false,
+        }
+    }
+}
+
+fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
+    let mut active: Option<(u64, AirPlayVideo)> = None;
+    let mut paused = false;
+    let mut position_ms = 0u64;
+    while let Ok(job) = jobs.recv() {
+        match job {
+            AirPlayJob::Play {
+                epoch,
+                mode,
+                address,
+                port,
+                pairing,
+                url,
+                start_ms,
+                duration_ms,
+            } => {
+                if let Some((_, mut prev)) = active.take() {
+                    let _ = prev.stop();
+                }
+                match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
+                    Ok(mut client) => match client.play(&url, start_ms, duration_ms) {
+                        Ok(()) => {
+                            paused = false;
+                            position_ms = start_ms;
+                            active = Some((epoch, client));
+                        }
+                        Err(why) => {
+                            let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                        }
+                    },
+                    Err(why) => {
+                        let _ = replies.send(AirPlayReply::Failed { epoch, why });
+                    }
+                }
+            }
+            AirPlayJob::Command(cmd) => {
+                let Some((epoch, client)) = active.as_mut() else {
+                    continue;
+                };
+                let res = match cmd {
+                    TransportCommand::PlayPause => {
+                        paused = !paused;
+                        client.set_rate(!paused)
+                    }
+                    TransportCommand::Play => {
+                        paused = false;
+                        client.set_rate(true)
+                    }
+                    TransportCommand::Pause => {
+                        paused = true;
+                        client.set_rate(false)
+                    }
+                    TransportCommand::Stop => {
+                        let _ = client.stop();
+                        let ep = *epoch;
+                        active = None;
+                        let _ = replies.send(AirPlayReply::Stopped { epoch: ep });
+                        continue;
+                    }
+                    TransportCommand::SeekTicks(ticks) => {
+                        position_ms = ticks / TICKS_PER_MS;
+                        client.scrub(position_ms)
+                    }
+                    TransportCommand::SkipSeconds(delta) => {
+                        position_ms = (i64::try_from(position_ms).unwrap_or(0)
+                            + i64::from(delta) * 1000)
+                            .max(0) as u64;
+                        client.scrub(position_ms)
+                    }
+                    TransportCommand::SetVolume(_)
+                    | TransportCommand::Next
+                    | TransportCommand::Previous => Ok(()),
+                };
+                if let Err(why) = res {
+                    let _ = replies.send(AirPlayReply::Failed { epoch: *epoch, why });
+                }
+            }
+            AirPlayJob::Poll(epoch) => {
+                let Some((cur_ep, client)) = active.as_mut() else {
+                    continue;
+                };
+                if *cur_ep != epoch {
+                    continue;
+                }
+                if let Ok(info) = client.playback_info() {
+                    position_ms = info.position_ms;
+                    paused = info.paused;
+                    let _ = replies.send(AirPlayReply::Info { epoch, info });
+                }
+            }
+            AirPlayJob::Stop => {
+                if let Some((ep, mut prev)) = active.take() {
+                    let _ = prev.stop();
+                    let _ = replies.send(AirPlayReply::Stopped { epoch: ep });
+                }
+            }
         }
     }
 }
@@ -81,6 +218,24 @@ impl Runtime {
             .collect()
     }
 
+    /// Discovered AirPlay 1 & 2 devices formatted as `CastTarget`s (`ap:<id>`).
+    pub(crate) fn airplay_cast_targets(&self) -> Vec<CastTarget> {
+        self.cast
+            .airplays()
+            .into_iter()
+            .map(|d| CastTarget {
+                id: format!("ap:{}", d.id),
+                name: d.name,
+                client: match d.kind {
+                    Kind::AirPlay2 => "AirPlay 2".into(),
+                    _ => "AirPlay 1".into(),
+                },
+                kind: CastTargetKind::AirPlay,
+                supports_volume: false,
+            })
+            .collect()
+    }
+
     /// Start casting a Jellyfin or Plex video URL to a discovered Chromecast (`cc:<id>`).
     pub(crate) fn video_cast_chromecast(&mut self, target_id: &str, video: VideoLoad) {
         let raw_id = target_id.strip_prefix("cc:").unwrap_or(target_id);
@@ -89,6 +244,7 @@ impl Runtime {
             return;
         };
         let addr = SocketAddr::new(std::net::IpAddr::V4(dev.address), dev.port);
+        let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
@@ -129,7 +285,69 @@ impl Runtime {
         });
     }
 
+    /// Start casting a Jellyfin or Plex video URL to an AirPlay 1 or 2 receiver (`ap:<id>`).
+    pub(crate) fn video_cast_airplay(&mut self, target_id: &str, video: VideoLoad) {
+        let raw_id = target_id.strip_prefix("ap:").unwrap_or(target_id);
+        let Some(dev) = self.cast.found_airplay(raw_id) else {
+            self.ui.flash("AirPlay receiver not found — scan again");
+            return;
+        };
+        let mode = match dev.kind {
+            Kind::AirPlay2 => AirPlayMode::AirPlay2,
+            _ => AirPlayMode::AirPlay1,
+        };
+        let port = match dev.kind {
+            Kind::AirPlay2 => dev.port,
+            _ => 7000,
+        };
+        let address = dev.address;
+        let pairing = if mode == AirPlayMode::AirPlay2 {
+            AirPlayStore::load(&self.root).get(raw_id).cloned()
+        } else {
+            None
+        };
+        let _ = self
+            .video_cast
+            .requests
+            .send(Request::Close { stop_app: false });
+        self.video_cast.epoch += 1;
+        let epoch = self.video_cast.epoch;
+        self.video_cast.active_target = Some(target_id.to_owned());
+        self.video_cast.source = Some(video.source);
+        self.video_cast.position_ms = video.start_ms;
+        self.video_cast.paused = false;
+        self.video_cast.last_report = Instant::now();
+        self.video_cast.last_ap_poll = Instant::now();
+
+        let _ = self.video_cast.ap_requests.send(AirPlayJob::Play {
+            epoch,
+            mode,
+            address,
+            port,
+            pairing,
+            url: video.url,
+            start_ms: video.start_ms,
+            duration_ms: video.duration_ms,
+        });
+    }
+
     pub(crate) fn video_cast_command(&mut self, command: &TransportCommand) {
+        if self
+            .video_cast
+            .active_target
+            .as_deref()
+            .is_some_and(|id| id.starts_with("ap:"))
+        {
+            let _ = self
+                .video_cast
+                .ap_requests
+                .send(AirPlayJob::Command(command.clone()));
+            if matches!(command, TransportCommand::Stop) {
+                self.video_cast.active_target = None;
+                self.video_cast.source = None;
+            }
+            return;
+        }
         match command {
             TransportCommand::PlayPause => {
                 if self.video_cast.paused {
@@ -184,18 +402,11 @@ impl Runtime {
                 Event::Status(st) => {
                     self.video_cast.position_ms = st.position_ms;
                     self.video_cast.paused = st.state == PlayerState::Paused;
-                    let ticks = st.position_ms * TICKS_PER_MS;
-                    match &self.video_cast.source {
-                        Some(VideoSource::Jellyfin { .. }) => {
-                            self.ui.jf.remote.position_ticks = ticks;
-                            self.ui.jf.remote.paused = self.video_cast.paused;
-                        }
-                        Some(VideoSource::Plex { .. }) => {
-                            self.ui.plex.remote.position_ticks = ticks;
-                            self.ui.plex.remote.paused = self.video_cast.paused;
-                        }
-                        None => {}
-                    }
+                    self.sync_remote_ui(
+                        st.position_ms * TICKS_PER_MS,
+                        None,
+                        self.video_cast.paused,
+                    );
                     changed = true;
                 }
                 Event::Volume(v) => {
@@ -208,13 +419,7 @@ impl Runtime {
                     changed = true;
                 }
                 Event::Ended { .. } | Event::Lost(_) => {
-                    match &self.video_cast.source {
-                        Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.active = false,
-                        Some(VideoSource::Plex { .. }) => self.ui.plex.remote.active = false,
-                        None => {}
-                    }
-                    self.video_cast.active_target = None;
-                    self.video_cast.source = None;
+                    self.clear_remote_ui();
                     changed = true;
                 }
                 Event::Failed { message, .. } => {
@@ -224,8 +429,41 @@ impl Runtime {
                 Event::Advanced { .. } => {}
             }
         }
+        while let Ok(ap_reply) = self.video_cast.ap_replies.try_recv() {
+            match ap_reply {
+                AirPlayReply::Info { epoch, info } if epoch == self.video_cast.epoch => {
+                    self.video_cast.position_ms = info.position_ms;
+                    self.video_cast.paused = info.paused;
+                    let dur = (info.duration_ms > 0).then_some(info.duration_ms * TICKS_PER_MS);
+                    self.sync_remote_ui(info.position_ms * TICKS_PER_MS, dur, info.paused);
+                    changed = true;
+                }
+                AirPlayReply::Failed { epoch, why } if epoch == self.video_cast.epoch => {
+                    self.ui.flash(why);
+                    changed = true;
+                }
+                AirPlayReply::Stopped { epoch } if epoch == self.video_cast.epoch => {
+                    self.clear_remote_ui();
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
         if changed {
             self.dirty.mark_both();
+        }
+        if self
+            .video_cast
+            .active_target
+            .as_deref()
+            .is_some_and(|id| id.starts_with("ap:"))
+            && self.video_cast.last_ap_poll.elapsed() >= AIRPLAY_POLL_INTERVAL
+        {
+            self.video_cast.last_ap_poll = Instant::now();
+            let _ = self
+                .video_cast
+                .ap_requests
+                .send(AirPlayJob::Poll(self.video_cast.epoch));
         }
         if self.video_cast.active_target.is_some()
             && self.video_cast.last_report.elapsed() >= PROGRESS_REPORT_INTERVAL
@@ -246,5 +484,35 @@ impl Runtime {
                 None => {}
             }
         }
+    }
+
+    fn sync_remote_ui(&mut self, pos_ticks: u64, dur_ticks: Option<u64>, paused: bool) {
+        match &self.video_cast.source {
+            Some(VideoSource::Jellyfin { .. }) => {
+                self.ui.jf.remote.position_ticks = pos_ticks;
+                if let Some(d) = dur_ticks {
+                    self.ui.jf.remote.duration_ticks = d;
+                }
+                self.ui.jf.remote.paused = paused;
+            }
+            Some(VideoSource::Plex { .. }) => {
+                self.ui.plex.remote.position_ticks = pos_ticks;
+                if let Some(d) = dur_ticks {
+                    self.ui.plex.remote.duration_ticks = d;
+                }
+                self.ui.plex.remote.paused = paused;
+            }
+            None => {}
+        }
+    }
+
+    fn clear_remote_ui(&mut self) {
+        match &self.video_cast.source {
+            Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.active = false,
+            Some(VideoSource::Plex { .. }) => self.ui.plex.remote.active = false,
+            None => {}
+        }
+        self.video_cast.active_target = None;
+        self.video_cast.source = None;
     }
 }

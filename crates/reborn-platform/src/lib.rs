@@ -1,3 +1,4 @@
+pub mod airplay_video;
 pub mod allocation_counts;
 pub mod audiobookshelf;
 pub mod audiobookshelf_account;

@@ -220,7 +220,7 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
-                if target_id.starts_with("cc:") {
+                if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     let (url, ctype, thumb) = client.cast_urls(&item_id);
                     let (title, subtitle, dur) = match self.ui.jf.items.get(&item_id) {
                         Some(reborn_ui::navidrome_browse::Load::Ready(it)) => (
@@ -230,19 +230,21 @@ impl Runtime {
                         ),
                         _ => (String::new(), String::new(), 0),
                     };
-                    self.video_cast_chromecast(
-                        &target_id,
-                        crate::video_cast::VideoLoad {
-                            url,
-                            content_type: ctype,
-                            title,
-                            subtitle,
-                            thumb,
-                            start_ms: start_ticks / 10_000,
-                            duration_ms: dur,
-                            source: crate::video_cast::VideoSource::Jellyfin { item_id },
-                        },
-                    );
+                    let video = crate::video_cast::VideoLoad {
+                        url,
+                        content_type: ctype,
+                        title,
+                        subtitle,
+                        thumb,
+                        start_ms: start_ticks / 10_000,
+                        duration_ms: dur,
+                        source: crate::video_cast::VideoSource::Jellyfin { item_id },
+                    };
+                    if target_id.starts_with("ap:") {
+                        self.video_cast_airplay(&target_id, video);
+                    } else {
+                        self.video_cast_chromecast(&target_id, video);
+                    }
                     return Ok(());
                 }
                 let _ = self.jellyfin.jobs.send(Job::Cast {
@@ -253,7 +255,7 @@ impl Runtime {
                 });
             }
             JellyfinRequest::Command { target_id, command } => {
-                if target_id.starts_with("cc:") {
+                if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     self.video_cast_command(&command);
                     return Ok(());
                 }
@@ -298,13 +300,14 @@ impl Runtime {
                 Reply::List(read, res) => self.ui.jf.apply_list(&read, res),
                 Reply::Item(id, res) => self.ui.jf.apply_item(&id, res),
                 Reply::Sessions(res, active) => {
-                    let cc = self.chromecast_cast_targets();
+                    let mut extra = self.chromecast_cast_targets();
+                    extra.extend(self.airplay_cast_targets());
                     let merged = match res {
                         Ok(mut list) => {
-                            list.extend(cc);
+                            list.extend(extra);
                             Ok(list)
                         }
-                        Err(_) if !cc.is_empty() => Ok(cc),
+                        Err(_) if !extra.is_empty() => Ok(extra),
                         Err(e) => Err(e),
                     };
                     self.ui.jf.apply_sessions(merged, active);

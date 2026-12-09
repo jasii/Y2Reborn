@@ -251,6 +251,14 @@ impl Cast {
             .find(|d| d.id == id && d.kind == Kind::Chromecast)
     }
 
+    pub(crate) fn airplays(&self) -> Vec<discovery::CastDevice> {
+        self.found
+            .iter()
+            .filter(|d| matches!(d.kind, Kind::AirPlay1 | Kind::AirPlay2))
+            .cloned()
+            .collect()
+    }
+
     /// `device` is the one last used: listed first from now on, and again after a restart.
     fn remember(&mut self, device: &CastDevice) -> std::io::Result<()> {
         self.last = Some(device.clone());
