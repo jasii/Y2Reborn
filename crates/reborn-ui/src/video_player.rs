@@ -183,6 +183,7 @@ impl Ui {
     pub(crate) fn video_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         if let Some(list) = key.strip_prefix("vp_open:") {
             Self::go(m, Screen::VideoOptions, list);
+            m.navigation.focus = crate::views_video_cast::open_focus(self, m);
             return Effect::None;
         }
         let command = match key {

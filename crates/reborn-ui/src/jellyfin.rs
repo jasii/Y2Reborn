@@ -52,6 +52,32 @@ pub(crate) fn read_key(read: &JellyfinRead) -> String {
     }
 }
 
+/// The read behind a Jellyfin screen: what it asks the server for again on Try Again.
+fn read_for(screen: Screen, filter: &str) -> Option<JellyfinRead> {
+    let key = filter.split('\u{1f}').next()?;
+    match screen {
+        Screen::JellyfinTargets => return Some(JellyfinRead::Sessions),
+        Screen::JellyfinItem => return Some(JellyfinRead::Item(key.to_owned())),
+        _ => {}
+    }
+    let id = |prefix: &str| key.strip_prefix(prefix).map(str::to_owned);
+    match key {
+        "continue" => Some(JellyfinRead::ContinueWatching),
+        "libraries" => Some(JellyfinRead::Libraries),
+        _ => id("lib:")
+            .map(JellyfinRead::Library)
+            .or_else(|| id("series:").map(JellyfinRead::Series))
+            .or_else(|| {
+                let (series_id, season_id) = key.strip_prefix("season:")?.split_once(':')?;
+                Some(JellyfinRead::Season {
+                    series_id: series_id.to_owned(),
+                    season_id: season_id.to_owned(),
+                })
+            })
+            .or_else(|| RecentList::from_key(key).map(JellyfinRead::Recent)),
+    }
+}
+
 impl JellyfinState {
     pub fn apply_list(&mut self, read: &JellyfinRead, result: Result<Vec<MediaItem>, String>) {
         let key = read_key(read);
@@ -156,6 +182,7 @@ impl Ui {
 
     pub(crate) fn jellyfin_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         match key {
+            "jf_retry" => return self.jf_retry(m),
             "jf_continue" => {
                 Self::go(m, Screen::JellyfinList, "continue\u{1f}Continue Watching");
                 return self.jellyfin_ask(JellyfinRead::ContinueWatching);
@@ -280,9 +307,17 @@ impl Ui {
         Effect::None
     }
 
+    /// Try the screen's read again: the list, item or sessions it stands on.
+    fn jf_retry(&mut self, m: &AppModel) -> Effect {
+        match read_for(m.screen, &m.navigation.filter) {
+            Some(read) => self.jellyfin_ask(read),
+            None => Effect::None,
+        }
+    }
+
     fn jf_cast(&mut self, m: &mut AppModel, item_id: &str, start_ticks: u64) -> Effect {
         let Some(target) = self.jf.target.clone() else {
-            self.flash("Pick a Cast Target first");
+            self.flash("Choose a device first");
             Self::go(m, Screen::JellyfinTargets, "");
             return self.jellyfin_ask(JellyfinRead::Sessions);
         };

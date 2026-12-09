@@ -9,7 +9,7 @@ use reborn_core::video_cast::{
     PlexHomeUser, PlexRead, PlexRecent, RecentList, PLEX_SERVERS_ROW,
 };
 use reborn_core::video_player::{Chapter, VideoDetails, VideoService, VideoStream};
-use reborn_core::{AppModel, Screen, VideoView};
+use reborn_core::{AppModel, ConfirmAction, Modal, Screen, VideoView};
 use reborn_ui::immich::SlideshowState;
 use reborn_ui::navidrome_browse::Load;
 use reborn_ui::views_video_cast::{picture_address, poster_address, POSTER_PREFIX};
@@ -24,6 +24,12 @@ type Case = (&'static str, AppModel, Setup);
 
 fn case(name: &'static str, m: AppModel, setup: impl Fn(&mut Ui, &mut AppModel) + 'static) -> Case {
     (name, m, Box::new(setup))
+}
+
+/// Put the focus on the row of the page on screen whose key is `key`.
+fn focus_on(ui: &Ui, m: &mut AppModel, key: &str) {
+    let rows = reborn_ui::pages::page(ui, m, &[]).rows;
+    m.navigation.focus = rows.iter().position(|r| r.key == key).unwrap_or(0);
 }
 
 /// `a/b`: "title" parts of a list's filter.
@@ -388,7 +394,7 @@ fn plex_cases(at: At) -> Vec<Case> {
             |ui, m| {
                 plex_loaded(ui);
                 casting(ui, VideoService::Plex);
-                m.navigation.focus = 13;
+                focus_on(ui, m, "px_remote");
             },
         ),
         case(
@@ -501,6 +507,17 @@ fn plex_cases(at: At) -> Vec<Case> {
                 ui.plex
                     .entries
                     .insert("lib:1".into(), Load::Failed(TIMEOUT.into()));
+            },
+        ),
+        plex_state(
+            at,
+            "100zo-plex-session-ended",
+            Screen::PlexList,
+            &titled("lib:1", "Movies"),
+            |ui| {
+                ui.plex
+                    .entries
+                    .insert("lib:1".into(), Load::Failed("Sign in to Plex first".into()));
             },
         ),
         plex_state(
@@ -754,7 +771,7 @@ fn jellyfin_cases(at: At) -> Vec<Case> {
             |ui, m| {
                 jellyfin_loaded(ui);
                 casting(ui, VideoService::Jellyfin);
-                m.navigation.focus = 9;
+                focus_on(ui, m, "jf_remote");
             },
         ),
         case(
@@ -820,6 +837,18 @@ fn jellyfin_cases(at: At) -> Vec<Case> {
             &titled("lib:1", "Movies"),
             |ui| {
                 ui.jf.entries.insert("lib:1".into(), Load::Loading);
+            },
+        ),
+        jf_state(
+            at,
+            "101zc-jellyfin-session-ended",
+            Screen::JellyfinList,
+            &titled("lib:1", "Movies"),
+            |ui| {
+                ui.jf.entries.insert(
+                    "lib:1".into(),
+                    Load::Failed("Sign in to Jellyfin first".into()),
+                );
             },
         ),
         jf_state(
@@ -1040,6 +1069,9 @@ fn immich_cases(at: At) -> Vec<Case> {
         state("102i-immich-albums-error", "albums", |ui| {
             ui.immich.albums = Load::Failed(TIMEOUT.into());
         }),
+        state("102r-immich-session-ended", "albums", |ui| {
+            ui.immich.albums = Load::Failed("Sign in to Immich first".into());
+        }),
         state("102j-immich-albums-empty", "albums", |ui| {
             ui.immich.albums = Load::Ready(Vec::new());
         }),
@@ -1122,8 +1154,17 @@ fn setup_cases(at: At) -> Vec<Case> {
         }),
         account("105a-plex-account-signed-out", Screen::PlexAccount, |_| {}),
         account("105b-plex-account", Screen::PlexAccount, |ui| {
-            ui.plex.signed_in = true
+            ui.plex.signed_in = true;
+            ui.plex.server_name = "Garage Server".into();
         }),
+        case(
+            "105h-plex-sign-out-confirm",
+            at(Screen::PlexAccount, ""),
+            |ui, m| {
+                ui.plex.signed_in = true;
+                m.navigation.modal = Some(Modal::Confirm(ConfirmAction::PlexSignOut));
+            },
+        ),
         account(
             "105c-jellyfin-account-signed-out",
             Screen::JellyfinAccount,
@@ -1215,9 +1256,11 @@ fn cast_player(ui: &mut Ui, service: VideoService, paused: bool) {
 
 fn video_cases(at: At) -> Vec<Case> {
     let options = |name, filter: &str, f: fn(&mut Ui)| {
-        case(name, at(Screen::VideoOptions, filter), move |ui, _| {
+        case(name, at(Screen::VideoOptions, filter), move |ui, m| {
             cast_player(ui, VideoService::Plex, false);
             f(ui);
+            // Opened as the player opens a list: on the choice now in force.
+            m.navigation.focus = reborn_ui::views_video_cast::open_focus(ui, m);
         })
     };
     vec![

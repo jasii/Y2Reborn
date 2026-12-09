@@ -39,9 +39,10 @@ fn clock_of(ms: u64) -> String {
     }
 }
 
-/// "Ends at 21:40": the local time the video ends at this speed.
+/// "Ends at 21:40": the local time the video ends at this speed. Paused, the time keeps
+/// moving, so it is left out until the video plays again.
 fn ends_at(ui: &Ui, m: &AppModel, v: &VideoPlayer) -> Option<String> {
-    if v.duration_ms == 0 {
+    if v.duration_ms == 0 || v.paused {
         return None;
     }
     let rule = time_zone::rule(m);
@@ -109,7 +110,7 @@ fn done(v: &VideoPlayer) -> f32 {
 }
 
 /// Now Playing while a cast video holds it.
-pub fn player(c: &mut Canvas, ui: &Ui, m: &AppModel) {
+pub fn player(c: &mut Canvas, ui: &Ui, m: &AppModel, interactive: bool) {
     let v = &ui.cast_video;
     let l = &PLAYER;
     components::status_bar(c, ui, m, "", true);
@@ -153,8 +154,7 @@ pub fn player(c: &mut Canvas, ui: &Ui, m: &AppModel) {
         c.text(tx, y, &text::fit(face, &line, tw), face, color::MUTED);
         y += 22.;
     }
-    let icon = if v.paused { Icon::Play } else { Icon::Pause };
-    c.icon(icon, tx + 16., py + ph - 16., 30., color::TEXT);
+    transport(c, ui, (tx, py + ph - 22.), interactive);
     let (bar_x, bar_y, bar_w, bar_h) = l.bar;
     c.rrect(bar_x, bar_y, bar_w, bar_h, bar_h / 2., 0xFFFFFF30);
     let fill = (bar_w * done(v)).max(bar_h);
@@ -171,6 +171,32 @@ pub fn player(c: &mut Canvas, ui: &Ui, m: &AppModel) {
     }
 }
 
+/// The play/pause control at the poster's foot, as Now Playing draws it (a disc with the
+/// icon, wearing the focus), and what the other buttons do beside it.
+fn transport(c: &mut Canvas, ui: &Ui, (x, cy): (f32, f32), interactive: bool) {
+    let v = &ui.cast_video;
+    let at = c.draw.len();
+    c.disc(x + 20., cy, 20., color::TEXT);
+    if interactive {
+        c.mark_focus(at);
+    }
+    let icon = if v.paused {
+        Icon::PlayLarge
+    } else {
+        Icon::PauseLarge
+    };
+    c.icon(icon, x + 21., cy, 20., color::INK);
+    let hint_x = x + 56.;
+    let w = WIDTH - 16. - hint_x;
+    let skip = format!(
+        "Prev {}s \u{b7} Next {}s",
+        crate::video_player::SKIP_BACK_SECS,
+        crate::video_player::SKIP_FORWARD_SECS
+    );
+    c.text_mid(hint_x, cy - 10., w, &skip, Face::R13, color::MUTED);
+    c.text_mid(hint_x, cy + 10., w, "Select for Options", Face::R13, color::MUTED);
+}
+
 /// Home's card beside the menu while a cast video holds Now Playing: its poster, title,
 /// whether it plays, where it is and when it ends. `cx` is the card's centre.
 pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, m: &AppModel, cx: f32, width: f32) {
@@ -178,9 +204,17 @@ pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, m: &AppModel, cx: f32, width: f
     let (pw, ph) = (120., 180.);
     c.glow(cx, 150., 130., 150., 0xFFFFFF14);
     poster(c, ui, v, cx - pw / 2., 52., pw, ph);
+    let tag = format!("Casting to {}", v.target_name);
     c.text_center(
         cx,
-        252. + Face::S15.mid_offset(),
+        244. + Face::R11.mid_offset(),
+        &text::fit(Face::R11, &tag, width),
+        Face::R11,
+        ui.accent(),
+    );
+    c.text_center(
+        cx,
+        263. + Face::S15.mid_offset(),
         &text::fit(Face::S15, &v.title, width),
         Face::S15,
         color::TEXT,
@@ -188,19 +222,19 @@ pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, m: &AppModel, cx: f32, width: f
     let line = text::fit(Face::R11, &state_line(v), width);
     c.text_center(
         cx,
-        272. + Face::R11.mid_offset(),
+        282. + Face::R11.mid_offset(),
         &line,
         Face::R11,
         color::MUTED,
     );
     let (bar_x, bar_w) = (cx - width / 2. + 16., width - 32.);
-    c.rrect(bar_x, 288., bar_w, 4., 2., 0xFFFFFF30);
-    c.rrect(bar_x, 288., (bar_w * done(v)).max(4.), 4., 2., ui.accent());
+    c.rrect(bar_x, 296., bar_w, 4., 2., 0xFFFFFF30);
+    c.rrect(bar_x, 296., (bar_w * done(v)).max(4.), 4., 2., ui.accent());
     if let Some(ends) = ends_at(ui, m, v) {
         let ends = text::fit(Face::R11, &ends, width);
         c.text_center(
             cx,
-            306. + Face::R11.mid_offset(),
+            312. + Face::R11.mid_offset(),
             &ends,
             Face::R11,
             color::MUTED,
@@ -276,9 +310,20 @@ pub fn options_page(ui: &Ui, m: &AppModel) -> Page {
         _ => main_rows(ui, m),
     };
     if rows.is_empty() {
-        return Page::hero(options_title(&m.navigation.filter), "Loading…");
+        let what = options_title(&m.navigation.filter).to_lowercase();
+        return Page::busy("Loading…", format!("Reading {what} from the server."));
     }
     Page::default().with_rows(rows)
+}
+
+/// The row a video options list opens on: the one that is checked (the choice now in
+/// force), else the first.
+pub fn open_focus(ui: &Ui, m: &AppModel) -> usize {
+    options_page(ui, m)
+        .rows
+        .iter()
+        .position(|r| matches!(r.kind, RowKind::Check(true)))
+        .unwrap_or(0)
 }
 
 fn main_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {

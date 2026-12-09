@@ -57,6 +57,27 @@ pub(crate) fn read_key(read: &PlexRead) -> String {
     }
 }
 
+/// The read behind a Plex screen: what it asks the server for again on Try Again.
+fn read_for(screen: Screen, filter: &str) -> Option<PlexRead> {
+    let key = filter.split('\u{1f}').next()?;
+    match screen {
+        Screen::PlexTargets => return Some(PlexRead::Clients),
+        Screen::PlexItem => return Some(PlexRead::Item(key.to_owned())),
+        _ => {}
+    }
+    let id = |prefix: &str| key.strip_prefix(prefix).map(str::to_owned);
+    match key {
+        "continue" => Some(PlexRead::ContinueWatching),
+        "libraries" => Some(PlexRead::Libraries),
+        PLEX_SERVERS_ROW => Some(PlexRead::Servers),
+        _ => id("lib:")
+            .map(PlexRead::Library)
+            .or_else(|| id("children:").map(PlexRead::Children))
+            .or_else(|| id("srvlibs:").map(PlexRead::ServerLibraries))
+            .or_else(|| PlexRecent::from_key(key).map(PlexRead::Recent)),
+    }
+}
+
 impl PlexState {
     pub fn apply_list(&mut self, read: &PlexRead, result: Result<Vec<MediaItem>, String>) {
         let key = read_key(read);
@@ -189,6 +210,7 @@ impl Ui {
                 );
                 return Effect::None;
             }
+            "px_retry" => return self.px_retry(m),
             "pz_open" => return self.plezy_open(m),
             "px_reprobe" => return Effect::Plex(PlexRequest::Reprobe),
             "px_users" => {
@@ -297,6 +319,19 @@ impl Ui {
         Effect::None
     }
 
+    /// Try the screen's read again: the list, item, players or users it stands on.
+    fn px_retry(&mut self, m: &AppModel) -> Effect {
+        let filter = m.navigation.filter.as_str();
+        match (m.screen, read_for(m.screen, filter)) {
+            (Screen::PlexList, None) if filter.split('\u{1f}').next() == Some(USERS_KEY) => {
+                self.plex.users = Some(Load::Loading);
+                Effect::Plex(PlexRequest::Users)
+            }
+            (_, Some(read)) => self.plex_ask(read),
+            _ => Effect::None,
+        }
+    }
+
     /// Switch to a Home user; a protected one first asks for its PIN on the keyboard.
     fn px_switch_user(&mut self, uuid: &str) -> Effect {
         let Some(Load::Ready(list)) = &self.plex.users else {
@@ -321,7 +356,7 @@ impl Ui {
 
     fn px_cast(&mut self, m: &mut AppModel, item_id: &str, start_ms: u64) -> Effect {
         let Some(target) = self.plex.target.clone() else {
-            self.flash("Pick a Cast Target first");
+            self.flash("Choose a device first");
             Self::go(m, Screen::PlexTargets, "");
             return self.plex_ask(PlexRead::Clients);
         };
