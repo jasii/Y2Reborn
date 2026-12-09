@@ -66,6 +66,8 @@ pub struct Settings {
     pub keep_next: u8,
     /// Download new episodes of followed podcasts on Wi-Fi and the charger.
     pub auto_podcasts: bool,
+    /// When a book ends, play the next one of its series, else of a playlist or collection.
+    pub smart_continue: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             download_location: Location::default(),
             keep_next: 0,
             auto_podcasts: false,
+            smart_continue: true,
         }
     }
 }

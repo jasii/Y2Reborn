@@ -600,6 +600,8 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
             "audiobookshelf_keep_next",
             a.keep_next.to_string(),
         ),
+        row("Continue to Next Book", "audiobookshelf_smart_continue", "")
+            .with_kind(RowKind::Toggle(a.smart_continue)),
         row("Auto-download Podcasts", "audiobookshelf_auto_podcasts", "")
             .with_kind(RowKind::Toggle(a.auto_podcasts)),
         row("Sign Out", "confirm:audiobookshelf_sign_out", ""),

@@ -11,8 +11,10 @@
 //! `429` backs the client off for a while. When an alternate address is configured, it is tried
 //! when the main one cannot be reached, and the one that worked is used first from then on.
 
+mod lists;
 mod records;
 
+pub use lists::PlaylistEntry;
 pub use records::*;
 
 use crate::subsonic;

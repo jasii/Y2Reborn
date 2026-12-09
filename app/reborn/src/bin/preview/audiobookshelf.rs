@@ -160,6 +160,7 @@ pub fn library() -> AbsBrowse {
             name: "Road Trip".into(),
             books: 4,
             seconds: 40 * 3600,
+            members: Vec::new(),
         }]),
     );
     let mut ring = book(4);

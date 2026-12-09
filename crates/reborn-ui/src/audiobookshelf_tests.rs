@@ -49,6 +49,7 @@ fn signed_in() -> Ui {
             location: "Internal Storage".into(),
             keep_next: 2,
             auto_podcasts: true,
+            smart_continue: true,
             status: Some("OK, Audiobookshelf 2.26.0".into()),
             busy: false,
         },
@@ -134,6 +135,7 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
             "audiobookshelf_clear_cache",
             "audiobookshelf_location",
             "audiobookshelf_keep_next",
+            "audiobookshelf_smart_continue",
             "audiobookshelf_auto_podcasts",
             "confirm:audiobookshelf_sign_out"
         ]
@@ -143,12 +145,17 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
     assert_eq!(rows[4].secondary, "1 of 2");
     assert_eq!(rows[1].secondary, "None");
     assert_eq!(rows[9].kind, RowKind::Toggle(true));
+    assert_eq!(rows[10].kind, RowKind::Toggle(true));
     for (key, request) in [
         ("audiobookshelf_test", Request::TestConnection),
         ("audiobookshelf_cache_size", Request::NextCacheSize),
         ("audiobookshelf_clear_cache", Request::ClearCache),
         ("audiobookshelf_location", Request::NextLocation),
         ("audiobookshelf_keep_next", Request::NextKeepNext),
+        (
+            "audiobookshelf_smart_continue",
+            Request::ToggleSmartContinue,
+        ),
         ("audiobookshelf_auto_podcasts", Request::ToggleAutoPodcasts),
     ] {
         assert_eq!(

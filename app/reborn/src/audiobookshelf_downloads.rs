@@ -48,6 +48,11 @@ impl Downloads {
         }
     }
 
+    /// Every book of the manifest (whole or not).
+    pub(crate) fn books(&self) -> &[Downloaded] {
+        &self.books
+    }
+
     fn whole(&self, item: &str) -> Option<&Downloaded> {
         self.books
             .iter()

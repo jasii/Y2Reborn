@@ -294,6 +294,15 @@ fn list(ui: &Ui, filter: &str) -> Page {
         "sorts" => return sorts(),
         _ => {}
     }
+    if let Some((kind, item)) = crate::audiobookshelf_lists::addto(filter) {
+        let read = crate::audiobookshelf_lists::list_read(kind);
+        return loaded(ui.abs.entry(&read.key()), |_, data| match data {
+            AbsData::Groups(groups) => Page::rows(crate::audiobookshelf_lists::picker_rows(
+                kind, &item, groups,
+            )),
+            _ => Page::default(),
+        });
+    }
     let Some(read) = AbsRead::from_filter(filter) else {
         return Page::default();
     };
@@ -304,7 +313,11 @@ fn list(ui: &Ui, filter: &str) -> Page {
                     return Page::hero(empty_title(&read), empty_body(&read));
                 }
                 let numbered = matches!(read, AbsRead::Series(_));
-                books.iter().map(|b| book_row(b, numbered)).collect()
+                let mut rows: Vec<Item> = crate::audiobookshelf_lists::play_row(&read, books)
+                    .into_iter()
+                    .collect();
+                rows.extend(books.iter().map(|b| book_row(b, numbered)));
+                rows
             }
             AbsData::Authors(authors) => authors.iter().map(author_row).collect(),
             AbsData::Narrators(names) => names.iter().map(name_row).collect(),
@@ -423,7 +436,7 @@ fn book_facts(page: &AbsBookPage) -> Page {
         })
 }
 
-/// What can be done with a book. Add to Playlist stands here once the playlist step has it.
+/// What can be done with a book.
 fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
     let mut rows = play_rows(&page.book);
     rows.extend(download_rows(ui, &page.book));
@@ -432,6 +445,7 @@ fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
         rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));
     }
     rows.extend(crate::audiobookshelf_bookmarks::page_row(ui, &page.book));
+    rows.extend(crate::audiobookshelf_lists::page_rows(&page.book));
     let finished = page.book.progress.as_ref().is_some_and(|p| p.finished);
     rows.push(if finished {
         row("Mark Not Finished", "abs_unfinish", "")
