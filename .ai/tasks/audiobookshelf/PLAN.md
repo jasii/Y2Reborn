@@ -147,10 +147,10 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | s2 | Account and settings | s1 | merged | audiobookshelf-s2 |
 | s3 | Browse UI | s2 | merged | audiobookshelf-s3 |
 | s4 | Streaming + progress sync | s3 | merged | audiobookshelf-s4 |
-| s5 | Downloads + offline progress | s4 | building | audiobookshelf-s5 |
+| s5 | Downloads + offline progress | s4 | merged | audiobookshelf-s5 |
 | s6 | Bookmarks | s4 | merged | audiobookshelf-s6 |
-| s7 | Podcasts | s5 | todo | |
-| s8 | Playlists, collections, smart continue | s5 | todo | |
+| s7 | Podcasts | s5 | building | audiobookshelf-s7 |
+| s8 | Playlists, collections, smart continue | s5 | building | audiobookshelf-s8 |
 | s9 | Stats | s3 | todo | |
 | s10 | Docs + device qualification | s1-s9 | todo | |
 
@@ -164,3 +164,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 - 2026-12-08 s3 merged. Home entry shows with an account (like Navidrome). Hooks left: Play/Continue/Start Over in pages/abs_browse.rs::book_actions + abs_context_rows (s4); AbsBook.downloaded + Downloaded root row (s5); bookmarks (s6); episode Select (s7); Add to Playlist (s8). Mark Finished is optimistic, no rollback on failure.
 - 2026-12-08 s4 merged. Limits (FORK.md): pause >30 s on a file still arriving restarts its download; seeks refused until the file is whole; episode Select still open (s7). No platform change for Wi-Fi keep-up. s5 and s6 run in parallel.
 - 2026-12-08 s6 merged after 2 checker rounds (offline queue dropped bookmarks on network errors; Test Connection wiped queue; test module lost cfg(test)). Open: a bookmark the server keeps answering 5xx stalls the queue head (retried every 30 s, no cap).
+- 2026-12-08 s5 merged after 2 checker rounds (path traversal via server ino, offline keep_next lost, corrupt JSON silently reset). Downloaded books always play locally; server session not opened. s7 and s8 in parallel, own Docker volumes (shared volume gave stale artifacts).
