@@ -441,6 +441,22 @@ impl Ui {
                 }
                 items
             }
+            Screen::SubWaveStations => {
+                let Some(idx) = key
+                    .and_then(|k| k.strip_prefix("subwave_play:"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
+                    return vec![];
+                };
+                if self.radio.subwave_stations.get(idx).is_none() {
+                    return vec![];
+                }
+                vec![
+                    Item::new("Play", format!("sw_menu_play:{idx}")),
+                    Item::new("Set as Default", format!("sw_menu_default:{idx}")),
+                    Item::new("Remove Station", format!("sw_menu_remove:{idx}")),
+                ]
+            }
             Screen::Queue => self.up_next_menu(m, key),
             Screen::Bluetooth => self.bluetooth_menu(m, key),
             Screen::Wifi => {

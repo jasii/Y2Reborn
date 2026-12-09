@@ -420,7 +420,7 @@ pub(crate) fn run() -> Result<(), String> {
     rt.immich_init_ui();
     rt.immich_import(&jf_root);
     rt.subwave_import();
-    rt.ui.radio.subwave_stations = rt.subwave_stations();
+    rt.sync_subwave_ui();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
         // A skin on a missing SD card or a refused skin falls back to Reborn's

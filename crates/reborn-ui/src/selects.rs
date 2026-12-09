@@ -221,6 +221,27 @@ impl Ui {
                 ));
                 Effect::None
             }
+            "subwave_stations" => {
+                Self::go(m, Screen::SubWaveStations, "");
+                Effect::None
+            }
+            k if k.starts_with("subwave_play:") => {
+                let idx = k["subwave_play:".len()..].parse::<usize>().ok();
+                let Some(station) = idx
+                    .and_then(|i| self.radio.subwave_stations.get(i))
+                    .cloned()
+                else {
+                    return Effect::None;
+                };
+                self.radio.now = Some(station.clone());
+                if m.screen == Screen::SubWaveStations {
+                    Self::back(m);
+                }
+                if m.screen != Screen::SubWave {
+                    Self::go(m, Screen::SubWave, "");
+                }
+                Effect::Radio(RadioRequest::PlayStation(Box::new(station)))
+            }
             "radio_back" => {
                 Self::back(m);
                 Effect::None

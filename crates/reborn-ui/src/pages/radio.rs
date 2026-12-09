@@ -262,8 +262,12 @@ pub(super) fn radio_categories(ui: &Ui) -> Page {
 pub(super) fn subwave(ui: &Ui) -> Page {
     let r = &ui.radio;
     if r.now.as_ref().is_none_or(|now| !now.subwave) {
-        return Page::hero("No SUB/WAVE Station", "Play a SUB/WAVE station first.")
-            .with_rows(radio_back());
+        return Page::hero("SubWave", "Choose a station to start listening.").with_rows(vec![row(
+            "Stations",
+            "subwave_stations",
+            crate::components::count(r.subwave_stations.len(), "station", "stations"),
+        )
+        .with_kind(RowKind::Chevron)]);
     }
     let (title, body) = match (&r.song, &r.segment) {
         (Some((title, artist)), _) => (
@@ -299,10 +303,41 @@ pub(super) fn subwave(ui: &Ui) -> Page {
         };
         rows.push(row("Your name", "subwave_name", name));
     }
+    let current_name = r.now.as_ref().map_or("", |s| s.name.as_str());
+    rows.push(row("Stations", "subwave_stations", current_name).with_kind(RowKind::Chevron));
     Page {
         hero: Some(Hero { title, body }),
         ..Page::rows(rows)
     }
+}
+
+pub(super) fn subwave_stations(ui: &Ui) -> Page {
+    let r = &ui.radio;
+    if r.subwave_stations.is_empty() {
+        return Page::hero(
+            "No SubWave Stations",
+            "Add stations in Settings → Web Setup or copy SubWave.json.",
+        );
+    }
+    let playing = r.now.as_ref().filter(|n| n.subwave).map(|n| n.url.as_str());
+    let default_url = r.subwave_default.as_deref();
+    Page::rows(
+        r.subwave_stations
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let is_playing = playing == Some(s.url.as_str());
+                let is_default = default_url == Some(s.url.as_str());
+                let note = match (is_playing, is_default) {
+                    (true, true) => "Playing · Default".into(),
+                    (true, false) => "Playing".into(),
+                    (false, true) => "Default".into(),
+                    (false, false) => s.codec.clone(),
+                };
+                row(&s.name, &format!("subwave_play:{i}"), note)
+            })
+            .collect(),
+    )
 }
 
 /// Where the song asked of the SUB/WAVE station stands.

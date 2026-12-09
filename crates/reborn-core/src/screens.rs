@@ -90,6 +90,8 @@ pub enum Screen {
     /// The SUB/WAVE station playing: its song, a Like row and (when the station has them on)
     /// Lyrics and Request.
     SubWave,
+    /// Saved SUB/WAVE stations, independent of Radio.
+    SubWaveStations,
     /// The lyrics of the song the SUB/WAVE station has on air, timed by the station's clock.
     SubWaveLyrics,
     /// Where the song requested from a SUB/WAVE station stands.

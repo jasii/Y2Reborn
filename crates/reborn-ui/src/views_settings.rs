@@ -459,7 +459,8 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::RadioStations
         | Screen::RadioCategories
         | Screen::RadioInfo
-        | Screen::SubWave => Mark::Icon(Icon::Broadcast),
+        | Screen::SubWave
+        | Screen::SubWaveStations => Mark::Icon(Icon::Broadcast),
         Screen::NavidromeRoot
         | Screen::NavidromeArtists
         | Screen::NavidromeArtist

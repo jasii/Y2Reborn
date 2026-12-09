@@ -376,6 +376,40 @@ impl Ui {
                 Self::go(m, Screen::SubWave, "");
                 return Effect::None;
             }
+            k if k.starts_with("sw_menu_play:") => {
+                let idx = k["sw_menu_play:".len()..].parse::<usize>().ok();
+                Self::close_modal(m);
+                if let Some(station) = idx
+                    .and_then(|i| self.radio.subwave_stations.get(i))
+                    .cloned()
+                {
+                    self.radio.now = Some(station.clone());
+                    Self::back(m);
+                    if m.screen != Screen::SubWave {
+                        Self::go(m, Screen::SubWave, "");
+                    }
+                    return Effect::Radio(RadioRequest::PlayStation(Box::new(station)));
+                }
+                return Effect::None;
+            }
+            k if k.starts_with("sw_menu_default:") => {
+                let idx = k["sw_menu_default:".len()..].parse::<usize>().ok();
+                Self::close_modal(m);
+                if let Some(station) = idx.and_then(|i| self.radio.subwave_stations.get(i)) {
+                    let url = station.url.clone();
+                    self.radio.subwave_default = Some(url.clone());
+                    return Effect::Radio(RadioRequest::SubWaveSetDefault(url));
+                }
+                return Effect::None;
+            }
+            k if k.starts_with("sw_menu_remove:") => {
+                let idx = k["sw_menu_remove:".len()..].parse::<usize>().ok();
+                Self::close_modal(m);
+                if let Some(station) = idx.and_then(|i| self.radio.subwave_stations.get(i)) {
+                    return Effect::Radio(RadioRequest::SubWaveRemove(station.url.clone()));
+                }
+                return Effect::None;
+            }
             "subwave_open" if station.is_some() => {
                 // The screen is about the station on air: start it unless it already is.
                 let chosen = station.and_then(|i| self.radio.stations.get(i)).cloned();
