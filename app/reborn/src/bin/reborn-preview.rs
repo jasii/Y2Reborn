@@ -19,6 +19,8 @@ mod preview_audiobookshelf_stats;
 mod preview_buttons;
 #[path = "preview/radio.rs"]
 mod preview_radio;
+#[path = "preview/video_servers.rs"]
+mod preview_video_servers;
 #[path = "../skins.rs"]
 mod skins;
 
@@ -2184,6 +2186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     cases.extend(preview_audiobookshelf::cases(at, home_focus));
     cases.extend(preview_audiobookshelf_stats::cases(at));
+    cases.extend(preview_video_servers::cases(at));
     // Streaming playback: Now Playing says where the song comes from, and the menus play.
     fn nd_playing(cached: bool) -> impl Fn(&mut Ui, &mut AppModel) {
         move |ui, m| {
@@ -3324,6 +3327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keys: Vec<u64> = tracks().iter().map(reborn_ui::art_key).collect();
     keys.extend(navidrome_cover_keys());
     keys.extend(preview_audiobookshelf::cover_keys());
+    keys.extend(preview_video_servers::cover_keys());
     keys.push(reborn_core::logo_key(SUBWAVE_COVER));
     let mut home = vec![];
     for (name, mut m, setup) in cases {
