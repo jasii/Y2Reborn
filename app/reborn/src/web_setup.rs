@@ -13,7 +13,7 @@ impl Runtime {
         ServiceStatus {
             navidrome: self.ui.navidrome.signed_in,
             audiobookshelf: self.ui.audiobookshelf.signed_in,
-            subwave: self.ui.radio.stations.iter().any(|s| s.subwave),
+            subwave: !self.ui.radio.subwave_stations.is_empty(),
             jellyfin: self.ui.jf.signed_in,
             plex: self.ui.plex.signed_in,
             immich: self.ui.immich.signed_in,

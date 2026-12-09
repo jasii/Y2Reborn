@@ -5,6 +5,14 @@ use crate::{Action, AppModel, Effect, Screen, Ui};
 use reborn_core::video_cast::{CastTarget, ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
 use std::collections::HashMap;
 
+pub const COVER_PREFIX: &str = "immich:";
+
+/// The thumbnail key and address for an Immich asset (`immich:<asset_id>`).
+pub fn cover_address(asset_id: &str) -> (u64, String) {
+    let address = format!("{COVER_PREFIX}{asset_id}");
+    (reborn_core::logo_key(&address), address)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlideshowState {
     pub active: bool,

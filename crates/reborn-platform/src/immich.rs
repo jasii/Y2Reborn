@@ -161,6 +161,7 @@ impl Client {
                 id: a.id,
                 name: a.album_name,
                 count: a.asset_count,
+                thumb_id: a.album_thumbnail_asset_id,
             })
             .collect())
     }
@@ -216,13 +217,22 @@ impl Client {
             .collect())
     }
 
-    /// Fetch JPEG preview bytes (`size=preview`) for AirPlay `/photo` or local screensaver.
+    /// Fetch JPEG preview bytes (`size=preview`) for AirPlay `/photo`, Chromecast, or screensaver.
     pub fn fetch_preview(&self, asset_id: &str) -> Result<Vec<u8>, Error> {
         let path = format!(
             "/api/assets/{}/thumbnail?size=preview",
             encode_component(asset_id)
         );
         self.send_raw("GET", &path, None, 4 * 1024 * 1024)
+    }
+
+    /// Fetch small JPEG thumbnail bytes (`size=thumbnail`) for UI lists.
+    pub fn fetch_thumb(&self, asset_id: &str) -> Result<Vec<u8>, Error> {
+        let path = format!(
+            "/api/assets/{}/thumbnail?size=thumbnail",
+            encode_component(asset_id)
+        );
+        self.send_raw("GET", &path, None, 1024 * 1024)
     }
 
     /// Preview URL for Chromecast (`CC1AD845`).
@@ -244,6 +254,59 @@ struct AlbumRecord {
     album_name: String,
     #[serde(default)]
     asset_count: u32,
+    #[serde(default)]
+    album_thumbnail_asset_id: Option<String>,
+}
+
+/// Tiny local HTTP server that hosts the current Immich JPEG for Chromecast (`CC1AD845`)
+/// so the receiver doesn't need Immich `x-api-key` headers or HTTPS trust.
+pub struct PhotoHost {
+    port: u16,
+    current: std::sync::Arc<std::sync::Mutex<(u64, Vec<u8>)>>,
+}
+
+impl PhotoHost {
+    pub fn start() -> Result<Self, String> {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|e| format!("Immich photo host bind failed: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let current = std::sync::Arc::new(std::sync::Mutex::new((0u64, Vec::<u8>::new())));
+        let state = std::sync::Arc::clone(&current);
+        std::thread::Builder::new()
+            .name("immich-photo-host".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let bytes = state.lock().map(|g| g.1.clone()).unwrap_or_default();
+                    if bytes.is_empty() {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&bytes);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { port, current })
+    }
+
+    pub fn publish(&self, jpeg: Vec<u8>) -> Option<String> {
+        let ip = crate::share::own_address()?;
+        let mut guard = self.current.lock().ok()?;
+        guard.0 = guard.0.wrapping_add(1);
+        let seq = guard.0;
+        guard.1 = jpeg;
+        Some(format!("http://{ip}:{}/photo-{seq}.jpg", self.port))
+    }
 }
 
 #[derive(Deserialize)]

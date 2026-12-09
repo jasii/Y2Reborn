@@ -256,6 +256,7 @@ impl Runtime {
 
     /// My Stations follows the saved stations when it is on screen.
     fn show_own_stations(&mut self) {
+        self.ui.radio.subwave_stations = self.subwave_stations();
         if self.ui.radio.last_request == Some(reborn_core::RadioRequest::Own) {
             let stations = self.own_stations_list();
             self.ui.radio.set_stations(stations);

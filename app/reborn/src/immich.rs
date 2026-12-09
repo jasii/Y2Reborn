@@ -4,8 +4,9 @@ use crate::Runtime;
 use reborn_core::platform::ChargingState;
 use reborn_core::video_cast::{ImmichAlbum, ImmichAsset, ImmichRead, ImmichRequest};
 use reborn_core::Screen;
-use reborn_platform::immich::{self, Client, Credentials};
-use std::path::Path;
+use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,12 @@ enum Job {
         asset_id: String,
         target_id: String,
     },
+    FetchThumb {
+        client: Client,
+        thumb: u64,
+        asset_id: String,
+        dest: PathBuf,
+    },
 }
 
 enum Reply {
@@ -27,6 +34,10 @@ enum Reply {
     PhotoReady {
         target_id: String,
         jpeg: Result<Vec<u8>, String>,
+    },
+    ThumbReady {
+        thumb: u64,
+        ok: bool,
     },
 }
 
@@ -37,6 +48,8 @@ pub(crate) struct Immich {
     replies: Receiver<Reply>,
     last_slide: Instant,
     charging_active: bool,
+    thumbs_fetching: HashSet<u64>,
+    photo_host: Option<PhotoHost>,
 }
 
 impl Immich {
@@ -57,6 +70,8 @@ impl Immich {
             replies,
             last_slide: Instant::now(),
             charging_active: false,
+            thumbs_fetching: HashSet::new(),
+            photo_host: None,
         }
     }
 }
@@ -87,10 +102,52 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 jpeg: client.fetch_preview(&asset_id).map_err(|e| e.to_string()),
                 target_id,
             },
+            Job::FetchThumb {
+                client,
+                thumb,
+                asset_id,
+                dest,
+            } => {
+                let ok = client.fetch_thumb(&asset_id).is_ok_and(|bytes| {
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let tmp = dest.with_extension("tmp");
+                    std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok()
+                });
+                Reply::ThumbReady { thumb, ok }
+            }
         };
         if replies.send(reply).is_err() {
             break;
         }
+    }
+}
+
+impl Immich {
+    pub(crate) fn thumb(
+        &mut self,
+        cache: &Path,
+        online: bool,
+        thumb: u64,
+        asset_id: &str,
+    ) -> Option<PathBuf> {
+        let dest = cache.join(format!("immich_{thumb:016x}.jpg"));
+        if dest.is_file() {
+            return Some(dest);
+        }
+        if !online || self.thumbs_fetching.contains(&thumb) {
+            return None;
+        }
+        let client = self.client.clone()?;
+        self.thumbs_fetching.insert(thumb);
+        let _ = self.jobs.send(Job::FetchThumb {
+            client,
+            thumb,
+            asset_id: asset_id.to_owned(),
+            dest,
+        });
+        None
     }
 }
 
@@ -184,29 +241,7 @@ impl Runtime {
         let Some(client) = self.immich.client.clone() else {
             return;
         };
-        if target_id.starts_with("cc:") {
-            let url = client.cast_url(asset_id);
-            let title = self
-                .ui
-                .immich
-                .slideshow
-                .assets
-                .get(self.ui.immich.slideshow.index)
-                .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
-            self.video_cast_chromecast(
-                target_id,
-                crate::video_cast::VideoLoad {
-                    url,
-                    content_type: "image/jpeg".into(),
-                    title,
-                    subtitle: "Immich".into(),
-                    thumb: String::new(),
-                    start_ms: 0,
-                    duration_ms: 0,
-                    source: crate::video_cast::VideoSource::Photo,
-                },
-            );
-        } else if target_id.starts_with("ap:") {
+        if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
             let _ = self.immich.jobs.send(Job::FetchPhoto {
                 client,
                 asset_id: asset_id.to_owned(),
@@ -220,8 +255,58 @@ impl Runtime {
             match reply {
                 Reply::Albums(res) => self.ui.immich.apply_albums(res),
                 Reply::Assets(key, res) => self.ui.immich.apply_assets(&key, res),
+                Reply::ThumbReady { thumb, ok } => {
+                    self.immich.thumbs_fetching.remove(&thumb);
+                    if ok {
+                        self.dirty.mark_render();
+                    }
+                    continue;
+                }
                 Reply::PhotoReady { target_id, jpeg } => match jpeg {
-                    Ok(bytes) => self.video_cast_photo_airplay(&target_id, bytes),
+                    Ok(bytes) if target_id.starts_with("ap:") => {
+                        self.video_cast_photo_airplay(&target_id, bytes)
+                    }
+                    Ok(bytes) if target_id.starts_with("cc:") => {
+                        if self.immich.photo_host.is_none() {
+                            match PhotoHost::start() {
+                                Ok(host) => self.immich.photo_host = Some(host),
+                                Err(why) => {
+                                    self.ui.flash(why);
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(url) = self
+                            .immich
+                            .photo_host
+                            .as_ref()
+                            .and_then(|host| host.publish(bytes))
+                        else {
+                            self.ui.flash("No Wi-Fi IP for Chromecast photo");
+                            continue;
+                        };
+                        let title = self
+                            .ui
+                            .immich
+                            .slideshow
+                            .assets
+                            .get(self.ui.immich.slideshow.index)
+                            .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
+                        self.video_cast_chromecast(
+                            &target_id,
+                            crate::video_cast::VideoLoad {
+                                url,
+                                content_type: "image/jpeg".into(),
+                                title,
+                                subtitle: "Immich".into(),
+                                thumb: String::new(),
+                                start_ms: 0,
+                                duration_ms: 0,
+                                source: crate::video_cast::VideoSource::Photo,
+                            },
+                        );
+                    }
+                    Ok(_) => {}
                     Err(why) => self.ui.flash(why),
                 },
             }
