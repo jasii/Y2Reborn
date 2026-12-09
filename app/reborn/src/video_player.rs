@@ -23,7 +23,9 @@ enum Job {
     /// Save the chosen streams on the part, build the stream address and let Plex decide on it.
     PlexLoad {
         client: plex::Client,
+        /// The server's own id, and the id the player knows it by (another server's is scoped).
         item_id: String,
+        shown_id: String,
         part_id: Option<String>,
         options: CastOptions,
         start_ms: u64,
@@ -32,6 +34,8 @@ enum Job {
     PlexDetails {
         client: plex::Client,
         item_id: String,
+        /// Another server: the next and previous episodes' ids carry it.
+        scope: Option<String>,
     },
     JellyfinDetails {
         client: jellyfin::Client,
@@ -40,6 +44,12 @@ enum Job {
     PlexPoster {
         client: plex::Client,
         item_id: String,
+        thumb: u64,
+        dest: PathBuf,
+    },
+    /// A picture by its public address (a Plex Home user's avatar).
+    Picture {
+        url: String,
         thumb: u64,
         dest: PathBuf,
     },
@@ -101,7 +111,7 @@ impl VideoPlayerWork {
         cache: &Path,
         thumb: u64,
         what: &str,
-        clients: (Option<plex::Client>, Option<jellyfin::Client>),
+        clients: (Option<(plex::Client, String)>, Option<jellyfin::Client>),
     ) -> Option<PathBuf> {
         let dest = cache.join(format!("vposter_{thumb:016x}.jpg"));
         if dest.is_file() {
@@ -111,9 +121,14 @@ impl VideoPlayerWork {
             return None;
         }
         let job = match what.split_once(':') {
-            Some(("plex", id)) => clients.0.map(|client| Job::PlexPoster {
+            Some(("plex", _)) => clients.0.map(|(client, item_id)| Job::PlexPoster {
                 client,
-                item_id: id.to_owned(),
+                item_id,
+                thumb,
+                dest,
+            }),
+            Some(("url", url)) if url.starts_with("https://") => Some(Job::Picture {
+                url: url.to_owned(),
                 thumb,
                 dest,
             }),
@@ -148,6 +163,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             Job::PlexLoad {
                 client,
                 item_id,
+                shown_id,
                 part_id,
                 options,
                 start_ms,
@@ -168,15 +184,33 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 }
                 Reply::PlexLoad {
                     seq,
-                    item_id,
+                    item_id: shown_id,
                     start_ms,
                     stream,
                     warning,
                 }
             }
-            Job::PlexDetails { client, item_id } => {
-                Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
-            }
+            Job::PlexDetails {
+                client,
+                item_id,
+                scope,
+            } => Reply::Details(
+                client
+                    .video_details(&item_id)
+                    .map(|mut d| {
+                        if let Some(machine) = scope {
+                            let scoped = |id: String| plex::scoped_id(&machine, &id);
+                            d.next = d.next.map(scoped);
+                            d.previous = d.previous.map(scoped);
+                        }
+                        d
+                    })
+                    .map_err(|e| error_text(&e)),
+            ),
+            Job::Picture { url, thumb, dest } => Reply::Poster {
+                thumb,
+                ok: plex::account::avatar("curl", &url).is_ok_and(|bytes| save(&dest, &bytes)),
+            },
             Job::JellyfinDetails { client, item_id } => {
                 Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
             }
@@ -269,13 +303,15 @@ impl Runtime {
         let fetch_details = v.details.is_none();
         match v.service {
             VideoService::Plex => {
-                let Some(client) = self.plex.client() else {
+                let Some((client, bare_id)) = self.plex.client_for(&item_id) else {
                     return;
                 };
                 if fetch_details {
+                    let scope = plex::split_scoped(&item_id).0.map(str::to_owned);
                     let _ = self.video_player.jobs.send(Job::PlexDetails {
                         client: client.clone(),
-                        item_id: item_id.clone(),
+                        item_id: bare_id.clone(),
+                        scope,
                     });
                 }
                 self.video_player.load_seq += 1;
@@ -286,7 +322,8 @@ impl Runtime {
                     .filter(|p| !p.is_empty());
                 let _ = self.video_player.jobs.send(Job::PlexLoad {
                     client,
-                    item_id,
+                    item_id: bare_id,
+                    shown_id: item_id,
                     part_id,
                     options,
                     start_ms,

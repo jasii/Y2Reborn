@@ -3,7 +3,7 @@
 use crate::navidrome_browse::Load;
 use crate::pages::Page;
 use crate::{AppModel, Item, RowKind, Screen, Ui};
-use reborn_core::video_cast::{ticks_clock, MediaItem, MediaKind};
+use reborn_core::video_cast::{ticks_clock, MediaItem, MediaKind, PlexRecent, PLEX_SERVERS_ROW};
 
 fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<String>) -> Item {
     Item::new(label, key).with_secondary(secondary)
@@ -11,8 +11,8 @@ fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<St
 
 pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
-        Screen::PlexRoot => root(ui),
-        Screen::PlexList => list(ui, &m.navigation.filter),
+        Screen::PlexRoot => root(ui, m),
+        Screen::PlexList => list(ui, m, &m.navigation.filter),
         Screen::PlexItem => item_page(ui, &m.navigation.filter),
         Screen::PlexTargets => targets(ui),
         Screen::PlexRemote => remote(ui),
@@ -20,7 +20,7 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
     }
 }
 
-fn root(ui: &Ui) -> Page {
+fn root(ui: &Ui, m: &AppModel) -> Page {
     let plezy = row("Plezy Remote", "pz_open", "").with_kind(RowKind::Chevron);
     if !ui.plex.signed_in {
         return Page::hero(
@@ -47,11 +47,25 @@ fn root(ui: &Ui) -> Page {
     let mut rows = vec![
         row("Continue Watching", "px_continue", "").with_kind(RowKind::Chevron),
         row("Libraries", "px_libraries", "").with_kind(RowKind::Chevron),
+    ];
+    rows.extend(
+        PlexRecent::ALL
+            .into_iter()
+            .filter(|list| m.settings.plex_row_shown(list.key()))
+            .map(|list| {
+                row(list.title(), format!("px_recent:{}", list.key()), "")
+                    .with_kind(RowKind::Chevron)
+            }),
+    );
+    if m.settings.plex_row_shown(PLEX_SERVERS_ROW) {
+        rows.push(row("Servers", "px_servers", "").with_kind(RowKind::Chevron));
+    }
+    rows.extend([
         row("Cast Target", "px_targets", target_name).with_kind(RowKind::Chevron),
         plezy,
         row("Switch User", "px_users", user).with_kind(RowKind::Chevron),
         row(server, "px_reprobe", &ui.plex.reach),
-    ];
+    ]);
     if ui.plex.remote.active {
         let state = if ui.plex.remote.paused {
             "Paused"
@@ -68,13 +82,43 @@ fn root(ui: &Ui) -> Page {
         );
         rows.push(row("Stop Casting", "px_stop", &ui.plex.remote.target_name));
     }
+    rows.push(row("Customize", "px_customize", "").with_kind(RowKind::Chevron));
     Page::rows(rows)
 }
 
-fn list(ui: &Ui, filter: &str) -> Page {
+/// Which rows the Plex main screen shows: a switch each.
+fn customize(m: &AppModel) -> Page {
+    let lists = PlexRecent::ALL.into_iter().map(|l| (l.key(), l.title()));
+    let rows = lists
+        .chain(std::iter::once((PLEX_SERVERS_ROW, "Servers")))
+        .map(|(key, title)| {
+            let on = m.settings.plex_row_shown(key);
+            row(title, format!("px_show:{key}"), "").with_kind(RowKind::Toggle(on))
+        })
+        .collect();
+    Page::rows(rows)
+}
+
+/// The account's other servers: each opens its libraries.
+fn servers(items: &[MediaItem]) -> Page {
+    Page::rows(
+        items
+            .iter()
+            .map(|s| {
+                let key = format!("px_server:{}\u{1f}{}", s.id, s.title);
+                row(&s.title, key, &s.subtitle).with_kind(RowKind::Chevron)
+            })
+            .collect(),
+    )
+}
+
+fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     let key = filter.split('\u{1f}').next().unwrap_or(filter);
     if key == crate::plex::USERS_KEY {
         return users(ui);
+    }
+    if key == crate::plex::CUSTOMIZE_KEY {
+        return customize(m);
     }
     match ui.plex.entries.get(key) {
         None | Some(Load::Loading) => Page::hero("Loading…", "Asking the Plex server."),
@@ -82,6 +126,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
         Some(Load::Ready(items)) if items.is_empty() => {
             Page::hero("Nothing Here", "This list is empty.")
         }
+        Some(Load::Ready(items)) if key == PLEX_SERVERS_ROW => servers(items),
         Some(Load::Ready(items)) => Page::rows(items.iter().map(media_row).collect()),
     }
 }

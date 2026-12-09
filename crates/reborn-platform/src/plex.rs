@@ -16,6 +16,7 @@ use std::time::Duration;
 
 pub mod account;
 mod connections;
+mod recent;
 mod video;
 pub use connections::{probe, Connection, Reach};
 pub use reborn_core::video_player::CastOptions;
@@ -583,6 +584,12 @@ struct MetadataRecord {
     duration: Option<u64>,
     #[serde(default)]
     view_offset: Option<u64>,
+    #[serde(default)]
+    parent_title: String,
+    #[serde(default)]
+    added_at: Option<i64>,
+    #[serde(default)]
+    originally_available_at: String,
 }
 
 impl MetadataRecord {
@@ -606,6 +613,7 @@ impl MetadataRecord {
                 }
             }
             MediaKind::Movie => self.year.map(|y| y.to_string()).unwrap_or_default(),
+            MediaKind::Series if self.media_type == "album" => self.parent_title,
             _ => String::new(),
         };
         MediaItem {
@@ -862,6 +870,19 @@ fn find_import_file(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// An id from a server other than the signed-in one carries that server: `@<machine>/<id>`.
+pub fn scoped_id(machine: &str, id: &str) -> String {
+    format!("@{machine}/{id}")
+}
+
+/// The server an id names (`None`: the signed-in one) and the server's own id.
+pub fn split_scoped(id: &str) -> (Option<&str>, &str) {
+    match id.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
+        Some((machine, bare)) if !machine.is_empty() => (Some(machine), bare),
+        _ => (None, id),
+    }
 }
 
 fn trim_slash(s: &str) -> String {

@@ -89,6 +89,7 @@ mod views_library;
 mod views_navidrome;
 mod views_playing;
 mod views_playlists;
+mod views_plex;
 mod views_queue;
 mod views_quick;
 mod views_radio;

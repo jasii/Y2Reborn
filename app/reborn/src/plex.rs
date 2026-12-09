@@ -8,6 +8,7 @@ use reborn_core::video_cast::{
 use reborn_core::Screen;
 use reborn_platform::plex::{self, account, Client, CompanionClient, Credentials, Reach};
 use reborn_platform::subsonic::redact;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -17,9 +18,20 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const REPROBE_GAP: Duration = Duration::from_secs(30);
 
 enum Job {
+    /// `scope`: the other server the read is on, whose ids the answer carries.
     Browse {
         client: Client,
         read: PlexRead,
+        scope: Option<String>,
+    },
+    /// The account's servers other than `home`.
+    Servers {
+        account_token: String,
+        home: String,
+    },
+    /// Probe another server's connections, then list its libraries.
+    OpenServer {
+        creds: Box<Credentials>,
     },
     Cast {
         client: Client,
@@ -77,6 +89,13 @@ enum Reply {
         chosen: Option<(String, Reach)>,
     },
     Users(Result<Vec<PlexHomeUser>, String>),
+    Servers(Result<Vec<account::Server>, String>),
+    /// Another server answered (or not): its client and libraries.
+    Opened {
+        machine: String,
+        client: Option<Client>,
+        libraries: Result<Vec<MediaItem>, String>,
+    },
     Switched(Result<Box<Credentials>, String>),
 }
 
@@ -98,6 +117,10 @@ pub(crate) struct Plex {
     /// The Wi-Fi state the last probe ran under.
     last_network: String,
     pub(crate) plezy: crate::plezy::Plezy,
+    /// The account's other servers, as the Servers list last read them.
+    others: Vec<account::Server>,
+    /// Clients for other servers once opened, by machine id.
+    other_clients: HashMap<String, Client>,
 }
 
 impl Plex {
@@ -125,12 +148,21 @@ impl Plex {
             last_probe: None,
             last_network: String::new(),
             plezy: crate::plezy::Plezy::load(root),
+            others: Vec::new(),
+            other_clients: HashMap::new(),
         }
     }
 
-    /// The signed-in server client, for the cast video player's work.
-    pub(crate) fn client(&self) -> Option<Client> {
-        self.client.clone()
+    /// The client for an item id and the server's own id: another server's for a scoped id
+    /// (`plex::scoped_id`), otherwise the signed-in server's.
+    pub(crate) fn client_for(&self, id: &str) -> Option<(Client, String)> {
+        match plex::split_scoped(id) {
+            (Some(machine), bare) => self
+                .other_clients
+                .get(machine)
+                .map(|c| (c.clone(), bare.to_owned())),
+            (None, bare) => self.client.clone().map(|c| (c, bare.to_owned())),
+        }
     }
 
     fn companion(&self, id: &str) -> Option<CompanionClient> {
@@ -141,45 +173,27 @@ impl Plex {
 fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
-            Job::Browse { client, read } => match &read {
-                PlexRead::ContinueWatching => Reply::List(
-                    read,
-                    client
-                        .continue_watching()
-                        .map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Libraries => {
-                    Reply::List(read, client.libraries().map_err(|e| redact(&e.to_string())))
-                }
-                PlexRead::Library(id) => Reply::List(
-                    read.clone(),
-                    client.library_items(id).map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Children(id) => Reply::List(
-                    read.clone(),
-                    client.children(id).map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Search(q) => Reply::List(
-                    read.clone(),
-                    client.search(q).map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::SearchIn { library, query } => Reply::List(
-                    read.clone(),
-                    client
-                        .search_in(query, Some(library))
-                        .map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Item(id) => Reply::Item(
-                    id.clone(),
-                    client.item(id).map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Clients => Reply::Clients(
-                    client
-                        .discover_clients()
-                        .map_err(|e| redact(&e.to_string())),
-                ),
-                PlexRead::Root => continue,
+            Job::Browse {
+                client,
+                read,
+                scope,
+            } => match browse(&client, read, scope.as_deref()) {
+                Some(reply) => reply,
+                None => continue,
             },
+            Job::Servers {
+                account_token,
+                home,
+            } => Reply::Servers(
+                account::servers("curl", &account_token)
+                    .map(|list| {
+                        list.into_iter()
+                            .filter(|s| s.machine_id != home && account::valid_uuid(&s.machine_id))
+                            .collect()
+                    })
+                    .map_err(|e| redact(&e.to_string())),
+            ),
+            Job::OpenServer { creds } => open_server(&creds),
             Job::Cast {
                 client,
                 target,
@@ -244,6 +258,87 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     }
 }
 
+/// One read on a server; `scope` names another server, whose ids the answer then carries.
+fn browse(client: &Client, read: PlexRead, scope: Option<&str>) -> Option<Reply> {
+    let bare = |id: &str| plex::split_scoped(id).1.to_owned();
+    let list = |res: Result<Vec<MediaItem>, plex::Error>| {
+        res.map(|items| match scope {
+            Some(machine) => items.into_iter().map(|i| scoped(machine, i)).collect(),
+            None => items,
+        })
+        .map_err(|e| redact(&e.to_string()))
+    };
+    Some(match &read {
+        PlexRead::ContinueWatching => Reply::List(read, list(client.continue_watching())),
+        PlexRead::Libraries => Reply::List(read, list(client.libraries())),
+        PlexRead::Library(id) => {
+            let res = list(client.library_items(&bare(id)));
+            Reply::List(read, res)
+        }
+        PlexRead::Children(id) => {
+            let res = list(client.children(&bare(id)));
+            Reply::List(read, res)
+        }
+        PlexRead::Search(q) => {
+            let res = list(client.search(q));
+            Reply::List(read, res)
+        }
+        PlexRead::SearchIn { library, query } => {
+            let res = list(client.search_in(query, Some(library)));
+            Reply::List(read, res)
+        }
+        PlexRead::Recent(kind) => {
+            let res = list(client.recent(*kind));
+            Reply::List(read, res)
+        }
+        PlexRead::Item(id) => {
+            let res = client
+                .item(&bare(id))
+                .map(|i| match scope {
+                    Some(machine) => scoped(machine, i),
+                    None => i,
+                })
+                .map_err(|e| redact(&e.to_string()));
+            Reply::Item(id.clone(), res)
+        }
+        PlexRead::Clients => Reply::Clients(
+            client
+                .discover_clients()
+                .map_err(|e| redact(&e.to_string())),
+        ),
+        PlexRead::Root | PlexRead::Servers | PlexRead::ServerLibraries(_) => return None,
+    })
+}
+
+/// An item of another server: its id carries the server.
+fn scoped(machine: &str, mut item: MediaItem) -> MediaItem {
+    item.id = plex::scoped_id(machine, &item.id);
+    item
+}
+
+/// Probe another server's connections and list its libraries.
+fn open_server(creds: &Credentials) -> Reply {
+    let machine = creds.machine_id.clone();
+    let client = Client::from_credentials(creds)
+        .ok()
+        .map(|c| match plex::probe(creds, "curl") {
+            Some((base, reach)) => c.with_base(&base, reach),
+            None => c,
+        });
+    let libraries = match &client {
+        Some(c) => c
+            .libraries()
+            .map(|items| items.into_iter().map(|i| scoped(&machine, i)).collect())
+            .map_err(|e| redact(&e.to_string())),
+        None => Err("This server has no address".to_owned()),
+    };
+    Reply::Opened {
+        machine,
+        client,
+        libraries,
+    }
+}
+
 impl Runtime {
     pub(crate) fn plex_init_ui(&mut self) {
         self.plex_show_account();
@@ -275,6 +370,8 @@ impl Runtime {
         self.plex.probing = false;
         self.plex.probe_stale = true;
         self.plex.last_probe = None;
+        self.plex.others.clear();
+        self.plex.other_clients.clear();
         self.ui.plex.entries.clear();
         self.ui.plex.items.clear();
         self.plex_show_account();
@@ -385,19 +482,14 @@ impl Runtime {
                 let _ = self.plex.jobs.send(Job::Switch { creds, uuid, pin });
                 self.ui.flash("Switching Plex user…");
             }
-            PlexRequest::Browse(read) => {
-                let Some(client) = self.plex.client.clone() else {
-                    self.ui.flash("Sign in to Plex first");
-                    return Ok(());
-                };
-                let _ = self.plex.jobs.send(Job::Browse { client, read });
-            }
+            PlexRequest::Browse(read) => self.plex_browse(read),
             PlexRequest::Cast {
                 item_id,
                 target_id,
                 start_ms,
             } => {
-                let Some(client) = self.plex.client.clone() else {
+                let Some((client, bare_id)) = self.plex.client_for(&item_id) else {
+                    self.ui.flash("Open that server again");
                     return Ok(());
                 };
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
@@ -412,7 +504,7 @@ impl Runtime {
                 let _ = self.plex.jobs.send(Job::Cast {
                     client,
                     target,
-                    item_id,
+                    item_id: bare_id,
                     start_ms,
                 });
             }
@@ -449,6 +541,81 @@ impl Runtime {
         Ok(())
     }
 
+    /// A read on the signed-in server, or on another server for an id that names one.
+    fn plex_browse(&mut self, read: PlexRead) {
+        match &read {
+            PlexRead::Servers => {
+                let Some(creds) = self.plex.creds.as_ref() else {
+                    self.ui.flash("Sign in to Plex first");
+                    return;
+                };
+                let account_token = creds.account_token().to_owned();
+                let home = creds.machine_id.clone();
+                let _ = self.plex.jobs.send(Job::Servers {
+                    account_token,
+                    home,
+                });
+                return;
+            }
+            PlexRead::ServerLibraries(machine) => {
+                let (Some(creds), Some(server)) = (
+                    self.plex.creds.as_ref(),
+                    self.plex.others.iter().find(|s| s.machine_id == *machine),
+                ) else {
+                    let why = "Open Servers again".to_owned();
+                    self.ui.plex.apply_list(&read, Err(why));
+                    return;
+                };
+                let creds = account::credentials_for(server, creds.account_token(), None);
+                let creds = Box::new(creds);
+                let _ = self.plex.jobs.send(Job::OpenServer { creds });
+                return;
+            }
+            _ => {}
+        }
+        let id = match &read {
+            PlexRead::Library(id) | PlexRead::Children(id) | PlexRead::Item(id) => id.as_str(),
+            _ => "",
+        };
+        let scope = plex::split_scoped(id).0.map(str::to_owned);
+        let Some((client, _)) = self.plex.client_for(id) else {
+            let why = if scope.is_some() {
+                "Open that server again"
+            } else {
+                "Sign in to Plex first"
+            };
+            self.ui.flash(why);
+            match read {
+                PlexRead::Item(id) => self.ui.plex.apply_item(&id, Err(why.to_owned())),
+                read => self.ui.plex.apply_list(&read, Err(why.to_owned())),
+            }
+            return;
+        };
+        let _ = self.plex.jobs.send(Job::Browse {
+            client,
+            read,
+            scope,
+        });
+    }
+
+    /// The Servers list arrived: kept for opening, shown as rows.
+    fn plex_servers(&mut self, res: Result<Vec<account::Server>, String>) {
+        let rows = res.map(|list| {
+            let rows = list
+                .iter()
+                .map(|s| MediaItem {
+                    id: s.machine_id.clone(),
+                    title: s.name.clone(),
+                    subtitle: if s.owned { "Owned" } else { "Shared" }.to_owned(),
+                    ..MediaItem::default()
+                })
+                .collect();
+            self.plex.others = list;
+            rows
+        });
+        self.ui.plex.apply_list(&PlexRead::Servers, rows);
+    }
+
     pub(crate) fn plex_report_progress(
         &self,
         item_id: &str,
@@ -456,10 +623,10 @@ impl Runtime {
         duration_ms: u64,
         paused: bool,
     ) {
-        if let Some(client) = self.plex.client.clone() {
+        if let Some((client, item_id)) = self.plex.client_for(item_id) {
             let _ = self.plex.jobs.send(Job::ReportProgress {
                 client,
-                item_id: item_id.to_owned(),
+                item_id,
                 time_ms,
                 duration_ms,
                 paused,
@@ -481,6 +648,18 @@ impl Runtime {
                 }
                 Reply::Probed { generation, chosen } => self.plex_probed(generation, chosen),
                 Reply::Users(res) => self.ui.plex.apply_users(res),
+                Reply::Servers(res) => self.plex_servers(res),
+                Reply::Opened {
+                    machine,
+                    client,
+                    libraries,
+                } => {
+                    if let Some(client) = client {
+                        self.plex.other_clients.insert(machine.clone(), client);
+                    }
+                    let read = PlexRead::ServerLibraries(machine);
+                    self.ui.plex.apply_list(&read, libraries);
+                }
                 Reply::Switched(Ok(creds)) => {
                     if let Err(e) = plex::save_credentials(&self.root, &creds) {
                         self.ui.flash(redact(&e.to_string()));

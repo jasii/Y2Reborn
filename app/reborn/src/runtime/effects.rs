@@ -404,6 +404,10 @@ impl Runtime {
                 self.model.settings.audiobooks_on_home = on;
                 self.checkpoint();
             }
+            Effect::ShowPlexRow(key, on) => {
+                self.model.settings.show_plex_row(&key, on);
+                self.checkpoint();
+            }
             Effect::SetAudiobookSeries(on) => {
                 self.model.settings.audiobook_series = on;
                 self.checkpoint();

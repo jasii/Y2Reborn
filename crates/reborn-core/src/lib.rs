@@ -1381,6 +1381,9 @@ pub struct Settings {
     /// (`HOME_HIDEABLE`; Y2Reborn #52, #55). Now Playing and Settings stay.
     #[serde(default)]
     pub home_hidden: Vec<String>,
+    /// Rows the listener took off the Plex main screen (`PlexRecent` keys and "servers").
+    #[serde(default)]
+    pub plex_hidden: Vec<String>,
     /// Home's places in the listener's order, by key (`home::HOME_PLACES`); empty: standard.
     #[serde(default)]
     pub home_order: Vec<String>,
@@ -1748,6 +1751,7 @@ impl Default for Settings {
             time_zone_auto: None,
             home_pins: Vec::new(),
             home_hidden: Vec::new(),
+            plex_hidden: Vec::new(),
             home_order: Vec::new(),
             playlist_order: Vec::new(),
             scrobble_log: false,
@@ -1833,6 +1837,18 @@ impl Settings {
     /// Whether one of Home's own places (`HOME_HIDEABLE`) stands on Home.
     pub fn home_shows(&self, key: &str) -> bool {
         !self.home_hidden.iter().any(|h| h == key)
+    }
+    /// Whether a row of the Plex main screen shows (all do until hidden).
+    pub fn plex_row_shown(&self, key: &str) -> bool {
+        !self.plex_hidden.iter().any(|h| h == key)
+    }
+    /// Show or hide a row of the Plex main screen; the list stays sorted and without repeats.
+    pub fn show_plex_row(&mut self, key: &str, on: bool) {
+        self.plex_hidden.retain(|h| h != key);
+        if !on && !key.is_empty() {
+            self.plex_hidden.push(key.to_owned());
+            self.plex_hidden.sort();
+        }
     }
     /// Show or hide one of Home's own places; kept in `HOME_HIDEABLE`'s
     /// order, unknown keys are ignored (Now Playing and Settings stay).
@@ -2126,6 +2142,8 @@ pub enum Effect {
     SetAudiobooksOnHome(bool),
     /// Customize > Browsing > Audiobook Series.
     SetAudiobookSeries(bool),
+    /// Show (true) or hide a row of the Plex main screen, by its key.
+    ShowPlexRow(String, bool),
     SetSmoothScrolling(bool),
     /// The playing book's speed (kept for that book).
     SetBookSpeed(u16),
@@ -3143,6 +3161,25 @@ mod tests {
         assert!(old.queue_origin.is_none());
         m.replace_queue(vec![Track::default()], 0).unwrap();
         assert!(m.queue_origin.is_none());
+    }
+
+    #[test]
+    fn plex_rows_hide_and_show_and_persist() {
+        let mut s = Settings::default();
+        assert!(s.plex_row_shown("servers"));
+        s.show_plex_row("servers", false);
+        s.show_plex_row("recent_tv_added", false);
+        s.show_plex_row("servers", false);
+        assert_eq!(s.plex_hidden, ["recent_tv_added", "servers"]);
+        s.show_plex_row("servers", true);
+        assert!(s.plex_row_shown("servers"));
+        let json = serde_json::to_string(&s).expect("json");
+        let back: Settings = serde_json::from_str(&json).expect("back");
+        assert_eq!(back.plex_hidden, ["recent_tv_added"]);
+        assert!(!back.plex_row_shown("recent_tv_added"));
+        for r in crate::video_cast::PlexRecent::ALL {
+            assert_eq!(crate::video_cast::PlexRecent::from_key(r.key()), Some(r));
+        }
     }
 
     #[test]
