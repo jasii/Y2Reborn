@@ -24,6 +24,7 @@ impl Runtime {
             plex: self.ui.plex.signed_in,
             immich: self.ui.immich.signed_in,
             lastfm: self.ui.lastfm.user.is_some(),
+            ssh_key: reborn_platform::wifi_ssh::has_public_keys(),
         }
     }
 
@@ -81,6 +82,7 @@ impl Runtime {
                         Service::Jellyfin => self.jellyfin_import(&import_root),
                         Service::Plex => self.plex_import(&import_root),
                         Service::Immich => self.immich_import(&import_root),
+                        Service::SshKey => self.ui.flash("SSH public key saved"),
                     }
                 }
                 WebSetupEvent::Forget(svc) => match svc {
@@ -104,6 +106,13 @@ impl Runtime {
                     }
                     Service::Immich => {
                         let _ = self.immich_request(reborn_core::video_cast::ImmichRequest::Forget);
+                    }
+                    Service::SshKey => {
+                        if let Err(why) = reborn_platform::wifi_ssh::clear_public_keys() {
+                            self.ui.flash(why);
+                        } else {
+                            self.ui.flash("SSH public keys cleared");
+                        }
                     }
                 },
             }
