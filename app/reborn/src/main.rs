@@ -32,6 +32,7 @@ mod outputs;
 mod performance;
 mod playback;
 mod playlists;
+mod plex;
 mod runtime;
 mod scrobbling;
 mod share;
@@ -379,6 +380,7 @@ struct Runtime {
     /// What plays after the Audiobookshelf book that ends.
     abs_continue: audiobookshelf_continue::AbsContinue,
     jellyfin: jellyfin::Jellyfin,
+    plex: plex::Plex,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

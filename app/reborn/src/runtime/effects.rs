@@ -140,6 +140,7 @@ impl Runtime {
             Effect::Navidrome(request) => self.navidrome_request(request)?,
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
             Effect::Jellyfin(request) => self.jellyfin_request(request)?,
+            Effect::Plex(request) => self.plex_request(request)?,
             Effect::Batch(effects) => {
                 for effect in effects {
                     self.effect(effect)?;

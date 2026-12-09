@@ -395,6 +395,7 @@ fn home_menu_switches_pin_and_unpin_from_library() {
             "home_show:audiobookshelf_library",
             "home_show:subwave_library",
             "home_show:jellyfin_library",
+            "home_show:plex_library",
             "home_show:search"
         ]
     );
@@ -10253,15 +10254,15 @@ fn home_menu_moves_a_place_and_home_follows_its_order() {
         m.navigation.modal.is_none(),
         "no menu: the place is carried"
     );
-    for _ in 0..14 {
+    for _ in 0..15 {
         ui.model_action(&mut m, Action::WheelClockwise(1));
     }
     assert_eq!(
-        keys(&ui, &m)[14],
+        keys(&ui, &m)[15],
         "home_show:music",
         "drawn at its new place"
     );
-    assert_eq!(m.navigation.focus, 14);
+    assert_eq!(m.navigation.focus, 15);
     let Effect::SetHomeOrder(order) = ui.model_action(&mut m, Action::Select) else {
         panic!("Select places it");
     };
