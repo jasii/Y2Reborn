@@ -33,6 +33,13 @@ enum Job {
         client: Client,
         target: CompanionClient,
     },
+    ReportProgress {
+        client: Client,
+        item_id: String,
+        time_ms: u64,
+        duration_ms: u64,
+        paused: bool,
+    },
 }
 
 enum Reply {
@@ -129,6 +136,16 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 }
             }
             Job::Poll { client, target } => Reply::Poll(client.poll_client(&target).ok()),
+            Job::ReportProgress {
+                client,
+                item_id,
+                time_ms,
+                duration_ms,
+                paused,
+            } => {
+                let _ = client.report_progress(&item_id, time_ms, duration_ms, paused);
+                continue;
+            }
         };
         if replies.send(reply).is_err() {
             break;
@@ -180,9 +197,38 @@ impl Runtime {
                 target_id,
                 start_ms,
             } => {
-                let (Some(client), Some(target)) =
-                    (self.plex.client.clone(), self.plex.companion(&target_id))
-                else {
+                let Some(client) = self.plex.client.clone() else {
+                    return Ok(());
+                };
+                if target_id.starts_with("cc:") {
+                    let (url, ctype, thumb) = client.cast_urls(&item_id);
+                    let (title, subtitle, dur) = match self.ui.plex.items.get(&item_id) {
+                        Some(reborn_ui::navidrome_browse::Load::Ready(it)) => (
+                            it.title.clone(),
+                            it.subtitle.clone(),
+                            it.duration_ticks / 10_000,
+                        ),
+                        _ => (String::new(), String::new(), 0),
+                    };
+                    self.video_cast_chromecast(
+                        &target_id,
+                        crate::video_cast::VideoLoad {
+                            url,
+                            content_type: ctype,
+                            title,
+                            subtitle,
+                            thumb,
+                            start_ms,
+                            duration_ms: dur,
+                            source: crate::video_cast::VideoSource::Plex {
+                                item_id,
+                                duration_ms: dur,
+                            },
+                        },
+                    );
+                    return Ok(());
+                }
+                let Some(target) = self.plex.companion(&target_id) else {
                     self.ui.flash("Plex target is no longer available");
                     return Ok(());
                 };
@@ -194,6 +240,10 @@ impl Runtime {
                 });
             }
             PlexRequest::Command { target_id, command } => {
+                if target_id.starts_with("cc:") {
+                    self.video_cast_command(&command);
+                    return Ok(());
+                }
                 let (Some(client), Some(target)) =
                     (self.plex.client.clone(), self.plex.companion(&target_id))
                 else {
@@ -218,17 +268,44 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn plex_report_progress(
+        &self,
+        item_id: &str,
+        time_ms: u64,
+        duration_ms: u64,
+        paused: bool,
+    ) {
+        if let Some(client) = self.plex.client.clone() {
+            let _ = self.plex.jobs.send(Job::ReportProgress {
+                client,
+                item_id: item_id.to_owned(),
+                time_ms,
+                duration_ms,
+                paused,
+            });
+        }
+    }
+
     pub(crate) fn plex_tick(&mut self) {
         while let Ok(reply) = self.plex.replies.try_recv() {
             match reply {
                 Reply::List(read, res) => self.ui.plex.apply_list(&read, res),
                 Reply::Item(id, res) => self.ui.plex.apply_item(&id, res),
                 Reply::Clients(Ok(list)) => {
-                    let targets: Vec<CastTarget> = list.iter().map(|c| c.target.clone()).collect();
+                    let mut targets: Vec<CastTarget> =
+                        list.iter().map(|c| c.target.clone()).collect();
+                    targets.extend(self.chromecast_cast_targets());
                     self.plex.companions = list;
                     self.ui.plex.apply_clients(Ok(targets));
                 }
-                Reply::Clients(Err(why)) => self.ui.plex.apply_clients(Err(why)),
+                Reply::Clients(Err(why)) => {
+                    let cc = self.chromecast_cast_targets();
+                    if cc.is_empty() {
+                        self.ui.plex.apply_clients(Err(why));
+                    } else {
+                        self.ui.plex.apply_clients(Ok(cc));
+                    }
+                }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
                 Reply::CastDone(Ok(())) => {}
                 Reply::Poll(Some(mut remote)) => {

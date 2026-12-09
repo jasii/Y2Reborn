@@ -237,6 +237,20 @@ impl Cast {
             .find(|d| d.id == id && matches!(d.kind, Kind::AirPlay1 | Kind::AirPlay2))
     }
 
+    pub(crate) fn chromecasts(&self) -> Vec<discovery::CastDevice> {
+        self.found
+            .iter()
+            .filter(|d| d.kind == Kind::Chromecast)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn found_chromecast(&self, id: &str) -> Option<&discovery::CastDevice> {
+        self.found
+            .iter()
+            .find(|d| d.id == id && d.kind == Kind::Chromecast)
+    }
+
     /// `device` is the one last used: listed first from now on, and again after a restart.
     fn remember(&mut self, device: &CastDevice) -> std::io::Result<()> {
         self.last = Some(device.clone());
@@ -317,7 +331,11 @@ impl Runtime {
             self.ui.wifi.status,
             WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
         );
-        let wanted = online && self.model.screen == Screen::Cast;
+        let wanted = online
+            && matches!(
+                self.model.screen,
+                Screen::Cast | Screen::JellyfinTargets | Screen::PlexTargets
+            );
         self.cast.follow(wanted);
         self.cast.collect();
         let scanning = self.cast.scan.as_ref().map(|scan| scan.started.elapsed());

@@ -337,6 +337,39 @@ impl Client {
             .collect())
     }
 
+    /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
+    pub fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
+        let base = &self.bases[0];
+        let key = encode_component(rating_key);
+        let tok = encode_component(&self.token);
+        let stream = format!(
+            "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}&protocol=hls&directPlay=1&directStream=1&X-Plex-Token={tok}"
+        );
+        let thumb = format!(
+            "{base}/photo/:/transcode?width=480&height=720&url=%2Flibrary%2Fmetadata%2F{key}%2Fthumb&X-Plex-Token={tok}"
+        );
+        (stream, "application/x-mpegURL".to_owned(), thumb)
+    }
+
+    /// Report playback progress back to Plex (`/:/timeline`) so watch state stays in sync when
+    /// casting to Chromecast or AirPlay.
+    pub fn report_progress(
+        &self,
+        rating_key: &str,
+        time_ms: u64,
+        duration_ms: u64,
+        paused: bool,
+    ) -> Result<(), Error> {
+        let state = if paused { "paused" } else { "playing" };
+        let path = format!(
+            "/:/timeline?ratingKey={}&key={}&state={state}&time={time_ms}&duration={duration_ms}",
+            encode_component(rating_key),
+            encode_component(&format!("/library/metadata/{rating_key}")),
+        );
+        self.send_server("GET", &path)?;
+        Ok(())
+    }
+
     /// Discover Plex Companion & Plezy Companion players from both the server `/clients`
     /// endpoint and LAN GDM UDP broadcast (`32412`).
     pub fn discover_clients(&self) -> Result<Vec<CompanionClient>, Error> {

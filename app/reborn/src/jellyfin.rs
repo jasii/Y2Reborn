@@ -32,6 +32,12 @@ enum Job {
         client: Client,
         target_id: String,
     },
+    ReportProgress {
+        client: Client,
+        item_id: String,
+        position_ticks: u64,
+        paused: bool,
+    },
 }
 
 enum Reply {
@@ -150,6 +156,15 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     .map(|s| s.remote);
                 Reply::Poll(remote)
             }
+            Job::ReportProgress {
+                client,
+                item_id,
+                position_ticks,
+                paused,
+            } => {
+                let _ = client.report_progress(&item_id, position_ticks, paused);
+                continue;
+            }
         };
         if replies.send(reply).is_err() {
             break;
@@ -205,6 +220,31 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
+                if target_id.starts_with("cc:") {
+                    let (url, ctype, thumb) = client.cast_urls(&item_id);
+                    let (title, subtitle, dur) = match self.ui.jf.items.get(&item_id) {
+                        Some(reborn_ui::navidrome_browse::Load::Ready(it)) => (
+                            it.title.clone(),
+                            it.subtitle.clone(),
+                            it.duration_ticks / 10_000,
+                        ),
+                        _ => (String::new(), String::new(), 0),
+                    };
+                    self.video_cast_chromecast(
+                        &target_id,
+                        crate::video_cast::VideoLoad {
+                            url,
+                            content_type: ctype,
+                            title,
+                            subtitle,
+                            thumb,
+                            start_ms: start_ticks / 10_000,
+                            duration_ms: dur,
+                            source: crate::video_cast::VideoSource::Jellyfin { item_id },
+                        },
+                    );
+                    return Ok(());
+                }
                 let _ = self.jellyfin.jobs.send(Job::Cast {
                     client,
                     item_id,
@@ -213,6 +253,10 @@ impl Runtime {
                 });
             }
             JellyfinRequest::Command { target_id, command } => {
+                if target_id.starts_with("cc:") {
+                    self.video_cast_command(&command);
+                    return Ok(());
+                }
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
@@ -232,12 +276,39 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn jellyfin_report_progress(
+        &self,
+        item_id: &str,
+        position_ticks: u64,
+        paused: bool,
+    ) {
+        if let Some(client) = self.jellyfin.client.clone() {
+            let _ = self.jellyfin.jobs.send(Job::ReportProgress {
+                client,
+                item_id: item_id.to_owned(),
+                position_ticks,
+                paused,
+            });
+        }
+    }
+
     pub(crate) fn jellyfin_tick(&mut self) {
         while let Ok(reply) = self.jellyfin.replies.try_recv() {
             match reply {
                 Reply::List(read, res) => self.ui.jf.apply_list(&read, res),
                 Reply::Item(id, res) => self.ui.jf.apply_item(&id, res),
-                Reply::Sessions(res, active) => self.ui.jf.apply_sessions(res, active),
+                Reply::Sessions(res, active) => {
+                    let cc = self.chromecast_cast_targets();
+                    let merged = match res {
+                        Ok(mut list) => {
+                            list.extend(cc);
+                            Ok(list)
+                        }
+                        Err(_) if !cc.is_empty() => Ok(cc),
+                        Err(e) => Err(e),
+                    };
+                    self.ui.jf.apply_sessions(merged, active);
+                }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
                 Reply::CastDone(Ok(())) => {}
                 Reply::Poll(Some(remote)) => self.ui.jf.remote = remote,
