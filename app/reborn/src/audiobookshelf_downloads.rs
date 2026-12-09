@@ -23,6 +23,8 @@ use reborn_ui::audiobookshelf_browse::{
 struct Setup {
     url: String,
     alt_url: Option<String>,
+    /// Typed addresses and headers (a change sets the worker up again).
+    net: reborn_platform::endpoints::Endpoints,
     user_id: String,
     root: PathBuf,
 }
@@ -136,6 +138,7 @@ impl Runtime {
         let now = credentials.as_ref().map(|c| Setup {
             url: c.url.clone(),
             alt_url: c.alt_url.clone(),
+            net: c.net.clone(),
             user_id: c.user_id.clone(),
             root: self.abs_download_root(),
         });

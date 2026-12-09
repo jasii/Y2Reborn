@@ -293,6 +293,7 @@ pub fn credentials_for(
         server_name: server.name.clone(),
         user_uuid: user.map(|u| u.uuid.clone()).unwrap_or_default(),
         user_title: user.map(|u| u.title.clone()).unwrap_or_default(),
+        net: Default::default(),
     }
 }
 
@@ -330,6 +331,8 @@ pub fn switch_user(
         .find(|u| u.uuid == uuid)
         .ok_or_else(|| Error::BadResponse("no such Plex Home user".into()))?;
     let mut next = sign_in_as(curl, &account, &creds.machine_id, &user, pin)?;
+    // The typed addresses and headers belong to the server, not to the user signed in on it.
+    next.net = creds.net.clone();
     if next.connections.is_empty() {
         next.url = trim_slash(&creds.url);
         next.alt_url = creds.alt_url.clone();

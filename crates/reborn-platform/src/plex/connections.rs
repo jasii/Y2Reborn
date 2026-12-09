@@ -83,14 +83,21 @@ fn guess_reach(url: &str) -> Reach {
 /// Every address to try, in probe order: local, remote, relay; the typed URL and alternate
 /// URL join the list where their kind puts them, unless plex.tv already lists them.
 pub(crate) fn candidates(creds: &Credentials) -> Vec<(String, Reach)> {
+    candidates_on(creds, crate::wifi::current_ssid().as_deref())
+}
+
+/// [`candidates`] for a given Wi-Fi name: the typed local address is probed first on its own
+/// Wi-Fi, the typed external ones follow in their order.
+fn candidates_on(creds: &Credentials, ssid: Option<&str>) -> Vec<(String, Reach)> {
     let mut out: Vec<(String, Reach)> = creds
         .connections
         .iter()
         .filter(|c| c.uri.starts_with("http://") || c.uri.starts_with("https://"))
         .map(|c| (trim_slash(&c.uri), Reach::of(c)))
         .collect();
-    let typed = std::iter::once(creds.url.as_str()).chain(creds.alt_url.as_deref());
-    for url in typed.map(trim_slash).filter(|u| !u.is_empty()) {
+    let endpoints = creds.endpoints();
+    let local = endpoints.active_local(ssid);
+    for url in endpoints.ordered(ssid) {
         if !out.iter().any(|(base, _)| *base == url) {
             let reach = guess_reach(&url);
             out.push((url, reach));
@@ -98,6 +105,11 @@ pub(crate) fn candidates(creds: &Credentials) -> Vec<(String, Reach)> {
     }
     // A stable sort keeps plex.tv's own order within each kind.
     out.sort_by_key(|(_, reach)| reach.rank());
+    // The owner said this one is on the home network: it leads there, whatever its address.
+    if let Some(local) = local {
+        out.retain(|(base, _)| *base != local);
+        out.insert(0, (local, Reach::Local));
+    }
     out
 }
 
@@ -153,7 +165,10 @@ fn answers(base: &str, reach: Reach, creds: &Credentials, curl: &str) -> bool {
         format!("X-Plex-Token: {}", creds.token),
         "Accept: application/json".to_owned(),
         format!("X-Plex-Client-Identifier: {}", super::CLIENT_ID),
-    ];
+    ]
+    .into_iter()
+    .chain(creds.endpoints().header_lines())
+    .collect::<Vec<_>>();
     let url = format!("{base}/identity");
     let Ok((http, body)) = curl_exchange::request(
         curl,
@@ -270,5 +285,45 @@ esac"#;
         assert_eq!(chosen.map(|(_, r)| r), Some(Reach::Relay));
         let none = fake_curl(&sandbox("plex-probe-none"), "cat >/dev/null; exit 7");
         assert_eq!(probe(&creds(), &none), None);
+    }
+
+    #[test]
+    fn the_typed_local_address_leads_on_its_wifi_and_external_ones_follow_in_order() {
+        let mut creds = Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        };
+        creds.net.external = vec!["https://one.example".into(), "https://two.example".into()];
+        creds.net.local = Some(crate::endpoints::Local {
+            ssid: "Home".into(),
+            url: "https://nas.example:32400".into(),
+        });
+        let home = candidates_on(&creds, Some("Home"));
+        assert_eq!(home[0], ("https://nas.example:32400".into(), Reach::Local));
+        assert_eq!(home[1].0, "https://one.example");
+        assert_eq!(home[2].0, "https://two.example");
+        let away = candidates_on(&creds, Some("Cafe"));
+        assert_eq!(away.len(), 2);
+        assert_eq!(away[0].0, "https://one.example");
+        creds.net.auto_switch = false;
+        assert_eq!(candidates_on(&creds, Some("Home")).len(), 2);
+    }
+
+    #[test]
+    fn the_probe_sends_the_custom_headers() {
+        let dir = sandbox("plex-probe-headers");
+        let seen = dir.join("seen");
+        let script = format!("cat > '{}'\nprintf '{{}}\\n200'", seen.display());
+        let curl = fake_curl(&dir, &script);
+        let mut creds = creds();
+        creds.machine_id = String::new();
+        creds.net.external = vec!["http://pms.example:32400".into()];
+        creds.net.headers = vec![crate::endpoints::Header {
+            name: "X-Proxy".into(),
+            value: "hdr-secret".into(),
+        }];
+        assert!(probe(&creds, &curl).is_some());
+        let sent = std::fs::read_to_string(&seen).expect("seen");
+        assert!(sent.contains("X-Proxy: hdr-secret"), "{sent}");
     }
 }

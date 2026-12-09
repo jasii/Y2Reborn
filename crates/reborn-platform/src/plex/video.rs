@@ -317,11 +317,13 @@ fn parse_keys(raw: &[u8]) -> Result<Vec<String>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoints::Net;
     use reborn_core::video_player::Quality;
 
     fn client() -> Client {
         Client {
             bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
             token: "tok".into(),
             machine_id: String::new(),
             curl: String::new(),

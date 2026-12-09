@@ -4,6 +4,7 @@
 //! network timeouts stay out of the render thread.
 
 use crate::curl_exchange;
+use crate::endpoints::{Endpoints, ImportNet, Net};
 use crate::subsonic;
 use reborn_core::video_cast::{
     CastTarget, CastTargetKind, MediaItem, MediaKind, RemoteState, TransportCommand,
@@ -59,6 +60,16 @@ pub struct Credentials {
     pub access_token: String,
     #[serde(default)]
     pub username: String,
+    /// Local address, external list and custom headers; `url`/`alt_url` stay for older builds.
+    #[serde(flatten)]
+    pub net: Endpoints,
+}
+
+impl Credentials {
+    /// The settings in use: the typed ones, or the legacy pair of an old file.
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, self.alt_url.as_deref())
+    }
 }
 
 /// Format accepted in `Jellyfin.json` on Internal Storage / SD card.
@@ -75,11 +86,13 @@ struct ImportSpec {
     api_key: String,
     #[serde(default)]
     user_id: String,
+    #[serde(flatten)]
+    net: ImportNet,
 }
 
 #[derive(Clone)]
 pub struct Client {
-    bases: Vec<String>,
+    net: Net,
     user_id: String,
     token: String,
     curl: String,
@@ -87,18 +100,12 @@ pub struct Client {
 
 impl Client {
     pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
-        let mut bases = vec![trim_slash(&creds.url)];
-        if let Some(alt) = &creds.alt_url {
-            let trimmed = trim_slash(alt);
-            if !trimmed.is_empty() && !bases.contains(&trimmed) {
-                bases.push(trimmed);
-            }
-        }
-        if bases[0].is_empty() || creds.access_token.is_empty() || creds.user_id.is_empty() {
+        let net = Net::for_service("jellyfin", creds.endpoints());
+        if net.is_empty() || creds.access_token.is_empty() || creds.user_id.is_empty() {
             return Err(Error::SignInRequired);
         }
         Ok(Self {
-            bases,
+            net,
             user_id: creds.user_id.clone(),
             token: creds.access_token.clone(),
             curl: "curl".to_owned(),
@@ -118,20 +125,28 @@ impl Client {
         password: &str,
         curl: &str,
     ) -> Result<Credentials, Error> {
-        let mut bases = vec![trim_slash(url)];
-        if let Some(alt) = alt_url {
-            let trimmed = trim_slash(alt);
-            if !trimmed.is_empty() && !bases.contains(&trimmed) {
-                bases.push(trimmed);
-            }
-        }
+        Self::sign_in_with(
+            Endpoints::from_legacy(url, alt_url),
+            username,
+            password,
+            curl,
+        )
+    }
+
+    /// `sign_in` for settings with a local address and custom headers.
+    pub fn sign_in_with(
+        net: Endpoints,
+        username: &str,
+        password: &str,
+        curl: &str,
+    ) -> Result<Credentials, Error> {
         let body = serde_json::json!({
             "Username": username,
             "Pw": password,
         })
         .to_string();
         let client = Self {
-            bases: bases.clone(),
+            net: Net::for_service("jellyfin", net.clone()),
             user_id: String::new(),
             token: String::new(),
             curl: curl.to_owned(),
@@ -152,9 +167,11 @@ impl Client {
         }
         let auth: AuthReply =
             serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        let (url, alt_url) = net.legacy_pair();
         Ok(Credentials {
-            url: bases[0].clone(),
-            alt_url: bases.get(1).cloned(),
+            url,
+            alt_url,
+            net: net.for_state(),
             user_id: auth.user.id,
             access_token: auth.access_token,
             username: if auth.user.name.is_empty() {
@@ -178,8 +195,10 @@ impl Client {
 
     fn send_raw(&self, method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, Error> {
         let mut last_err = Error::Network("no server URL".into());
-        let headers = [format!("Authorization: {}", self.auth_header())];
-        for base in &self.bases {
+        let headers = self
+            .net
+            .with_headers(vec![format!("Authorization: {}", self.auth_header())]);
+        for base in &self.net.bases() {
             let url = format!("{base}{path}");
             let reply = curl_exchange::request(
                 &self.curl,
@@ -210,6 +229,7 @@ impl Client {
             if !(200..300).contains(&http) {
                 return Err(Error::Http(http));
             }
+            self.net.good(base);
             return Ok(bytes);
         }
         Err(last_err)
@@ -616,22 +636,22 @@ pub fn import_if_present(
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
     let spec: ImportSpec =
         serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+    let net = spec
+        .net
+        .checked(&spec.url, spec.alt_url.as_deref())
+        .map_err(Error::BadResponse)?;
     let creds = if !spec.api_key.is_empty() && !spec.user_id.is_empty() {
+        let (url, alt_url) = net.legacy_pair();
         Credentials {
-            url: trim_slash(&spec.url),
-            alt_url: spec.alt_url.as_deref().map(trim_slash),
+            url,
+            alt_url,
+            net: net.for_state(),
             user_id: spec.user_id,
             access_token: spec.api_key,
             username: spec.user,
         }
     } else {
-        Client::sign_in(
-            &spec.url,
-            spec.alt_url.as_deref(),
-            &spec.user,
-            &spec.password,
-            curl,
-        )?
+        Client::sign_in_with(net, &spec.user, &spec.password, curl)?
     };
     save_credentials(state, &creds)?;
     let _ = fs::remove_file(&file);
@@ -657,10 +677,6 @@ fn find_import_file(root: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn trim_slash(s: &str) -> String {
-    s.trim().trim_end_matches('/').to_owned()
 }
 
 fn encode_component(s: &str) -> String {
@@ -810,7 +826,7 @@ mod tests {
 
     fn client_with(curl: String) -> Client {
         Client {
-            bases: vec!["http://jf:8096".into()],
+            net: Net::fixed("http://jf:8096"),
             user_id: "u1".into(),
             token: "tok".into(),
             curl,
@@ -886,7 +902,7 @@ mod tests {
     #[test]
     fn cast_urls_ask_for_a_stream_the_default_receiver_plays() {
         let client = Client {
-            bases: vec!["http://jf:8096".into()],
+            net: Net::fixed("http://jf:8096"),
             user_id: String::new(),
             token: "tok".into(),
             curl: String::new(),
@@ -896,5 +912,55 @@ mod tests {
         assert!(url.starts_with("http://jf:8096/Videos/abc/master.m3u8?MediaSourceId=abc&"));
         assert!(url.contains("&VideoCodec=h264&AudioCodec=aac,mp3&"));
         assert!(url.ends_with("&api_key=tok"));
+    }
+
+    #[test]
+    fn typed_addresses_headers_and_old_files() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("jf-net");
+        let seen = dir.join("seen");
+        let script = format!(
+            "cfg=$(cat)\necho \"$cfg\" >> '{}'\n\
+             case \"$cfg\" in *lan.example*) exit 7;; esac\n\
+             printf '{{\"Items\":[]}}\\n200'",
+            seen.display()
+        );
+        let ep = Endpoints {
+            auto_switch: true,
+            local: Some(crate::endpoints::Local {
+                ssid: "Home".into(),
+                url: "http://lan.example:8096".into(),
+            }),
+            external: vec!["http://wan.example".into()],
+            headers: vec![crate::endpoints::Header {
+                name: "X-Proxy".into(),
+                value: "hdr-secret".into(),
+            }],
+        };
+        let client = Client {
+            net: Net::new(ep).with_ssid(std::sync::Arc::new(|| Some("Home".to_owned()))),
+            user_id: "u1".into(),
+            token: "t".into(),
+            curl: fake_curl(&dir, &script),
+        };
+        let _ = client.libraries();
+        let log = fs::read_to_string(&seen).expect("seen");
+        let urls: Vec<&str> = log.lines().filter(|l| l.starts_with("url")).collect();
+        assert!(urls[0].contains("lan.example") && urls[1].contains("wan.example"));
+        assert_eq!(log.matches("X-Proxy: hdr-secret").count(), 2);
+
+        let old: Credentials = serde_json::from_str(
+            r#"{"url":"http://a/","alt_url":"http://b","user_id":"u","access_token":"t"}"#,
+        )
+        .expect("old state");
+        assert_eq!(old.endpoints().ordered(None), ["http://a", "http://b"]);
+        let spec: ImportSpec = serde_json::from_str(
+            r#"{"url":"http://a","user":"u","password":"p","external":["http://z"]}"#,
+        )
+        .expect("import");
+        assert_eq!(
+            spec.net.checked(&spec.url, None).expect("valid").external,
+            ["http://z"]
+        );
     }
 }

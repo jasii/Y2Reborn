@@ -112,6 +112,20 @@ impl Endpoints {
         }
     }
 
+    /// What to store next to `url`/`alt_url`: nothing new when these settings are just that
+    /// pair, so a file that never had typed settings is written as it always was.
+    pub fn for_state(&self) -> Endpoints {
+        if self.local.is_none()
+            && self.headers.is_empty()
+            && self.auto_switch
+            && self.external.len() <= 2
+        {
+            Self::default()
+        } else {
+            self.clone()
+        }
+    }
+
     /// The `url` and `alt_url` an older build reads: the first two external addresses.
     pub fn legacy_pair(&self) -> (String, Option<String>) {
         let mut it = self.external.iter();
@@ -130,7 +144,7 @@ impl Endpoints {
     }
 
     /// Whether the local address applies on `ssid` (exact, case-sensitive).
-    fn local_url(&self, ssid: Option<&str>) -> Option<String> {
+    pub fn active_local(&self, ssid: Option<&str>) -> Option<String> {
         let local = self.local.as_ref().filter(|_| self.auto_switch)?;
         let url = trim_url(&local.url);
         (ssid == Some(local.ssid.as_str()) && !url.is_empty()).then_some(url)
@@ -138,9 +152,26 @@ impl Endpoints {
 
     /// Addresses to try, best first: the local one while on its Wi-Fi, then the external ones.
     pub fn ordered(&self, ssid: Option<&str>) -> Vec<String> {
-        let mut all: Vec<String> = self.local_url(ssid).into_iter().collect();
+        let mut all: Vec<String> = self.active_local(ssid).into_iter().collect();
         all.extend(self.external.iter().cloned());
         Self::clean(all)
+    }
+
+    /// Every address typed, whatever the Wi-Fi: the local one, then the external ones.
+    pub fn all(&self) -> Vec<String> {
+        let local = self.local.iter().map(|l| l.url.clone());
+        Self::clean(local.chain(self.external.iter().cloned()).collect())
+    }
+
+    /// Replace the first two external addresses (`url`, `alt_url`) and keep the others: for the
+    /// device screens that still edit the legacy pair.
+    pub fn set_legacy(&mut self, url: &str, alt_url: Option<&str>) {
+        let kept = self.external.iter().skip(2).cloned();
+        let all = std::iter::once(url.to_owned())
+            .chain(alt_url.map(str::to_owned))
+            .chain(kept)
+            .collect();
+        self.external = Self::clean(all);
     }
 
     /// Which typed address `url` is.
@@ -237,6 +268,21 @@ pub struct ImportNet {
 }
 
 impl ImportNet {
+    /// [`endpoints`](Self::endpoints), refused with a reason when the file used the new fields
+    /// and they don't pass [`Endpoints::validate`]. A file with only `url`/`alt_url` is taken
+    /// as it always was.
+    pub fn checked(&self, url: &str, alt_url: Option<&str>) -> Result<Endpoints, String> {
+        let ep = self.endpoints(url, alt_url);
+        let typed = self.external.is_some()
+            || self.local.is_some()
+            || self.headers.is_some()
+            || self.auto_switch.is_some();
+        if typed {
+            ep.validate()?;
+        }
+        Ok(ep)
+    }
+
     /// The settings an import file means: `external`, when present, wins over `url`/`alt_url`.
     pub fn endpoints(&self, url: &str, alt_url: Option<&str>) -> Endpoints {
         let mut ep = Endpoints::from_legacy(url, alt_url);
@@ -307,6 +353,25 @@ impl Chooser {
     }
 }
 
+/// The chooser of each service, kept for the whole run: a client is rebuilt from its saved
+/// credentials often, and the address that answered last must outlive it. Settings can change
+/// under it safely: an address that is no longer listed is ignored.
+fn chooser_of(service: &str) -> Arc<Chooser> {
+    static CHOOSERS: Mutex<BTreeMap<String, Arc<Chooser>>> = Mutex::new(BTreeMap::new());
+    let mut all = CHOOSERS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(all.entry(service.to_owned()).or_default())
+}
+
+/// The address `service` (`"plex"`, `"jellyfin"`, ...) last answered on, if any.
+pub fn current_address(service: &str) -> Option<String> {
+    chooser_of(service).current()
+}
+
+/// Forget the last good address of `service` (its settings were replaced or removed).
+pub fn forget_address(service: &str) {
+    chooser_of(service).reset();
+}
+
 /// What a client holds: the settings, the shared chooser and where the Wi-Fi name comes from.
 #[derive(Clone)]
 pub struct Net {
@@ -330,6 +395,31 @@ impl Net {
             chooser: Arc::default(),
             ssid: Arc::new(crate::wifi::current_ssid),
         }
+    }
+
+    /// The settings of `service`, sharing that service's chooser with every other client of it.
+    pub fn for_service(service: &str, endpoints: Endpoints) -> Self {
+        // Tests run side by side: each client keeps its own memory there.
+        #[cfg(test)]
+        let _ = service;
+        #[cfg(not(test))]
+        let chooser = chooser_of(service);
+        #[cfg(test)]
+        let chooser = Arc::<Chooser>::default();
+        Self {
+            chooser,
+            ..Self::new(endpoints)
+        }
+    }
+
+    /// Every address typed (for telling whether a URL belongs to this server).
+    pub fn all(&self) -> Vec<String> {
+        self.endpoints.all()
+    }
+
+    /// Whether there is no address to try at all.
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.ordered(None).is_empty() && self.endpoints.local.is_none()
     }
 
     /// One fixed address (a test, or a caller that already chose one).

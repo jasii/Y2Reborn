@@ -66,8 +66,8 @@ If `external` is present it wins over `url`/`alt_url`.
   (fmt, clippy -D warnings, tests in the Docker check image).
 
 ## Steps
-1. [ ] platform: endpoints.rs + wifi::current_ssid + tests
-2. [ ] wire Plex, Jellyfin, Immich, Audiobookshelf clients + credentials migration + import files
+1. [x] platform: endpoints.rs + wifi::current_ssid + tests
+2. [x] wire Plex, Jellyfin, Immich, Audiobookshelf clients + credentials migration + import files
 3. [ ] Navidrome + SubWave endpoints and fallback
 4. [ ] Web Setup: /status, routes, setup.html cards, contract test
 5. [ ] preview fixture / device Info page shows the current address where it shows the server today (check)

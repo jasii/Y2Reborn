@@ -13,13 +13,15 @@ use crate::*;
 use reborn_core::AudiobookshelfRequest;
 use reborn_platform::audiobookshelf::{Client, Credentials, Error, Library};
 use reborn_platform::audiobookshelf_account::{self as account, State};
+use reborn_platform::endpoints::Endpoints;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// One call to the server. Not `Debug`: a sign-in holds the password.
 enum Call {
     SignIn {
-        url: String,
-        alt_url: Option<String>,
+        /// The addresses and headers to sign in with (an import file may carry more than a
+        /// typed `url`/`alt_url`).
+        net: Endpoints,
         user: String,
         password: String,
         /// The import file to delete once the account is saved.
@@ -58,13 +60,12 @@ fn said_ok(version: Option<&str>) -> String {
 fn run(call: Call) -> Result<Found, Error> {
     match call {
         Call::SignIn {
-            url,
-            alt_url,
+            net,
             user,
             password,
             import,
         } => {
-            let (client, authorized) = Client::sign_in(&url, alt_url.as_deref(), &user, &password)?;
+            let (client, authorized) = Client::sign_in_with(net, &user, &password)?;
             Ok(Found {
                 libraries: client.libraries()?,
                 credentials: client.credentials(),
@@ -339,8 +340,7 @@ impl Runtime {
             json!({}),
         );
         self.audiobookshelf.send(Call::SignIn {
-            url: pending.url,
-            alt_url: pending.alt_url,
+            net: pending.net,
             user: pending.user,
             password: pending.password,
             import: Some(pending.file),
@@ -366,8 +366,7 @@ impl Runtime {
                     return Err(OFFLINE.into());
                 }
                 self.audiobookshelf.send(Call::SignIn {
-                    url,
-                    alt_url,
+                    net: Endpoints::from_legacy(&url, alt_url.as_deref()),
                     user,
                     password,
                     import: None,
@@ -377,9 +376,15 @@ impl Runtime {
             AudiobookshelfRequest::SetServer(url) => {
                 let a = &mut self.audiobookshelf;
                 let credentials = a.state.credentials.as_mut().ok_or("Sign in first")?;
-                let previous = std::mem::replace(&mut credentials.url, url);
+                let previous = credentials.clone();
+                credentials.url = url;
+                credentials.net = credentials.endpoints();
+                credentials
+                    .net
+                    .set_legacy(&credentials.url, credentials.alt_url.as_deref());
+                credentials.net = credentials.net.for_state();
                 if let Err(e) = Client::from_credentials(credentials) {
-                    credentials.url = previous;
+                    *credentials = previous;
                     return Err(e.to_string());
                 }
                 self.audiobookshelf_saved("Couldn't save the server")?;
@@ -388,12 +393,15 @@ impl Runtime {
             AudiobookshelfRequest::SetAltServer(url) => {
                 let a = &mut self.audiobookshelf;
                 let credentials = a.state.credentials.as_mut().ok_or("Sign in first")?;
-                let previous = std::mem::replace(
-                    &mut credentials.alt_url,
-                    Some(url.trim().to_owned()).filter(|u| !u.is_empty()),
-                );
+                let previous = credentials.clone();
+                credentials.alt_url = Some(url.trim().to_owned()).filter(|u| !u.is_empty());
+                credentials.net = credentials.endpoints();
+                credentials
+                    .net
+                    .set_legacy(&credentials.url, credentials.alt_url.as_deref());
+                credentials.net = credentials.net.for_state();
                 if let Err(e) = Client::from_credentials(credentials) {
-                    credentials.alt_url = previous;
+                    *credentials = previous;
                     return Err(e.to_string());
                 }
                 self.audiobookshelf_saved("Couldn't save the address")?;

@@ -17,12 +17,13 @@ mod records;
 pub use lists::PlaylistEntry;
 pub use records::*;
 
+use crate::endpoints::{Endpoints, Net};
 use crate::subsonic;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -202,6 +203,16 @@ pub struct Credentials {
     pub user_id: String,
     pub access: String,
     pub refresh: String,
+    /// Local address, external list and custom headers; `url`/`alt_url` stay for older builds.
+    #[serde(flatten)]
+    pub net: Endpoints,
+}
+
+impl Credentials {
+    /// The settings in use: the typed ones, or the legacy pair of an old file.
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, self.alt_url.as_deref())
+    }
 }
 
 impl std::fmt::Debug for Credentials {
@@ -428,10 +439,8 @@ struct Session {
 }
 
 struct Inner {
-    /// The main address, then the alternate one.
-    bases: Vec<String>,
-    /// Index into `bases` that last worked.
-    active: AtomicUsize,
+    /// The addresses to try, in order, and the one that answered last.
+    net: Net,
     session: Mutex<Session>,
     /// Serialises token refreshes: a second caller finds the new token already in place.
     refresh_lock: Mutex<()>,
@@ -450,7 +459,7 @@ pub struct Client {
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
-            .field("base", &self.inner.bases[0])
+            .field("base", &self.base())
             .finish_non_exhaustive()
     }
 }
@@ -588,17 +597,30 @@ impl Client {
     /// An account that is not signed in yet: [`status`](Self::status) and
     /// [`login`](Self::login) work.
     pub fn new(url: &str, alt_url: Option<&str>) -> Result<Client, Error> {
-        let mut bases = vec![clean_base(url)?];
         if let Some(alt) = alt_url.map(str::trim).filter(|a| !a.is_empty()) {
-            let alt = clean_base(alt)?;
-            if alt != bases[0] {
-                bases.push(alt);
-            }
+            clean_base(alt)?;
+        }
+        clean_base(url)?;
+        Client::with_endpoints(Endpoints::from_legacy(url, alt_url))
+    }
+
+    /// [`new`](Self::new) for settings with a local address and custom headers. Every address
+    /// is checked here, before the network is.
+    pub fn with_endpoints(endpoints: Endpoints) -> Result<Client, Error> {
+        let mut endpoints = endpoints;
+        for url in endpoints.external.iter_mut() {
+            *url = clean_base(url)?;
+        }
+        if let Some(local) = endpoints.local.as_mut() {
+            local.url = clean_base(&local.url)?;
+        }
+        let net = Net::for_service("audiobookshelf", endpoints);
+        if net.is_empty() {
+            return Err(Error::InvalidUrl);
         }
         Ok(Client {
             inner: Arc::new(Inner {
-                bases,
-                active: AtomicUsize::new(0),
+                net,
                 session: Mutex::new(Session {
                     user: String::new(),
                     user_id: String::new(),
@@ -614,7 +636,7 @@ impl Client {
 
     /// An account from its stored parts.
     pub fn from_credentials(credentials: &Credentials) -> Result<Client, Error> {
-        let client = Client::new(&credentials.url, credentials.alt_url.as_deref())?;
+        let client = Client::with_endpoints(credentials.endpoints())?;
         {
             let mut session = lock(&client.inner.session);
             session.user = credentials.user.clone();
@@ -635,12 +657,25 @@ impl Client {
         self
     }
 
+    /// Name the Wi-Fi network from `ssid` instead of the supplicant (tests).
+    #[cfg(test)]
+    pub(crate) fn with_ssid(mut self, ssid: crate::endpoints::SsidFn) -> Client {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.net = inner.net.clone().with_ssid(ssid);
+        }
+        self
+    }
+
     /// The tokens as they are now (a refresh changes them): save these after a call.
     pub fn credentials(&self) -> Credentials {
         let session = lock(&self.inner.session);
+        let all = self.inner.net.endpoints();
+        let (url, alt_url) = all.legacy_pair();
+        let net = all.for_state();
         Credentials {
-            url: self.inner.bases[0].clone(),
-            alt_url: self.inner.bases.get(1).cloned(),
+            url,
+            alt_url,
+            net,
             user: session.user.clone(),
             user_id: session.user_id.clone(),
             access: session.access.clone(),
@@ -654,14 +689,8 @@ impl Client {
 
     /// The address that answered last (or the main one).
     pub fn base(&self) -> String {
-        self.inner.bases[self.active()].clone()
-    }
-
-    fn active(&self) -> usize {
-        self.inner
-            .active
-            .load(Ordering::Relaxed)
-            .min(self.inner.bases.len() - 1)
+        let net = &self.inner.net;
+        net.current().unwrap_or_else(|| net.first())
     }
 
     fn access(&self) -> String {
@@ -699,7 +728,7 @@ impl Client {
     // ---- transport
 
     /// The curl config for one call to `base`.
-    fn config(base: &str, request: &Request, access: &str) -> String {
+    fn config(&self, base: &str, request: &Request, access: &str) -> String {
         let mut config = subsonic::config_line("url", &format!("{base}{}", request.path));
         if request.method != "GET" {
             config.push_str(&subsonic::config_line("request", request.method));
@@ -716,6 +745,9 @@ impl Client {
                 &format!("{name}: {value}"),
             ));
         }
+        for header in self.inner.net.headers() {
+            config.push_str(&subsonic::config_line("header", &header));
+        }
         if let Some(body) = &request.body {
             config.push_str(&subsonic::config_line("data-raw", body));
         }
@@ -724,7 +756,7 @@ impl Client {
 
     /// One run of curl against `base`: the HTTP status and body, whatever the status.
     fn exchange(&self, base: &str, request: &Request, access: &str) -> Result<Reply, Error> {
-        let config = Client::config(base, request, access);
+        let config = self.config(base, request, access);
         let mut command = subsonic::curl_command_no_redirects(&self.inner.curl);
         if request.include_headers {
             command.arg("--include");
@@ -780,33 +812,31 @@ impl Client {
 
     /// One call, with the alternate address tried when the main one cannot be reached.
     fn attempt(&self, request: &Request, access: &str) -> Result<Reply, Error> {
-        let count = self.inner.bases.len();
-        let first = self.active();
+        let bases = self.inner.net.bases();
         let mut failure: Option<Error> = None;
-        for step in 0..count {
-            let index = (first + step) % count;
-            match self.exchange(&self.inner.bases[index], request, access) {
+        for (step, base) in bases.iter().enumerate() {
+            match self.exchange(base, request, access) {
                 Ok(reply) => {
-                    self.inner.active.store(index, Ordering::Relaxed);
+                    self.inner.net.good(base);
                     return Ok(reply);
                 }
-                Err(error) if error.is_network() && step + 1 < count => {
+                Err(error) if error.is_network() && step + 1 < bases.len() => {
                     failure.get_or_insert(error);
                 }
-                Err(error) => return Err(self.name_both(error, failure)),
+                Err(error) => return Err(Self::name_both(&bases, error, failure)),
             }
         }
         Err(failure.unwrap_or(Error::Unreachable {
-            address: self.inner.bases[0].clone(),
+            address: bases.first().cloned().unwrap_or_default(),
         }))
     }
 
     /// With two addresses tried, a network error names both.
-    fn name_both(&self, last: Error, first: Option<Error>) -> Error {
+    fn name_both(bases: &[String], last: Error, first: Option<Error>) -> Error {
         if first.is_none() {
             return last;
         }
-        let address = self.inner.bases.join(" and ");
+        let address = bases.join(" and ");
         match last {
             Error::Unreachable { .. } => Error::Unreachable { address },
             Error::Timeout { .. } => Error::Timeout { address },
@@ -979,7 +1009,16 @@ impl Client {
         user: &str,
         password: &str,
     ) -> Result<(Client, Authorize), Error> {
-        let client = Client::new(url, alt_url)?;
+        Client::sign_in_with(Endpoints::from_legacy(url, alt_url), user, password)
+    }
+
+    /// `sign_in` for settings with a local address and custom headers.
+    pub fn sign_in_with(
+        endpoints: Endpoints,
+        user: &str,
+        password: &str,
+    ) -> Result<(Client, Authorize), Error> {
+        let client = Client::with_endpoints(endpoints)?;
         let authorized = client.login(user, password)?;
         Ok((client, authorized))
     }
@@ -1331,7 +1370,7 @@ impl Client {
                 Err(Error::InvalidUrl)
             };
         }
-        let on_this_server = self.inner.bases.iter().any(|base| {
+        let on_this_server = self.inner.net.all().iter().any(|base| {
             path.strip_prefix(base.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
         });
@@ -1389,6 +1428,9 @@ impl Client {
             "header",
             &format!("Authorization: Bearer {access}"),
         ));
+        for header in self.inner.net.headers() {
+            config.push_str(&subsonic::config_line("header", &header));
+        }
         Ok(config)
     }
 

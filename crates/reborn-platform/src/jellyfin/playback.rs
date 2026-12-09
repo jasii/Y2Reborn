@@ -117,6 +117,7 @@ pub(crate) fn merge_next_up(mut resume: Vec<MediaItem>, next_up: Vec<MediaItem>)
 mod tests {
     use super::*;
     use crate::curl_exchange::test_support::{fake_curl, sandbox};
+    use crate::endpoints::Net;
 
     fn report() -> PlaybackReport {
         PlaybackReport {
@@ -137,7 +138,7 @@ mod tests {
         );
         let curl = fake_curl(&dir, &script);
         let client = Client {
-            bases: vec!["http://jf:8096".into()],
+            net: Net::fixed("http://jf:8096"),
             user_id: "u1".into(),
             token: "tok".into(),
             curl,
