@@ -862,8 +862,8 @@ pub fn station_logo(
     initials_tile(c, &station.name, x, y, size);
 }
 
-/// A station without a logo: its initials on a tile tinted from its name.
-pub fn initials_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
+/// A tile tinted from `name`, with a soft light and no text: a picture still loading.
+pub fn tinted_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
     let radius = (size * 0.11).max(4.);
     let key = reborn_core::logo_key(name);
     let tints = [
@@ -886,6 +886,11 @@ pub fn initials_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
         size * 0.6,
         alpha(tint, 0x60),
     );
+}
+
+/// A station without a logo: its initials on a tile tinted from its name.
+pub fn initials_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
+    tinted_tile(c, name, x, y, size);
     // An FM station's tile shows its frequency ("98.1").
     let frequency = name
         .strip_prefix("FM ")

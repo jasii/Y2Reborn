@@ -242,12 +242,10 @@ impl Ui {
 
     pub(crate) fn immich_viewer_action(&mut self, action: Action) -> Option<Effect> {
         match action {
-            Action::NextTrack | Action::WheelClockwise(_) => {
-                Some(Effect::Immich(ImmichRequest::SlideshowNext))
-            }
-            Action::PreviousTrack | Action::WheelCounterClockwise(_) => {
-                Some(Effect::Immich(ImmichRequest::SlideshowPrev))
-            }
+            // The wheel moves the focus over Pause, Next, Previous and Stop Casting;
+            // only the skip buttons change the photo.
+            Action::NextTrack => Some(Effect::Immich(ImmichRequest::SlideshowNext)),
+            Action::PreviousTrack => Some(Effect::Immich(ImmichRequest::SlideshowPrev)),
             Action::PlayPause => {
                 self.immich.slideshow.paused = !self.immich.slideshow.paused;
                 Some(Effect::Immich(ImmichRequest::SlideshowTogglePause))

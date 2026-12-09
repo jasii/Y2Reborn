@@ -1,7 +1,7 @@
 //! Immich photo lists and slideshow viewer with live thumbnails.
 use crate::{
     canvas::{Canvas, Icon, Moving},
-    components::{self, initials_tile},
+    components::{self, tinted_tile},
     immich::cover_address,
     navidrome_browse::Load,
     pages,
@@ -39,7 +39,7 @@ fn cover(c: &mut Canvas, ui: &Ui, asset_id: Option<&str>, label: &str, x: f32, y
         }
         ui.want_logo(key, &address);
     }
-    initials_tile(c, label, x, y, size);
+    tinted_tile(c, label, x, y, size);
 }
 
 /// The asset behind an `im_photo:<list>\u{1f}<idx>` row, once its list is loaded.
@@ -73,7 +73,7 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32, accent: u32) {
         cover(c, ui, photo_asset_id(ui, row), &row.label, x, y, 38.);
         return;
     }
-    initials_tile(c, &row.label, x, y, 38.);
+    tinted_tile(c, &row.label, x, y, 38.);
 }
 
 // Photo grid: square tiles in COLS columns under the status bar. Rows before the
