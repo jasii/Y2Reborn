@@ -190,6 +190,8 @@ pub struct PlexHomeUser {
     pub admin: bool,
     /// A PIN is asked before switching to this user.
     pub protected: bool,
+    /// The avatar's address (plex.tv `thumb`), empty when the user has none.
+    pub thumb: String,
 }
 
 /// What the UI asks the Plezy Remote worker to do.
@@ -258,7 +260,88 @@ pub enum PlexRead {
         query: String,
     },
     Clients,
+    /// One of the Plex main screen's "Recently …" lists, merged across libraries.
+    Recent(PlexRecent),
+    /// Every other server the account can use (shared servers included).
+    Servers,
+    /// Another server's libraries, by its machine id.
+    ServerLibraries(String),
 }
+
+/// The Plex main screen's "Recently …" lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlexRecent {
+    TvAdded,
+    MoviesAdded,
+    TvReleased,
+    MoviesReleased,
+    AlbumsAdded,
+    AlbumsReleased,
+}
+
+impl PlexRecent {
+    pub const ALL: [Self; 6] = [
+        Self::TvAdded,
+        Self::MoviesAdded,
+        Self::TvReleased,
+        Self::MoviesReleased,
+        Self::AlbumsAdded,
+        Self::AlbumsReleased,
+    ];
+
+    /// The key the list is cached, hidden and opened by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TvAdded => "recent_tv_added",
+            Self::MoviesAdded => "recent_movies_added",
+            Self::TvReleased => "recent_tv_released",
+            Self::MoviesReleased => "recent_movies_released",
+            Self::AlbumsAdded => "recent_albums_added",
+            Self::AlbumsReleased => "recent_albums_released",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.key() == key)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::TvAdded => "Recently Added TV Shows",
+            Self::MoviesAdded => "Recently Added Movies",
+            Self::TvReleased => "Recently Released TV Shows",
+            Self::MoviesReleased => "Recently Released Movies",
+            Self::AlbumsAdded => "Recently Added Albums",
+            Self::AlbumsReleased => "Recently Released Albums",
+        }
+    }
+
+    /// The library type it reads (`/library/sections` `type`).
+    pub fn section_type(self) -> &'static str {
+        match self {
+            Self::TvAdded | Self::TvReleased => "show",
+            Self::MoviesAdded | Self::MoviesReleased => "movie",
+            Self::AlbumsAdded | Self::AlbumsReleased => "artist",
+        }
+    }
+
+    /// Plex's metadata type number: episodes, movies or albums.
+    pub fn item_type(self) -> u8 {
+        match self {
+            Self::TvAdded | Self::TvReleased => 4,
+            Self::MoviesAdded | Self::MoviesReleased => 1,
+            Self::AlbumsAdded | Self::AlbumsReleased => 9,
+        }
+    }
+
+    /// Newest by date added (otherwise by release date).
+    pub fn by_added(self) -> bool {
+        matches!(self, Self::TvAdded | Self::MoviesAdded | Self::AlbumsAdded)
+    }
+}
+
+/// The Servers row's key in the Plex main screen's hidden rows.
+pub const PLEX_SERVERS_ROW: &str = "servers";
 
 /// An Immich album.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

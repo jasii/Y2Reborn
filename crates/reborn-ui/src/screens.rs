@@ -76,6 +76,9 @@ fn native_screen(
         Screen::SubWaveLyrics => crate::lyrics::draw_station(c, ui, m),
         Screen::WhatsNew => crate::whats_new::draw(c, ui),
         Screen::NowPlaying if ui.video_takeover(m) => crate::views_video_cast::player(c, ui, m),
+        Screen::PlexList if crate::views_plex::is_users(m) => {
+            crate::views_plex::users(c, ui, m, tracks, interactive)
+        }
         Screen::NowPlaying if m.current().is_some_and(Track::is_video) => {
             if let Some(film) = m.current() {
                 crate::views_videos::now_playing(c, ui, m, film);

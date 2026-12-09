@@ -36,7 +36,9 @@ pub fn home(
     // cover's colour.
     let cover = ui.cover_accent();
     let current = m.current();
-    if let Some(t) = current {
+    if ui.video_takeover(m) {
+        crate::views_video_cast::home_card(c, ui, m, 356., 200.);
+    } else if let Some(t) = current {
         c.glow(360., 172., 150., 160., alpha(cover, 0x46));
         art_quad(c, 266., 58., 180., has_art, Some(t));
         // A station names its song (SUB/WAVE): the song, its artist and album, its own time.

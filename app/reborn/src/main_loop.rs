@@ -1040,7 +1040,10 @@ impl MainLoop {
                     // A cast video's poster: fetched from its Plex or Jellyfin server.
                     if let Some(what) = url.strip_prefix(reborn_ui::views_video_cast::POSTER_PREFIX)
                     {
-                        let clients = (rt.plex.client(), rt.jellyfin.client());
+                        let plex = what
+                            .strip_prefix("plex:")
+                            .and_then(|id| rt.plex.client_for(id));
+                        let clients = (plex, rt.jellyfin.client());
                         if let Some(file) = rt.video_player.poster(&cache, key, what, clients) {
                             jobs.push(artwork::Job {
                                 thumb: key,

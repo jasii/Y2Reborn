@@ -3,8 +3,8 @@
 use crate::navidrome_browse::Load;
 use crate::{Action, AppModel, Effect, Screen, Ui};
 use reborn_core::video_cast::{
-    CastTarget, MediaItem, PlexHomeUser, PlexRead, PlexRequest, PlezyHost, PlezyLink, RemoteState,
-    TransportCommand,
+    CastTarget, MediaItem, PlexHomeUser, PlexRead, PlexRecent, PlexRequest, PlezyHost, PlezyLink,
+    RemoteState, TransportCommand, PLEX_SERVERS_ROW,
 };
 use std::collections::HashMap;
 
@@ -35,6 +35,8 @@ pub struct PlexState {
 
 /// The Switch User list's filter on `Screen::PlexList`.
 pub(crate) const USERS_KEY: &str = "users";
+/// The Customize list's filter on `Screen::PlexList`: which rows the main screen shows.
+pub(crate) const CUSTOMIZE_KEY: &str = "customize";
 
 pub(crate) fn read_key(read: &PlexRead) -> String {
     match read {
@@ -47,6 +49,9 @@ pub(crate) fn read_key(read: &PlexRead) -> String {
         PlexRead::Search(q) => format!("search:{q}"),
         PlexRead::SearchIn { library, query } => format!("search:{library}:{query}"),
         PlexRead::Clients => "clients".into(),
+        PlexRead::Recent(list) => list.key().into(),
+        PlexRead::Servers => PLEX_SERVERS_ROW.into(),
+        PlexRead::ServerLibraries(machine) => format!("srvlibs:{machine}"),
     }
 }
 
@@ -132,6 +137,22 @@ impl Ui {
                 Self::go(m, Screen::PlexTargets, "");
                 return self.plex_ask(PlexRead::Clients);
             }
+            "px_servers" => {
+                Self::go(
+                    m,
+                    Screen::PlexList,
+                    format!("{PLEX_SERVERS_ROW}\u{1f}Servers"),
+                );
+                return self.plex_ask(PlexRead::Servers);
+            }
+            "px_customize" => {
+                Self::go(
+                    m,
+                    Screen::PlexList,
+                    format!("{CUSTOMIZE_KEY}\u{1f}Customize"),
+                );
+                return Effect::None;
+            }
             "pz_open" => return self.plezy_open(m),
             "px_reprobe" => return Effect::Plex(PlexRequest::Reprobe),
             "px_users" => {
@@ -179,6 +200,29 @@ impl Ui {
                     return Effect::None;
                 }
             }
+        }
+        if let Some(row) = key.strip_prefix("px_show:") {
+            return Effect::ShowPlexRow(row.to_owned(), !m.settings.plex_row_shown(row));
+        }
+        if let Some(list) = key
+            .strip_prefix("px_recent:")
+            .and_then(PlexRecent::from_key)
+        {
+            Self::go(
+                m,
+                Screen::PlexList,
+                format!("{}\u{1f}{}", list.key(), list.title()),
+            );
+            return self.plex_ask(PlexRead::Recent(list));
+        }
+        if let Some(rest) = key.strip_prefix("px_server:") {
+            let (machine, name) = rest.split_once('\u{1f}').unwrap_or((rest, "Server"));
+            Self::go(
+                m,
+                Screen::PlexList,
+                format!("srvlibs:{machine}\u{1f}{name}"),
+            );
+            return self.plex_ask(PlexRead::ServerLibraries(machine.to_owned()));
         }
         if let Some(uuid) = key.strip_prefix("px_user:") {
             return self.px_switch_user(uuid);
@@ -316,3 +360,7 @@ impl Ui {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "plex_tests.rs"]
+mod tests;

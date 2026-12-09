@@ -187,6 +187,8 @@ fn parse_home_users(raw: &[u8]) -> Result<Vec<PlexHomeUser>, Error> {
         admin: bool,
         #[serde(default)]
         protected: bool,
+        #[serde(default)]
+        thumb: String,
     }
     let home: Home = serde_json::from_slice(raw).map_err(bad)?;
     Ok(home
@@ -202,8 +204,38 @@ fn parse_home_users(raw: &[u8]) -> Result<Vec<PlexHomeUser>, Error> {
             uuid: u.uuid,
             admin: u.admin,
             protected: u.protected,
+            thumb: if u.thumb.starts_with("https://") {
+                u.thumb
+            } else {
+                String::new()
+            },
         })
         .collect())
+}
+
+/// Largest avatar read.
+const AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// A Plex Home user's avatar picture, by its public `https://` address.
+pub fn avatar(curl: &str, url: &str) -> Result<Vec<u8>, Error> {
+    if !url.starts_with("https://") {
+        return Err(Error::BadResponse("avatar address is not https".into()));
+    }
+    let (http, body) = curl_exchange::request(
+        curl,
+        "GET",
+        url,
+        &[],
+        None,
+        AVATAR_MAX_BYTES,
+        TIMEOUT_SECONDS,
+    )
+    .map_err(map_error)?;
+    match http {
+        200..=299 if !body.is_empty() => Ok(body),
+        200..=299 => Err(Error::BadResponse("empty avatar".into())),
+        other => Err(Error::Http(other)),
+    }
 }
 
 /// A Plex user uuid: letters, digits and dashes (it goes into a URL path).
@@ -387,13 +419,16 @@ mod tests {
     #[test]
     fn parses_home_users_and_switch_reply() {
         let raw = br#"{"id":1,"users":[
-          {"uuid":"a-1","title":"Joseph","admin":true,"protected":true},
+          {"uuid":"a-1","title":"Joseph","admin":true,"protected":true,
+           "thumb":"https://plex.tv/users/a1/avatar?c=1"},
           {"uuid":"k-2","title":"","username":"kid","admin":false,"protected":false},
           {"uuid":"bad/uuid","title":"x"}]}"#;
         let users = parse_home_users(raw).expect("users");
         assert_eq!(users.len(), 2);
         assert!(users[0].admin && users[0].protected);
         assert_eq!(users[1].title, "kid");
+        assert_eq!(users[0].thumb, "https://plex.tv/users/a1/avatar?c=1");
+        assert!(users[1].thumb.is_empty());
         assert_eq!(parse_switch(&token_json(r#""u1""#)), Ok("u1".into()));
         assert!(parse_switch(&token_json(r#""""#)).is_err());
         assert!(valid_pin("0420") && !valid_pin("42") && !valid_pin("12a4"));

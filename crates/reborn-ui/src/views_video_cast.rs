@@ -51,7 +51,13 @@ fn ends_at(ui: &Ui, m: &AppModel, v: &VideoPlayer) -> Option<String> {
     Some(format!("Ends at {}", clock::clock_text(&local, twelve)))
 }
 
-fn poster(c: &mut Canvas, ui: &Ui, v: &VideoPlayer, x: f32, y: f32, w: f32, h: f32) {
+/// The cache key and address of a picture fetched by its public address (an avatar).
+pub fn picture_address(url: &str) -> (u64, String) {
+    let address = format!("{POSTER_PREFIX}url:{url}");
+    (reborn_core::logo_key(&address), address)
+}
+
+pub(crate) fn poster(c: &mut Canvas, ui: &Ui, v: &VideoPlayer, x: f32, y: f32, w: f32, h: f32) {
     let (key, address) = poster_address(v.service, &v.item_id);
     if ui.thumb_resident(key) {
         c.draw.push(Quad {
@@ -62,64 +68,143 @@ fn poster(c: &mut Canvas, ui: &Ui, v: &VideoPlayer, x: f32, y: f32, w: f32, h: f
     }
     ui.want_logo(key, &address);
     c.rrect(x, y, w, h, 6., 0xFFFFFF18);
-    c.icon(Icon::Play, x + w / 2., y + h / 2., 28., color::MUTED);
+    c.icon(Icon::Play, x + w / 2., y + h / 2., w * 0.25, color::MUTED);
+}
+
+/// Where the player's parts stand on the 480 x 360 screen.
+pub(crate) struct PlayerLayout {
+    /// The poster: x, y, width, height (2:3).
+    pub poster: (f32, f32, f32, f32),
+    /// The text column: left edge and width.
+    pub text_x: f32,
+    pub text_w: f32,
+    /// The progress bar: x, y, width, height.
+    pub bar: (f32, f32, f32, f32),
+    /// The baseline of the times under the bar.
+    pub times_y: f32,
+}
+
+pub(crate) const PLAYER: PlayerLayout = PlayerLayout {
+    poster: (16., 44., 160., 240.),
+    text_x: 192.,
+    text_w: WIDTH - 192. - 16.,
+    bar: (16., HEIGHT - 50., WIDTH - 32., 6.),
+    times_y: HEIGHT - 16.,
+};
+
+/// The line under the title: "Playing · 12:03 / 45:00".
+fn state_line(v: &VideoPlayer) -> String {
+    let state = if v.paused { "Paused" } else { "Playing" };
+    if v.duration_ms > 0 {
+        let (at, total) = (clock_of(v.position_ms), clock_of(v.duration_ms));
+        format!("{state} · {at} / {total}")
+    } else {
+        format!("{state} · {}", clock_of(v.position_ms))
+    }
+}
+
+fn done(v: &VideoPlayer) -> f32 {
+    let duration = v.duration_ms.max(1);
+    (v.position_ms.min(duration) as f32 / duration as f32).clamp(0., 1.)
 }
 
 /// Now Playing while a cast video holds it.
 pub fn player(c: &mut Canvas, ui: &Ui, m: &AppModel) {
     let v = &ui.cast_video;
+    let l = &PLAYER;
     components::status_bar(c, ui, m, "", true);
-    let (px, py, pw, ph) = (16., 44., 120., 180.);
+    let (px, py, pw, ph) = l.poster;
     poster(c, ui, v, px, py, pw, ph);
-    let tx = px + pw + 14.;
-    let tw = WIDTH - tx - 16.;
-    let mut y = py + 14.;
+    let (tx, tw) = (l.text_x, l.text_w);
+    // The text stops above the play icon at the poster's foot.
+    let text_bottom = py + ph - 40.;
+    let mut y = py + 18.;
     let tag = format!("Casting to {}", v.target_name);
     c.text(
         tx,
         y,
-        &text::fit(Face::R11, &tag, tw),
-        Face::R11,
+        &text::fit(Face::R13, &tag, tw),
+        Face::R13,
         ui.accent(),
     );
-    y += 26.;
-    for line in text::wrap(Face::S15, &v.title, tw, 3).iter() {
-        c.text(tx, y, line, Face::S15, color::TEXT);
-        y += 20.;
+    y += 32.;
+    for line in text::wrap(Face::S20, &v.title, tw, 3).iter() {
+        c.text(tx, y, line, Face::S20, color::TEXT);
+        y += 26.;
     }
+    let mut extra = Vec::new();
     if !v.subtitle.is_empty() {
-        y += 2.;
-        let sub = text::fit(Face::S13, &v.subtitle, tw);
-        c.text(tx, y, &sub, Face::S13, color::MUTED);
-        y += 20.;
+        extra.push((v.subtitle.clone(), Face::S15));
     }
     if let Some(chapter) = v
         .chapter_at()
         .and_then(|i| v.details.as_ref()?.chapters.get(i))
     {
-        let line = text::fit(Face::R11, &chapter.title, tw);
-        c.text(tx, y, &line, Face::R11, color::MUTED);
-        y += 18.;
+        extra.push((chapter.title.clone(), Face::R13));
     }
     if v.speed != 100 {
-        c.text(tx, y, &speed_label(v.speed), Face::R11, color::MUTED);
+        extra.push((speed_label(v.speed), Face::R13));
+    }
+    for (line, face) in extra {
+        y += 2.;
+        if y > text_bottom {
+            break;
+        }
+        c.text(tx, y, &text::fit(face, &line, tw), face, color::MUTED);
+        y += 22.;
     }
     let icon = if v.paused { Icon::Play } else { Icon::Pause };
-    c.icon(icon, tx + 12., py + ph - 12., 22., color::TEXT);
-    let duration = v.duration_ms.max(1);
-    let done = (v.position_ms.min(duration) as f32 / duration as f32).clamp(0., 1.);
-    let (bar_x, bar_w, bar_y) = (16., WIDTH - 32., HEIGHT - 44.);
-    c.rrect(bar_x, bar_y, bar_w, 4., 2., 0xFFFFFF30);
-    c.rrect(bar_x, bar_y, (bar_w * done).max(4.), 4., 2., ui.accent());
+    c.icon(icon, tx + 16., py + ph - 16., 30., color::TEXT);
+    let (bar_x, bar_y, bar_w, bar_h) = l.bar;
+    c.rrect(bar_x, bar_y, bar_w, bar_h, bar_h / 2., 0xFFFFFF30);
+    let fill = (bar_w * done(v)).max(bar_h);
+    c.rrect(bar_x, bar_y, fill, bar_h, bar_h / 2., ui.accent());
     let state = if v.paused { "Paused · " } else { "" };
     let now = format!("{state}{}", clock_of(v.position_ms));
-    c.text(16., HEIGHT - 22., &now, Face::R11, color::MUTED);
+    c.text(bar_x, l.times_y, &now, Face::R15, color::MUTED);
     if v.duration_ms > 0 {
         let total = clock_of(v.duration_ms);
-        c.text_right(WIDTH - 16., HEIGHT - 22., &total, Face::R11, color::MUTED);
+        c.text_right(bar_x + bar_w, l.times_y, &total, Face::R15, color::MUTED);
     }
     if let Some(ends) = ends_at(ui, m, v) {
-        c.text_center(WIDTH / 2., HEIGHT - 22., &ends, Face::R11, color::MUTED);
+        c.text_center(WIDTH / 2., l.times_y, &ends, Face::R15, color::MUTED);
+    }
+}
+
+/// Home's card beside the menu while a cast video holds Now Playing: its poster, title,
+/// whether it plays, where it is and when it ends. `cx` is the card's centre.
+pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, m: &AppModel, cx: f32, width: f32) {
+    let v = &ui.cast_video;
+    let (pw, ph) = (120., 180.);
+    c.glow(cx, 150., 130., 150., 0xFFFFFF14);
+    poster(c, ui, v, cx - pw / 2., 52., pw, ph);
+    c.text_center(
+        cx,
+        252. + Face::S15.mid_offset(),
+        &text::fit(Face::S15, &v.title, width),
+        Face::S15,
+        color::TEXT,
+    );
+    let line = text::fit(Face::R11, &state_line(v), width);
+    c.text_center(
+        cx,
+        272. + Face::R11.mid_offset(),
+        &line,
+        Face::R11,
+        color::MUTED,
+    );
+    let (bar_x, bar_w) = (cx - width / 2. + 16., width - 32.);
+    c.rrect(bar_x, 288., bar_w, 4., 2., 0xFFFFFF30);
+    c.rrect(bar_x, 288., (bar_w * done(v)).max(4.), 4., 2., ui.accent());
+    if let Some(ends) = ends_at(ui, m, v) {
+        let ends = text::fit(Face::R11, &ends, width);
+        c.text_center(
+            cx,
+            306. + Face::R11.mid_offset(),
+            &ends,
+            Face::R11,
+            color::MUTED,
+        );
     }
 }
 
@@ -233,4 +318,39 @@ fn main_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {
     }
     rows.push(Item::new("Stop Casting", "vp_stop"));
     rows
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn the_player_fills_the_screen_and_stays_on_it() {
+        let l = &PLAYER;
+        let (px, py, pw, ph) = l.poster;
+        assert!(px >= 0. && py >= 36. && px + pw <= l.text_x);
+        assert!((pw * 1.5 - ph).abs() < 0.5, "posters are 2:3");
+        assert!(ph >= HEIGHT / 2., "the poster fills the screen's height");
+        assert!(l.text_x + l.text_w <= WIDTH - 16.);
+        let (bx, by, bw, bh) = l.bar;
+        assert!(by > py + ph, "the bar is under the poster");
+        assert!(bx >= 0. && bx + bw <= WIDTH && by + bh < l.times_y - 12.);
+        assert!(l.times_y <= HEIGHT - 8.);
+    }
+
+    #[test]
+    fn the_state_line_says_playing_and_where() {
+        let v = VideoPlayer {
+            position_ms: 61_000,
+            duration_ms: 3_600_000,
+            ..VideoPlayer::default()
+        };
+        assert_eq!(state_line(&v), "Playing · 1:01 / 1:00:00");
+        let paused = VideoPlayer {
+            paused: true,
+            ..VideoPlayer::default()
+        };
+        assert_eq!(state_line(&paused), "Paused · 0:00");
+        assert!((done(&v) - 61. / 3600.).abs() < 1e-4);
+    }
 }
