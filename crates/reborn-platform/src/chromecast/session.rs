@@ -6,7 +6,7 @@
 use super::connection::Connection;
 use super::messages::{self as msg, MediaStatus};
 use super::proto::{CastMessage, Payload};
-use super::{Event, Item, Load, Loss, PlayerState, Status};
+use super::{Event, Item, Load, Loss, PlayerState, Seek, Status};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -49,6 +49,26 @@ struct App {
     session: String,
 }
 
+/// A LAUNCH that is out.
+#[derive(Debug, Clone, Copy)]
+struct Launch {
+    since: Instant,
+    /// The `requestId` of the LAUNCH: only an error that names it ends the launch.
+    request: u64,
+}
+
+/// The next song is to go from the receiver's queue (and maybe be replaced), once the
+/// receiver has said which item id it is.
+#[derive(Debug, Clone)]
+struct QueueEdit {
+    /// The `requestId` of the QUEUE_GET_ITEM_IDS that is out.
+    request: u64,
+    sent: Instant,
+    /// The address of the song to drop (the one held after the current).
+    remove_url: String,
+    replacement: Option<Item>,
+}
+
 /// Where the receiver's playback was last seen, to read the position between statuses.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
@@ -78,8 +98,8 @@ pub struct Session {
     missed: u32,
     /// The app is running and connected to.
     app: Option<App>,
-    /// A LAUNCH is out since this moment.
-    launching: Option<Instant>,
+    /// A LAUNCH is out.
+    launching: Option<Launch>,
     load_waiting: Option<Load>,
     media_session: Option<i64>,
     /// What the receiver plays, the current song first.
@@ -94,6 +114,12 @@ pub struct Session {
     /// The song after the current one, held until there is a media session to insert it into.
     pending_next: Option<Item>,
     seen: Option<Seen>,
+    /// How a seek reaches each queue entry; entries not listed use the receiver's own seek.
+    seek_modes: HashMap<u64, Seek>,
+    /// The entry whose stream was loaded from `base_ms` on (an offset load): the receiver's
+    /// position is counted from there.
+    offset: Option<(u64, u64)>,
+    queue_edit: Option<QueueEdit>,
     idle_since: Option<Instant>,
     /// The end of the queue was told; polls that find the receiver idle say nothing more.
     ended: bool,
@@ -124,6 +150,9 @@ impl Session {
             load_sent: None,
             pending_next: None,
             seen: None,
+            seek_modes: HashMap::new(),
+            offset: None,
+            queue_edit: None,
             idle_since: None,
             ended: false,
             want_playing: None,
@@ -164,8 +193,12 @@ impl Session {
     pub fn load(&mut self, load: Load) -> Result<(), Loss> {
         self.queue.clear();
         self.pending_next = None;
+        self.queue_edit = None;
+        self.offset = None;
         self.queue.push_back(load.current.clone());
         self.queue.extend(load.next.clone());
+        let entries: Vec<u64> = self.queue.iter().map(|item| item.entry).collect();
+        self.seek_modes.retain(|entry, _| entries.contains(entry));
         self.item_entries.clear();
         self.current_item = None;
         self.want_playing = None;
@@ -189,7 +222,10 @@ impl Session {
             let request = self.next_request();
             let launch = msg::launch(request, msg::DEFAULT_MEDIA_RECEIVER);
             self.send(msg::NS_RECEIVER, msg::RECEIVER, launch)?;
-            self.launching = Some(Instant::now());
+            self.launching = Some(Launch {
+                since: Instant::now(),
+                request,
+            });
         }
         Ok(())
     }
@@ -202,11 +238,9 @@ impl Session {
         let payload = if load.current.media.live {
             msg::load(request, &app.session, &load.current.media, 0, load.autoplay)
         } else {
-            let mut items = vec![msg::queue_item(
-                &load.current.media,
-                load.start_ms,
-                load.autoplay,
-            )];
+            let (media, start_ms, base_ms) = self.start_of(&load.current, load.start_ms);
+            self.offset = (base_ms > 0).then_some((load.current.entry, base_ms));
+            let mut items = vec![msg::queue_item(&media, start_ms, load.autoplay)];
             items.extend(load.next.iter().map(|n| msg::queue_item(&n.media, 0, true)));
             msg::queue_load(request, &app.session, items)
         };
@@ -216,9 +250,41 @@ impl Session {
         self.send_app(msg::NS_MEDIA, payload)
     }
 
-    /// Set the song after the current one. The receiver's queue only grows at its end, so a
-    /// change to a next song it already holds starts the queue again where it is.
+    /// The media to load for `current` to start `start_ms` in: the media, the start the receiver
+    /// is told, and the position that start stands for in the song. A source that seeks by
+    /// offset gets its address with the offset (whole seconds) and starts at 0 itself; a source
+    /// that cannot seek starts at the beginning.
+    fn start_of(&self, current: &Item, start_ms: u64) -> (msg::Media, u64, u64) {
+        let mode = self.seek_modes.get(&current.entry).copied();
+        match mode.unwrap_or_default() {
+            Seek::Offset if start_ms >= 1000 => {
+                let seconds = start_ms / 1000;
+                let media = msg::Media {
+                    url: msg::offset_url(&current.media.url, seconds),
+                    ..current.media.clone()
+                };
+                (media, 0, seconds * 1000)
+            }
+            Seek::Unavailable => (current.media.clone(), 0, 0),
+            _ => (current.media.clone(), start_ms, 0),
+        }
+    }
+
+    /// How a seek reaches the song of queue entry `entry`.
+    pub fn set_seek_mode(&mut self, entry: u64, mode: Seek) {
+        self.seek_modes.insert(entry, mode);
+    }
+
+    /// Set the song after the current one. The receiver's queue grows at its end and can drop an
+    /// item by its id, so a next song that goes away is removed from it (and a replaced one is
+    /// removed and inserted) without touching the song that plays. Only when the receiver's
+    /// queue cannot be edited (no media session yet, a LOAD in flight, ids that don't add up)
+    /// does the queue start again where it is.
     pub fn set_next(&mut self, next: Option<Item>) -> Result<(), Loss> {
+        if let Some(edit) = &mut self.queue_edit {
+            edit.replacement = next;
+            return Ok(());
+        }
         self.pending_next = None;
         let held = self.queue.get(1).map(|item| (item.entry, &item.media.url));
         let wanted = next.as_ref().map(|item| (item.entry, &item.media.url));
@@ -239,6 +305,28 @@ impl Session {
             self.queue.push_back(next);
             return self.send_app(msg::NS_MEDIA, item);
         }
+        let editable = self
+            .media_session
+            .filter(|_| self.app.is_some() && !self.load_in_flight);
+        let Some(media_session) = editable else {
+            return self.reload_current(next);
+        };
+        let remove_url = held.map(|(_, url)| url.clone()).unwrap_or_default();
+        let request = self.next_request();
+        self.queue_edit = Some(QueueEdit {
+            request,
+            sent: Instant::now(),
+            remove_url,
+            replacement: next,
+        });
+        self.send_app(
+            msg::NS_MEDIA,
+            msg::queue_get_item_ids(request, media_session),
+        )
+    }
+
+    /// Start the receiver's queue again with the current song where it is and `next` after it.
+    fn reload_current(&mut self, next: Option<Item>) -> Result<(), Loss> {
         let Some(current) = self.queue.front().cloned() else {
             return Ok(());
         };
@@ -251,6 +339,43 @@ impl Session {
             start_ms: self.position_ms(),
             autoplay: playing,
         })
+    }
+
+    /// The receiver listed its queue: take the next song out by its id and put the replacement
+    /// in.
+    fn item_ids_reply(&mut self, request_id: u64, text: &str) -> Result<(), Loss> {
+        let Some(edit) = self.queue_edit.take_if(|edit| edit.request == request_id) else {
+            return Ok(());
+        };
+        let still_held = self
+            .queue
+            .get(1)
+            .is_some_and(|item| item.media.url == edit.remove_url);
+        if !still_held {
+            // The queue moved on while the receiver answered: decide again from where it is.
+            return self.set_next(edit.replacement);
+        }
+        let ids = msg::item_ids(text);
+        let after_current = self
+            .current_item
+            .and_then(|current| ids.iter().position(|id| *id == current))
+            .and_then(|at| ids.get(at + 1).copied());
+        let (Some(id), Some(media_session)) = (after_current, self.media_session) else {
+            return self.reload_current(edit.replacement);
+        };
+        let request = self.next_request();
+        self.send_app(
+            msg::NS_MEDIA,
+            msg::queue_remove(request, media_session, &[id]),
+        )?;
+        self.queue.remove(1);
+        let Some(next) = edit.replacement else {
+            return Ok(());
+        };
+        let request = self.next_request();
+        let insert = msg::queue_insert(request, media_session, vec![item_json(&next)]);
+        self.queue.push_back(next);
+        self.send_app(msg::NS_MEDIA, insert)
     }
 
     pub fn play(&mut self) -> Result<(), Loss> {
@@ -273,6 +398,41 @@ impl Session {
     }
 
     pub fn seek(&mut self, to_ms: u64) -> Result<(), Loss> {
+        let front = self.queue.front();
+        let mode = front
+            .filter(|item| !is_live(item))
+            .and_then(|item| self.seek_modes.get(&item.entry))
+            .copied()
+            .unwrap_or_default();
+        match mode {
+            Seek::Receiver => {}
+            // Nothing moves: the position stays the receiver's, and a status of it is asked
+            // for so a position shown ahead of it is put right.
+            Seek::Unavailable => {
+                self.want_seek = None;
+                if self.media_session.is_none() {
+                    return Ok(());
+                }
+                let request = self.next_request();
+                return self.send_app(msg::NS_MEDIA, msg::get_status(request));
+            }
+            Seek::Offset if self.media_session.is_some() => {
+                self.want_seek = None;
+                let Some(current) = self.queue.front().cloned() else {
+                    return Ok(());
+                };
+                let playing = self
+                    .seen
+                    .is_none_or(|seen| seen.state != PlayerState::Paused);
+                return self.load(Load {
+                    current,
+                    next: self.queue.get(1).cloned(),
+                    start_ms: to_ms,
+                    autoplay: playing,
+                });
+            }
+            Seek::Offset => {}
+        }
         self.want_seek = Some(to_ms);
         let Some(media_session) = self.media_session else {
             return Ok(());
@@ -346,10 +506,9 @@ impl Session {
                 self.send_app(msg::NS_MEDIA, msg::get_status(request))?;
             }
         }
-        if self
-            .launching
-            .is_some_and(|since| now.saturating_duration_since(since) >= self.timing.launch_timeout)
-        {
+        if self.launching.is_some_and(|launch| {
+            now.saturating_duration_since(launch.since) >= self.timing.launch_timeout
+        }) {
             self.launching = None;
             return Err(Loss::Refused("The receiver didn't start its player".into()));
         }
@@ -365,6 +524,14 @@ impl Session {
                     entry: item.entry,
                     message: "The receiver didn't load the song".into(),
                 });
+            }
+        }
+        if self.queue_edit.as_ref().is_some_and(|edit| {
+            now.saturating_duration_since(edit.sent) >= self.timing.load_timeout
+        }) {
+            // The receiver never listed its queue: start it again rather than wait.
+            if let Some(edit) = self.queue_edit.take() {
+                self.reload_current(edit.replacement)?;
             }
         }
         if self.idle_since.is_some_and(|since| {
@@ -400,7 +567,7 @@ impl Session {
                     Ok(())
                 }
             }
-            msg::NS_RECEIVER => self.receiver_message(&header.kind, &text, events),
+            msg::NS_RECEIVER => self.receiver_message(&header, &text, events),
             msg::NS_MEDIA => self.media_message(&header, &text, events),
             _ => Ok(()),
         }
@@ -408,11 +575,11 @@ impl Session {
 
     fn receiver_message(
         &mut self,
-        kind: &str,
+        header: &msg::Header,
         text: &str,
         events: &mut Vec<Event>,
     ) -> Result<(), Loss> {
-        match kind {
+        match header.kind.as_str() {
             "RECEIVER_STATUS" => {
                 let status = msg::receiver_status(text);
                 let adjustable = |v: &msg::VolumeStatus| v.control_type.as_deref() != Some("fixed");
@@ -424,7 +591,9 @@ impl Session {
                     .iter()
                     .find(|a| a.app_id == msg::DEFAULT_MEDIA_RECEIVER);
                 match (&self.app, ours) {
-                    (None, Some(found)) if self.launching.is_some() => {
+                    // Our launch answered, or the Default Media Receiver was already running
+                    // (a launch of ours raced with it, or someone started it): join it.
+                    (None, Some(found)) => {
                         self.app = Some(App {
                             transport: found.transport_id.clone(),
                             session: found.session_id.clone(),
@@ -434,6 +603,9 @@ impl Session {
                         self.send(msg::NS_CONNECTION, &to, msg::connect())?;
                         if let Some(load) = self.load_waiting.take() {
                             self.send_load(&load)?;
+                        } else {
+                            let request = self.next_request();
+                            self.send_app(msg::NS_MEDIA, msg::get_status(request))?;
                         }
                         Ok(())
                     }
@@ -442,9 +614,15 @@ impl Session {
                     (None, _) => Ok(()),
                 }
             }
-            "LAUNCH_ERROR" | "INVALID_REQUEST" if self.launching.is_some() => Err(Loss::Refused(
-                "The receiver refused to start its player".into(),
-            )),
+            "LAUNCH_ERROR" | "INVALID_REQUEST"
+                if self
+                    .launching
+                    .is_some_and(|launch| launch.request == header.request_id) =>
+            {
+                Err(Loss::Refused(
+                    "The receiver refused to start its player".into(),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -458,10 +636,11 @@ impl Session {
         match header.kind.as_str() {
             "MEDIA_STATUS" => {
                 for status in msg::media_statuses(text) {
-                    self.media_status(status, events)?;
+                    self.media_status(status, header.request_id, events)?;
                 }
                 Ok(())
             }
+            "ITEM_IDS" => self.item_ids_reply(header.request_id, text),
             "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST"
                 if header.request_id == self.load_request && self.load_in_flight =>
             {
@@ -485,7 +664,12 @@ impl Session {
         }
     }
 
-    fn media_status(&mut self, status: MediaStatus, events: &mut Vec<Event>) -> Result<(), Loss> {
+    fn media_status(
+        &mut self,
+        status: MediaStatus,
+        request_id: u64,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Loss> {
         let state = match status.player_state.as_str() {
             "PLAYING" => PlayerState::Playing,
             "PAUSED" => PlayerState::Paused,
@@ -494,11 +678,11 @@ impl Session {
         };
         let reason = status.idle_reason.as_deref().unwrap_or("");
         if state == PlayerState::Idle {
-            return self.idle(reason, events);
+            return self.idle(&status, request_id, reason, events);
         }
         // While a LOAD is out, a status of the media before it is not its answer: it changes
         // nothing (it must not move the queue on or end the wait).
-        if self.load_in_flight && !self.answers_load(&status) {
+        if self.load_in_flight && !self.answers_load(&status, request_id) {
             return Ok(());
         }
         self.load_in_flight = false;
@@ -509,9 +693,13 @@ impl Session {
         let Some(entry) = self.entry_of(&status, events) else {
             return Ok(());
         };
-        let position_ms = status
-            .current_time
-            .map_or(0, |seconds| (seconds.max(0.0) * 1000.0) as u64);
+        let base_ms = self
+            .offset
+            .filter(|(offset_entry, _)| *offset_entry == entry)
+            .map_or(0, |(_, base)| base);
+        let position_ms = status.current_time.map_or(0, |seconds| {
+            base_ms.saturating_add((seconds.max(0.0) * 1000.0) as u64)
+        });
         let live = self.queue.front().is_some_and(is_live);
         let position_ms = if live { 0 } else { position_ms };
         self.seen = Some(Seen {
@@ -531,13 +719,17 @@ impl Session {
         }
     }
 
-    /// Whether a status is about the song the LOAD in flight asked for: it names that song. A
-    /// status that names another one, or none, is the media before the LOAD.
-    fn answers_load(&self, status: &MediaStatus) -> bool {
+    /// Whether a status is the answer to the LOAD in flight: it carries the LOAD's `requestId`,
+    /// or it names the song the LOAD asked for. A status that names another one, or none, is
+    /// the media before the LOAD.
+    fn answers_load(&self, status: &MediaStatus, request_id: u64) -> bool {
+        if request_id != 0 && request_id == self.load_request {
+            return true;
+        }
         let named = status
             .media
             .as_ref()
-            .map(|media| media.content_id.as_str())
+            .map(|media| msg::base_url(&media.content_id))
             .filter(|content| !content.is_empty());
         named.is_some_and(|content| {
             self.queue
@@ -548,7 +740,7 @@ impl Session {
 
     /// Which queue entry a status is about, moving the queue on when the receiver did.
     fn entry_of(&mut self, status: &MediaStatus, events: &mut Vec<Event>) -> Option<u64> {
-        let content = status.media.as_ref().map(|m| m.content_id.as_str());
+        let content = status.media.as_ref().map(|m| msg::base_url(&m.content_id));
         let item = status.current_item_id;
         let known = item.and_then(|id| self.item_entries.get(&id).copied());
         let front = self.queue.front()?.entry;
@@ -579,7 +771,13 @@ impl Session {
         Some(entry)
     }
 
-    fn idle(&mut self, reason: &str, events: &mut Vec<Event>) -> Result<(), Loss> {
+    fn idle(
+        &mut self,
+        status: &MediaStatus,
+        request_id: u64,
+        reason: &str,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Loss> {
         match reason {
             "FINISHED" => {
                 if self.load_in_flight {
@@ -594,6 +792,14 @@ impl Session {
                 Ok(())
             }
             "ERROR" => {
+                if self.load_in_flight {
+                    // An error of the old media says nothing of the song being loaded.
+                    if !self.answers_load(status, request_id) {
+                        return Ok(());
+                    }
+                    self.load_in_flight = false;
+                    self.load_sent = None;
+                }
                 if let Some(item) = self.queue.front() {
                     events.push(Event::Failed {
                         entry: item.entry,

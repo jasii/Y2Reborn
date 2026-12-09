@@ -304,7 +304,11 @@ mod tests {
     fn plist_real_reads_the_value_right_after_its_key() {
         let xml = "<dict><key>position</key><true/><key>duration</key><real>9.5</real>\
                    <key>rate</key><integer>0</integer></dict>";
-        assert_eq!(plist_real(xml, "position"), None, "not the next key's value");
+        assert_eq!(
+            plist_real(xml, "position"),
+            None,
+            "not the next key's value"
+        );
         assert_eq!(plist_real(xml, "duration"), Some(9.5));
         assert_eq!(plist_real(xml, "rate"), Some(0.0));
         let info = parse_playback_info(xml.as_bytes());
@@ -344,8 +348,7 @@ mod tests {
 
     #[test]
     fn plain_exchange_fails_on_http_error_status() {
-        let (addr, handle) =
-            serve_once(b"HTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\nbody");
+        let (addr, handle) = serve_once(b"HTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\nbody");
         let err = plain_exchange(addr, "POST", "/play", Some(("text/parameters", b"x")));
         assert_eq!(err, Err("AirPlay HTTP 500".to_owned()));
         let _ = handle.join();

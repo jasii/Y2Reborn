@@ -10,6 +10,9 @@
 //! A Navidrome song (and its cover) is not given to the receiver as the server's address, which
 //! carries the account's sign-in: the receiver gets an address of this server too, and the
 //! bytes are fetched here with curl and passed on (whole, without `Content-Length`, no ranges).
+//! A transcoded one can start part of the way in: `?t=<seconds>` on its address asks the server
+//! for the stream from there (Subsonic `timeOffset`), which is how a seek works on a source
+//! that has no ranges.
 //!
 //! GET and HEAD, one `Range` (206, or 416 when it lies outside the file), `Content-Type` from
 //! the extension, `Content-Length`, `Accept-Ranges`. One request per connection. At most
@@ -40,6 +43,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a connection turned away (503) may take, and how many may be at it at once.
 const BUSY_DEADLINE: Duration = Duration::from_secs(1);
 const MAX_TURNED_AWAY: usize = 8;
+
+/// The query parameter of a served address that starts a Navidrome stream this many seconds in.
+pub const OFFSET_PARAM: &str = "t";
 
 /// A cover is served under its song's entry with this bit set.
 pub const COVER: u64 = 1 << 63;
@@ -95,6 +101,31 @@ impl Served {
             playable,
         }
     }
+
+    /// Whether the song can be started part of the way in with `?t=`: a Navidrome stream the
+    /// server transcodes (`timeOffset` is for transcoded streams only; the original file has
+    /// no ranges here either).
+    pub fn offset_seekable(&self) -> bool {
+        match &self.source {
+            Source::File(_) => false,
+            Source::Stream { url, .. } => transcoded(url),
+        }
+    }
+}
+
+/// Whether the stream address asks for a format other than the original.
+fn transcoded(url: &str) -> bool {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("format="))
+        .is_some_and(|format| !format.is_empty() && format != "raw")
+}
+
+/// `url` asking the server to start `seconds` in.
+fn with_time_offset(url: &str, seconds: u32) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}timeOffset={seconds}")
 }
 
 type Files = Arc<Mutex<HashMap<u64, Served>>>;
@@ -153,6 +184,16 @@ impl Server {
         if let Ok(mut files) = self.files.lock() {
             files.insert(entry, song);
         }
+    }
+
+    /// Whether the song of `entry` can be started part of the way in (see
+    /// [`Served::offset_seekable`]).
+    pub fn offset_seekable(&self, entry: u64) -> bool {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(&entry).map(Served::offset_seekable))
+            .unwrap_or(false)
     }
 
     /// Keep only the entries in `keep`: the song playing and the one after it.
@@ -253,6 +294,8 @@ struct Request {
     extension: String,
     token: String,
     range: Option<String>,
+    /// Seconds into the stream, from `?t=`.
+    offset: Option<u32>,
 }
 
 /// Read the head of the request, up to the blank line, all of it before `deadline`.
@@ -297,6 +340,15 @@ fn parse(head: &str) -> Option<Request> {
         _ => return None,
     };
     let path = target.split(['?', '#']).next()?;
+    let offset = target
+        .split_once('?')
+        .map(|(_, query)| query.split('#').next().unwrap_or(""))
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(OFFSET_PARAM)?.strip_prefix('='))
+        })
+        .and_then(|seconds| seconds.parse::<u32>().ok());
     let mut parts = path.strip_prefix('/')?.split('/');
     let (token, name) = (parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -313,6 +365,7 @@ fn parse(head: &str) -> Option<Request> {
         extension: extension.to_owned(),
         token: token.to_owned(),
         range,
+        offset,
     })
 }
 
@@ -399,7 +452,11 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     match &song.source {
         Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
         Source::Stream { client, url } => {
-            serve_stream(stream, &request, client, url, song.playable.content_type)
+            let url = match request.offset {
+                Some(seconds) if seconds > 0 && transcoded(url) => with_time_offset(url, seconds),
+                _ => url.clone(),
+            };
+            serve_stream(stream, &request, client, &url, song.playable.content_type)
         }
     }
 }
@@ -475,6 +532,7 @@ impl Drop for Fetch {
 }
 
 /// A Navidrome address, passed on: 200 with the whole body and no length, whatever the range.
+/// The address already holds any time offset.
 fn serve_stream(
     mut stream: TcpStream,
     request: &Request,
@@ -808,6 +866,43 @@ mod tests {
             !shown.contains("tok456") && !shown.contains("joe"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_transcoded_stream_starts_at_the_time_offset_asked_for() {
+        let (client, dir) = fake_client("offset", "cat >> '{dir}/args'\nprintf AUDIO");
+        let server = server();
+        let playable = Playable {
+            content_type: "audio/mpeg",
+            extension: "mp3",
+        };
+        let transcoded_url = "http://music.example/rest/stream?id=a&format=mp3&maxBitRate=192";
+        server.add(
+            9,
+            Served::stream(client.clone(), transcoded_url.into(), playable),
+        );
+        server.add(
+            10,
+            Served::stream(
+                client,
+                "http://music.example/rest/stream?id=b&format=raw".into(),
+                playable,
+            ),
+        );
+        assert!(server.offset_seekable(9));
+        assert!(!server.offset_seekable(10), "the original has no offset");
+        assert!(!server.offset_seekable(7), "a file has ranges instead");
+        let (head, body) = get(&server, &format!("/{}/9.mp3?t=75", server.token), "");
+        assert_eq!(status(&head), "HTTP/1.1 200 OK");
+        assert_eq!(body, b"AUDIO");
+        let recorded = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(recorded.contains("&timeOffset=75"), "{recorded}");
+        std::fs::remove_file(dir.join("args")).unwrap();
+        // No offset for the original, and none when it is not asked for.
+        get(&server, &format!("/{}/10.mp3?t=75", server.token), "");
+        get(&server, &format!("/{}/9.mp3", server.token), "");
+        let recorded = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(!recorded.contains("timeOffset"), "{recorded}");
     }
 
     #[test]
