@@ -21,8 +21,8 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
 }
 
 fn root(ui: &Ui, m: &AppModel) -> Page {
-    let plezy = row("Plezy Remote", "pz_open", "Only for the Plezy app")
-        .with_kind(RowKind::Chevron);
+    let plezy =
+        row("Plezy Remote", "pz_open", "Only for the Plezy app").with_kind(RowKind::Chevron);
     if !ui.plex.signed_in {
         let mut page = pages::no_account("Plex");
         page.rows.push(plezy);
