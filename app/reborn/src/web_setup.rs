@@ -8,6 +8,12 @@ pub(crate) struct WebSetup {
     server: Option<Server>,
 }
 
+impl WebSetup {
+    pub(crate) fn is_running(&self) -> bool {
+        self.server.is_some()
+    }
+}
+
 impl Runtime {
     fn web_setup_status(&self) -> ServiceStatus {
         ServiceStatus {
