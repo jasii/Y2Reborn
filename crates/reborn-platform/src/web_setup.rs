@@ -35,6 +35,7 @@ pub enum Service {
     Jellyfin,
     Plex,
     Immich,
+    SshKey,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub struct ServiceStatus {
     pub plex: bool,
     pub immich: bool,
     pub lastfm: bool,
+    pub ssh_key: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +238,7 @@ fn handle_client(
             "plex": st.plex,
             "immich": st.immich,
             "lastfm": st.lastfm,
+            "ssh_key": st.ssh_key,
         })
         .to_string();
         write_json(stream, 200, &json, None);
@@ -276,6 +279,7 @@ fn parse_service(name: &str) -> Option<Service> {
         "jellyfin" => Some(Service::Jellyfin),
         "plex" => Some(Service::Plex),
         "immich" => Some(Service::Immich),
+        "ssh_key" => Some(Service::SshKey),
         _ => None,
     }
 }
@@ -286,6 +290,14 @@ fn save_service(root: &Path, name: &str, body: &[u8]) -> Result<Service, String>
     };
     let val: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("Invalid JSON: {e}"))?;
+    if svc == Service::SshKey {
+        let key = val
+            .get("public_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        crate::wifi_ssh::install_public_key(key)?;
+        return Ok(Service::SshKey);
+    }
     let file_name = match svc {
         Service::Navidrome => "Navidrome.json",
         Service::Audiobookshelf => "Audiobookshelf.json",
@@ -293,6 +305,7 @@ fn save_service(root: &Path, name: &str, body: &[u8]) -> Result<Service, String>
         Service::Jellyfin => "Jellyfin.json",
         Service::Plex => "Plex.json",
         Service::Immich => "Immich.json",
+        Service::SshKey => unreachable!(),
     };
     let dest = root.join(file_name);
     let data = serde_json::to_vec_pretty(&val).map_err(|e| e.to_string())?;
@@ -486,7 +499,8 @@ const SVCS=[
   {id:'subwave',name:'SubWave',fields:[['name','Station Name (optional)'],['url','Station URL'],['password','Stream Password','password']]},
   {id:'jellyfin',name:'Jellyfin',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
   {id:'plex',name:'Plex',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['token','X-Plex-Token','password']]},
-  {id:'immich',name:'Immich',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['api_key','API Key','password']]}
+  {id:'immich',name:'Immich',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['api_key','API Key','password']]},
+  {id:'ssh_key',name:'SSH Public Key',fields:[['public_key','Public Key (ssh-ed25519 ...)']]}
 ];
 async function refresh(){
   const st=await (await fetch('/status')).json();
