@@ -169,7 +169,7 @@ Settings, and nothing else:
 ```
 
 The wheel goes Wi-Fi → Bluetooth → Brightness → Sleep Timer → Restart → Power Off; the menu opens on
-Brightness. Wi-Fi and Bluetooth: Select switches them, the tile fills with the accent while on. Brightness:
+Brightness. Wi-Fi and Bluetooth: Select switches them, the icon fills with the accent while on (the tile stays plain, Y2Reborn #218). Brightness:
 Select, turn the wheel, Select (the Display card's adjustment). Holding Select on Wi-Fi, Bluetooth or
 Brightness opens Settings' Wi-Fi, Bluetooth or Display & Skin page instead, to choose a network or a device
 (Y2Reborn #101); the menu closes and Back returns to the screen it was opened on. Sleep Timer opens the

@@ -25,7 +25,9 @@ end lists everything a skin can use.
 ## Install a skin
 
 1. Connect the player to your computer.
-2. Make a folder named **`Skins`** on **Internal Storage** or on the **SD card**, if there isn't one yet.
+2. Make a folder named **`Skins`** on **Internal Storage** or on the **SD card**, if there isn't one yet. Internal
+   Storage may look empty on the computer at first: that is normal, just make the folder there. (A folder named
+   `Themes`, its old name, works too.)
 3. Copy the skin's folder into it, so that its `skin.json` ends up at, for example,
    `Internal Storage/Skins/Ember/skin.json`.
 4. On the player: **Settings → Display & Skin → Skin**, then pick it. It applies at once and is remembered.
@@ -116,7 +118,8 @@ What each element does:
 - **`font`** picks a size and weight. `R` is regular, `S` semibold, `L` light, and the number is the size in pixels:
   `R13`, `S25` and so on ([list](#fonts)). Step 4 shows how to use your own fonts.
 - **`icon`** draws one of Reborn's [icons](#icons). `play_pause` shows pause while music plays and play otherwise.
-- **`bar`** draws a progress bar. `value` says what it shows: `progress`, `volume`, `battery` or `brightness`.
+- **`bar`** draws a progress bar. `value` says what it shows: `progress`, `volume`, `battery`, `brightness` or the
+  music as heard (`level`, see [Elements](#elements)).
 
 Only Now Playing changed; every other screen still uses Reborn's layout in your colours.
 
@@ -250,9 +253,9 @@ from them. Their files are free to use (CC0); the fonts keep their own free lice
 
 | Example | Look | What to learn from it |
 | --- | --- | --- |
-| [**Ember**](https://github.com/SchulzCode/Y2Reborn/tree/main/docs/skin-example/Ember) | warm and calm, close to Reborn's own layout | the basics, as in the steps above: palette, parts, lists, a font, a stretched picture, Cover Flow, a turned badge (`angle`, `origin`) |
+| [**Ember**](https://github.com/SchulzCode/Y2Reborn/tree/main/docs/skin-example/Ember) | warm and calm, close to Reborn's own layout | the basics, as in the steps above: palette, parts, lists, a font, a stretched picture, Cover Flow, a turned badge (`angle`, `origin`), a little record that spins (`spin`), bass, mid and treble meters, an icon for the output |
 | [**Poster**](https://github.com/SchulzCode/Y2Reborn/tree/main/docs/skin-example/Poster) | the cover fills the screen, big capital letters, colours follow the cover | your own Home screen, layouts for single screens (Artists, Up Next), fades over the cover, toggles and checkmarks drawn yourself, empty lists, groups, a progress bar with a knob, live radio, toasts and the volume, placed by the screen under it (`screen_now_playing`) |
-| [**Console**](https://github.com/SchulzCode/Y2Reborn/tree/main/docs/skin-example/Console) | a pocket game console from pictures and a pixel font | a full-screen background picture, window frames and bars made of pictures, a vertical volume bar, tinted pictures, menus and questions (also the red "danger" kind), pages with facts, the brightness bar, the keyboard and equalizer, one row template for every state, a sprite sheet that blinks, a tiled progress bar, a volume line upright for the buttons and across, revealed, for the wheel, its own Wi-Fi icon and missing cover |
+| [**Console**](https://github.com/SchulzCode/Y2Reborn/tree/main/docs/skin-example/Console) | a pocket game console from pictures and a pixel font | a full-screen background picture, window frames and bars made of pictures, a vertical volume bar, tinted pictures, menus and questions (also the red "danger" kind), pages with facts, the brightness bar, the keyboard and equalizer, one row template for every state, a sprite sheet that blinks, a tiled progress bar, a volume line upright for the buttons and across, revealed, for the wheel, its own Wi-Fi icon and missing cover, a VU meter (`level`), the computer icon (`usb`), Play All rows in the accent |
 
 ![Poster: Now Playing, Home, Artists and a radio station](images/skin-guide-poster.png)
 
@@ -484,7 +487,9 @@ PNG, JPEG or WebP, at most 480 × 360 pixels each and 64 in all. They can be dra
 that does not fit is refused.
 
 A picture named **`no_cover`** is shown wherever a song has no cover (`art` with `source` `current`), instead of
-Reborn's note.
+Reborn's note. Pictures named **`play_all`** and **`shuffle_all`** are the covers of a list's Play All and Shuffle
+All rows (`art` with `source` `row`); without them those rows have no cover, as before. The row conditions
+`play_all` and `shuffle_all` tell these rows apart, for example to write their labels in the accent.
 
 **Animated pictures:** put the frames of a little animation side by side in one picture (a sprite sheet) and give
 the `image` element `"frames"` (2 to 64, the picture's width divided by it must be whole) and `"fps"` (frames a
@@ -530,8 +535,8 @@ row, a `group` or a `part` they count from that row's or group's corner.
 | `image` | `x y w h image` · `slice [left, top, right, bottom]` · `tint` · `frames` `fps` | a picture from `images`; `tint` multiplies a colour in (a white picture becomes exactly that colour); `frames` and `fps` animate a sprite sheet ([pictures](#pictures)) |
 | `text` | `x y w h text` · `font` (default `R15`) · `color` (default `text`) · `align` (`left`, `center`, `right`) · `lines` (1–6) · `line_height` · `tracking` (letter spacing) · `case` (`upper`, `lower`) | text, cut with "…" when too long; one line is centred in `h`, several start at `y` when `h` is 0 |
 | `icon` | `x y size icon` · `color` | one of the [icons](#icons) |
-| `bar` | `x y w h value` · `track` `fill` (colours) or `track_image` `fill_image` (+ `slice`) · `fill_mode` · `radius` · `vertical` · `knob` (colour) `knob_radius` | a bar for `value` `progress`, `volume`, `battery` or `brightness`; `fill_mode` says how `fill_image` covers the filled part: `stretch` (default, `slice` keeps its edges), `reveal` (the picture spans the whole bar and shows as far as the value, like a word written out as the song plays) or `tile` (repeated at its own shape, scaled to the bar's thickness); with `reveal` and `tile`, `slice` is for `track_image` only |
-| `art` | `x y size` (at most 360) · `source` (`current`: the cover playing, a station's logo; `row`: inside list rows) · `radius` (half the size: a round cover) | a cover |
+| `bar` | `x y w h value` · `track` `fill` (colours) or `track_image` `fill_image` (+ `slice`) · `fill_mode` · `radius` · `vertical` · `knob` (colour) `knob_radius` | a bar for `value` `progress`, `volume`, `battery`, `brightness` or the music as heard, like a VU meter: `level` (the loudest), `level_bass`, `level_mid`, `level_high` (rise at once, fall back slowly, empty while nothing plays; the screen redraws while music is heard, so give a meter `"if": "playing"`); `fill_mode` says how `fill_image` covers the filled part: `stretch` (default, `slice` keeps its edges), `reveal` (the picture spans the whole bar and shows as far as the value, like a word written out as the song plays) or `tile` (repeated at its own shape, scaled to the bar's thickness); with `reveal` and `tile`, `slice` is for `track_image` only |
+| `art` | `x y size` (at most 360) · `source` (`current`: the cover playing, a station's logo; `row`: inside list rows) · `radius` (half the size: a round cover) · `spin` (turns a minute, -120 to 120; `current` only) | a cover; with `spin` it turns like a record, by the song's position: it stops when paused and turns back when you rewind. A station keeps still |
 | `list` | `x y w rows row_height row` · `focused` · `source` (`rows`, `facts`, `sheet`) · `scrollbar {x, w, track, thumb}` | the screen's list: `rows` its rows, `facts` a page's label and value pairs, `sheet` the choices of a menu or question |
 | `group` | `elements` · `x y` | its elements, moved by `x y` |
 | `part` | `name` · `x y` | a part from `parts`, moved by `x y` |
@@ -584,11 +589,12 @@ Write these in curly braces inside `text`, for example `"{artist} · {album}"`.
 | Where | Names |
 | --- | --- |
 | Playback | `playing` `paused` `has_track` `has_art` `live` (a radio station plays) `favorite` (the song is in Favorites) `shuffle` `shuffle_albums` `repeat` `repeat_one` `eq` `gapless` `crossfade` `normalise` `sleep` |
-| Player | `charging` `battery_low` `bluetooth` `bluetooth_connected` `wifi` `wifi_connected` `has_clock` |
+| Player | `charging` `battery_low` `bluetooth` `bluetooth_connected` `wifi` `wifi_connected` `has_clock` `usb` (a computer is attached and sees the files) `usb_copying` (it is copying) |
+| Output | `output_headphones` `output_speaker` `output_bluetooth`: where the sound goes, as `{output}` names it |
 | Screen | `back` (not Home) `empty` (an empty list) `has_status` `has_title` `has_body` `has_action` `has_facts` `interactive` `error` (an error toast) `danger` (a question that deletes or resets) |
 | Which screen | `screen_` and a name from [Screens](#screens) (not the overlays): `screen_now_playing`, `screen_home`, `screen_list` (any list screen), `screen_albums`… Also true in `volume`, `toast`, `sheet` and `dialog` for the screen under them, so the volume line can sit elsewhere on Now Playing |
 | Volume | `volume_wheel` (the wheel changed the volume last) `volume_buttons` (the volume buttons did): a horizontal line for the wheel and an upright one beside the buttons |
-| Inside list rows | `focused` `disabled` `toggle` `on` `check` `checked` `chevron` `has_detail` `row_art` `numbered` `current` (the song playing) `first` `last` `odd` `scrollbar` (the list shows its scrollbar) |
+| Inside list rows | `focused` `disabled` `toggle` `on` `check` `checked` `chevron` `has_detail` `row_art` `numbered` `current` (the song playing) `first` `last` `odd` `scrollbar` (the list shows its scrollbar) `play_all` `shuffle_all` (a list's Play All and Shuffle All rows) |
 
 ### Icons
 
@@ -624,6 +630,10 @@ Where to see the newer parts of the engine:
 | `screen_` conditions in `volume` | Classic, Nano Glass, the Minis, Winamp |
 | `icons` | Pixel Quest, Bunny Bow |
 | `angle`, `volume_wheel`, `no_cover` | the example skins Ember and Console |
+| `spin`, meters (`level`), `output_` and `usb` conditions, Play All rows | the example skins Ember and Console |
+
+These need Beta 9.3.62 or later. On an older player a skin that uses `spin`, a meter or one of the new conditions is
+greyed out and names it; `play_all` and `shuffle_all` pictures are simply not used there.
 
 For developers with SSH access to a player: `rebornctl theme` lists the installed skins with their problems, and
 `rebornctl theme Ember` (or `theme reborn`) switches.

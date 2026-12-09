@@ -1,10 +1,10 @@
 //! `skin.json` to a checked, drawable `Skin`. Pure: every file is fetched
 //! through `Files`, so the caller owns reading, path containment and decoding.
 use super::{
-    atlas, screen_flag, Align, ArtSource, Bx, Case, Cond, El, Files, FillMode, FontRef, IconRef,
-    IndicatorLook, Level, ListSource, NativePart, Node, Paint, Palette, Scroll, Seg, Skin, Sliced,
-    Turn, FLAGS, FONT_FILE_MAX, FORMAT, LAYOUTS, MANIFEST, MAX_ELEMENTS, MAX_FONTS, MAX_PICTURES,
-    PICTURE_MAX, TOKENS, VARS,
+    atlas, screen_flag, Align, ArtSource, Band, Bx, Case, Cond, El, Files, FillMode, FontRef,
+    IconRef, IndicatorLook, Level, ListSource, NativePart, Node, Paint, Palette, Scroll, Seg, Skin,
+    Sliced, Turn, FLAGS, FONT_FILE_MAX, FORMAT, LAYOUTS, MANIFEST, MAX_ELEMENTS, MAX_FONTS,
+    MAX_PICTURES, PICTURE_MAX, TOKENS, VARS,
 };
 use crate::{canvas::Icon, text::Face};
 use serde::Deserialize;
@@ -122,6 +122,7 @@ struct Spec {
     scrollbar: Option<ScrollSpec>,
     angle: Option<f32>,
     origin: Option<[f32; 2]>,
+    spin: Option<f32>,
     frames: Option<f32>,
     fps: Option<f32>,
     fill_mode: Option<String>,
@@ -185,6 +186,7 @@ impl Spec {
             scrollbar,
             angle,
             origin,
+            spin,
             frames,
             fps,
             fill_mode
@@ -232,7 +234,7 @@ pub(super) fn fields(kind: &str) -> Option<&'static [&'static str]> {
             "slice",
             "fill_mode",
         ],
-        "art" => &["x", "y", "size", "source", "radius"],
+        "art" => &["x", "y", "size", "source", "radius", "spin"],
         "list" => &[
             "x",
             "y",
@@ -709,9 +711,14 @@ impl Compiler<'_> {
                         "volume" => Level::Volume,
                         "battery" => Level::Battery,
                         "brightness" => Level::Brightness,
+                        "level" => Level::Heard(None),
+                        "level_bass" => Level::Heard(Some(Band::Bass)),
+                        "level_mid" => Level::Heard(Some(Band::Mid)),
+                        "level_high" => Level::Heard(Some(Band::High)),
                         other => {
                             return Err(format!(
-                                "{at}: value \"{other}\" is progress, volume, battery or brightness"
+                                "{at}: value \"{other}\" is progress, volume, battery, \
+                                 brightness, level, level_bass, level_mid or level_high"
                             ))
                         }
                     },
@@ -747,6 +754,13 @@ impl Compiler<'_> {
                         other => return Err(format!("{at}: source \"{other}\" is current or row")),
                     },
                     radius: num(e.radius, "radius", Some(0.))?.clamp(0., 180.),
+                    spin: match e.spin {
+                        None => 0.,
+                        Some(rpm) if rpm.is_finite() && rpm.abs() <= 120. => rpm,
+                        Some(_) => {
+                            return Err(format!("{at}: \"spin\" is -120 to 120 turns a minute"))
+                        }
+                    },
                 }
             }
             "list" => {
@@ -1106,6 +1120,8 @@ pub fn compile(id: &str, text: &str, files: &dyn Files) -> Result<Skin, String> 
         icons.push((icon, (src, None)));
     }
     let no_cover = compiler.pictures.get("no_cover").copied();
+    let play_all = compiler.pictures.get("play_all").copied();
+    let shuffle_all = compiler.pictures.get("shuffle_all").copied();
     for name in manifest.parts.keys() {
         if !compiler.used.contains(name) {
             warnings.push(format!("part \"{name}\" is never used"));
@@ -1120,6 +1136,8 @@ pub fn compile(id: &str, text: &str, files: &dyn Files) -> Result<Skin, String> 
         square_covers: square_covers(manifest.cover_shape.as_deref())?,
         icons,
         no_cover,
+        play_all,
+        shuffle_all,
         atlas: atlas.rgba,
         atlas_width: atlas.width,
         atlas_height: atlas.height,

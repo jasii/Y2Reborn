@@ -30,10 +30,11 @@ pub struct Index {
     stamp: Option<(usize, usize)>,
     artists: Vec<Artist>,
     /// (the album's tracks, the first standing for it; album and album
-    /// artist folded).
-    albums: Vec<(Vec<u32>, String)>,
-    /// (track, title, artist and album folded).
-    songs: Vec<(usize, String)>,
+    /// artist folded; the album name's length in that text).
+    albums: Vec<(Vec<u32>, String, usize)>,
+    /// (track; title, artist and album folded; the title's length in that
+    /// text).
+    songs: Vec<(usize, String, usize)>,
     cache: Vec<(String, Matches)>,
 }
 
@@ -80,11 +81,11 @@ impl Results {
 
 /// Every query word begins a word of `name` (words are single-space
 /// separated, as `fold` writes them). `inner` holds " word" per word.
-fn matches(words: &[&str], inner: &[String], name: &str) -> bool {
+fn matches<W: AsRef<str>>(words: &[W], inner: &[String], name: &str) -> bool {
     words
         .iter()
         .zip(inner)
-        .all(|(w, spaced)| name.starts_with(w) || name.contains(spaced.as_str()))
+        .all(|(w, spaced)| name.starts_with(w.as_ref()) || name.contains(spaced.as_str()))
 }
 
 /// Every word of the folded `query` begins a word of the folded `name`
@@ -158,7 +159,7 @@ impl Index {
             .collect();
         self.artists
             .sort_by_cached_key(|a| sort_key_folded(a.folded.clone(), SortAs::Artist));
-        let mut albums: Vec<(usize, Vec<u32>, String)> = albums
+        let mut albums: Vec<(usize, Vec<u32>, String, usize)> = albums
             .into_values()
             .map(|(i, members)| {
                 let t = &tracks[i];
@@ -167,25 +168,27 @@ impl Index {
                 } else {
                     fold(&t.album_artist)
                 };
-                (i, members, format!("{} {owner}", names[folded[i].2]))
+                let album = &names[folded[i].2];
+                (i, members, format!("{album} {owner}"), album.len())
             })
             .collect();
-        albums.sort_by_cached_key(|(i, _, _)| {
+        albums.sort_by_cached_key(|(i, ..)| {
             sort_key_folded(names[folded[*i].2].clone(), SortAs::Title)
         });
         self.albums = albums
             .into_iter()
-            .map(|(_, members, name)| (members, name))
+            .map(|(_, members, name, own)| (members, name, own))
             .collect();
-        let mut songs: Vec<(usize, String)> = folded
+        let mut songs: Vec<(usize, String, usize)> = folded
             .iter()
             .enumerate()
             .map(|(i, (title, artist, album))| {
-                (i, format!("{title} {} {}", names[*artist], names[*album]))
+                let text = format!("{title} {} {}", names[*artist], names[*album]);
+                (i, text, title.len())
             })
             .collect();
         // A to Z by title, compared in place (no copy of each title).
-        songs.sort_by(|(a, _), (b, _)| {
+        songs.sort_by(|(a, ..), (b, ..)| {
             without_article(&folded[*a].0).cmp(without_article(&folded[*b].0))
         });
         self.songs = songs;
@@ -195,37 +198,35 @@ impl Index {
         self.ensure(tracks);
         let folded = fold(query);
         let found = self.matches(&folded);
+        let close = Closeness::new(&folded);
         // Offline tracks (an SD card taken out) and audiobook parts are left
         // out at reading time.
         let online = |i: usize| tracks.get(i).is_some_and(|t| t.is_music());
         Results {
-            artists: found
-                .artists
-                .iter()
-                .map(|&a| &self.artists[a as usize])
-                .filter(|a| online(a.art) || a.tracks.iter().any(|&i| online(i as usize)))
-                .map(|a| (a.name.clone(), a.art, a.albums))
-                .collect(),
+            artists: by_closeness(
+                found
+                    .artists
+                    .iter()
+                    .map(|&a| &self.artists[a as usize])
+                    .filter(|a| online(a.art) || a.tracks.iter().any(|&i| online(i as usize)))
+                    .map(|a| (close.of(&a.folded), (a.name.clone(), a.art, a.albums))),
+            ),
             // An album stands as its first song that plays, as an artist is
             // kept while any of its songs is online: a stale offline copy
             // sorted first (`playlist_index`) hid the album.
-            albums: found
-                .albums
-                .iter()
-                .filter_map(|&a| {
-                    self.albums[a as usize]
-                        .0
-                        .iter()
-                        .map(|&i| i as usize)
-                        .find(|&i| online(i))
-                })
-                .collect(),
-            songs: found
-                .songs
-                .iter()
-                .map(|&s| self.songs[s as usize].0)
-                .filter(|&i| online(i))
-                .collect(),
+            albums: by_closeness(found.albums.iter().filter_map(|&a| {
+                let (members, text, own) = &self.albums[a as usize];
+                let first = members.iter().map(|&i| i as usize).find(|&i| online(i))?;
+                Some((close.of(&text[..*own]), first))
+            })),
+            songs: by_closeness(
+                found
+                    .songs
+                    .iter()
+                    .map(|&s| &self.songs[s as usize])
+                    .filter(|(i, ..)| online(*i))
+                    .map(|(i, text, own)| (close.of(&text[..*own]), *i)),
+            ),
         }
     }
 
@@ -307,6 +308,51 @@ impl Index {
     }
 }
 
+/// How closely a result's own name matches the search (Y2Reborn #236): 0
+/// it begins with the whole text, 1 every word begins one of its words, 2
+/// it was found through another name (a song by its artist or album, an
+/// album by its artist).
+struct Closeness {
+    phrase: String,
+    words: Vec<String>,
+    inner: Vec<String>,
+}
+
+impl Closeness {
+    fn new(folded: &str) -> Self {
+        let words: Vec<String> = folded
+            .split(' ')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            phrase: words.join(" "),
+            inner: words.iter().map(|w| format!(" {w}")).collect(),
+            words,
+        }
+    }
+
+    fn of(&self, own: &str) -> u8 {
+        if own.starts_with(&self.phrase) || without_article(own).starts_with(&self.phrase) {
+            0
+        } else if matches(&self.words, &self.inner, own) {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+/// Each section lists its closest matches first (`Closeness`), keeping A to
+/// Z within each.
+fn by_closeness<T>(found: impl Iterator<Item = (u8, T)>) -> Vec<T> {
+    let mut tiers: [Vec<T>; 3] = Default::default();
+    for (tier, item) in found {
+        tiers[usize::from(tier.min(2))].push(item);
+    }
+    tiers.into_iter().flatten().collect()
+}
+
 /// `text` folded once: its place in `names`.
 fn intern<'a>(
     known: &mut HashMap<&'a str, usize>,
@@ -370,6 +416,31 @@ mod tests {
         // Inside a word is not a beginning.
         assert_eq!(index.search(&tracks, "eatles").summary(), "No matches");
         assert_eq!(index.search(&tracks, "   "), Results::default());
+    }
+
+    #[test]
+    fn each_section_lists_its_own_names_first() {
+        // Y2Reborn #236: "a" listed "Bob's Song" (its album) above "A Walk in
+        // the Park" (its title).
+        let tracks = vec![
+            track("Bob's Song", "Bob", "A List of Songs"),
+            track("Night Walk", "Bob", "Alone"),
+            track("A Walk in the Park", "Cleo", "Morning"),
+            track("Walk Away", "Ana Walker", "Afternoon"),
+            track("Intro", "Zed", "Ana Lyse"),
+        ];
+        let mut index = Index::default();
+        let r = index.search(&tracks, "a");
+        assert_eq!(
+            r.songs,
+            vec![2, 3, 0, 4, 1],
+            "a title beginning with A, a word of a title, then by artist or album"
+        );
+        let r = index.search(&tracks, "walk");
+        assert_eq!(r.songs, vec![3, 2, 1], "beginning with Walk, then inside");
+        assert_eq!(r.artists, vec![("Ana Walker".to_owned(), 3, 1)]);
+        let r = index.search(&tracks, "ana");
+        assert_eq!(r.albums, vec![4, 3], "Ana Lyse by its name, then by artist");
     }
 
     #[test]

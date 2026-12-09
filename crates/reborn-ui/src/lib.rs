@@ -734,6 +734,9 @@ pub struct Ui {
     pub volume_wheel: bool,
     /// The skin's last frame showed a sprite sheet, so the next one differs (Y2Reborn #141).
     pub(crate) skin_animated: std::cell::Cell<bool>,
+    /// The playing position last read and when: a skin's spinning cover turns smoothly between
+    /// the position updates (`spin`, Y2Linux #170).
+    pub(crate) spin_clock: std::cell::Cell<Option<(u64, Instant)>>,
     /// When the Power button reached the turn-off hold.
     pub power_hold: Option<Instant>,
     /// Fast list scrolling shows the current letter until this moment.
