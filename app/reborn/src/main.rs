@@ -43,6 +43,7 @@ mod subwave_like;
 mod subwave_lyrics;
 mod subwave_request;
 mod video;
+mod video_cast;
 mod views;
 mod volume;
 use eq_files::*;
@@ -381,6 +382,7 @@ struct Runtime {
     abs_continue: audiobookshelf_continue::AbsContinue,
     jellyfin: jellyfin::Jellyfin,
     plex: plex::Plex,
+    video_cast: video_cast::VideoCast,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

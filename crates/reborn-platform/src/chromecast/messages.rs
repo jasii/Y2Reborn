@@ -34,15 +34,28 @@ pub struct Media {
 }
 
 impl Media {
-    /// The `media` object of LOAD and of a queue item: `MusicTrackMediaMetadata` (type 3).
+    /// The `media` object of LOAD and of a queue item: `GenericMediaMetadata` (type 0) for video,
+    /// `MusicTrackMediaMetadata` (type 3) for audio.
     pub fn json(&self) -> Value {
-        let mut metadata = json!({
-            "metadataType": 3,
-            "title": self.title,
-            "artist": self.artist,
-            "albumName": self.album,
-            "albumArtist": self.album_artist,
-        });
+        let is_video = self.content_type.starts_with("video/")
+            || self
+                .content_type
+                .eq_ignore_ascii_case("application/x-mpegurl");
+        let mut metadata = if is_video {
+            json!({
+                "metadataType": 0,
+                "title": self.title,
+                "subtitle": self.artist,
+            })
+        } else {
+            json!({
+                "metadataType": 3,
+                "title": self.title,
+                "artist": self.artist,
+                "albumName": self.album,
+                "albumArtist": self.album_artist,
+            })
+        };
         if let Some(map) = metadata.as_object_mut() {
             if self.track_number > 0 {
                 map.insert("trackNumber".into(), json!(self.track_number));

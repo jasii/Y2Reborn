@@ -299,6 +299,35 @@ impl Client {
         self.send_raw("GET", &path, None)
     }
 
+    /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
+    pub fn cast_urls(&self, item_id: &str) -> (String, String, String) {
+        let base = &self.bases[0];
+        let id = encode_component(item_id);
+        let tok = encode_component(&self.token);
+        let stream = format!("{base}/Videos/{id}/stream?Static=true&api_key={tok}");
+        let thumb = format!("{base}/Items/{id}/Images/Primary?maxWidth=480&quality=80");
+        (stream, "video/mp4".to_owned(), thumb)
+    }
+
+    /// Report playback progress back to Jellyfin so watch state stays in sync when casting to
+    /// Chromecast or AirPlay.
+    pub fn report_progress(
+        &self,
+        item_id: &str,
+        position_ticks: u64,
+        paused: bool,
+    ) -> Result<(), Error> {
+        let body = serde_json::json!({
+            "ItemId": item_id,
+            "PositionTicks": position_ticks,
+            "IsPaused": paused,
+            "PlayMethod": "DirectStream",
+        })
+        .to_string();
+        self.send_raw("POST", "/Sessions/Playing/Progress", Some(&body))?;
+        Ok(())
+    }
+
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, Error> {
         let raw = self.send_raw("GET", "/Sessions", None)?;
         let records: Vec<SessionRecord> =

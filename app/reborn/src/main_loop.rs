@@ -340,6 +340,7 @@ pub(crate) fn run() -> Result<(), String> {
         abs_continue: audiobookshelf_continue::AbsContinue::default(),
         jellyfin: jellyfin::Jellyfin::load(&root),
         plex: plex::Plex::load(&root),
+        video_cast: video_cast::VideoCast::new(),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -1688,6 +1689,7 @@ impl MainLoop {
         rt.audiobookshelf_tick();
         rt.jellyfin_tick();
         rt.plex_tick();
+        rt.video_cast_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
         rt.abs_continue_tick();
