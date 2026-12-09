@@ -164,34 +164,90 @@ impl AirPlayVideo {
         body: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, String> {
         let addr = SocketAddr::new(std::net::IpAddr::V4(self.address), self.port);
-        let mut stream =
-            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: MediaControl/1.0\r\n",
-            self.address, self.port
-        );
-        if let Some((ctype, bytes)) = body {
-            req.push_str(&format!(
-                "Content-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
-                bytes.len()
-            ));
-            stream
-                .write_all(req.as_bytes())
-                .map_err(|e| e.to_string())?;
-            stream.write_all(bytes).map_err(|e| e.to_string())?;
-        } else {
-            req.push_str("Content-Length: 0\r\n\r\n");
-            stream
-                .write_all(req.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        let mut raw = Vec::new();
-        let _ = stream.read_to_end(&mut raw);
-        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n");
-        Ok(sep.map_or(raw.clone(), |i| raw[i + 4..].to_vec()))
+        plain_exchange(addr, method, path, body)
     }
+}
+
+/// Largest AirPlay 1 reply body read.
+const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+/// One AirPlay 1 HTTP request on its own connection (`Connection: close`). The status line is
+/// checked (400 and up is an error, as on the AirPlay 2 path) and the body is read by
+/// `Content-Length`, or to the end of the connection when the reply has none.
+fn plain_exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<(&str, &[u8])>,
+) -> Result<Vec<u8>, String> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MediaControl/1.0\r\n\
+         Connection: close\r\n",
+        addr
+    );
+    let payload = body.map_or(&[][..], |(_, bytes)| bytes);
+    if let Some((ctype, _)) = body {
+        req.push_str(&format!("Content-Type: {ctype}\r\n"));
+    }
+    req.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.write_all(payload).map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at;
+        }
+        if raw.len() > 16 * 1024 {
+            return Err("AirPlay reply header too long".into());
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("AirPlay closed the connection without a reply".into()),
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "AirPlay reply has no status line".to_owned())?;
+    if status >= 400 {
+        return Err(format!("AirPlay HTTP {status}"));
+    }
+    let length = head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    let mut body = raw[head_end + 4..].to_vec();
+    let want = length.unwrap_or(MAX_REPLY_BYTES).min(MAX_REPLY_BYTES);
+    while body.len() < want {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            // A reply that promised a length must arrive whole; without one, the
+            // connection's end (or a stall) closes the body.
+            Err(e) if length.is_some() => return Err(e.to_string()),
+            Err(_) => break,
+        }
+    }
+    if length.is_some_and(|l| body.len() < l) {
+        return Err("AirPlay reply body cut short".into());
+    }
+    body.truncate(want);
+    Ok(body)
 }
 
 /// Parse XML/text `/playback-info` (`position`, `duration`, `rate`) into `PlaybackInfo`.
@@ -209,13 +265,19 @@ pub fn parse_playback_info(raw: &[u8]) -> PlaybackInfo {
     }
 }
 
+/// The `<real>` or `<integer>` value that comes right after `<key>key</key>`; a later key's
+/// value is never taken for this one.
 fn plist_real(xml: &str, key: &str) -> Option<f64> {
     let needle = format!("<key>{key}</key>");
     let start = xml.find(&needle)? + needle.len();
-    let rest = &xml[start..];
-    let open = rest.find("<real>")? + 6;
-    let close = rest[open..].find("</real>")?;
-    rest[open..open + close].trim().parse::<f64>().ok()
+    let rest = xml[start..].trim_start();
+    let (tag, after) = if let Some(after) = rest.strip_prefix("<real>") {
+        ("</real>", after)
+    } else {
+        ("</integer>", rest.strip_prefix("<integer>")?)
+    };
+    let close = after.find(tag)?;
+    after[..close].trim().parse::<f64>().ok()
 }
 
 #[cfg(test)]
@@ -236,5 +298,56 @@ mod tests {
         assert_eq!(info.position_ms, 123_250);
         assert!(!info.paused);
         assert!(info.active);
+    }
+
+    #[test]
+    fn plist_real_reads_the_value_right_after_its_key() {
+        let xml = "<dict><key>position</key><true/><key>duration</key><real>9.5</real>\
+                   <key>rate</key><integer>0</integer></dict>";
+        assert_eq!(plist_real(xml, "position"), None, "not the next key's value");
+        assert_eq!(plist_real(xml, "duration"), Some(9.5));
+        assert_eq!(plist_real(xml, "rate"), Some(0.0));
+        let info = parse_playback_info(xml.as_bytes());
+        assert!(info.paused);
+        assert_eq!(info.duration_ms, 9500);
+    }
+
+    fn serve_once(reply: &'static [u8]) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).expect("read");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(reply).expect("write");
+            // Keep the connection open: a client that waits for EOF would stall.
+            std::thread::sleep(Duration::from_millis(1500));
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn plain_exchange_stops_at_content_length_and_asks_for_close() {
+        let (addr, handle) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        let started = std::time::Instant::now();
+        let body = plain_exchange(addr, "GET", "/playback-info", None).expect("reply");
+        assert_eq!(body, b"hello");
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        let request = handle.join().expect("server");
+        assert!(request.contains("Connection: close\r\n"), "{request}");
+    }
+
+    #[test]
+    fn plain_exchange_fails_on_http_error_status() {
+        let (addr, handle) =
+            serve_once(b"HTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\nbody");
+        let err = plain_exchange(addr, "POST", "/play", Some(("text/parameters", b"x")));
+        assert_eq!(err, Err("AirPlay HTTP 500".to_owned()));
+        let _ = handle.join();
     }
 }
