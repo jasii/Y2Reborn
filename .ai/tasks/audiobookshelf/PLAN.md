@@ -149,7 +149,7 @@ Task id: audiobookshelf · Host: Mac mini · Status: building · Default branch 
 | s4 | Streaming + progress sync | s3 | merged | audiobookshelf-s4 |
 | s5 | Downloads + offline progress | s4 | merged | audiobookshelf-s5 |
 | s6 | Bookmarks | s4 | merged | audiobookshelf-s6 |
-| s7 | Podcasts | s5 | building | audiobookshelf-s7 |
+| s7 | Podcasts | s5 | merged | audiobookshelf-s7 |
 | s8 | Playlists, collections, smart continue | s5 | building | audiobookshelf-s8 |
 | s9 | Stats | s3 | merged | audiobookshelf-s9 |
 | s10 | Docs + device qualification | s1-s9 | todo | |
@@ -166,3 +166,4 @@ Steps share `reborn-core`/`reborn-ui` files, so they run mostly in series.
 - 2026-12-08 s6 merged after 2 checker rounds (offline queue dropped bookmarks on network errors; Test Connection wiped queue; test module lost cfg(test)). Open: a bookmark the server keeps answering 5xx stalls the queue head (retried every 30 s, no cap).
 - 2026-12-08 s5 merged after 2 checker rounds (path traversal via server ino, offline keep_next lost, corrupt JSON silently reset). Downloaded books always play locally; server session not opened. s7 and s8 in parallel, own Docker volumes (shared volume gave stale artifacts).
 - 2026-12-08 s9 merged (stats; days are UTC; numbers not yet compared with the web UI).
+- 2026-12-08 s7 merged. Episodes download to Podcasts/<Podcast>/<Episode>/; scanner treats Podcasts/Podcast folders as book folders (out of Music). Auto-download keeps newest 3 unplayed (constant), only prunes its own downloads.
