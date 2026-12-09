@@ -139,8 +139,15 @@ impl Ui {
             "jf_stop" => {
                 let eff = self.jf_cmd(TransportCommand::Stop);
                 self.jf.remote.active = false;
-                Self::back(m);
+                if m.screen == Screen::JellyfinRemote {
+                    Self::back(m);
+                }
                 return eff;
+            }
+            "jf_target_clear" => {
+                self.jf.target = None;
+                Self::back(m);
+                return Effect::None;
             }
             _ => {}
         }
@@ -220,7 +227,7 @@ impl Ui {
         })
     }
 
-    fn jf_cmd(&mut self, command: TransportCommand) -> Effect {
+    pub(crate) fn jf_cmd(&mut self, command: TransportCommand) -> Effect {
         let target_id = self.jf.target.as_ref().map(|t| t.id.clone()).or_else(|| {
             (!self.jf.remote.target_id.is_empty()).then(|| self.jf.remote.target_id.clone())
         });

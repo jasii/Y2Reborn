@@ -324,6 +324,25 @@ impl Ui {
                 let key = &k["home_show:".len()..];
                 Effect::SetHomeShown(key.into(), !m.settings.home_shows(key))
             }
+            "cast_stop_video" => {
+                if self.jf.remote.active {
+                    let eff = self.jf_cmd(reborn_core::video_cast::TransportCommand::Stop);
+                    self.jf.remote.active = false;
+                    return Some(eff);
+                }
+                if self.plex.remote.active {
+                    let eff = self.px_cmd(reborn_core::video_cast::TransportCommand::Stop);
+                    self.plex.remote.active = false;
+                    return Some(eff);
+                }
+                if self.immich.slideshow.active {
+                    self.immich.slideshow.active = false;
+                    return Some(Effect::Immich(
+                        reborn_core::video_cast::ImmichRequest::SlideshowStop,
+                    ));
+                }
+                Effect::None
+            }
             "cast_set:this" => Effect::SetCastTarget(reborn_core::CastTarget::ThisPlayer),
             k if k.starts_with("cast_set:") => {
                 let id = &k["cast_set:".len()..];
