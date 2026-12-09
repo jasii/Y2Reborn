@@ -46,6 +46,7 @@ mod video;
 mod video_cast;
 mod views;
 mod volume;
+mod web_setup;
 use eq_files::*;
 use main_loop::*;
 use outputs::*;
@@ -383,6 +384,7 @@ struct Runtime {
     jellyfin: jellyfin::Jellyfin,
     plex: plex::Plex,
     video_cast: video_cast::VideoCast,
+    web_setup: web_setup::WebSetup,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

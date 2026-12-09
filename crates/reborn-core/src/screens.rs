@@ -137,6 +137,8 @@ pub enum Screen {
     PlexRemote,
     /// Searching Plex (`filter`: the query).
     PlexSearch,
+    /// Built-in HTTPS Web Setup page (QR code + 6-digit PIN).
+    WebSetup,
     /// The Navidrome library: Artists, Albums, Playlists, Search.
     NavidromeRoot,
     /// Navidrome's artists, A to Z.

@@ -149,6 +149,9 @@ fn native_screen(
         Screen::SettingsLibrary if !ui.share.address.is_empty() => {
             views_settings::screen(c, ui, m, tracks, interactive)
         }
+        Screen::WebSetup if !ui.web_setup.address.is_empty() => {
+            views_settings::screen(c, ui, m, tracks, interactive)
+        }
         _ => views_system::page(c, ui, m, tracks, interactive),
     }
 }
@@ -229,6 +232,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::PlexTargets => keys!("plex_targets"),
         Screen::PlexRemote => keys!("plex_remote"),
         Screen::PlexSearch => keys!("plex_search"),
+        Screen::WebSetup => keys!("web_setup"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -928,6 +932,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::PlexTargets => "Cast Target".into(),
         Screen::PlexRemote => "Remote Control".into(),
         Screen::PlexSearch => format!("Search \u{201c}{filter}\u{201d}"),
+        Screen::WebSetup => "Web Setup".into(),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

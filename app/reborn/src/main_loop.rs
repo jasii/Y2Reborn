@@ -341,6 +341,7 @@ pub(crate) fn run() -> Result<(), String> {
         jellyfin: jellyfin::Jellyfin::load(&root),
         plex: plex::Plex::load(&root),
         video_cast: video_cast::VideoCast::new(),
+        web_setup: web_setup::WebSetup::default(),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -1690,6 +1691,7 @@ impl MainLoop {
         rt.jellyfin_tick();
         rt.plex_tick();
         rt.video_cast_tick();
+        rt.web_setup_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
         rt.abs_continue_tick();

@@ -266,6 +266,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::PlexTargets
         | Screen::PlexRemote
         | Screen::PlexSearch => plex::page(ui, m),
+        Screen::WebSetup => web_setup(ui),
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),
         Screen::PcTransfer => pc_transfer(m),
@@ -457,6 +458,22 @@ fn settings(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         row("Battery", "battery", battery_summary(m)).with_kind(RowKind::Chevron),
         row("System", "update", update).with_kind(RowKind::Chevron),
     ])
+}
+
+fn web_setup(ui: &Ui) -> Page {
+    let ws = &ui.web_setup;
+    if !ws.address.is_empty() {
+        let activity = if ws.saved == 0 {
+            String::new()
+        } else {
+            crate::components::count(ws.saved as usize, "service saved", "services saved")
+        };
+        return Page::rows(vec![row("Stop Web Setup", "web_setup_stop", activity)]);
+    }
+    let body = ws.error.clone().unwrap_or_else(|| {
+        "Open an HTTPS setup page on Wi-Fi to sign into Navidrome, Audiobookshelf, SubWave, Jellyfin, and Plex from your phone.".into()
+    });
+    Page::hero("Web Setup", body).with_rows(vec![row("Start Web Setup", "web_setup_start", "")])
 }
 
 /// Settings > Last.fm: sign-in (a QR code while it runs), the account's

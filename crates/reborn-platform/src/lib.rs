@@ -42,6 +42,7 @@ pub mod share;
 pub mod storage;
 pub mod subsonic;
 pub mod subwave;
+pub mod web_setup;
 pub mod whats_new;
 pub mod wifi;
 pub mod workload;

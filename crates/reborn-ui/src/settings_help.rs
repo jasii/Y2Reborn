@@ -324,6 +324,11 @@ const HELP: &[Help] = &[
         "",
     ),
     help(
+        "web_setup",
+        "Sign into your media services from a phone over HTTPS.",
+        "",
+    ),
+    help(
         "lastfm",
         "Send what you listen to to your Last.fm profile.",
         "",
@@ -653,7 +658,7 @@ mod tests {
     fn settings_page_rows(screen: Screen) -> usize {
         match screen {
             Screen::Settings => 8,
-            Screen::SettingsLibrary => 8,
+            Screen::SettingsLibrary => 9,
             _ => 6,
         }
     }

@@ -141,6 +141,8 @@ impl Runtime {
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
             Effect::Jellyfin(request) => self.jellyfin_request(request)?,
             Effect::Plex(request) => self.plex_request(request)?,
+            Effect::StartWebSetup => self.start_web_setup(),
+            Effect::StopWebSetup => self.stop_web_setup(),
             Effect::Batch(effects) => {
                 for effect in effects {
                     self.effect(effect)?;
