@@ -74,6 +74,8 @@ enum Job {
 
 enum Reply {
     List(PlexRead, Result<Vec<MediaItem>, String>),
+    /// One page of a library section and the section's total size.
+    Page(PlexRead, Result<(Vec<MediaItem>, Option<usize>), String>),
     Item(String, Result<MediaItem, String>),
     Clients(Result<Vec<CompanionClient>, String>),
     CastDone(Result<(), String>),
@@ -271,9 +273,9 @@ fn browse(client: &Client, read: PlexRead, scope: Option<&str>) -> Option<Reply>
     Some(match &read {
         PlexRead::ContinueWatching => Reply::List(read, list(client.continue_watching())),
         PlexRead::Libraries => Reply::List(read, list(client.libraries())),
-        PlexRead::Library(id) => {
-            let res = list(client.library_items(&bare(id)));
-            Reply::List(read, res)
+        PlexRead::Library(id) => page(client, scope, &bare(id), 0, read),
+        PlexRead::LibraryPage { library, start } => {
+            page(client, scope, &bare(library), *start, read)
         }
         PlexRead::Children(id) => {
             let res = list(client.children(&bare(id)));
@@ -308,6 +310,27 @@ fn browse(client: &Client, read: PlexRead, scope: Option<&str>) -> Option<Reply>
         ),
         PlexRead::Root | PlexRead::Servers | PlexRead::ServerLibraries(_) => return None,
     })
+}
+
+/// One page of a library section; items of another server carry its id.
+fn page(
+    client: &Client,
+    scope: Option<&str>,
+    section: &str,
+    start: usize,
+    read: PlexRead,
+) -> Reply {
+    let res = client
+        .library_page(section, start, plex::PAGE_SIZE)
+        .map(|(items, total)| match scope {
+            Some(machine) => (
+                items.into_iter().map(|i| scoped(machine, i)).collect(),
+                total,
+            ),
+            None => (items, total),
+        })
+        .map_err(|e| redact(&e.to_string()));
+    Reply::Page(read, res)
 }
 
 /// An item of another server: its id carries the server.
@@ -582,6 +605,7 @@ impl Runtime {
         }
         let id = match &read {
             PlexRead::Library(id) | PlexRead::Children(id) | PlexRead::Item(id) => id.as_str(),
+            PlexRead::LibraryPage { library, .. } => library.as_str(),
             _ => "",
         };
         let scope = plex::split_scoped(id).0.map(str::to_owned);
@@ -594,6 +618,9 @@ impl Runtime {
             self.ui.flash(why);
             match read {
                 PlexRead::Item(id) => self.ui.plex.apply_item(&id, Err(why.to_owned())),
+                read @ PlexRead::LibraryPage { .. } => {
+                    self.ui.plex.apply_page(&read, Err(why.to_owned()))
+                }
                 read => self.ui.plex.apply_list(&read, Err(why.to_owned())),
             }
             return;
@@ -644,6 +671,9 @@ impl Runtime {
     pub(crate) fn plex_tick(&mut self) {
         self.plezy_tick();
         self.plex_maybe_probe();
+        if let Some(read) = self.ui.plex.next_page(&self.model) {
+            self.plex_browse(read);
+        }
         while let Ok(reply) = self.plex.replies.try_recv() {
             match reply {
                 Reply::List(read, res) => {
@@ -652,6 +682,12 @@ impl Runtime {
                         self.plex.probe_stale = true;
                     }
                     self.ui.plex.apply_list(&read, res);
+                }
+                Reply::Page(read, res) => {
+                    if res.is_err() {
+                        self.plex.probe_stale = true;
+                    }
+                    self.ui.plex.apply_page(&read, res);
                 }
                 Reply::Probed { generation, chosen } => self.plex_probed(generation, chosen),
                 Reply::Users(res) => self.ui.plex.apply_users(res),

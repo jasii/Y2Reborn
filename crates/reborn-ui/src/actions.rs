@@ -252,6 +252,9 @@ impl Ui {
                 return Effect::None;
             }
             Action::ContextMenu => {
+                if let Some(effect) = self.media_info_hold(m, tracks) {
+                    return effect;
+                }
                 self.open_context(m, tracks);
                 return Effect::None;
             }
@@ -663,6 +666,9 @@ impl Ui {
                 | Screen::JellyfinSearch
         ) {
             return self.jellyfin_select(m, key);
+        }
+        if m.screen == Screen::MediaInfo {
+            return self.media_info_select(m, key);
         }
         if matches!(
             m.screen,

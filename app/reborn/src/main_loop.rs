@@ -1042,12 +1042,22 @@ impl MainLoop {
                     {
                         let plex = what
                             .strip_prefix("plex:")
+                            .or_else(|| what.strip_prefix("plexs:"))
+                            .or_else(|| what.strip_prefix("plexw:"))
                             .and_then(|id| rt.plex.client_for(id));
                         let clients = (plex, rt.jellyfin.client());
+                        // Avatars are square, episode stills 16:9, posters 2:3.
+                        let aspect = if what.starts_with("url:") {
+                            (1, 1)
+                        } else if what.starts_with("plexw:") || what.starts_with("jfw:") {
+                            (16, 9)
+                        } else {
+                            (2, 3)
+                        };
                         if let Some(file) = rt.video_player.poster(&cache, key, what, clients) {
                             jobs.push(artwork::Job {
                                 thumb: key,
-                                art: artwork::Art::Logo(file),
+                                art: artwork::Art::Fill(file, aspect),
                                 cache: cache.clone(),
                             });
                         }

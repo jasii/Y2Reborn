@@ -8,6 +8,7 @@ use reborn_platform::cast_discovery::Kind;
 use reborn_platform::chromecast::{
     Event, Item, Load, Media, PlayerState, Reply, Request, Timing, Worker,
 };
+use reborn_platform::jellyfin::{PlaybackEvent, PlaybackReport};
 use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
 use reborn_platform::subsonic::redact;
 use serde_json::json;
@@ -21,8 +22,15 @@ const TICKS_PER_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VideoSource {
-    Jellyfin { item_id: String },
-    Plex { item_id: String, duration_ms: u64 },
+    /// `play_session`: the id the stream and every playback report carry.
+    Jellyfin {
+        item_id: String,
+        play_session: String,
+    },
+    Plex {
+        item_id: String,
+        duration_ms: u64,
+    },
     Photo,
 }
 
@@ -321,7 +329,7 @@ impl Runtime {
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
-        self.video_cast.source = Some(video.source);
+        self.video_cast_set_source(Some(video.source), video.start_ms);
         self.video_cast.content_type = video.content_type.clone();
         self.video_cast.position_ms = video.start_ms;
         self.video_cast.paused = false;
@@ -389,7 +397,7 @@ impl Runtime {
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
-        self.video_cast.source = Some(video.source);
+        self.video_cast_set_source(Some(video.source), video.start_ms);
         self.video_cast.position_ms = video.start_ms;
         self.video_cast.paused = false;
         self.video_cast.last_report = Instant::now();
@@ -435,7 +443,7 @@ impl Runtime {
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
-        self.video_cast.source = Some(VideoSource::Photo);
+        self.video_cast_set_source(Some(VideoSource::Photo), 0);
         let _ = self.video_cast.ap_requests.send(AirPlayJob::Photo {
             epoch,
             mode,
@@ -468,7 +476,7 @@ impl Runtime {
                 .send(AirPlayJob::Command(command.clone()));
             if matches!(command, TransportCommand::Stop) {
                 self.video_cast.active_target = None;
-                self.video_cast.source = None;
+                self.video_cast_set_source(None, 0);
             }
             return;
         }
@@ -492,7 +500,7 @@ impl Runtime {
                     .requests
                     .send(Request::Close { stop_app: true });
                 self.video_cast.active_target = None;
-                self.video_cast.source = None;
+                self.video_cast_set_source(None, 0);
             }
             TransportCommand::SeekTicks(ticks) => {
                 let _ = self
@@ -540,13 +548,55 @@ impl Runtime {
         self.video_cast.source.as_mut()
     }
 
+    /// The video being reported on changes: Jellyfin hears the old one's play session stop
+    /// (where it stood, so its resume place and watched mark follow) and the new one's start.
+    pub(crate) fn video_cast_set_source(&mut self, source: Option<VideoSource>, start_ms: u64) {
+        if self.video_cast.source == source && source.is_some() {
+            // The same stream loaded again (a seek past what the receiver holds).
+            return;
+        }
+        let at = |item_id: &str, play_session: &str, ms: u64, paused: bool| PlaybackReport {
+            item_id: item_id.to_owned(),
+            play_session: play_session.to_owned(),
+            position_ticks: ms * TICKS_PER_MS,
+            paused,
+        };
+        if let Some(VideoSource::Jellyfin {
+            item_id,
+            play_session,
+        }) = &self.video_cast.source
+        {
+            let (ms, paused) = (self.video_cast.position_ms, self.video_cast.paused);
+            let report = at(item_id, play_session, ms, paused);
+            self.jellyfin_report(PlaybackEvent::Stopped, report);
+        }
+        if let Some(VideoSource::Jellyfin {
+            item_id,
+            play_session,
+        }) = &source
+        {
+            let report = at(item_id, play_session, start_ms, false);
+            self.jellyfin_report(PlaybackEvent::Started, report);
+        }
+        self.video_cast.source = source;
+    }
+
     /// Report the position to the server now (before another video takes the reports).
     pub(crate) fn video_cast_report_now(&mut self) {
         let pos_ms = self.video_cast.position_ms;
         let paused = self.video_cast.paused;
         match self.video_cast.source.clone() {
-            Some(VideoSource::Jellyfin { item_id }) => {
-                self.jellyfin_report_progress(&item_id, pos_ms * TICKS_PER_MS, paused);
+            Some(VideoSource::Jellyfin {
+                item_id,
+                play_session,
+            }) => {
+                let report = PlaybackReport {
+                    item_id,
+                    play_session,
+                    position_ticks: pos_ms * TICKS_PER_MS,
+                    paused,
+                };
+                self.jellyfin_report(PlaybackEvent::Progress, report);
             }
             Some(VideoSource::Plex {
                 item_id,
@@ -592,6 +642,9 @@ impl Runtime {
                 }
                 Event::Ended { .. } => {
                     self.video_cast_report_now();
+                    if let Some(VideoSource::Jellyfin { item_id, .. }) = &self.video_cast.source {
+                        self.jellyfin_mark_played(item_id);
+                    }
                     if !self.video_cast_finished() {
                         self.clear_remote_ui();
                     }
@@ -712,6 +765,6 @@ impl Runtime {
             self.ui.cast_video.active = false;
         }
         self.video_cast.active_target = None;
-        self.video_cast.source = None;
+        self.video_cast_set_source(None, 0);
     }
 }

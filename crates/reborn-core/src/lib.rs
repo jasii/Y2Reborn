@@ -18,6 +18,7 @@ pub mod eq;
 pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
+pub mod media_info;
 pub mod video_cast;
 pub mod video_player;
 pub use home::{
@@ -46,6 +47,65 @@ mod zones;
 pub use names::{joined_names, split_artists, split_genres};
 pub use radio::{RadioRequest, RadioStation};
 use serde::{Deserialize, Serialize};
+
+/// How a video service's media lists are drawn (Plex or Jellyfin > Customize > View).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoView {
+    /// Plain rows.
+    #[default]
+    List,
+    /// Rows with a small poster each, the focused poster large at the right.
+    Cover,
+    /// Posters in a grid of five, four or three columns.
+    GridSmall,
+    GridMedium,
+    GridLarge,
+}
+
+impl VideoView {
+    pub const ALL: [VideoView; 5] = [
+        VideoView::List,
+        VideoView::Cover,
+        VideoView::GridSmall,
+        VideoView::GridMedium,
+        VideoView::GridLarge,
+    ];
+
+    fn from_cover(cover: bool) -> Self {
+        if cover {
+            VideoView::Cover
+        } else {
+            VideoView::List
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            VideoView::List => "List",
+            VideoView::Cover => "Cover",
+            VideoView::GridSmall => "Grid, Small",
+            VideoView::GridMedium => "Grid, Medium",
+            VideoView::GridLarge => "Grid, Large",
+        }
+    }
+
+    /// The next choice, wrapping (the View row cycles).
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|v| *v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// Grid columns, for the grid views.
+    pub fn grid_columns(self) -> Option<usize> {
+        match self {
+            VideoView::GridSmall => Some(5),
+            VideoView::GridMedium => Some(4),
+            VideoView::GridLarge => Some(3),
+            VideoView::List | VideoView::Cover => None,
+        }
+    }
+}
 pub use sleep::{SleepChoice, SleepItem, SleepTimer, SLEEP_MINUTES};
 use std::{
     collections::HashMap,
@@ -1384,6 +1444,23 @@ pub struct Settings {
     /// Rows the listener took off the Plex main screen (`PlexRecent` keys and "servers").
     #[serde(default)]
     pub plex_hidden: Vec<String>,
+    /// Plex media lists show each item's poster beside its row (Plex > Customize).
+    #[serde(default)]
+    pub plex_cover_view: bool,
+    /// How Plex media lists are drawn (Plex > Customize > View); unset: from
+    /// `plex_cover_view`, which older settings files carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plex_view: Option<VideoView>,
+    /// Rows the listener took off the Jellyfin main screen (`RecentList` keys).
+    #[serde(default)]
+    pub jellyfin_hidden: Vec<String>,
+    /// Jellyfin media lists show each item's poster beside its row (Jellyfin > Customize).
+    #[serde(default)]
+    pub jellyfin_cover_view: bool,
+    /// How Jellyfin media lists are drawn (Jellyfin > Customize > View); unset: from
+    /// `jellyfin_cover_view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jellyfin_view: Option<VideoView>,
     /// Home's places in the listener's order, by key (`home::HOME_PLACES`); empty: standard.
     #[serde(default)]
     pub home_order: Vec<String>,
@@ -1752,6 +1829,11 @@ impl Default for Settings {
             home_pins: Vec::new(),
             home_hidden: Vec::new(),
             plex_hidden: Vec::new(),
+            plex_cover_view: false,
+            plex_view: None,
+            jellyfin_hidden: Vec::new(),
+            jellyfin_cover_view: false,
+            jellyfin_view: None,
             home_order: Vec::new(),
             playlist_order: Vec::new(),
             scrobble_log: false,
@@ -1775,6 +1857,15 @@ impl Default for Settings {
         }
     }
 }
+/// Show or hide a main-screen row in a hidden list; it stays sorted and without repeats.
+fn show_row(hidden: &mut Vec<String>, key: &str, on: bool) {
+    hidden.retain(|h| h != key);
+    if !on && !key.is_empty() {
+        hidden.push(key.to_owned());
+        hidden.sort();
+    }
+}
+
 impl Settings {
     /// Keep a stored profile within what the engine plays: at most ten
     /// filters and a preamp that still covers them; drop an empty one.
@@ -1838,17 +1929,46 @@ impl Settings {
     pub fn home_shows(&self, key: &str) -> bool {
         !self.home_hidden.iter().any(|h| h == key)
     }
+
+    /// How Plex media lists are drawn.
+    pub fn plex_view(&self) -> VideoView {
+        self.plex_view
+            .unwrap_or(VideoView::from_cover(self.plex_cover_view))
+    }
+
+    /// Choose how Plex media lists are drawn; `plex_cover_view` follows for older builds.
+    pub fn set_plex_view(&mut self, view: VideoView) {
+        self.plex_view = Some(view);
+        self.plex_cover_view = view == VideoView::Cover;
+    }
+
+    /// How Jellyfin media lists are drawn.
+    pub fn jellyfin_view(&self) -> VideoView {
+        self.jellyfin_view
+            .unwrap_or(VideoView::from_cover(self.jellyfin_cover_view))
+    }
+
+    /// Choose how Jellyfin media lists are drawn.
+    pub fn set_jellyfin_view(&mut self, view: VideoView) {
+        self.jellyfin_view = Some(view);
+        self.jellyfin_cover_view = view == VideoView::Cover;
+    }
+
     /// Whether a row of the Plex main screen shows (all do until hidden).
     pub fn plex_row_shown(&self, key: &str) -> bool {
         !self.plex_hidden.iter().any(|h| h == key)
     }
     /// Show or hide a row of the Plex main screen; the list stays sorted and without repeats.
     pub fn show_plex_row(&mut self, key: &str, on: bool) {
-        self.plex_hidden.retain(|h| h != key);
-        if !on && !key.is_empty() {
-            self.plex_hidden.push(key.to_owned());
-            self.plex_hidden.sort();
-        }
+        show_row(&mut self.plex_hidden, key, on);
+    }
+    /// Whether a row of the Jellyfin main screen shows (all do until hidden).
+    pub fn jellyfin_row_shown(&self, key: &str) -> bool {
+        !self.jellyfin_hidden.iter().any(|h| h == key)
+    }
+    /// Show or hide a row of the Jellyfin main screen, as `show_plex_row`.
+    pub fn show_jellyfin_row(&mut self, key: &str, on: bool) {
+        show_row(&mut self.jellyfin_hidden, key, on);
     }
     /// Show or hide one of Home's own places; kept in `HOME_HIDEABLE`'s
     /// order, unknown keys are ignored (Now Playing and Settings stay).
@@ -2032,6 +2152,11 @@ pub enum Effect {
     Plex(video_cast::PlexRequest),
     /// The cast video player (Plex or Jellyfin to a Chromecast or AirPlay receiver).
     Video(video_player::VideoCommand),
+    /// Fetch a Plex or Jellyfin item's details for its Info screen.
+    MediaInfo {
+        service: video_player::VideoService,
+        item_id: String,
+    },
     StartWebSetup,
     StopWebSetup,
     WifiSshToggle,
@@ -2144,6 +2269,12 @@ pub enum Effect {
     SetAudiobookSeries(bool),
     /// Show (true) or hide a row of the Plex main screen, by its key.
     ShowPlexRow(String, bool),
+    /// Plex > Customize > View: how media lists are drawn.
+    SetPlexView(VideoView),
+    /// Show (true) or hide a row of the Jellyfin main screen, by its key.
+    ShowJellyfinRow(String, bool),
+    /// Jellyfin > Customize > View: how media lists are drawn.
+    SetJellyfinView(VideoView),
     SetSmoothScrolling(bool),
     /// The playing book's speed (kept for that book).
     SetBookSpeed(u16),
@@ -3176,10 +3307,73 @@ mod tests {
         let json = serde_json::to_string(&s).expect("json");
         let back: Settings = serde_json::from_str(&json).expect("back");
         assert_eq!(back.plex_hidden, ["recent_tv_added"]);
+        assert!(!back.plex_cover_view);
         assert!(!back.plex_row_shown("recent_tv_added"));
+        let covers = Settings {
+            plex_cover_view: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&covers).expect("json");
+        let back: Settings = serde_json::from_str(&json).expect("back");
+        assert!(back.plex_cover_view);
         for r in crate::video_cast::PlexRecent::ALL {
             assert_eq!(crate::video_cast::PlexRecent::from_key(r.key()), Some(r));
         }
+    }
+
+    #[test]
+    fn jellyfin_rows_hide_and_show_and_persist() {
+        let mut s = Settings::default();
+        assert!(s.jellyfin_row_shown("recent_tv_added"));
+        s.show_jellyfin_row("recent_tv_added", false);
+        s.show_jellyfin_row("recent_albums_added", false);
+        s.show_jellyfin_row("recent_tv_added", false);
+        assert_eq!(
+            s.jellyfin_hidden,
+            ["recent_albums_added", "recent_tv_added"]
+        );
+        assert!(s.plex_hidden.is_empty(), "Plex rows are their own");
+        s.show_jellyfin_row("recent_albums_added", true);
+        s.jellyfin_cover_view = true;
+        let json = serde_json::to_string(&s).expect("json");
+        let back: Settings = serde_json::from_str(&json).expect("back");
+        assert_eq!(back.jellyfin_hidden, ["recent_tv_added"]);
+        assert!(back.jellyfin_cover_view);
+        let mut old = serde_json::to_value(Settings::default()).expect("value");
+        if let Some(map) = old.as_object_mut() {
+            map.remove("jellyfin_hidden");
+            map.remove("jellyfin_cover_view");
+        }
+        let old: Settings = serde_json::from_value(old).expect("old settings");
+        assert!(old.jellyfin_hidden.is_empty() && !old.jellyfin_cover_view);
+    }
+
+    #[test]
+    fn video_view_migrates_from_cover_view_and_persists() {
+        let mut old = serde_json::to_value(Settings::default()).expect("value");
+        if let Some(map) = old.as_object_mut() {
+            assert!(!map.contains_key("plex_view"), "unset view is not written");
+            map.insert("plex_cover_view".into(), true.into());
+        }
+        let old: Settings = serde_json::from_value(old).expect("old settings");
+        assert_eq!(old.plex_view(), VideoView::Cover);
+        assert_eq!(old.jellyfin_view(), VideoView::List);
+        let mut s = old;
+        s.set_plex_view(VideoView::GridLarge);
+        s.set_jellyfin_view(VideoView::Cover);
+        assert!(!s.plex_cover_view && s.jellyfin_cover_view);
+        let json = serde_json::to_string(&s).expect("json");
+        assert!(json.contains("\"grid_large\""), "{json}");
+        let back: Settings = serde_json::from_str(&json).expect("back");
+        assert_eq!(back.plex_view(), VideoView::GridLarge);
+        assert_eq!(back.jellyfin_view(), VideoView::Cover);
+        let mut v = VideoView::List;
+        for _ in 0..VideoView::ALL.len() {
+            v = v.next();
+        }
+        assert_eq!(v, VideoView::List, "View cycles through every choice");
+        assert_eq!(VideoView::GridSmall.grid_columns(), Some(5));
+        assert_eq!(VideoView::Cover.grid_columns(), None);
     }
 
     #[test]

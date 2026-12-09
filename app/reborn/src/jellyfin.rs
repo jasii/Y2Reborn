@@ -3,9 +3,10 @@
 use crate::Runtime;
 use reborn_core::video_cast::{
     CastTarget, JellyfinRead, JellyfinRequest, MediaItem, RemoteState, TransportCommand,
+    JELLYFIN_PAGE,
 };
 use reborn_core::Screen;
-use reborn_platform::jellyfin::{self, Client, Credentials};
+use reborn_platform::jellyfin::{self, Client, Credentials, PlaybackEvent, PlaybackReport};
 use reborn_platform::subsonic::redact;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -33,16 +34,25 @@ enum Job {
         client: Client,
         target_id: String,
     },
-    ReportProgress {
+    /// A cast video's playback report (started, progress, stopped).
+    Report {
+        client: Client,
+        event: PlaybackEvent,
+        report: PlaybackReport,
+    },
+    /// The receiver played the video to its end.
+    MarkPlayed {
         client: Client,
         item_id: String,
-        position_ticks: u64,
-        paused: bool,
     },
 }
 
+/// A library page and the library's size, when the server says.
+type PageResult = Result<(Vec<MediaItem>, Option<usize>), String>;
+
 enum Reply {
     List(JellyfinRead, Result<Vec<MediaItem>, String>),
+    Page(JellyfinRead, PageResult),
     Item(String, Result<MediaItem, String>),
     Sessions(Result<Vec<CastTarget>, String>, Option<RemoteState>),
     CastDone(Result<(), String>),
@@ -105,9 +115,17 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 JellyfinRead::Libraries => {
                     Reply::List(read, client.libraries().map_err(|e| redact(&e.to_string())))
                 }
-                JellyfinRead::Library(id) => Reply::List(
+                JellyfinRead::Library(id) => {
+                    let res = library_page(&client, id, 0);
+                    Reply::Page(read, res)
+                }
+                JellyfinRead::LibraryPage { library, start } => {
+                    let res = library_page(&client, library, *start);
+                    Reply::Page(read, res)
+                }
+                JellyfinRead::Recent(list) => Reply::List(
                     read.clone(),
-                    client.library_items(id).map_err(|e| redact(&e.to_string())),
+                    client.recent(*list).map_err(|e| redact(&e.to_string())),
                 ),
                 JellyfinRead::Series(id) => Reply::List(
                     read.clone(),
@@ -191,13 +209,16 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     polled: true,
                 }
             }
-            Job::ReportProgress {
+            Job::Report {
                 client,
-                item_id,
-                position_ticks,
-                paused,
+                event,
+                report,
             } => {
-                let _ = client.report_progress(&item_id, position_ticks, paused);
+                let _ = client.report_playback(event, &report);
+                continue;
+            }
+            Job::MarkPlayed { client, item_id } => {
+                let _ = client.mark_played(&item_id);
                 continue;
             }
         };
@@ -205,6 +226,12 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             break;
         }
     }
+}
+
+fn library_page(client: &Client, library: &str, start: usize) -> PageResult {
+    client
+        .library_page(library, start, JELLYFIN_PAGE)
+        .map_err(|e| redact(&e.to_string()))
 }
 
 impl Runtime {
@@ -244,11 +271,7 @@ impl Runtime {
             }
             JellyfinRequest::Test => return Ok(()),
             JellyfinRequest::Browse(read) => {
-                let Some(client) = self.jellyfin.client.clone() else {
-                    self.ui.flash("Sign in to Jellyfin first");
-                    return Ok(());
-                };
-                let _ = self.jellyfin.jobs.send(Job::Browse { client, read });
+                self.jellyfin_browse(read);
             }
             JellyfinRequest::Cast {
                 item_id,
@@ -298,26 +321,45 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn jellyfin_report_progress(
-        &self,
-        item_id: &str,
-        position_ticks: u64,
-        paused: bool,
-    ) {
+    fn jellyfin_browse(&mut self, read: JellyfinRead) {
+        let Some(client) = self.jellyfin.client.clone() else {
+            let why = "Sign in to Jellyfin first";
+            self.ui.flash(why);
+            if let read @ JellyfinRead::LibraryPage { .. } = read {
+                self.ui.jf.apply_page(&read, Err(why.to_owned()));
+            }
+            return;
+        };
+        let _ = self.jellyfin.jobs.send(Job::Browse { client, read });
+    }
+
+    /// Report a cast video's playback to the server, off the UI thread.
+    pub(crate) fn jellyfin_report(&self, event: PlaybackEvent, report: PlaybackReport) {
         if let Some(client) = self.jellyfin.client.clone() {
-            let _ = self.jellyfin.jobs.send(Job::ReportProgress {
+            let _ = self.jellyfin.jobs.send(Job::Report {
                 client,
-                item_id: item_id.to_owned(),
-                position_ticks,
-                paused,
+                event,
+                report,
             });
         }
     }
 
+    /// Mark a cast video watched: the receiver reached its end.
+    pub(crate) fn jellyfin_mark_played(&self, item_id: &str) {
+        if let Some(client) = self.jellyfin.client.clone() {
+            let item_id = item_id.to_owned();
+            let _ = self.jellyfin.jobs.send(Job::MarkPlayed { client, item_id });
+        }
+    }
+
     pub(crate) fn jellyfin_tick(&mut self) {
+        if let Some(read) = self.ui.jf.next_page(&self.model) {
+            self.jellyfin_browse(read);
+        }
         while let Ok(reply) = self.jellyfin.replies.try_recv() {
             match reply {
                 Reply::List(read, res) => self.ui.jf.apply_list(&read, res),
+                Reply::Page(read, res) => self.ui.jf.apply_page(&read, res),
                 Reply::Item(id, res) => self.ui.jf.apply_item(&id, res),
                 Reply::Sessions(res, active) => {
                     let mut extra = self.chromecast_cast_targets();

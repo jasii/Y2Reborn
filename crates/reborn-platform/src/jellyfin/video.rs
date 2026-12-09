@@ -37,10 +37,31 @@ impl Client {
     /// The HLS address (and poster address) of a video for a Chromecast or AirPlay receiver:
     /// H.264/AAC the Default Media Receiver plays, at `options`' quality and streams.
     pub fn cast_urls_with(&self, item_id: &str, options: &CastOptions) -> (String, String, String) {
+        self.cast_stream(item_id, options, 0, "")
+    }
+
+    /// `cast_urls_with` starting the transcode at `start_ms` under `play_session` (the id the
+    /// playback reports carry; none when empty).
+    pub fn cast_stream(
+        &self,
+        item_id: &str,
+        options: &CastOptions,
+        start_ms: u64,
+        play_session: &str,
+    ) -> (String, String, String) {
         let base = &self.bases[0];
         let id = encode_component(item_id);
         let tok = encode_component(&self.token);
-        let params = stream_params(options);
+        let mut params = stream_params(options);
+        if start_ms > 0 {
+            params.push_str(&format!("&StartTimeTicks={}", start_ms * TICKS_PER_MS));
+        }
+        if !play_session.is_empty() {
+            params.push_str(&format!(
+                "&PlaySessionId={}",
+                encode_component(play_session)
+            ));
+        }
         // HLS that the server remuxes or transcodes to H.264/AAC: the Default Media Receiver
         // cannot play the original file when it is MKV, HEVC or carries DTS/AC3 audio.
         let stream = format!(
@@ -75,10 +96,31 @@ impl Client {
         Ok(details)
     }
 
-    /// The video's poster picture.
+    /// The video's poster picture: an episode's is its series' poster, not its 16:9 still.
     pub fn fetch_poster(&self, item_id: &str) -> Result<Vec<u8>, Error> {
-        self.fetch_thumbnail(item_id, 320)
+        let series = self.item(item_id).ok().and_then(|item| {
+            let episode = item.kind == Some(reborn_core::video_cast::MediaKind::Episode);
+            item.series_id.filter(|_| episode)
+        });
+        self.fetch_thumbnail(series.as_deref().unwrap_or(item_id), 320)
     }
+
+    /// The item's own picture scaled by the server to fill `width` x `height` (Cover View).
+    pub fn fetch_poster_sized(
+        &self,
+        item_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, Error> {
+        self.send_raw("GET", &poster_sized_path(item_id, width, height), None)
+    }
+}
+
+fn poster_sized_path(item_id: &str, width: u32, height: u32) -> String {
+    format!(
+        "/Items/{}/Images/Primary?fillWidth={width}&fillHeight={height}&quality=80",
+        encode_component(item_id)
+    )
 }
 
 #[derive(Deserialize)]
@@ -265,6 +307,29 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_stream_starts_at_its_place_in_its_play_session() {
+        let options = CastOptions {
+            quality: Quality::Mbps8,
+            audio: Some("1".into()),
+            subtitle: Some("3".into()),
+        };
+        let (url, kind, _) = client().cast_stream("abc", &options, 90_000, "ps 1");
+        assert_eq!(kind, "application/x-mpegURL");
+        for part in [
+            "/Videos/abc/master.m3u8?MediaSourceId=abc&",
+            "&MaxStreamingBitrate=8000000&MaxWidth=1920&MaxHeight=1080",
+            "&AudioStreamIndex=1",
+            "&SubtitleStreamIndex=3&SubtitleMethod=Encode",
+            "&StartTimeTicks=900000000",
+            "&PlaySessionId=ps%201",
+        ] {
+            assert!(url.contains(part), "{part} missing in {url}");
+        }
+        let (plain, _, _) = client().cast_stream("abc", &CastOptions::default(), 0, "");
+        assert!(!plain.contains("StartTimeTicks") && !plain.contains("PlaySessionId"));
+    }
+
+    #[test]
     fn parses_streams_chapters_and_the_series() {
         let json = br#"{"Id":"e2","Name":"Pilot","Type":"Episode","SeriesName":"Show",
             "SeriesId":"s1","IndexNumber":2,"ParentIndexNumber":1,"RunTimeTicks":27000000000,
@@ -292,5 +357,41 @@ mod tests {
         let json = br#"{"Items":[{"Id":"e1"},{"Id":"e2"},{"Id":"e3"}],"TotalRecordCount":3}"#;
         let ids = parse_ids(json).unwrap();
         assert_eq!(neighbours(&ids, "e3"), (Some("e2".into()), None));
+    }
+
+    #[test]
+    fn small_posters_fill_the_cover_box() {
+        assert_eq!(
+            poster_sized_path("e 1", 128, 72),
+            "/Items/e%201/Images/Primary?fillWidth=128&fillHeight=72&quality=80"
+        );
+    }
+
+    #[test]
+    fn an_episode_poster_is_its_series_poster() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("jf-poster");
+        let seen = dir.join("seen");
+        let script = format!(
+            r#"cfg=$(cat)
+case "$cfg" in
+  *Images/Primary*) printf '%s\n' "$cfg" | grep -o 'Items/[a-z0-9]*/Images' >> '{seen}'
+    printf 'jpg' ;;
+  *Items/e1*) printf '%s' '{{"Id":"e1","Type":"Episode","SeriesId":"s1"}}' ;;
+  *Items/m1*) printf '%s' '{{"Id":"m1","Type":"Movie"}}' ;;
+esac
+printf '\n200'"#,
+            seen = seen.display()
+        );
+        let curl = fake_curl(&dir, &script);
+        let client = Client {
+            curl,
+            user_id: "u1".into(),
+            ..client()
+        };
+        assert_eq!(client.fetch_poster("e1").expect("poster"), b"jpg");
+        client.fetch_poster("m1").expect("poster");
+        let seen = std::fs::read_to_string(&seen).expect("seen");
+        assert_eq!(seen, "Items/s1/Images\nItems/m1/Images\n");
     }
 }

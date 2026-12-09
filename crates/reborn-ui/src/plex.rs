@@ -31,6 +31,8 @@ pub struct PlexState {
     pub reach: String,
     /// The Switch User list; `None` until first asked for.
     pub users: Option<Load<Vec<PlexHomeUser>>>,
+    /// Where each paged library list stands.
+    pub pages: crate::media_paging::Paging,
 }
 
 /// The Switch User list's filter on `Screen::PlexList`.
@@ -43,7 +45,7 @@ pub(crate) fn read_key(read: &PlexRead) -> String {
         PlexRead::Root => "root".into(),
         PlexRead::ContinueWatching => "continue".into(),
         PlexRead::Libraries => "libraries".into(),
-        PlexRead::Library(id) => format!("lib:{id}"),
+        PlexRead::Library(id) | PlexRead::LibraryPage { library: id, .. } => format!("lib:{id}"),
         PlexRead::Children(id) => format!("children:{id}"),
         PlexRead::Item(id) => format!("item:{id}"),
         PlexRead::Search(q) => format!("search:{q}"),
@@ -70,6 +72,31 @@ impl PlexState {
                 self.entries.insert(key, Load::Failed(why));
             }
         }
+    }
+
+    /// A page of a library list: the first replaces the list, a later one is appended
+    /// when it follows on from what is loaded.
+    pub fn apply_page(
+        &mut self,
+        read: &PlexRead,
+        result: Result<(Vec<MediaItem>, Option<usize>), String>,
+    ) {
+        let start = match read {
+            PlexRead::LibraryPage { start, .. } => *start,
+            _ => 0,
+        };
+        let lists = (&mut self.entries, &mut self.items);
+        self.pages.apply(lists, read_key(read), start, result);
+    }
+
+    /// The next library page to ask for: the list on screen has more on the server and
+    /// focus is near its loaded end. Marks it asked for.
+    pub fn next_page(&mut self, m: &AppModel) -> Option<PlexRead> {
+        if m.screen != Screen::PlexList {
+            return None;
+        }
+        let (library, start) = self.pages.next(&self.entries, m)?;
+        Some(PlexRead::LibraryPage { library, start })
     }
 
     pub fn apply_item(&mut self, id: &str, result: Result<MediaItem, String>) {
@@ -115,6 +142,15 @@ impl Ui {
             PlexRead::Clients => self.plex.targets = Load::Loading,
             PlexRead::Item(id) => {
                 self.plex.items.insert(id.clone(), Load::Loading);
+            }
+            // A library list stays for the session: going back in is instant.
+            PlexRead::Library(_) => {
+                let key = read_key(&read);
+                if let Some(Load::Ready(_)) = self.plex.entries.get(&key) {
+                    return Effect::None;
+                }
+                self.plex.pages.restart(&key);
+                self.plex.entries.insert(key, Load::Loading);
             }
             _ => {
                 self.plex.entries.insert(read_key(&read), Load::Loading);
@@ -168,6 +204,12 @@ impl Ui {
             }
             "px_remote" => {
                 Self::go(m, Screen::PlexRemote, "");
+                return Effect::None;
+            }
+            "px_view" => return Effect::SetPlexView(m.settings.plex_view().next()),
+            "px_more" => {
+                let key = m.navigation.filter.split('\u{1f}').next().unwrap_or("");
+                self.plex.pages.retry(key);
                 return Effect::None;
             }
             "px_toggle_scrub" => {

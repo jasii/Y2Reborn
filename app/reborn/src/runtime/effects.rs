@@ -142,6 +142,7 @@ impl Runtime {
             Effect::Jellyfin(request) => self.jellyfin_request(request)?,
             Effect::Plex(request) => self.plex_request(request)?,
             Effect::Video(command) => self.video_request(command),
+            Effect::MediaInfo { service, item_id } => self.media_info_request(service, item_id),
             Effect::StartWebSetup => self.start_web_setup(),
             Effect::StopWebSetup => self.stop_web_setup(),
             Effect::WifiSshToggle => {
@@ -406,6 +407,18 @@ impl Runtime {
             }
             Effect::ShowPlexRow(key, on) => {
                 self.model.settings.show_plex_row(&key, on);
+                self.checkpoint();
+            }
+            Effect::SetPlexView(view) => {
+                self.model.settings.set_plex_view(view);
+                self.checkpoint();
+            }
+            Effect::ShowJellyfinRow(key, on) => {
+                self.model.settings.show_jellyfin_row(&key, on);
+                self.checkpoint();
+            }
+            Effect::SetJellyfinView(view) => {
+                self.model.settings.set_jellyfin_view(view);
                 self.checkpoint();
             }
             Effect::SetAudiobookSeries(on) => {

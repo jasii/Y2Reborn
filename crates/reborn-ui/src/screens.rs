@@ -79,6 +79,13 @@ fn native_screen(
         Screen::PlexList if crate::views_plex::is_users(m) => {
             crate::views_plex::users(c, ui, m, tracks, interactive)
         }
+        Screen::PlexList if crate::views_plex::is_covers(ui, m) => {
+            crate::views_plex::covers(c, ui, m, tracks, interactive)
+        }
+        Screen::MediaInfo => crate::media_info::draw(c, ui, m, interactive),
+        Screen::JellyfinList if crate::views_jellyfin::is_covers(ui, m) => {
+            crate::views_jellyfin::covers(c, ui, m, tracks, interactive)
+        }
         Screen::NowPlaying if m.current().is_some_and(Track::is_video) => {
             if let Some(film) = m.current() {
                 crate::views_videos::now_playing(c, ui, m, film);
@@ -245,6 +252,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::PlexRoot => keys!("plex_library"),
         Screen::PlexList => keys!("plex_list"),
         Screen::PlexItem => keys!("plex_item"),
+        Screen::MediaInfo => &[],
         Screen::PlexTargets => keys!("plex_targets"),
         Screen::PlexRemote => keys!("plex_remote"),
         Screen::PlexSearch => keys!("plex_search"),
@@ -344,6 +352,7 @@ pub(crate) fn skin_layout<'s>(
         || crate::buttons_page::face(m).is_some()
         || film_playing(m)
         || (m.screen == Screen::NowPlaying && ui.video_takeover(m))
+        || m.screen == Screen::MediaInfo
     {
         return None;
     }
@@ -963,6 +972,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .split_once('\u{1f}')
             .map_or("Plex", |(_, t)| t)
             .into(),
+        Screen::MediaInfo => "Info".into(),
         Screen::PlexTargets => "Cast Target".into(),
         Screen::PlexRemote => "Remote Control".into(),
         Screen::VideoOptions => crate::views_video_cast::options_title(filter).into(),
