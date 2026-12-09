@@ -22,6 +22,8 @@ impl Runtime {
                 local(&mut self.ui, stations);
             }
             RadioRequest::RemoveStation(index) => self.subwave_remove(index)?,
+            RadioRequest::SubWaveSetDefault(url) => self.subwave_set_default(&url)?,
+            RadioRequest::SubWaveRemove(url) => self.subwave_remove_url(&url)?,
             RadioRequest::SubWaveLike => self.subwave_like()?,
             RadioRequest::SubWaveRequest(text) => self.subwave_request(text)?,
             RadioRequest::SubWaveName(name) => self.subwave_name(&name)?,

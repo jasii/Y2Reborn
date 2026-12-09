@@ -490,6 +490,8 @@ pub struct RadioView {
     pub stations: Vec<reborn_core::RadioStation>,
     /// Saved SUB/WAVE stations, kept in sync regardless of which Radio list is on screen.
     pub subwave_stations: Vec<reborn_core::RadioStation>,
+    /// Stream URL of the default SUB/WAVE station to auto-connect on opening SubWave.
+    pub subwave_default: Option<String>,
     /// Countries or genres of the directory.
     pub categories: Vec<RadioCategory>,
     pub genres: bool,

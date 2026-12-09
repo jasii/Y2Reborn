@@ -254,9 +254,16 @@ impl Runtime {
         }
     }
 
-    /// My Stations follows the saved stations when it is on screen.
-    fn show_own_stations(&mut self) {
+    /// Sync SubWave's saved stations and default to the UI, and refresh My Stations if open.
+    pub(crate) fn sync_subwave_ui(&mut self) {
         self.ui.radio.subwave_stations = self.subwave_stations();
+        self.ui.radio.subwave_default =
+            self.subwave.state.default_station().map(|s| s.stream_url());
+        self.dirty.mark_render();
+    }
+
+    fn show_own_stations(&mut self) {
+        self.sync_subwave_ui();
         if self.ui.radio.last_request == Some(reborn_core::RadioRequest::Own) {
             let stations = self.own_stations_list();
             self.ui.radio.set_stations(stations);
@@ -264,12 +271,45 @@ impl Runtime {
         self.dirty.mark_render();
     }
 
-    /// The owner's playlists in the Radio folder, and the saved SUB/WAVE stations.
+    /// The owner's playlists in the Radio folder (SubWave stations stay in the SubWave app).
     pub(crate) fn own_stations_list(&self) -> Vec<reborn_core::RadioStation> {
-        let mut stations = self.subwave_stations();
-        stations.extend(reborn_platform::radio::own_stations(&self.storage_roots()));
+        let mut stations = reborn_platform::radio::own_stations(&self.storage_roots());
         stations.truncate(500);
         stations
+    }
+
+    pub(crate) fn subwave_set_default(&mut self, stream_url: &str) -> Result<(), String> {
+        let mut next = self.subwave.state.clone();
+        if !next.set_default(stream_url) {
+            return Err("station not found".into());
+        }
+        next.save(&self.subwave.path)
+            .map_err(|e| format!("Couldn't save default station: {e}"))?;
+        let name = next
+            .find(stream_url)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        self.subwave.state = next;
+        self.sync_subwave_ui();
+        self.ui.flash(format!("Default: {name}"));
+        Ok(())
+    }
+
+    pub(crate) fn subwave_remove_url(&mut self, stream_url: &str) -> Result<(), String> {
+        let mut kept = self.subwave.state.clone();
+        let name = kept
+            .find(stream_url)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "station".into());
+        if !kept.remove(stream_url) {
+            return Err("station not found".into());
+        }
+        kept.save(&self.subwave.path)
+            .map_err(|e| format!("Couldn't remove the station: {e}"))?;
+        self.subwave.state = kept;
+        self.sync_subwave_ui();
+        self.ui.flash(format!("Removed {name}"));
+        Ok(())
     }
 
     /// Remove the SUB/WAVE station at `index` of the list on screen, with its password.

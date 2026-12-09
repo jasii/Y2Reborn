@@ -142,6 +142,10 @@ pub enum RadioRequest {
     SubWaveRequest(String),
     /// Save the name a request is sent under (empty: none).
     SubWaveName(String),
+    /// Mark a saved SUB/WAVE station as the default auto-connect station.
+    SubWaveSetDefault(String),
+    /// Remove a saved SUB/WAVE station by its stream URL.
+    SubWaveRemove(String),
     /// Play, or add or remove, the station Station Info shows.
     PlayStation(Box<RadioStation>),
     ToggleFavoriteStation(Box<RadioStation>),

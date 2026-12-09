@@ -131,6 +131,9 @@ pub struct State {
     /// asks anonymously. Files from before it was added have none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub requester: String,
+    /// Stream URL of the default station to auto-connect on opening SubWave.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_url: Option<String>,
 }
 
 impl State {
@@ -183,14 +186,36 @@ impl State {
         self.stations.iter().map(Saved::station).collect()
     }
 
+    /// The default station (or the first saved station if none is marked default).
+    pub fn default_station(&self) -> Option<&Saved> {
+        self.default_url
+            .as_deref()
+            .and_then(|url| self.find(url))
+            .or_else(|| self.stations.first())
+    }
+
+    /// Mark a saved station as the default auto-connect station.
+    pub fn set_default(&mut self, stream_url: &str) -> bool {
+        if self.find(stream_url).is_some() {
+            self.default_url = Some(stream_url.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Add a station, or replace the one with the same address.
     fn add(&mut self, saved: Saved) -> Result<(), String> {
+        let stream = saved.stream_url();
         match self.stations.iter().position(|s| s.url == saved.url) {
             Some(at) => self.stations[at] = saved,
             None if self.stations.len() >= MAX_STATIONS => {
                 return Err(format!("{MAX_STATIONS} SubWave stations are saved already"))
             }
             None => self.stations.push(saved),
+        }
+        if self.default_url.is_none() {
+            self.default_url = Some(stream);
         }
         Ok(())
     }
@@ -199,6 +224,9 @@ impl State {
     pub fn remove(&mut self, stream_url: &str) -> bool {
         let before = self.stations.len();
         self.stations.retain(|s| s.stream_url() != stream_url);
+        if self.default_url.as_deref() == Some(stream_url) {
+            self.default_url = self.stations.first().map(Saved::stream_url);
+        }
         self.stations.len() != before
     }
 }

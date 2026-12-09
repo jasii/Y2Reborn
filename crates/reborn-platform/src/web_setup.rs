@@ -483,7 +483,7 @@ button.sec{background:#3a3a3c}
 const SVCS=[
   {id:'navidrome',name:'Navidrome',fields:[['url','Server URL'],['user','Username'],['password','Password','password']]},
   {id:'audiobookshelf',name:'Audiobookshelf',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
-  {id:'subwave',name:'SubWave',fields:[['url','Station URL'],['password','Stream Password','password']]},
+  {id:'subwave',name:'SubWave',fields:[['name','Station Name (optional)'],['url','Station URL'],['password','Stream Password','password']]},
   {id:'jellyfin',name:'Jellyfin',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
   {id:'plex',name:'Plex',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['token','X-Plex-Token','password']]},
   {id:'immich',name:'Immich',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['api_key','API Key','password']]}

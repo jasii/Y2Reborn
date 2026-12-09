@@ -240,6 +240,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::RadioCategories => radio::radio_categories(ui),
         Screen::RadioInfo => radio::radio_info(ui),
         Screen::SubWave => radio::subwave(ui),
+        Screen::SubWaveStations => radio::subwave_stations(ui),
         Screen::SubWaveRequest => radio::subwave_request(ui),
         Screen::NavidromeRoot
         | Screen::NavidromeArtists

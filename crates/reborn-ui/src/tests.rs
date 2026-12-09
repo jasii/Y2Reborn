@@ -5706,14 +5706,14 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
             .map(|r| r.label)
             .collect()
     };
-    // Nothing the station has switched on: no rows, but the song is the page.
-    assert!(labels(&ui, &m).is_empty());
+    // Nothing the station has switched on: only the Stations switcher row.
+    assert_eq!(labels(&ui, &m), ["Stations"]);
     ui.subwave = SubWaveView {
         like: LikeView::Open { count: 12 },
         lyrics: true,
         ..SubWaveView::default()
     };
-    assert_eq!(labels(&ui, &m), ["Like · 12", "Lyrics"]);
+    assert_eq!(labels(&ui, &m), ["Like · 12", "Lyrics", "Stations"]);
     assert_eq!(
         ui.model_action(&mut m, Action::Select),
         Effect::Radio(RadioRequest::SubWaveLike)
@@ -5722,7 +5722,7 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     ui.subwave.request = true;
     assert_eq!(
         labels(&ui, &m),
-        ["Liked · 13", "Lyrics", "Request", "Your name"]
+        ["Liked · 13", "Lyrics", "Request", "Your name", "Stations"]
     );
     // Drawn: the song, its artist and the rows.
     let text = drawn_text(&ui.draw(&m, &m.library.tracks.clone(), false));
@@ -5732,10 +5732,13 @@ fn the_subwave_screen_lists_what_the_station_offers_and_likes_on_select() {
     );
     // Likes off at the station: the row is gone.
     ui.subwave.like = LikeView::Hidden;
-    assert_eq!(labels(&ui, &m), ["Lyrics", "Request", "Your name"]);
-    // Without a SUB/WAVE station on air the screen says so and goes back.
+    assert_eq!(
+        labels(&ui, &m),
+        ["Lyrics", "Request", "Your name", "Stations"]
+    );
+    // Without a SUB/WAVE station on air the screen offers the Stations switcher.
     ui.radio.now = None;
-    assert_eq!(labels(&ui, &m), ["Back to Radio"]);
+    assert_eq!(labels(&ui, &m), ["Stations"]);
 }
 
 /// The SubWave screen of a station with lyrics and requests on.
@@ -5862,7 +5865,10 @@ fn the_name_row_saves_the_name_requests_go_under() {
     let (mut ui, mut m) = subwave_with_everything();
     ui.subwave.name = "Joe".into();
     assert_eq!(
-        ui.rows(&m, &[]).last().map(|r| r.secondary.clone()),
+        ui.rows(&m, &[])
+            .into_iter()
+            .find(|r| r.key == "subwave_name")
+            .map(|r| r.secondary),
         Some("Joe".to_owned())
     );
     select_key(&mut ui, &mut m, "subwave_name");
