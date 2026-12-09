@@ -1,5 +1,6 @@
-//! Plex HTTP client, LAN GDM discovery (UDP 32412), Plex/Plezy Companion remote,
-//! and `Plex.json` account import.
+//! Plex HTTP client, LAN GDM discovery (UDP 32412), Plex Companion remote, and `Plex.json`
+//! account import. Plezy is not a Plex Companion player (it never answers GDM): it is driven by
+//! `plezy_remote`.
 
 use crate::curl_exchange;
 use crate::subsonic;
@@ -12,6 +13,12 @@ use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+pub mod account;
+mod connections;
+mod video;
+pub use connections::{probe, Connection, Reach};
+pub use reborn_core::video_player::CastOptions;
 
 pub const IMPORT_FILE: &str = "Plex.json";
 pub const STATE_FILE: &str = "state/plex.json";
@@ -47,15 +54,55 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// Persisted Plex credentials (`state/plex.json`, mode 0600).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Persisted Plex credentials (`state/plex.json`, mode 0600). Every field added after the first
+/// release has a serde default, so an older file still loads.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Credentials {
     pub url: String,
     #[serde(default)]
     pub alt_url: Option<String>,
+    /// The active user's token for this server (its `accessToken`); for a file from before
+    /// Plex sign-in, the account token.
     pub token: String,
     #[serde(default)]
     pub machine_id: String,
+    /// The plex.tv account (admin) token: lists Plex Home users and switches between them.
+    #[serde(default)]
+    pub account_token: String,
+    /// Every connection plex.tv lists for the server.
+    #[serde(default)]
+    pub connections: Vec<Connection>,
+    #[serde(default)]
+    pub server_name: String,
+    /// The active Plex Home user (empty: the account itself).
+    #[serde(default)]
+    pub user_uuid: String,
+    #[serde(default)]
+    pub user_title: String,
+}
+
+/// Hand-written so a token can never reach a log through `{:?}`.
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("url", &self.url)
+            .field("machine_id", &self.machine_id)
+            .field("connections", &self.connections.len())
+            .field("user_uuid", &self.user_uuid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Credentials {
+    /// The token for plex.tv account calls: the stored account token, else (an older file)
+    /// the server token, which was the account token then.
+    pub fn account_token(&self) -> &str {
+        if self.account_token.is_empty() {
+            &self.token
+        } else {
+            &self.account_token
+        }
+    }
 }
 
 /// Format accepted in `Plex.json` on Internal Storage / SD card.
@@ -67,7 +114,7 @@ struct ImportSpec {
     token: String,
 }
 
-/// A discovered Plex Companion / Plezy Companion target.
+/// A discovered Plex Companion target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompanionClient {
     pub target: CastTarget,
@@ -81,22 +128,22 @@ pub struct CompanionClient {
 
 #[derive(Clone)]
 pub struct Client {
+    /// Server addresses in the order tried; the first is the one casts use.
     bases: Vec<String>,
     token: String,
     machine_id: String,
     curl: String,
+    /// How the first base reaches the server, once a probe chose it.
+    reach: Reach,
 }
 
 impl Client {
     pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
-        let mut bases = vec![trim_slash(&creds.url)];
-        if let Some(alt) = &creds.alt_url {
-            let trimmed = trim_slash(alt);
-            if !trimmed.is_empty() && !bases.contains(&trimmed) {
-                bases.push(trimmed);
-            }
-        }
-        if bases[0].is_empty() || creds.token.is_empty() {
+        let bases: Vec<String> = connections::candidates(creds)
+            .into_iter()
+            .map(|(base, _)| base)
+            .collect();
+        if bases.is_empty() || creds.token.is_empty() {
             return Err(Error::SignInRequired);
         }
         Ok(Self {
@@ -104,7 +151,22 @@ impl Client {
             token: creds.token.clone(),
             machine_id: creds.machine_id.clone(),
             curl: "curl".to_owned(),
+            reach: Reach::Unknown,
         })
+    }
+
+    /// The same client with `base` (a probe's choice) tried first and used for casts.
+    pub fn with_base(mut self, base: &str, reach: Reach) -> Self {
+        let base = trim_slash(base);
+        self.bases.retain(|b| *b != base);
+        self.bases.insert(0, base);
+        self.reach = reach;
+        self
+    }
+
+    /// How the address casts use reaches the server.
+    pub fn reach(&self) -> Reach {
+        self.reach
     }
 
     pub fn with_curl(mut self, curl: &str) -> Self {
@@ -118,6 +180,7 @@ impl Client {
             token: token.to_owned(),
             machine_id: String::new(),
             curl: curl.to_owned(),
+            reach: Reach::Unknown,
         };
         let raw = tmp.send_server("GET", "/identity")?;
         #[derive(Deserialize)]
@@ -233,7 +296,7 @@ impl Client {
             .media_container
             .directory
             .into_iter()
-            .filter(|d| matches!(d.lib_type.as_str(), "movie" | "show"))
+            .filter(|d| matches!(d.lib_type.as_str(), "movie" | "show" | "artist"))
             .map(|d| MediaItem {
                 id: d.key,
                 title: d.title,
@@ -282,34 +345,13 @@ impl Client {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/hubs/search?query={}&limit=20", encode_component(query));
-        let raw = self.send_server("GET", &path)?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsWrap {
-            media_container: HubsContainer,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsContainer {
-            #[serde(default)]
-            hub: Vec<HubRecord>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubRecord {
-            #[serde(default)]
-            metadata: Vec<MetadataRecord>,
-        }
-        let parsed: HubsWrap =
-            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed
-            .media_container
-            .hub
-            .into_iter()
-            .flat_map(|h| h.metadata)
-            .map(MetadataRecord::into_media_item)
-            .collect())
+        self.search_in(query, None)
+    }
+
+    /// Search every library, or one section when `section` is given.
+    pub fn search_in(&self, query: &str, section: Option<&str>) -> Result<Vec<MediaItem>, Error> {
+        let raw = self.send_server("GET", &search_path(query, section))?;
+        parse_hubs(&raw)
     }
 
     fn fetch_metadata(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
@@ -346,23 +388,15 @@ impl Client {
 
     /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
     pub fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
-        let base = &self.bases[0];
-        let key = encode_component(rating_key);
-        let tok = encode_component(&self.token);
-        let id = encode_component(CLIENT_ID);
-        let session = new_session_id();
-        let stream = format!(
-            "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}\
-&mediaIndex=0&partIndex=0&protocol=hls&fastSeek=1&directPlay=1&directStream=1&location=lan\
-&session={session}&X-Plex-Session-Identifier={session}&X-Plex-Client-Identifier={id}\
-&X-Plex-Platform=Chromecast&X-Plex-Device=Chromecast&X-Plex-Product=Plex%20Cast\
-&X-Plex-Version={version}&X-Plex-Token={tok}",
-            version = env!("CARGO_PKG_VERSION"),
-        );
-        let thumb = format!(
-            "{base}/photo/:/transcode?width=480&height=720&url=%2Flibrary%2Fmetadata%2F{key}%2Fthumb&X-Plex-Token={tok}"
-        );
-        (stream, "application/x-mpegURL".to_owned(), thumb)
+        self.cast_urls_with(rating_key, &CastOptions::default())
+    }
+
+    /// Ask the server for its transcode decision for a `cast_urls` stream. The server answers
+    /// `start.m3u8` with 400 Bad Request until a decision exists for that session, so this
+    /// must run before the receiver is told to load the stream.
+    pub fn prepare_cast(&self, stream_url: &str) -> Result<(), Error> {
+        let url = stream_url.replacen("/start.m3u8?", "/decision?", 1);
+        self.send_url("GET", &url, None).map(|_| ())
     }
 
     /// Report playback progress back to Plex (`/:/timeline`) so watch state stays in sync when
@@ -384,7 +418,7 @@ impl Client {
         Ok(())
     }
 
-    /// Discover Plex Companion & Plezy Companion players from the server `/clients`
+    /// Discover Plex Companion players from the server `/clients`
     /// endpoint and LAN GDM UDP broadcast (`32412`).
     ///
     /// Only clients the server lists are `confirmed` (and get the account token). A GDM reply
@@ -555,7 +589,8 @@ impl MetadataRecord {
     fn into_media_item(self) -> MediaItem {
         let kind = match self.media_type.as_str() {
             "movie" => MediaKind::Movie,
-            "show" => MediaKind::Series,
+            // Albums and artists open as their children, as shows do.
+            "show" | "artist" | "album" => MediaKind::Series,
             "season" => MediaKind::Season,
             "episode" => MediaKind::Episode,
             _ => MediaKind::Other,
@@ -585,7 +620,7 @@ impl MetadataRecord {
     }
 }
 
-/// Discover Plex & Plezy Companion players on the LAN via UDP GDM (`32412`).
+/// Discover Plex Companion players on the LAN via UDP GDM (`32412`).
 pub fn discover_gdm() -> Vec<CompanionClient> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         return Vec::new();
@@ -633,26 +668,16 @@ fn parse_gdm_reply(text: &str, ip: &str) -> Option<CompanionClient> {
     let name = name?;
     let port = port?;
     let machine_id = resource_id.unwrap_or_else(|| format!("{ip}:{port}"));
-    let is_plezy = product.to_ascii_lowercase().contains("plezy")
-        || name.to_ascii_lowercase().contains("plezy");
     Some(CompanionClient {
         target: CastTarget {
             id: machine_id.clone(),
             name,
             client: if product.is_empty() {
-                if is_plezy {
-                    "Plezy Companion".into()
-                } else {
-                    "Plex Companion".into()
-                }
+                "Plex Companion".into()
             } else {
                 product
             },
-            kind: if is_plezy {
-                CastTargetKind::Plezy
-            } else {
-                CastTargetKind::PlexClient
-            },
+            kind: CastTargetKind::PlexClient,
             supports_volume: true,
         },
         host: ip.to_owned(),
@@ -701,8 +726,6 @@ fn parse_server_clients(raw: &[u8]) -> Vec<CompanionClient> {
         {
             continue;
         }
-        let is_plezy = c.product.to_ascii_lowercase().contains("plezy")
-            || c.name.to_ascii_lowercase().contains("plezy");
         out.push(CompanionClient {
             target: CastTarget {
                 id: c.machine_identifier.clone(),
@@ -712,11 +735,7 @@ fn parse_server_clients(raw: &[u8]) -> Vec<CompanionClient> {
                 } else {
                     c.product
                 },
-                kind: if is_plezy {
-                    CastTargetKind::Plezy
-                } else {
-                    CastTargetKind::PlexClient
-                },
+                kind: CastTargetKind::PlexClient,
                 supports_volume: true,
             },
             host: c.host,
@@ -817,6 +836,7 @@ pub fn import_if_present(
         alt_url: spec.alt_url.as_deref().map(trim_slash),
         token: spec.token,
         machine_id,
+        ..Credentials::default()
     };
     save_credentials(state, &creds)?;
     let _ = fs::remove_file(&file);
@@ -872,6 +892,47 @@ fn encode_component(s: &str) -> String {
     out
 }
 
+/// `/hubs/search`, narrowed to one library section when given.
+fn search_path(query: &str, section: Option<&str>) -> String {
+    let section = section.map_or_else(String::new, |id| {
+        format!("&sectionId={}", encode_component(id))
+    });
+    format!(
+        "/hubs/search?query={}&limit=20{section}",
+        encode_component(query)
+    )
+}
+
+/// The items of every hub a search answered with.
+fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct HubsWrap {
+        media_container: HubsContainer,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct HubsContainer {
+        #[serde(default)]
+        hub: Vec<HubRecord>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct HubRecord {
+        #[serde(default)]
+        metadata: Vec<MetadataRecord>,
+    }
+    let parsed: HubsWrap =
+        serde_json::from_slice(raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+    Ok(parsed
+        .media_container
+        .hub
+        .into_iter()
+        .flat_map(|h| h.metadata)
+        .map(MetadataRecord::into_media_item)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,12 +945,14 @@ mod tests {
             token: "tok en".into(),
             machine_id: String::new(),
             curl: String::new(),
+            reach: Reach::Unknown,
         };
         let (url, ctype, _) = client.cast_urls("42");
         assert_eq!(ctype, "application/x-mpegURL");
         for part in [
             "path=%2Flibrary%2Fmetadata%2F42",
             "X-Plex-Platform=Chromecast",
+            "X-Plex-Client-Profile-Extra=add-transcode-target",
             "X-Plex-Device=Chromecast",
             "X-Plex-Product=Plex%20Cast",
             "X-Plex-Client-Identifier=y2reborn-plex-companion",
@@ -905,11 +968,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_gdm_plezy_and_plex_replies() {
-        let reply = "HTTP/1.0 200 OK\r\nName: Living Room Plezy\r\nPort: 32500\r\nResource-Identifier: plezy-tv-1\r\nProduct: Plezy\r\n";
+    fn search_path_scopes_to_a_section() {
+        assert_eq!(
+            search_path("blade run", None),
+            "/hubs/search?query=blade%20run&limit=20"
+        );
+        assert_eq!(
+            search_path("x", Some("3")),
+            "/hubs/search?query=x&limit=20&sectionId=3"
+        );
+    }
+
+    #[test]
+    fn parses_search_hubs() {
+        let json = br#"{"MediaContainer":{"Hub":[
+            {"type":"movie","Metadata":[
+                {"ratingKey":"10","title":"Alien","type":"movie","year":1979}]},
+            {"type":"album","Metadata":[
+                {"ratingKey":"20","title":"Kid A","type":"album"}]},
+            {"type":"actor"}
+        ]}}"#;
+        let items = parse_hubs(json).expect("hubs");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "10");
+        assert_eq!(items[0].subtitle, "1979");
+        assert_eq!(items[0].kind, Some(MediaKind::Movie));
+        assert_eq!(items[1].kind, Some(MediaKind::Series));
+        assert!(parse_hubs(b"{}").is_err());
+    }
+
+    #[test]
+    fn parses_gdm_reply_as_plex_companion() {
+        let reply = "HTTP/1.0 200 OK\r\nName: Living Room\r\nPort: 32500\r\n\
+Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         let c = parse_gdm_reply(reply, "10.10.10.50").expect("gdm");
-        assert_eq!(c.target.name, "Living Room Plezy");
-        assert_eq!(c.target.kind, CastTargetKind::Plezy);
+        assert_eq!(c.target.name, "Living Room");
+        assert_eq!(c.target.kind, CastTargetKind::PlexClient);
         assert_eq!(c.port, 32500);
     }
 
@@ -1001,6 +1095,7 @@ mod tests {
             token: "SECRET".into(),
             machine_id: "srv".into(),
             curl: script,
+            reach: Reach::Unknown,
         };
         let err = client.play_on_client(&companion(false), "42", 0);
         assert!(matches!(err, Err(Error::Network(_))), "{err:?}");
@@ -1044,6 +1139,7 @@ mod tests {
             token: "t".into(),
             machine_id: String::new(),
             curl: script,
+            reach: Reach::Unknown,
         };
         let items = client.library_items("1").expect("items");
         assert_eq!(items.len(), 250);

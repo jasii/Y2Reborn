@@ -206,3 +206,12 @@ fn a_photo_loads_as_photo_metadata_without_a_stream() {
     assert_eq!(json["metadata"]["metadataType"], serde_json::json!(4));
     assert!(json.get("duration").is_none());
 }
+
+#[test]
+fn a_playback_rate_names_the_media_session() {
+    let text = msg::set_playback_rate(7, 3, 1.5);
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    assert_eq!(value["type"], "SET_PLAYBACK_RATE");
+    assert_eq!(value["mediaSessionId"], 3);
+    assert_eq!(value["playbackRate"], 1.5);
+}

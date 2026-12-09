@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod video;
+pub use reborn_core::video_player::CastOptions;
+
 pub const IMPORT_FILE: &str = "Jellyfin.json";
 pub const STATE_FILE: &str = "state/jellyfin.json";
 const TIMEOUT_SECONDS: u32 = 15;
@@ -261,12 +264,12 @@ impl Client {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<MediaItem>, Error> {
-        let path = format!(
-            "/Users/{}/Items?searchTerm={}&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=30",
-            self.user_id,
-            encode_component(query)
-        );
-        self.fetch_items(&path)
+        self.search_in(query, None)
+    }
+
+    /// Search the whole server, or one library (user view) when `library` is given.
+    pub fn search_in(&self, query: &str, library: Option<&str>) -> Result<Vec<MediaItem>, Error> {
+        self.fetch_items(&search_path(&self.user_id, query, library))
     }
 
     pub fn item(&self, id: &str) -> Result<MediaItem, Error> {
@@ -287,12 +290,7 @@ impl Client {
 
     /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
     pub fn cast_urls(&self, item_id: &str) -> (String, String, String) {
-        let base = &self.bases[0];
-        let id = encode_component(item_id);
-        let tok = encode_component(&self.token);
-        let stream = format!("{base}/Videos/{id}/stream?Static=true&api_key={tok}");
-        let thumb = format!("{base}/Items/{id}/Images/Primary?maxWidth=480&quality=80");
-        (stream, "video/mp4".to_owned(), thumb)
+        self.cast_urls_with(item_id, &CastOptions::default())
     }
 
     /// Report playback progress back to Jellyfin so watch state stays in sync when casting to
@@ -464,7 +462,8 @@ struct UserDataRecord {
 impl ItemRecord {
     fn into_media_item(self) -> MediaItem {
         let kind = match self.item_type.as_str() {
-            "CollectionFolder" | "Folder" => MediaKind::Library,
+            // An album opens as a list of its songs, as a library does.
+            "CollectionFolder" | "Folder" | "MusicAlbum" => MediaKind::Library,
             "Movie" => MediaKind::Movie,
             "Series" => MediaKind::Series,
             "Season" => MediaKind::Season,
@@ -662,6 +661,18 @@ fn encode_component(s: &str) -> String {
     out
 }
 
+/// The items search: every library, or one (`ParentId`), video and music alike.
+fn search_path(user_id: &str, query: &str, library: Option<&str>) -> String {
+    let parent = library.map_or_else(String::new, |id| {
+        format!("&ParentId={}", encode_component(id))
+    });
+    format!(
+        "/Users/{user_id}/Items?searchTerm={}&Recursive=true{parent}\
+&IncludeItemTypes=Movie,Series,Episode,Audio,MusicAlbum&Limit=30",
+        encode_component(query)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +709,31 @@ mod tests {
         assert_eq!(m.resume_clock(), "20:00");
         let e = page.items[1].clone_for_test().into_media_item();
         assert_eq!(e.subtitle, "Severance · S01E01");
+    }
+
+    #[test]
+    fn search_path_scopes_to_a_library() {
+        let all = search_path("u1", "kid a", None);
+        assert!(all.starts_with("/Users/u1/Items?searchTerm=kid%20a&Recursive=true&Include"));
+        assert!(all.contains("Audio,MusicAlbum"));
+        assert!(!all.contains("ParentId"));
+        let one = search_path("u1", "x", Some("lib 1"));
+        assert!(one.contains("&ParentId=lib%201&"), "{one}");
+    }
+
+    #[test]
+    fn parses_music_search_results() {
+        let json = r#"{"Items":[
+            {"Id":"a1","Name":"Kid A","Type":"MusicAlbum"},
+            {"Id":"t1","Name":"Idioteque","Type":"Audio"}
+        ]}"#;
+        let page: ItemsPage = serde_json::from_str(json).expect("items");
+        let kinds: Vec<_> = page
+            .items
+            .iter()
+            .map(|i| i.clone_for_test().into_media_item().kind)
+            .collect();
+        assert_eq!(kinds, [Some(MediaKind::Library), Some(MediaKind::Other)]);
     }
 
     impl ItemRecord {
@@ -804,5 +840,20 @@ mod tests {
         let seen = fs::read_to_string(&args).expect("args");
         assert!(!seen.contains("hunter2"), "{seen}");
         assert!(!seen.contains("data-raw"), "{seen}");
+    }
+
+    #[test]
+    fn cast_urls_ask_for_a_stream_the_default_receiver_plays() {
+        let client = Client {
+            bases: vec!["http://jf:8096".into()],
+            user_id: String::new(),
+            token: "tok".into(),
+            curl: String::new(),
+        };
+        let (url, ctype, _) = client.cast_urls("abc");
+        assert_eq!(ctype, "application/x-mpegURL");
+        assert!(url.starts_with("http://jf:8096/Videos/abc/master.m3u8?MediaSourceId=abc&"));
+        assert!(url.contains("&VideoCodec=h264&AudioCodec=aac,mp3&"));
+        assert!(url.ends_with("&api_key=tok"));
     }
 }

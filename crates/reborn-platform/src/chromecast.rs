@@ -92,6 +92,8 @@ pub enum Request {
     Seek(u64),
     /// 0.0 to 1.0.
     Volume(f32),
+    /// Playback speed (1.0 normal). Best effort: a receiver may ignore it.
+    Rate(f32),
     /// Leave the receiver; `stop_app` also ends its player, so its screen goes back to rest.
     Close {
         stop_app: bool,
@@ -272,6 +274,7 @@ impl Worker {
                 Ok(())
             }
             Request::Volume(level) => session.set_volume(f64::from(level)),
+            Request::Rate(rate) => session.set_rate(f64::from(rate)),
             Request::Open { .. } | Request::Close { .. } => Ok(()),
         }
     }

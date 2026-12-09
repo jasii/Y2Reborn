@@ -19,6 +19,7 @@ pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
 pub mod video_cast;
+pub mod video_player;
 pub use home::{
     Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, IMMICH_PLACE, JELLYFIN_PLACE,
     NAVIDROME_PLACE, PLEX_PLACE, SUBWAVE_PLACE,
@@ -2013,6 +2014,8 @@ pub enum Effect {
     Audiobookshelf(AudiobookshelfRequest),
     Jellyfin(video_cast::JellyfinRequest),
     Plex(video_cast::PlexRequest),
+    /// The cast video player (Plex or Jellyfin to a Chromecast or AirPlay receiver).
+    Video(video_player::VideoCommand),
     StartWebSetup,
     StopWebSetup,
     WifiSshToggle,

@@ -29,6 +29,7 @@ impl Ui {
                 query.to_owned(),
             )));
         }
+        effects.extend(self.media_search_asks(query));
         match effects.len() {
             0 => Effect::None,
             1 => effects.pop().expect("one effect"),
@@ -165,6 +166,7 @@ impl Ui {
                 }
             }
         }
+        sections.extend(self.media_search_sections(query));
         sections
     }
 
@@ -417,6 +419,7 @@ impl Ui {
                         format!("Playlist · {}", item.secondary)
                     }
                     _ if item.secondary == "Audiobook" => item.secondary,
+                    _ if crate::search_media::is_media_key(&item.key) => item.secondary,
                     _ => format!("Audiobook · {}", item.secondary),
                 };
                 item

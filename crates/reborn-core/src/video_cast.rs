@@ -1,4 +1,4 @@
-//! Shared types for Jellyfin, Plex & Plezy remote control and video casting.
+//! Shared types for Jellyfin, Plex & Plezy Remote control and video casting.
 
 /// A kind of media item returned by Jellyfin or Plex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,6 @@ pub fn ticks_clock(ticks: u64) -> String {
 pub enum CastTargetKind {
     JellyfinSession,
     PlexClient,
-    Plezy,
     Chromecast,
     AirPlay,
 }
@@ -136,6 +135,11 @@ pub enum JellyfinRead {
     },
     Item(String),
     Search(String),
+    /// Searching one library (a user view) by its id.
+    SearchIn {
+        library: String,
+        query: String,
+    },
     Sessions,
 }
 
@@ -154,6 +158,88 @@ pub enum PlexRequest {
     },
     PollClient(String),
     Forget,
+    /// Probe the server's connections again (local, then remote, then relay).
+    Reprobe,
+    /// List the Plex Home users of the signed-in account.
+    Users,
+    /// Make this Plex Home user the active one; `pin` for a protected user.
+    SwitchUser {
+        uuid: String,
+        pin: Option<PlexPin>,
+    },
+    /// Plezy Remote: Plezy's own companion protocol (LAN beacons on UDP 48633, encrypted
+    /// WebSocket), not Plex Companion.
+    Plezy(PlezyRequest),
+}
+
+/// A Plex Home user's 4-digit PIN. Never stored, and never shown by `{:?}`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PlexPin(pub String);
+
+impl std::fmt::Debug for PlexPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlexPin(<redacted>)")
+    }
+}
+
+/// One Plex Home user, as the Switch User list shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlexHomeUser {
+    pub uuid: String,
+    pub title: String,
+    pub admin: bool,
+    /// A PIN is asked before switching to this user.
+    pub protected: bool,
+}
+
+/// What the UI asks the Plezy Remote worker to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlezyRequest {
+    /// Derive the account keys if needed and listen for Plezy hosts.
+    Discover,
+    /// Connect to the host with this id (its Plezy client id).
+    Connect(String),
+    Command(PlezyCommand),
+    Disconnect,
+}
+
+/// A remote key sent to a Plezy host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlezyCommand {
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+    Select,
+    Back,
+    PlayPause,
+    SeekForward,
+    SeekBackward,
+    VolumeUp,
+    VolumeDown,
+    TabNext,
+    TabPrevious,
+    Home,
+}
+
+/// A Plezy host heard on the LAN whose beacon verified with this account's key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlezyHost {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+}
+
+/// State of the Plezy Remote connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PlezyLink {
+    #[default]
+    Idle,
+    /// Deriving keys / listening; the text says what is happening.
+    Searching,
+    Connecting(String),
+    Connected(String),
+    Failed(String),
 }
 
 /// A read against the Plex server or LAN Companion clients.
@@ -166,6 +252,11 @@ pub enum PlexRead {
     Children(String),
     Item(String),
     Search(String),
+    /// Searching one library section by its id.
+    SearchIn {
+        library: String,
+        query: String,
+    },
     Clients,
 }
 

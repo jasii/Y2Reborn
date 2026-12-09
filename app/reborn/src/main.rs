@@ -34,6 +34,7 @@ mod performance;
 mod playback;
 mod playlists;
 mod plex;
+mod plezy;
 mod runtime;
 mod scrobbling;
 mod share;
@@ -45,6 +46,7 @@ mod subwave_lyrics;
 mod subwave_request;
 mod video;
 mod video_cast;
+mod video_player;
 mod views;
 mod volume;
 mod web_setup;
@@ -385,6 +387,7 @@ struct Runtime {
     jellyfin: jellyfin::Jellyfin,
     plex: plex::Plex,
     video_cast: video_cast::VideoCast,
+    video_player: video_player::VideoPlayerWork,
     web_setup: web_setup::WebSetup,
     immich: immich::Immich,
     /// Quick Menu > Cast: the scan for receivers and the last one used.

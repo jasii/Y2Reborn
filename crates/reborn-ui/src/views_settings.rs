@@ -488,6 +488,9 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::PlexTargets
         | Screen::PlexRemote
         | Screen::PlexSearch
+        | Screen::VideoOptions
+        | Screen::PlezyHosts
+        | Screen::PlezyRemote
         | Screen::WebSetup
         | Screen::WifiSsh
         | Screen::ImmichRoot

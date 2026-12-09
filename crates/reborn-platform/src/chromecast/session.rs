@@ -397,6 +397,18 @@ impl Session {
         self.send_app(msg::NS_MEDIA, payload)
     }
 
+    /// SET_PLAYBACK_RATE of the media session; nothing before one exists.
+    pub fn set_rate(&mut self, rate: f64) -> Result<(), Loss> {
+        let Some(media_session) = self.media_session else {
+            return Ok(());
+        };
+        let request = self.next_request();
+        self.send_app(
+            msg::NS_MEDIA,
+            msg::set_playback_rate(request, media_session, rate),
+        )
+    }
+
     pub fn seek(&mut self, to_ms: u64) -> Result<(), Loss> {
         let front = self.queue.front();
         let mode = front

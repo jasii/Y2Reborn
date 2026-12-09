@@ -502,6 +502,7 @@ impl Ui {
             "play" => track_index.map(Effect::Play).unwrap_or(Effect::None),
             "play_next" => track_index.map(Effect::PlayNext).unwrap_or(Effect::None),
             "add_queue" => track_index.map(Effect::AddToQueue).unwrap_or(Effect::None),
+            "vp_show" => self.video_select(m, "vp_show"),
             "show_queue" => {
                 Self::go(m, Screen::Queue, "");
                 self.open_up_next(m, tracks);
@@ -604,6 +605,18 @@ impl Ui {
                         }
                         self.keyboard = None;
                         Effect::BluetoothName(text)
+                    }
+                    Purpose::PlexPin { uuid, .. } => {
+                        if !(text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())) {
+                            self.flash("The PIN is 4 digits");
+                            return Effect::None;
+                        }
+                        k.text.clear();
+                        self.keyboard = None;
+                        Effect::Plex(reborn_core::video_cast::PlexRequest::SwitchUser {
+                            uuid,
+                            pin: Some(reborn_core::video_cast::PlexPin(text)),
+                        })
                     }
                     Purpose::AirPlayPin { .. } => {
                         if text.len() < 4 {

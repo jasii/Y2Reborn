@@ -66,6 +66,11 @@ pub(crate) struct Jellyfin {
 }
 
 impl Jellyfin {
+    /// The signed-in server client, for the cast video player's work.
+    pub(crate) fn client(&self) -> Option<Client> {
+        self.client.clone()
+    }
+
     pub(crate) fn load(root: &Path) -> Self {
         let creds = jellyfin::load_credentials(root);
         let client = creds
@@ -120,6 +125,12 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 JellyfinRead::Search(q) => Reply::List(
                     read.clone(),
                     client.search(q).map_err(|e| redact(&e.to_string())),
+                ),
+                JellyfinRead::SearchIn { library, query } => Reply::List(
+                    read.clone(),
+                    client
+                        .search_in(query, Some(library))
+                        .map_err(|e| redact(&e.to_string())),
                 ),
                 JellyfinRead::Item(id) => Reply::Item(
                     id.clone(),
@@ -248,30 +259,9 @@ impl Runtime {
                     return Ok(());
                 };
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
-                    let (url, ctype, thumb) = client.cast_urls(&item_id);
-                    let (title, subtitle, dur) = match self.ui.jf.items.get(&item_id) {
-                        Some(reborn_ui::navidrome_browse::Load::Ready(it)) => (
-                            it.title.clone(),
-                            it.subtitle.clone(),
-                            it.duration_ticks / 10_000,
-                        ),
-                        _ => (String::new(), String::new(), 0),
-                    };
-                    let video = crate::video_cast::VideoLoad {
-                        url,
-                        content_type: ctype,
-                        title,
-                        subtitle,
-                        thumb,
-                        start_ms: start_ticks / 10_000,
-                        duration_ms: dur,
-                        source: crate::video_cast::VideoSource::Jellyfin { item_id },
-                    };
-                    if target_id.starts_with("ap:") {
-                        self.video_cast_airplay(&target_id, video);
-                    } else {
-                        self.video_cast_chromecast(&target_id, video);
-                    }
+                    let service = reborn_core::video_player::VideoService::Jellyfin;
+                    let start_ms = start_ticks / 10_000;
+                    self.video_cast_start(service, &target_id, &item_id, start_ms);
                     return Ok(());
                 }
                 let _ = self.jellyfin.jobs.send(Job::Cast {

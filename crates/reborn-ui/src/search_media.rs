@@ -1,0 +1,251 @@
+//! Jellyfin and Plex in the library search: what it asks them, the sections
+//! their answers make and the libraries the filter can narrow to.
+use crate::catalog::{SearchLibrary, SearchSources};
+use crate::navidrome_browse::Load;
+use crate::{Effect, Item, Ui};
+use reborn_core::video_cast::{JellyfinRead, MediaItem, MediaKind, PlexRead};
+
+/// Whether a search row opens a Jellyfin or Plex item.
+pub(crate) fn is_media_key(key: &str) -> bool {
+    key.starts_with("jf_") || key.starts_with("px_")
+}
+
+/// The Jellyfin read for a search, in every library or one.
+pub(crate) fn jellyfin_read(query: &str, library: Option<&str>) -> JellyfinRead {
+    match library {
+        None => JellyfinRead::Search(query.to_owned()),
+        Some(id) => JellyfinRead::SearchIn {
+            library: id.to_owned(),
+            query: query.to_owned(),
+        },
+    }
+}
+
+/// The Plex read for a search, in every library or one.
+pub(crate) fn plex_read(query: &str, library: Option<&str>) -> PlexRead {
+    match library {
+        None => PlexRead::Search(query.to_owned()),
+        Some(id) => PlexRead::SearchIn {
+            library: id.to_owned(),
+            query: query.to_owned(),
+        },
+    }
+}
+
+/// The libraries of a loaded Libraries list (none while it loads or failed).
+pub(crate) fn libraries(entry: Option<&Load<Vec<MediaItem>>>) -> Vec<SearchLibrary> {
+    match entry {
+        Some(Load::Ready(list)) => list
+            .iter()
+            .filter(|i| i.kind == Some(MediaKind::Library))
+            .map(|i| SearchLibrary {
+                id: i.id.clone(),
+                name: i.title.clone(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A result row: the item's title, its source and what it is, opening as browsing does.
+pub(crate) fn result_item(source: &str, item: &MediaItem, key: String) -> Item {
+    let secondary = if item.subtitle.is_empty() {
+        source.to_owned()
+    } else {
+        format!("{source} · {}", item.subtitle)
+    };
+    Item::new(&item.title, key).with_secondary(secondary)
+}
+
+impl Ui {
+    /// What the search filter can offer now: only the services signed in and online.
+    pub(crate) fn search_sources(&self) -> SearchSources {
+        let online = self.is_online();
+        SearchSources {
+            navidrome: online && self.navidrome.signed_in,
+            abs: online && self.abs.library().is_some(),
+            jellyfin: (online && self.jf.signed_in)
+                .then(|| libraries(self.jf.entries.get("libraries"))),
+            plex: (online && self.plex.signed_in)
+                .then(|| libraries(self.plex.entries.get("libraries"))),
+        }
+    }
+
+    /// The Jellyfin and Plex searches (and their library lists, for the
+    /// filter) not yet asked for. They run on the services' own workers.
+    pub(crate) fn media_search_asks(&mut self, query: &str) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.jf.signed_in {
+            if !self.jf.entries.contains_key("libraries") {
+                effects.push(self.jellyfin_ask(JellyfinRead::Libraries));
+            }
+            if let Some(scope) = self.search_filter.jellyfin_scope() {
+                let read = jellyfin_read(query, scope);
+                if !self
+                    .jf
+                    .entries
+                    .contains_key(&crate::jellyfin::read_key(&read))
+                {
+                    effects.push(self.jellyfin_ask(read));
+                }
+            }
+        }
+        if self.plex.signed_in {
+            if !self.plex.entries.contains_key("libraries") {
+                effects.push(self.plex_ask(PlexRead::Libraries));
+            }
+            if let Some(scope) = self.search_filter.plex_scope() {
+                let read = plex_read(query, scope);
+                if !self
+                    .plex
+                    .entries
+                    .contains_key(&crate::plex::read_key(&read))
+                {
+                    effects.push(self.plex_ask(read));
+                }
+            }
+        }
+        effects
+    }
+
+    /// The Jellyfin and Plex results found so far, each under its source.
+    pub(crate) fn media_search_sections(&self, query: &str) -> Vec<(&'static str, Vec<Item>)> {
+        let mut sections = Vec::new();
+        if let Some(scope) = self
+            .search_filter
+            .jellyfin_scope()
+            .filter(|_| self.jf.signed_in)
+        {
+            let key = crate::jellyfin::read_key(&jellyfin_read(query, scope));
+            if let Some(Load::Ready(found)) = self.jf.entries.get(&key) {
+                let items = found
+                    .iter()
+                    .map(|i| {
+                        let key = crate::pages::jellyfin::media_key(i, None);
+                        result_item("Jellyfin", i, key)
+                    })
+                    .collect();
+                sections.push(("Jellyfin", items));
+            }
+        }
+        if let Some(scope) = self
+            .search_filter
+            .plex_scope()
+            .filter(|_| self.plex.signed_in)
+        {
+            let key = crate::plex::read_key(&plex_read(query, scope));
+            if let Some(Load::Ready(found)) = self.plex.entries.get(&key) {
+                let items = found
+                    .iter()
+                    .map(|i| result_item("Plex", i, crate::pages::plex::media_key(i)))
+                    .collect();
+                sections.push(("Plex", items));
+            }
+        }
+        sections
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::SearchFilter;
+
+    fn lib(id: &str, name: &str) -> SearchLibrary {
+        SearchLibrary {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn filter_offers_only_signed_in_services_and_their_libraries() {
+        let none = SearchSources::default();
+        assert_eq!(
+            SearchFilter::options(&none),
+            [SearchFilter::All, SearchFilter::Local]
+        );
+        let sources = SearchSources {
+            jellyfin: Some(vec![lib("j1", "Movies"), lib("j2", "Music")]),
+            plex: Some(vec![lib("3", "TV Shows")]),
+            ..SearchSources::default()
+        };
+        let labels: Vec<String> = SearchFilter::options(&sources)
+            .iter()
+            .map(SearchFilter::label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "All",
+                "Local",
+                "Jellyfin",
+                "Jellyfin · Movies",
+                "Jellyfin · Music",
+                "Plex",
+                "Plex · TV Shows"
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_steps_through_and_wraps() {
+        let sources = SearchSources {
+            jellyfin: Some(vec![lib("j1", "Movies")]),
+            ..SearchSources::default()
+        };
+        let mut f = SearchFilter::All;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            f = f.next(&sources);
+            seen.push(f.label());
+        }
+        assert_eq!(seen, ["Local", "Jellyfin", "Jellyfin · Movies", "All"]);
+        // A library no longer offered (signed out) falls back to All.
+        let gone = SearchFilter::Plex(Some(lib("3", "TV")));
+        assert_eq!(gone.next(&SearchSources::default()), SearchFilter::All);
+    }
+
+    #[test]
+    fn scopes_follow_the_filter() {
+        assert_eq!(SearchFilter::All.jellyfin_scope(), Some(None));
+        assert_eq!(SearchFilter::All.plex_scope(), Some(None));
+        let one = SearchFilter::Jellyfin(Some(lib("j1", "Movies")));
+        assert_eq!(one.jellyfin_scope(), Some(Some("j1")));
+        assert_eq!(one.plex_scope(), None);
+        assert!(!one.includes_local() && !one.includes_navidrome() && !one.includes_abs());
+        assert_eq!(SearchFilter::Plex(None).plex_scope(), Some(None));
+        assert_eq!(SearchFilter::Local.jellyfin_scope(), None);
+    }
+
+    #[test]
+    fn reads_and_rows_name_their_library_and_source() {
+        assert_eq!(jellyfin_read("q", None), JellyfinRead::Search("q".into()));
+        assert_eq!(
+            crate::plex::read_key(&plex_read("q", Some("3"))),
+            "search:3:q"
+        );
+        let movie = MediaItem {
+            id: "m1".into(),
+            title: "Alien".into(),
+            subtitle: "1979".into(),
+            kind: Some(MediaKind::Movie),
+            ..MediaItem::default()
+        };
+        let row = result_item("Plex", &movie, crate::pages::plex::media_key(&movie));
+        assert_eq!(row.secondary, "Plex · 1979");
+        assert_eq!(row.key, "px_item:m1\u{1f}Alien");
+        assert!(is_media_key(&row.key));
+        let list = Load::Ready(vec![
+            MediaItem {
+                id: "l1".into(),
+                title: "Movies".into(),
+                kind: Some(MediaKind::Library),
+                ..MediaItem::default()
+            },
+            movie,
+        ]);
+        assert_eq!(libraries(Some(&list)), [lib("l1", "Movies")]);
+        assert!(libraries(None).is_empty());
+    }
+}

@@ -172,6 +172,10 @@ impl Runtime {
                     password,
                     hidden,
                 } => self.web_setup_wifi_join(ssid, password, hidden),
+                WebSetupEvent::PlexSignedIn => {
+                    self.ui.web_setup.saved += 1;
+                    self.plex_signed_in_from_web();
+                }
                 WebSetupEvent::Saved(svc) => {
                     self.ui.web_setup.saved += 1;
                     match svc {

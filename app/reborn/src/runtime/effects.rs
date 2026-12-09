@@ -141,6 +141,7 @@ impl Runtime {
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
             Effect::Jellyfin(request) => self.jellyfin_request(request)?,
             Effect::Plex(request) => self.plex_request(request)?,
+            Effect::Video(command) => self.video_request(command),
             Effect::StartWebSetup => self.start_web_setup(),
             Effect::StopWebSetup => self.stop_web_setup(),
             Effect::WifiSshToggle => {

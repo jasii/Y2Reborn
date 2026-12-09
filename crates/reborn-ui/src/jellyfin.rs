@@ -39,6 +39,7 @@ pub(crate) fn read_key(read: &JellyfinRead) -> String {
         } => format!("season:{series_id}:{season_id}"),
         JellyfinRead::Item(id) => format!("item:{id}"),
         JellyfinRead::Search(q) => format!("search:{q}"),
+        JellyfinRead::SearchIn { library, query } => format!("search:{library}:{query}"),
         JellyfinRead::Sessions => "sessions".into(),
     }
 }
@@ -124,6 +125,12 @@ impl Ui {
             "jf_targets" => {
                 Self::go(m, Screen::JellyfinTargets, "");
                 return self.jellyfin_ask(JellyfinRead::Sessions);
+            }
+            "jf_remote"
+                if self.cast_video.active
+                    && crate::video_player::is_video_target(&self.jf.remote.target_id) =>
+            {
+                return self.video_select(m, "vp_show");
             }
             "jf_remote" => {
                 Self::go(m, Screen::JellyfinRemote, "");
@@ -219,7 +226,17 @@ impl Ui {
             self.jf.remote.position_ticks = start_ticks;
             self.jf.remote.paused = false;
         }
-        Self::go(m, Screen::JellyfinRemote, "");
+        if crate::video_player::is_video_target(&target.id) {
+            let item = match self.jf.items.get(item_id) {
+                Some(Load::Ready(item)) => Some(item.clone()),
+                _ => None,
+            };
+            let service = reborn_core::video_player::VideoService::Jellyfin;
+            let start_ms = start_ticks / 10_000;
+            self.start_video_cast(m, service, &target, item.as_ref(), item_id, start_ms);
+        } else {
+            Self::go(m, Screen::JellyfinRemote, "");
+        }
         Effect::Jellyfin(JellyfinRequest::Cast {
             item_id: item_id.to_owned(),
             target_id: target.id,

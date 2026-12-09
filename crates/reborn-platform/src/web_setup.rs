@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod plex_flow;
+
 pub const DEFAULT_PORT: u16 = 8443;
 const CERT_FILE: &str = "state/web_setup_cert.pem";
 const KEY_FILE: &str = "state/web_setup_key.pem";
@@ -84,6 +86,8 @@ pub enum WebSetupEvent {
     Saved(Service),
     Forget(Service),
     WifiScan,
+    /// A Plex sign-in or user switch was saved to `state/plex.json`.
+    PlexSignedIn,
     WifiJoin {
         ssid: String,
         password: String,
@@ -98,6 +102,7 @@ impl std::fmt::Debug for WebSetupEvent {
             Self::Saved(svc) => f.debug_tuple("Saved").field(svc).finish(),
             Self::Forget(svc) => f.debug_tuple("Forget").field(svc).finish(),
             Self::WifiScan => f.write_str("WifiScan"),
+            Self::PlexSignedIn => f.write_str("PlexSignedIn"),
             Self::WifiJoin { ssid, hidden, .. } => f
                 .debug_struct("WifiJoin")
                 .field("ssid", ssid)
@@ -114,9 +119,23 @@ struct Shared {
     status: Mutex<ServiceStatus>,
     wifi: Mutex<WifiSnapshot>,
     last_join: Mutex<Option<Instant>>,
+    /// The "Sign in with Plex" flow in progress.
+    plex: Mutex<plex_flow::PlexFlow>,
+    /// Where the Plex sign-in is saved.
+    state_root: PathBuf,
+    /// The curl program (empty: `curl`); tests put a fake here.
+    curl: String,
 }
 
 impl Shared {
+    fn curl(&self) -> &str {
+        if self.curl.is_empty() {
+            "curl"
+        } else {
+            &self.curl
+        }
+    }
+
     /// True (and records the time) when a join may go ahead now.
     fn allow_join(&self, now: Instant) -> bool {
         let Ok(mut last) = self.last_join.lock() else {
@@ -176,6 +195,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             status: Mutex::new(initial_status),
+            state_root,
             ..Shared::default()
         });
         let (tx, rx) = channel();
@@ -324,6 +344,12 @@ fn handle_client(
 
     if path.starts_with("/wifi") {
         let (code, json) = wifi_route(&req, authed, shared, tx, Instant::now());
+        write_json(stream, code, &json, None);
+        return;
+    }
+
+    if path.starts_with("/plex/") {
+        let (code, json) = plex_flow::route(&req, authed, shared, tx, Instant::now());
         write_json(stream, code, &json, None);
         return;
     }
@@ -726,6 +752,19 @@ button.sec{background:#3a3a3c}
 <div class="warn">Joining another network may disconnect this page;
 reopen Web Setup on the new network.</div>
 </div>
+<div class="card" id="plex">
+<h2>Plex Account</h2>
+<div class="row"><button onclick="plexStart()">Sign in with Plex</button>
+<button class="sec" onclick="plexUsers()">Switch User</button></div>
+<div id="p_link" style="margin-top:10px;word-break:break-all"></div>
+<div id="p_list"></div>
+<div id="p_pin" style="display:none">
+<input id="p_pinv" type="password" inputmode="numeric" maxlength="4" autocomplete="off"
+  placeholder="4-digit PIN">
+<div class="row"><button onclick="plexPinGo()">Switch</button></div></div>
+<div class="msg" id="p_msg"></div>
+<div class="warn">Or type a server URL and token in the Plex card below.</div>
+</div>
 <div id="cards"></div>
 <script>
 const SVCS=[
@@ -764,6 +803,78 @@ async function save(id){
 async function forget(id){
   await fetch('/forget/'+id,{method:'POST'});
   setTimeout(refresh,400);
+}
+const P={timer:null,uuid:''};
+function pEl(id){return document.getElementById(id);}
+function pMsg(t){pEl('p_msg').textContent=t;}
+async function pPost(path,body){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)});
+  let d={}; try{d=await r.json();}catch(e){} return [r,d];
+}
+function pList(items){
+  const l=pEl('p_list'); l.textContent='';
+  for(const it of items){
+    const d=document.createElement('div'); d.className='net';
+    const n=document.createElement('span'); n.className='nm'; n.textContent=it.label;
+    const t=document.createElement('span'); t.className='tag'; t.textContent=it.tag||'';
+    d.append(n,t); d.onclick=it.go; l.append(d);
+  }
+}
+async function plexStart(){
+  clearInterval(P.timer); pList([]); pEl('p_link').textContent=''; pMsg('Asking Plex...');
+  const [r,d]=await pPost('/plex/pin',{});
+  if(!r.ok){pMsg(d.error||'Error');return;}
+  const a=document.createElement('a'); a.href=d.auth_url; a.target='_blank';
+  a.rel='noopener noreferrer'; a.style.color='#0a84ff';
+  a.textContent='Open Plex to approve this Y2'; pEl('p_link').append(a);
+  pMsg('Approve on plex.tv; this page waits for it.');
+  P.timer=setInterval(plexPoll,3000);
+}
+async function plexPoll(){
+  const r=await fetch('/plex/pin'); let d={}; try{d=await r.json();}catch(e){}
+  if(!r.ok){pMsg(d.error||'Error');return;}
+  if(d.state==='expired'||d.state==='idle'){
+    clearInterval(P.timer); pEl('p_link').textContent='';
+    pMsg(d.state==='expired'?'Sign-in timed out. Try again.':''); return;
+  }
+  if(d.state!=='done')return;
+  clearInterval(P.timer); pEl('p_link').textContent='';
+  pList(d.servers.map(s=>({label:s.name,tag:s.owned?'':'Shared',go:()=>plexServer(s.id)})));
+  pMsg(d.servers.length?'Choose a server':'This account has no Plex servers');
+}
+async function plexServer(id){
+  pMsg('Reading Plex Home...');
+  const [r,d]=await pPost('/plex/server',{machine_id:id});
+  if(!r.ok){pMsg(d.error||'Error');return;}
+  if(!d.users.length){P.uuid='';plexChoose('');return;}
+  showUsers(d.users);
+}
+function showUsers(users){
+  pList(users.map(u=>({label:u.title,
+    tag:[u.admin?'Owner':'',u.protected?'PIN':'',u.active?'Active':''].filter(Boolean).join(' · '),
+    go:()=>plexUser(u.uuid,u.protected)})));
+  pMsg('Choose who is watching');
+}
+async function plexUsers(){
+  clearInterval(P.timer); pMsg('Loading users...');
+  const r=await fetch('/plex/users'); let d={}; try{d=await r.json();}catch(e){}
+  if(!r.ok){pMsg(d.error||'Error');return;}
+  showUsers(d.users);
+}
+function plexUser(uuid,prot){
+  P.uuid=uuid;
+  if(prot){pEl('p_pin').style.display='block';pEl('p_pinv').focus();
+    pMsg('Type this user\'s PIN');return;}
+  plexChoose('');
+}
+function plexPinGo(){const v=pEl('p_pinv').value; pEl('p_pinv').value=''; plexChoose(v);}
+async function plexChoose(pin){
+  pMsg('Signing in...');
+  const [r,d]=await pPost('/plex/user',{uuid:P.uuid,pin});
+  if(!r.ok){pMsg(d.error||'Error');return;}
+  pEl('p_pin').style.display='none'; pList([]);
+  pMsg('Signed in to '+(d.server||'Plex')+' as '+d.user); setTimeout(refresh,800);
 }
 refresh();
 const W={sel:null,hidden:false,last:''};

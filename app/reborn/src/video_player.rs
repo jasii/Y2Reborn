@@ -1,0 +1,485 @@
+//! The cast video player's work: loading (and reloading) a Plex or Jellyfin video on a Chromecast
+//! or AirPlay receiver at the chosen streams and quality, the next episode, the player's details
+//! and poster from the servers, and which player Now Playing shows.
+
+use crate::video_cast::{VideoLoad, VideoSource};
+use crate::Runtime;
+use reborn_core::video_cast::TransportCommand;
+use reborn_core::video_player::{
+    CastOptions, VideoCommand, VideoDetails, VideoService, VideoStart,
+};
+use reborn_core::PlaybackState;
+use reborn_observability::Level;
+use reborn_platform::subsonic::redact;
+use reborn_platform::{jellyfin, plex};
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+const TICKS_PER_MS: u64 = 10_000;
+
+enum Job {
+    /// Save the chosen streams on the part, build the stream address and let Plex decide on it.
+    PlexLoad {
+        client: plex::Client,
+        item_id: String,
+        part_id: Option<String>,
+        options: CastOptions,
+        start_ms: u64,
+        seq: u64,
+    },
+    PlexDetails {
+        client: plex::Client,
+        item_id: String,
+    },
+    JellyfinDetails {
+        client: jellyfin::Client,
+        item_id: String,
+    },
+    PlexPoster {
+        client: plex::Client,
+        item_id: String,
+        thumb: u64,
+        dest: PathBuf,
+    },
+    JellyfinPoster {
+        client: jellyfin::Client,
+        item_id: String,
+        thumb: u64,
+        dest: PathBuf,
+    },
+}
+
+enum Reply {
+    PlexLoad {
+        seq: u64,
+        item_id: String,
+        start_ms: u64,
+        stream: (String, String, String),
+        /// What went wrong on the way (the load still runs and reports its own failure).
+        warning: Option<String>,
+    },
+    Details(Result<VideoDetails, String>),
+    Poster {
+        thumb: u64,
+        ok: bool,
+    },
+}
+
+pub(crate) struct VideoPlayerWork {
+    jobs: Sender<Job>,
+    replies: Receiver<Reply>,
+    /// The newest Plex load; an older one's answer is dropped.
+    load_seq: u64,
+    posters_fetching: HashSet<u64>,
+    /// Local music was playing at the last tick (its start takes Now Playing).
+    music_playing: bool,
+}
+
+impl VideoPlayerWork {
+    pub(crate) fn new() -> Self {
+        let (jobs_tx, jobs_rx) = channel::<Job>();
+        let (replies_tx, replies) = channel::<Reply>();
+        let _ = std::thread::Builder::new()
+            .name("video-player".into())
+            .spawn(move || worker_loop(jobs_rx, replies_tx));
+        Self {
+            jobs: jobs_tx,
+            replies,
+            load_seq: 0,
+            posters_fetching: HashSet::new(),
+            music_playing: false,
+        }
+    }
+}
+
+impl VideoPlayerWork {
+    /// A poster the UI asked for (`vposter:<service>:<id>`): the cached file, or fetched.
+    pub(crate) fn poster(
+        &mut self,
+        cache: &Path,
+        thumb: u64,
+        what: &str,
+        clients: (Option<plex::Client>, Option<jellyfin::Client>),
+    ) -> Option<PathBuf> {
+        let dest = cache.join(format!("vposter_{thumb:016x}.jpg"));
+        if dest.is_file() {
+            return Some(dest);
+        }
+        if self.posters_fetching.contains(&thumb) {
+            return None;
+        }
+        let job = match what.split_once(':') {
+            Some(("plex", id)) => clients.0.map(|client| Job::PlexPoster {
+                client,
+                item_id: id.to_owned(),
+                thumb,
+                dest,
+            }),
+            Some(("jf", id)) => clients.1.map(|client| Job::JellyfinPoster {
+                client,
+                item_id: id.to_owned(),
+                thumb,
+                dest,
+            }),
+            _ => None,
+        };
+        if let Some(job) = job {
+            self.posters_fetching.insert(thumb);
+            let _ = self.jobs.send(job);
+        }
+        None
+    }
+}
+
+fn error_text(e: &impl std::fmt::Display) -> String {
+    redact(&e.to_string())
+}
+
+fn save(dest: &Path, bytes: &[u8]) -> bool {
+    let tmp = dest.with_extension("part");
+    std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, dest).is_ok()
+}
+
+fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
+    while let Ok(job) = jobs.recv() {
+        let reply = match job {
+            Job::PlexLoad {
+                client,
+                item_id,
+                part_id,
+                options,
+                start_ms,
+                seq,
+            } => {
+                let mut warning = None;
+                let chosen = options.audio.is_some() || options.subtitle.is_some();
+                if let Some(part) = part_id.filter(|_| chosen) {
+                    let audio = options.audio.as_deref();
+                    let subtitle = options.subtitle.as_deref();
+                    if let Err(e) = client.select_streams(&part, audio, subtitle) {
+                        warning = Some(error_text(&e));
+                    }
+                }
+                let stream = client.cast_urls_with(&item_id, &options);
+                if let Err(e) = client.prepare_cast(&stream.0) {
+                    warning = Some(error_text(&e));
+                }
+                Reply::PlexLoad {
+                    seq,
+                    item_id,
+                    start_ms,
+                    stream,
+                    warning,
+                }
+            }
+            Job::PlexDetails { client, item_id } => {
+                Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
+            }
+            Job::JellyfinDetails { client, item_id } => {
+                Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
+            }
+            Job::PlexPoster {
+                client,
+                item_id,
+                thumb,
+                dest,
+            } => Reply::Poster {
+                thumb,
+                ok: client
+                    .fetch_poster(&item_id)
+                    .is_ok_and(|bytes| save(&dest, &bytes)),
+            },
+            Job::JellyfinPoster {
+                client,
+                item_id,
+                thumb,
+                dest,
+            } => Reply::Poster {
+                thumb,
+                ok: client
+                    .fetch_poster(&item_id)
+                    .is_ok_and(|bytes| save(&dest, &bytes)),
+            },
+        };
+        if replies.send(reply).is_err() {
+            break;
+        }
+    }
+}
+
+impl Runtime {
+    /// A Plex or Jellyfin video for a Chromecast or AirPlay receiver: Now Playing shows it and
+    /// it loads at `start_ms`.
+    pub(crate) fn video_cast_start(
+        &mut self,
+        service: VideoService,
+        target_id: &str,
+        item_id: &str,
+        start_ms: u64,
+    ) {
+        let v = &self.ui.cast_video;
+        if !(v.active && v.target_id == target_id && v.item_id == item_id) {
+            let start = self.video_start_for(service, target_id, item_id, start_ms);
+            self.ui.cast_video.start(start);
+            self.ui.video_began();
+        }
+        self.video_load(start_ms);
+    }
+
+    fn video_start_for(
+        &self,
+        service: VideoService,
+        target_id: &str,
+        item_id: &str,
+        start_ms: u64,
+    ) -> VideoStart {
+        let items = match service {
+            VideoService::Plex => &self.ui.plex.items,
+            VideoService::Jellyfin => &self.ui.jf.items,
+        };
+        let item = match items.get(item_id) {
+            Some(reborn_ui::navidrome_browse::Load::Ready(item)) => Some(item),
+            _ => None,
+        };
+        let target_name = self
+            .chromecast_cast_targets()
+            .into_iter()
+            .chain(self.airplay_cast_targets())
+            .find(|t| t.id == target_id)
+            .map(|t| t.name)
+            .unwrap_or_else(|| self.ui.cast_video.target_name.clone());
+        VideoStart {
+            service,
+            target_id: target_id.to_owned(),
+            target_name,
+            item_id: item_id.to_owned(),
+            title: item.map(|i| i.title.clone()).unwrap_or_default(),
+            subtitle: item.map(|i| i.subtitle.clone()).unwrap_or_default(),
+            start_ms,
+            duration_ms: item.map_or(0, |i| i.duration_ticks / TICKS_PER_MS),
+        }
+    }
+
+    /// Load the player's video at `start_ms` with its options (a reload keeps the place).
+    fn video_load(&mut self, start_ms: u64) {
+        let v = &self.ui.cast_video;
+        let (item_id, options) = (v.item_id.clone(), v.options.clone());
+        let fetch_details = v.details.is_none();
+        match v.service {
+            VideoService::Plex => {
+                let Some(client) = self.plex.client() else {
+                    return;
+                };
+                if fetch_details {
+                    let _ = self.video_player.jobs.send(Job::PlexDetails {
+                        client: client.clone(),
+                        item_id: item_id.clone(),
+                    });
+                }
+                self.video_player.load_seq += 1;
+                let part_id = v
+                    .details
+                    .as_ref()
+                    .map(|d| d.part_id.clone())
+                    .filter(|p| !p.is_empty());
+                let _ = self.video_player.jobs.send(Job::PlexLoad {
+                    client,
+                    item_id,
+                    part_id,
+                    options,
+                    start_ms,
+                    seq: self.video_player.load_seq,
+                });
+            }
+            VideoService::Jellyfin => {
+                let Some(client) = self.jellyfin.client() else {
+                    return;
+                };
+                if fetch_details {
+                    let _ = self.video_player.jobs.send(Job::JellyfinDetails {
+                        client: client.clone(),
+                        item_id: item_id.clone(),
+                    });
+                }
+                let stream = client.cast_urls_with(&item_id, &options);
+                self.video_send(&item_id, start_ms, stream);
+            }
+        }
+    }
+
+    /// Hand the stream to the receiver.
+    fn video_send(&mut self, item_id: &str, start_ms: u64, stream: (String, String, String)) {
+        let v = &self.ui.cast_video;
+        if !v.active || v.item_id != item_id {
+            return;
+        }
+        let (url, content_type, thumb) = stream;
+        let source = match v.service {
+            VideoService::Plex => VideoSource::Plex {
+                item_id: item_id.to_owned(),
+                duration_ms: v.duration_ms,
+            },
+            VideoService::Jellyfin => VideoSource::Jellyfin {
+                item_id: item_id.to_owned(),
+            },
+        };
+        let target_id = v.target_id.clone();
+        let video = VideoLoad {
+            url,
+            content_type,
+            title: v.title.clone(),
+            subtitle: v.subtitle.clone(),
+            thumb,
+            start_ms,
+            duration_ms: v.duration_ms,
+            source,
+        };
+        if target_id.starts_with("ap:") {
+            self.video_cast_airplay(&target_id, video);
+        } else {
+            self.video_cast_chromecast(&target_id, video);
+            let speed = self.ui.cast_video.speed;
+            if speed != 100 {
+                self.video_cast_rate_after_load(speed);
+            }
+        }
+        self.dirty.mark_both();
+    }
+
+    /// `Effect::Video`: a button or option on the video player.
+    pub(crate) fn video_request(&mut self, command: VideoCommand) {
+        if !self.ui.cast_video.active {
+            return;
+        }
+        let target_id = self.ui.cast_video.target_id.clone();
+        match command {
+            VideoCommand::Transport(command) => self.video_cast_command(&target_id, &command),
+            VideoCommand::SeekMs(ms) => {
+                self.ui.cast_video.position_ms = ms;
+                let seek = TransportCommand::SeekTicks(ms * TICKS_PER_MS);
+                self.video_cast_command(&target_id, &seek);
+            }
+            VideoCommand::Speed(percent) => {
+                self.ui.cast_video.speed = percent;
+                self.video_cast_rate(percent);
+            }
+            VideoCommand::Audio(id) => {
+                self.ui.cast_video.options.audio = Some(id);
+                self.video_load(self.ui.cast_video.position_ms);
+            }
+            VideoCommand::Subtitle(id) => {
+                self.ui.cast_video.options.subtitle = id;
+                self.video_load(self.ui.cast_video.position_ms);
+            }
+            VideoCommand::Quality(quality) => {
+                self.ui.cast_video.options.quality = quality;
+                self.video_load(self.ui.cast_video.position_ms);
+            }
+            VideoCommand::Episode(next) => self.video_episode(next),
+            VideoCommand::Stop => {
+                self.video_cast_command(&target_id, &TransportCommand::Stop);
+                self.video_cast_stopped();
+            }
+        }
+        self.dirty.mark_both();
+    }
+
+    fn video_episode(&mut self, next: bool) {
+        let v = &self.ui.cast_video;
+        let id = v.details.as_ref().and_then(|d| {
+            if next {
+                d.next.clone()
+            } else {
+                d.previous.clone()
+            }
+        });
+        let Some(id) = id else {
+            return;
+        };
+        let (service, target_id) = (v.service, v.target_id.clone());
+        // Report where the old one stopped before the new one takes the reports.
+        self.video_cast_report_now();
+        let start = self.video_start_for(service, &target_id, &id, 0);
+        self.ui.cast_video.start(start);
+        self.ui.video_began();
+        self.video_load(0);
+    }
+
+    /// The receiver finished the video: the next episode plays (Auto Play Next) or the player
+    /// closes. `false`: the player is not showing a video (nothing to do).
+    pub(crate) fn video_cast_finished(&mut self) -> bool {
+        let v = &self.ui.cast_video;
+        if !v.active {
+            return false;
+        }
+        if v.auto_next && v.has_episode(true) {
+            self.video_episode(true);
+            return true;
+        }
+        false
+    }
+
+    /// The cast ended: the player closes and Now Playing returns to the music.
+    pub(crate) fn video_cast_stopped(&mut self) {
+        self.ui.cast_video.active = false;
+        self.ui.plex.remote.active = false;
+        self.ui.jf.remote.active = false;
+    }
+
+    pub(crate) fn video_player_tick(&mut self) {
+        while let Ok(reply) = self.video_player.replies.try_recv() {
+            match reply {
+                Reply::PlexLoad {
+                    seq,
+                    item_id,
+                    start_ms,
+                    stream,
+                    warning,
+                } => {
+                    if let Some(error) = warning {
+                        self.log.emit(
+                            Level::Warn,
+                            "cast",
+                            "plex_cast_decision_failed",
+                            "Plex did not prepare the cast stream",
+                            None,
+                            json!({ "error": error }),
+                        );
+                    }
+                    if seq == self.video_player.load_seq {
+                        self.video_send(&item_id, start_ms, stream);
+                    }
+                }
+                Reply::Details(Ok(details)) => {
+                    if let Some(VideoSource::Plex { duration_ms, .. }) =
+                        self.video_cast_source_mut()
+                    {
+                        if details.duration_ms > 0 && *duration_ms == 0 {
+                            *duration_ms = details.duration_ms;
+                        }
+                    }
+                    self.ui.cast_video.apply_details(details);
+                    self.dirty.mark_both();
+                }
+                Reply::Details(Err(_)) => {}
+                Reply::Poster { thumb, ok } => {
+                    self.video_player.posters_fetching.remove(&thumb);
+                    if ok {
+                        self.dirty.mark_render();
+                    }
+                }
+            }
+        }
+        let playing = matches!(
+            self.model.playback,
+            PlaybackState::Playing | PlaybackState::Buffering
+        ) && self.model.current().is_some();
+        if playing && !self.video_player.music_playing {
+            self.ui.music_started();
+            self.dirty.mark_both();
+        }
+        self.video_player.music_playing = playing;
+    }
+}
