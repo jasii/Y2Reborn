@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#111111">
+<title>Y2Reborn Web Setup</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;max-width:420px;margin:0 auto;padding:48px 16px 32px;line-height:1.45;caret-color:#5ea9ff;scrollbar-color:#48484a #111}
+::selection{background:#0a5ccf;color:#fff}
+h1{font-size:1.4rem;margin:0 0 8px;text-wrap:balance}
+p{margin:0 0 16px;color:#c7c7cc}
+label{display:block;font-weight:600;margin:0 0 6px}
+input,button{width:100%;min-height:52px;padding:12px;border-radius:10px;font:inherit;font-size:1rem}
+input{border:1px solid #6b6b70;background:#1c1c1e;color:#fff;text-align:center;font-size:1.5rem;letter-spacing:.35em;font-variant-numeric:tabular-nums}
+input::placeholder{color:#8e8e93;letter-spacing:.1em;font-size:1rem}
+button{margin-top:12px;border:none;background:#0a5ccf;color:#fff;font-weight:600;cursor:pointer}
+button:hover{background:#1068e6}
+button:disabled{background:#2c2c2e;color:#98989d;cursor:not-allowed}
+:focus-visible{outline:2px solid #5ea9ff;outline-offset:2px}
+.hint{font-size:.9rem;color:#a1a1a6;margin:8px 0 0}
+.err{color:#ff6961;min-height:1.4em;margin:12px 0 0;font-weight:600}
+</style></head><body>
+<h1>Y2Reborn Web Setup</h1>
+<p>Enter the 6-digit PIN shown on your Y2 screen.</p>
+<form id="f" autocomplete="off">
+<label for="pin">PIN</label>
+<input id="pin" name="pin" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+  autocomplete="one-time-code" autocapitalize="none" autocorrect="off" spellcheck="false"
+  placeholder="000000" aria-describedby="hint err" autofocus>
+<p class="hint" id="hint">The PIN may change when the Y2 restarts. Check the screen if it stops working.</p>
+<button id="go" type="submit">Unlock</button>
+<p class="err" id="err" role="alert"></p>
+</form>
+<script>
+'use strict';
+const pin=document.getElementById('pin'),go=document.getElementById('go'),err=document.getElementById('err');
+let busy=false;
+function fail(t){err.textContent=t;}
+async function login(){
+  if(busy)return;
+  const v=pin.value.trim();
+  if(!/^[0-9]{6}$/.test(v)){fail('Enter all 6 digits of the PIN.');return;}
+  busy=true;go.disabled=true;go.textContent='Checking…';fail('');
+  try{
+    const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:v})});
+    if(r.ok){location.reload();return;}
+    let d={};try{d=await r.json();}catch(e){}
+    fail((d.error==='Wrong PIN'||r.status===403)?'Wrong PIN. Check the number on the Y2 screen.':(d.error||'Could not unlock. Try again.'));
+    pin.value='';
+  }catch(e){fail('Lost connection. Check your Wi-Fi and try again.');}
+  busy=false;go.disabled=false;go.textContent='Unlock';pin.focus();
+}
+document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();login();});
+pin.addEventListener('input',()=>{
+  pin.value=pin.value.replace(/[^0-9]/g,'').slice(0,6);
+  if(pin.value.length===6)login();
+});
+</script></body></html>

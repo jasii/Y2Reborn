@@ -692,250 +692,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-const LOGIN_HTML: &str = r#"<!doctype html>
-<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Y2Reborn Web Setup</title>
-<style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;max-width:420px;margin:48px auto;padding:0 16px}
-h1{font-size:1.3rem}input,button{width:100%;box-sizing:border-box;padding:12px;margin:8px 0;border-radius:8px;border:1px solid #333;background:#1c1c1e;color:#fff;font-size:1rem}
-button{background:#0a84ff;border:none;font-weight:600;cursor:pointer}.err{color:#ff453a;min-height:1.2em}
-</style></head><body>
-<h1>Y2Reborn Web Setup</h1>
-<p>Enter the 6-digit PIN shown on your Y2 screen.</p>
-<input id="pin" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" autofocus>
-<button onclick="login()">Unlock</button>
-<p class="err" id="err"></p>
-<script>
-async function login(){
-  const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:document.getElementById('pin').value})});
-  if(r.ok){location.reload();}else{const d=await r.json();document.getElementById('err').textContent=d.error||'Failed';}
-}
-</script></body></html>"#;
+const LOGIN_HTML: &str = include_str!("web_setup/login.html");
 
-const SETUP_HTML: &str = r#"<!doctype html>
-<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Y2Reborn Service Setup</title>
-<style>
-body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;max-width:520px;margin:24px auto;padding:0 16px}
-.card{background:#1c1c1e;border-radius:12px;padding:16px;margin:14px 0;border:1px solid #2c2c2e}
-h1{font-size:1.3rem}h2{font-size:1.05rem;margin:0 0 8px;display:flex;justify-content:space-between}
-.badge{font-size:.8rem;padding:2px 8px;border-radius:99px;background:#2c2c2e;color:#aaa}
-.badge.on{background:#1c4d2e;color:#30d158}
-input{width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #333;background:#111;color:#fff;font-size:.95rem}
-.row{display:flex;gap:8px;margin-top:8px}
-button{flex:1;padding:10px;border-radius:8px;border:none;background:#0a84ff;color:#fff;font-weight:600;cursor:pointer}
-button.sec{background:#3a3a3c}
-.msg{font-size:.85rem;color:#30d158;min-height:1.1em;margin-top:6px}
-.warn{font-size:.8rem;color:#ff9f0a;margin:8px 0}
-.net{display:flex;align-items:center;gap:8px;padding:10px 4px;
-  border-top:1px solid #2c2c2e;cursor:pointer}
-.net.off{opacity:.45;cursor:default}
-.net .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.net .tag{font-size:.75rem;color:#aaa}
-.bars{font-family:monospace;letter-spacing:1px;color:#30d158}
-</style></head><body>
-<h1>Y2Reborn Service Setup</h1>
-<div class="card" id="wifi">
-<h2>Wi-Fi<span class="badge" id="w_cur">...</span></h2>
-<div class="row"><button id="w_scan" onclick="wifiScan()">Scan</button>
-<button class="sec" onclick="wifiForm('',true)">Hidden network</button></div>
-<div id="w_list"></div>
-<div id="w_form" style="display:none">
-<div id="w_title" style="margin-top:10px;font-weight:600;word-break:break-all"></div>
-<input id="w_ssid" placeholder="Network name" maxlength="32" autocomplete="off"
-  style="display:none">
-<input id="w_pw" type="password" placeholder="Password" autocomplete="off">
-<div class="row"><button onclick="wifiJoin()">Join</button>
-<button class="sec" onclick="wifiCancel()">Cancel</button></div>
-</div>
-<div class="msg" id="w_msg"></div>
-<div class="warn">Joining another network may disconnect this page;
-reopen Web Setup on the new network.</div>
-</div>
-<div class="card" id="plex">
-<h2>Plex Account</h2>
-<div class="row"><button onclick="plexStart()">Sign in with Plex</button>
-<button class="sec" onclick="plexUsers()">Switch User</button></div>
-<div id="p_link" style="margin-top:10px;word-break:break-all"></div>
-<div id="p_list"></div>
-<div id="p_pin" style="display:none">
-<input id="p_pinv" type="password" inputmode="numeric" maxlength="4" autocomplete="off"
-  placeholder="4-digit PIN">
-<div class="row"><button onclick="plexPinGo()">Switch</button></div></div>
-<div class="msg" id="p_msg"></div>
-<div class="warn">Or type a server URL and token in the Plex card below.</div>
-</div>
-<div id="cards"></div>
-<script>
-const SVCS=[
-  {id:'navidrome',name:'Navidrome',fields:[['url','Server URL'],['user','Username'],['password','Password','password']]},
-  {id:'audiobookshelf',name:'Audiobookshelf',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
-  {id:'subwave',name:'SubWave',fields:[['name','Station Name (optional)'],['url','Station URL'],['password','Stream Password','password']]},
-  {id:'jellyfin',name:'Jellyfin',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['user','Username'],['password','Password','password']]},
-  {id:'plex',name:'Plex',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['token','X-Plex-Token','password']]},
-  {id:'immich',name:'Immich',fields:[['url','Server URL'],['alt_url','Alt URL (optional)'],['api_key','API Key','password']]},
-  {id:'ssh_key',name:'SSH Public Key',fields:[['public_key','Public Key (ssh-ed25519 ...)']]}
-];
-async function refresh(){
-  const st=await (await fetch('/status')).json();
-  const c=document.getElementById('cards'); c.innerHTML='';
-  for(const s of SVCS){
-    const on=st[s.id];
-    const div=document.createElement('div'); div.className='card';
-    div.innerHTML=`<h2>${s.name}<span class="badge ${on?'on':''}">${on?'Connected':'Not set'}</span></h2>`+
-      s.fields.map(f=>`<input id="${s.id}_${f[0]}" type="${f[2]||'text'}" placeholder="${f[1]}">`).join('')+
-      `<div class="row"><button onclick="save('${s.id}')">Save & Connect</button>`+
-      (on?`<button class="sec" onclick="forget('${s.id}')">Disconnect</button>`:'')+`</div><div class="msg" id="m_${s.id}"></div>`;
-    c.appendChild(div);
-  }
-  const lf=document.createElement('div'); lf.className='card';
-  lf.innerHTML=`<h2>Last.fm<span class="badge ${st.lastfm?'on':''}">${st.lastfm?'Connected':'Not set'}</span></h2><div style="font-size:.85rem;color:#aaa">Sign in via Settings → Last.fm on the Y2 (uses Last.fm QR approval).</div>`;
-  c.appendChild(lf);
-}
-async function save(id){
-  const s=SVCS.find(x=>x.id===id); const body={};
-  for(const f of s.fields){const v=document.getElementById(`${id}_${f[0]}`).value.trim(); if(v)body[f[0]]=v;}
-  const r=await fetch('/save/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const d=await r.json();
-  document.getElementById('m_'+id).textContent=r.ok?'Saved! Importing on Y2…':(d.error||'Error');
-  setTimeout(refresh,800);
-}
-async function forget(id){
-  await fetch('/forget/'+id,{method:'POST'});
-  setTimeout(refresh,400);
-}
-const P={timer:null,uuid:''};
-function pEl(id){return document.getElementById(id);}
-function pMsg(t){pEl('p_msg').textContent=t;}
-async function pPost(path,body){
-  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(body)});
-  let d={}; try{d=await r.json();}catch(e){} return [r,d];
-}
-function pList(items){
-  const l=pEl('p_list'); l.textContent='';
-  for(const it of items){
-    const d=document.createElement('div'); d.className='net';
-    const n=document.createElement('span'); n.className='nm'; n.textContent=it.label;
-    const t=document.createElement('span'); t.className='tag'; t.textContent=it.tag||'';
-    d.append(n,t); d.onclick=it.go; l.append(d);
-  }
-}
-async function plexStart(){
-  clearInterval(P.timer); pList([]); pEl('p_link').textContent=''; pMsg('Asking Plex...');
-  const [r,d]=await pPost('/plex/pin',{});
-  if(!r.ok){pMsg(d.error||'Error');return;}
-  const a=document.createElement('a'); a.href=d.auth_url; a.target='_blank';
-  a.rel='noopener noreferrer'; a.style.color='#0a84ff';
-  a.textContent='Open Plex to approve this Y2'; pEl('p_link').append(a);
-  pMsg('Approve on plex.tv; this page waits for it.');
-  P.timer=setInterval(plexPoll,3000);
-}
-async function plexPoll(){
-  const r=await fetch('/plex/pin'); let d={}; try{d=await r.json();}catch(e){}
-  if(!r.ok){pMsg(d.error||'Error');return;}
-  if(d.state==='expired'||d.state==='idle'){
-    clearInterval(P.timer); pEl('p_link').textContent='';
-    pMsg(d.state==='expired'?'Sign-in timed out. Try again.':''); return;
-  }
-  if(d.state!=='done')return;
-  clearInterval(P.timer); pEl('p_link').textContent='';
-  pList(d.servers.map(s=>({label:s.name,tag:s.owned?'':'Shared',go:()=>plexServer(s.id)})));
-  pMsg(d.servers.length?'Choose a server':'This account has no Plex servers');
-}
-async function plexServer(id){
-  pMsg('Reading Plex Home...');
-  const [r,d]=await pPost('/plex/server',{machine_id:id});
-  if(!r.ok){pMsg(d.error||'Error');return;}
-  if(!d.users.length){P.uuid='';plexChoose('');return;}
-  showUsers(d.users);
-}
-function showUsers(users){
-  pList(users.map(u=>({label:u.title,
-    tag:[u.admin?'Owner':'',u.protected?'PIN':'',u.active?'Active':''].filter(Boolean).join(' · '),
-    go:()=>plexUser(u.uuid,u.protected)})));
-  pMsg('Choose who is watching');
-}
-async function plexUsers(){
-  clearInterval(P.timer); pMsg('Loading users...');
-  const r=await fetch('/plex/users'); let d={}; try{d=await r.json();}catch(e){}
-  if(!r.ok){pMsg(d.error||'Error');return;}
-  showUsers(d.users);
-}
-function plexUser(uuid,prot){
-  P.uuid=uuid;
-  if(prot){pEl('p_pin').style.display='block';pEl('p_pinv').focus();
-    pMsg('Type this user\'s PIN');return;}
-  plexChoose('');
-}
-function plexPinGo(){const v=pEl('p_pinv').value; pEl('p_pinv').value=''; plexChoose(v);}
-async function plexChoose(pin){
-  pMsg('Signing in...');
-  const [r,d]=await pPost('/plex/user',{uuid:P.uuid,pin});
-  if(!r.ok){pMsg(d.error||'Error');return;}
-  pEl('p_pin').style.display='none'; pList([]);
-  pMsg('Signed in to '+(d.server||'Plex')+' as '+d.user); setTimeout(refresh,800);
-}
-refresh();
-const W={sel:null,hidden:false,last:''};
-const JOIN_TXT={checking:'Checking...',joined:'Joined',wrong_password:'Wrong password',
-  not_found:'Network not found',failed:'Failed'};
-function bars(sig){const n=sig>=-55?4:sig>=-65?3:sig>=-75?2:1;
-  return '▮'.repeat(n)+'▯'.repeat(4-n);}
-function wifiRender(w){
-  document.getElementById('w_cur').textContent=w.connected_ssid||'Not connected';
-  document.getElementById('w_scan').disabled=!!w.scanning;
-  document.getElementById('w_scan').textContent=w.scanning?'Scanning...':'Scan';
-  const seen=new Map();
-  for(const n of w.networks){if(!n.ssid)continue;const o=seen.get(n.ssid);
-    if(!o||n.signal>o.signal)seen.set(n.ssid,n);}
-  const nets=[...seen.values()].sort((a,b)=>b.signal-a.signal);
-  const key=JSON.stringify(nets);
-  if(key!==W.last){
-    W.last=key;
-    const list=document.getElementById('w_list'); list.textContent='';
-    for(const n of nets){
-      const d=document.createElement('div'); d.className='net'+(n.supported?'':' off');
-      const nm=document.createElement('span'); nm.className='nm'; nm.textContent=n.ssid;
-      const tag=document.createElement('span'); tag.className='tag';
-      tag.textContent=!n.supported?'Unsupported':n.saved?'Saved':n.needs_password?'🔒':'Open';
-      const b=document.createElement('span'); b.className='bars'; b.textContent=bars(n.signal);
-      d.append(nm,tag,b);
-      if(n.supported)d.onclick=()=>wifiForm(n.ssid,false,n);
-      list.appendChild(d);
-    }
-  }
-  const m=document.getElementById('w_msg');
-  if(w.join){m.textContent=w.join.ssid+': '+(JOIN_TXT[w.join.outcome]||w.join.outcome);}
-}
-async function wifiPoll(){
-  if(document.hidden)return;
-  try{const r=await fetch('/wifi'); if(r.ok)wifiRender(await r.json());}catch(e){}
-}
-function wifiForm(ssid,hidden,n){
-  W.sel=ssid; W.hidden=hidden;
-  document.getElementById('w_form').style.display='block';
-  document.getElementById('w_title').textContent=hidden?'Hidden network':ssid;
-  const si=document.getElementById('w_ssid'); si.style.display=hidden?'block':'none'; si.value='';
-  const pw=document.getElementById('w_pw'); pw.value='';
-  pw.style.display=(hidden||(n&&n.needs_password&&!n.saved))?'block':'none';
-}
-function wifiCancel(){document.getElementById('w_form').style.display='none';
-  document.getElementById('w_pw').value='';}
-async function wifiScan(){
-  await fetch('/wifi/scan',{method:'POST'}); wifiPoll();
-}
-async function wifiJoin(){
-  const ssid=W.hidden?document.getElementById('w_ssid').value:W.sel;
-  const password=document.getElementById('w_pw').value;
-  const m=document.getElementById('w_msg');
-  const r=await fetch('/wifi/join',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({ssid,password,hidden:W.hidden})});
-  if(r.ok){m.textContent='Joining '+ssid+'...';wifiCancel();}
-  else{const d=await r.json();m.textContent=d.error||'Error';}
-}
-wifiPoll(); setInterval(wifiPoll,2000);
-</script></body></html>"#;
+const SETUP_HTML: &str = include_str!("web_setup/setup.html");
 
 #[cfg(test)]
 mod tests {
@@ -1076,5 +835,25 @@ mod tests {
         assert!(shared.allow_join(t0));
         assert!(!shared.allow_join(t0 + Duration::from_secs(1)));
         assert!(shared.allow_join(t0 + JOIN_MIN_GAP));
+    }
+
+    #[test]
+    fn pages_keep_contract_and_never_log_secrets() {
+        for page in [LOGIN_HTML, SETUP_HTML] {
+            assert!(page.starts_with("<!doctype html>"));
+            assert!(page.contains(r#"<html lang="en">"#));
+            assert!(!page.contains("console."));
+        }
+        assert!(LOGIN_HTML.contains("'/login'"));
+        for route in [
+            "/status",
+            "/save/",
+            "/forget/",
+            "/wifi/join",
+            "/plex/pin",
+            "/plex/user",
+        ] {
+            assert!(SETUP_HTML.contains(route), "{route}");
+        }
     }
 }
