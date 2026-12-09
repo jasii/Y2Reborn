@@ -6,6 +6,7 @@
 //! saved. A call that changed the tokens (a refresh) is saved too.
 use crate::audiobookshelf_bookmarks::{BookmarkCall, Bookmarks};
 use crate::audiobookshelf_browse::{Browser, Call as BrowseCall};
+use crate::audiobookshelf_downloads::Downloads;
 use crate::*;
 use reborn_core::AudiobookshelfRequest;
 use reborn_platform::audiobookshelf::{Client, Credentials, Error, Library};
@@ -107,6 +108,8 @@ pub struct Audiobookshelf {
     pub(crate) browser: Browser,
     /// Bookmarks made on the player that wait for the server.
     pub(crate) bookmarks: Bookmarks,
+    /// The books on the player and the worker that brings them.
+    pub(crate) downloads: Downloads,
     jobs: Option<Sender<Job>>,
     replies: Receiver<Reply>,
     /// The newest request; an older answer is dropped (so is every answer after a sign-out).
@@ -141,6 +144,7 @@ impl Audiobookshelf {
             path,
             browser: Browser::start(),
             bookmarks: Bookmarks::load(root),
+            downloads: Downloads::start(),
             jobs,
             replies,
             latest: 0,
@@ -239,6 +243,7 @@ impl Runtime {
         }
         self.audiobookshelf_browse_tick();
         self.abs_bookmarks_flush();
+        self.abs_downloads_tick();
         if self.audiobookshelf.import_waiting && self.abs_online() {
             self.audiobookshelf_import();
         }
@@ -390,6 +395,7 @@ impl Runtime {
             AudiobookshelfRequest::TestConnection => self.audiobookshelf_test(),
             AudiobookshelfRequest::SignOut => {
                 self.abs_signing_out();
+                self.abs_local_forget();
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
@@ -444,6 +450,9 @@ impl Runtime {
             AudiobookshelfRequest::DeleteBookmark { item, time } => {
                 self.abs_bookmark_request(BookmarkCall::Delete { item, time })?;
             }
+            AudiobookshelfRequest::Download { item, title } => self.abs_download(item, title)?,
+            AudiobookshelfRequest::RemoveDownload { item } => self.abs_remove_download(item)?,
+            AudiobookshelfRequest::CancelDownloads => self.abs_cancel_downloads()?,
         }
         self.audiobookshelf_view();
         self.dirty.mark_render();

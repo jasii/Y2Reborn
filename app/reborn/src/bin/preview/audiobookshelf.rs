@@ -67,6 +67,7 @@ fn book(n: usize) -> AbsBook {
             seconds: seconds / 100 * u32::from(percent),
             finished: percent == 100,
             hidden: false,
+            updated_ms: 0,
         }),
         ..AbsBook::default()
     }

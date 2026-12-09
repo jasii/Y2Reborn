@@ -773,3 +773,53 @@ menu; tests in `audiobookshelf_bookmarks_tests.rs`),
   clears the queue; a connection test without Wi-Fi leaves it.
 - The server keeps one bookmark per second of a book: adding one at the same second as another is
   refused by the server (shown as "Bookmark not saved").
+
+## Audiobookshelf downloads and offline progress
+
+A book can be downloaded to the player and played with Wi-Fi off. Code:
+`crates/reborn-platform/src/audiobookshelf_sync.rs` (+ `audiobookshelf_sync/engine.rs`,
+`manifest.rs`), `crates/reborn-platform/src/audiobookshelf_local.rs`,
+`crates/reborn-ui/src/audiobookshelf_downloads.rs`, and `app/reborn/src/audiobookshelf_downloads.rs`,
+`app/reborn/src/audiobookshelf_local.rs`. It mirrors the Navidrome sync: one worker thread, one
+download at a time, an engine over a `Remote` trait for tests, a manifest written with
+`atomic_write`.
+
+- Layout: `<storage>/Audiobooks/<Author>/<Title>/NN <file name>` plus `cover.jpg`. The library takes
+  the folder for a book like any book on the card (an author folder with two or more books reads as
+  a series), so the existing Audiobooks screen lists it, with chapters, speed and the sleep timer.
+  Storage is Internal Storage or the SD card (Settings > Audiobookshelf > Download location; a
+  missing card refuses a new download).
+- Manifest `state/audiobookshelf-sync.json` ties each folder to the server's item and keeps the
+  title, author, narrator, series, chapters, file list and the jobs not done yet, so a restart goes
+  on where it stopped and the Downloaded list and a book's page work without the server.
+- Download: Book page > Download (Remove Download for a book that is on the player; also drops a
+  waiting or running job). Jobs run in order. A half-written file is `<name>.part` and resumes (curl
+  `-C -`); a file already whole (same size as the server's) is skipped, so downloading a finished
+  book again fetches nothing. Each file needs its size plus 200 MB free ("Storage is full"
+  otherwise). When a book is whole the library rescans. Wi-Fi is needed to run a job: with none the
+  status line says so and the job waits; the player and Wi-Fi stay awake while a job is queued or
+  running (`navidrome_syncing`). Remove deletes the files, the manifest entry and the folders left
+  empty; a book playing cannot be removed. Status line and a percent show on the book page and the
+  list rows (Cancel Downloads on the Downloaded page).
+- Keep next books offline (Settings > Audiobookshelf, 0 to 5): after a book finishes, the next N in
+  its series, else in a playlist holding it, are queued.
+- Playing: Play on a downloaded book plays its files (the library's own book key, `source|folder`),
+  also with Wi-Fi on. When the server's place for the book is newer than the player's
+  (`lastUpdate`), Resume starts from the server's place.
+- Offline progress: listening to a downloaded book is recorded as local sessions
+  (`state/audiobookshelf-local.json`, written at most once a minute, at once on a pause and at the
+  end; 200 sessions; play method 3). The place also goes into `state/audiobookshelf-progress.json`
+  under the server's item, so the Continue Listening and book-page progress follow the server item.
+  On the next Wi-Fi connection the sessions go in one `POST /api/session/local-all`; those the
+  server answers (accepted or refused) are forgotten, the rest are tried again after a minute. A
+  book finished offline is marked finished by its session (`currentTime` at the end).
+- Known limits: one download runs at a time; a book listened to on two devices offline takes the
+  server's newer place only at the start of a book; podcast episodes are not downloaded by this
+  step.
+- Safety: a server file id names a file by its letters, digits, `-` and `_` only, and every path the
+  worker writes or deletes must stay inside the book's folder below `Audiobooks`: a manifest entry
+  that does not is dropped at load and never touched.
+- Waiting work: a keep-next request made without Wi-Fi (or with the server out of reach) is saved in
+  the manifest and made again, every 20 s, once the server answers. A manifest or local-sessions
+  file that does not parse is renamed to `<name>.bad` (kept) and the player says so. At most 200
+  offline sessions wait; past that the oldest is dropped and the player says so.

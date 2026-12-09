@@ -7,7 +7,7 @@ use crate::audiobookshelf_browse::{
     AbsGroup, AbsName, AbsRead, AbsSeries, OFFLINE,
 };
 use crate::audiobookshelf_select::{
-    book_key, continue_listening_filter, on_continue_listening, play_rows,
+    book_key, continue_listening_filter, download_rows, on_continue_listening, play_rows,
 };
 use reborn_core::AbsSort;
 
@@ -180,7 +180,7 @@ fn root(ui: &Ui) -> Page {
             "",
         )]);
     };
-    let mut rows = Vec::new();
+    let mut rows = download_status_rows(ui);
     if ui.abs.libraries().len() > 1 {
         rows.push(
             row("Library", "abs_libraries", library.name.clone()).with_kind(RowKind::Chevron),
@@ -207,9 +207,30 @@ fn root(ui: &Ui) -> Page {
         rows.push(list_row("Series", &AbsRead::SeriesList, ""));
         rows.push(list_row("Collections", &AbsRead::Collections, ""));
         rows.push(list_row("Playlists", &AbsRead::Playlists, ""));
+        let count = ui.abs.downloads.ids.len();
+        let held = if count == 0 {
+            String::new()
+        } else {
+            books_word(count as u32)
+        };
+        rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
     }
     rows.push(row("Search", "abs_search", ui.abs.query.clone()).with_kind(RowKind::Chevron));
     Page::rows(rows)
+}
+
+/// While books download: what they are doing, and a way to stop them.
+fn download_status_rows(ui: &Ui) -> Vec<Item> {
+    let Some(line) = ui.abs.downloads.line.as_ref() else {
+        return Vec::new();
+    };
+    let mut status = row(line, "abs_download_status", "");
+    status.enabled = false;
+    let mut rows = vec![status];
+    if ui.abs.downloads.active() {
+        rows.push(row("Cancel Downloads", "abs_cancel_downloads", ""));
+    }
+    rows
 }
 
 /// A page's data, or the message that stands for its state.
@@ -338,6 +359,7 @@ fn empty_title(read: &AbsRead) -> &'static str {
         AbsRead::Episodes | AbsRead::Podcast(_) => "No Episodes",
         AbsRead::Podcasts { .. } => "No Podcasts",
         AbsRead::Bookmarks(_) => "No Bookmarks",
+        AbsRead::Downloaded => "Nothing Downloaded",
         _ => "No Books",
     }
 }
@@ -351,6 +373,7 @@ fn empty_body(read: &AbsRead) -> &'static str {
         AbsRead::Playlists | AbsRead::Collections => "This library has none yet.",
         AbsRead::Episodes | AbsRead::Podcast(_) => "There are no episodes yet.",
         AbsRead::Bookmarks(_) => crate::audiobookshelf_bookmarks::empty_body(),
+        AbsRead::Downloaded => "Download a book from its page to listen without Wi-Fi.",
         _ => "This library has nothing here yet.",
     }
 }
@@ -392,10 +415,10 @@ fn book_facts(page: &AbsBookPage) -> Page {
         })
 }
 
-/// What can be done with a book. Download and Add to Playlist stand here once the download and
-/// playlist steps have them.
+/// What can be done with a book. Add to Playlist stands here once the playlist step has it.
 fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
     let mut rows = play_rows(&page.book);
+    rows.extend(download_rows(ui, &page.book));
     if !page.chapters.is_empty() {
         let detail = crate::components::count(page.chapters.len(), "chapter", "chapters");
         rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));

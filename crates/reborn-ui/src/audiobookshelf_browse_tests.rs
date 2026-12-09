@@ -147,6 +147,7 @@ fn a_book_library_root_lists_the_shelves_and_the_lists() {
             "Series",
             "Collections",
             "Playlists",
+            "Downloaded",
             "Search",
         ]
     );
@@ -429,7 +430,10 @@ fn the_row_menu_of_a_finished_book_offers_not_finished_and_no_removal() {
         .into_iter()
         .map(|r| r.key)
         .collect();
-    assert_eq!(menu, ["abs_play", "abs_restart", "abs_unfinish"]);
+    assert_eq!(
+        menu,
+        ["abs_play", "abs_restart", "abs_download", "abs_unfinish"]
+    );
 }
 
 #[test]
@@ -526,8 +530,11 @@ fn an_author_page_lists_series_then_books() {
 #[test]
 fn a_finished_book_reads_finished_and_a_downloaded_one_is_marked() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
-    let mut downloaded = book("b1", "On the Player", 0);
-    downloaded.downloaded = true;
+    let downloaded = book("b1", "On the Player", 0);
+    ui.abs.set_downloads(AbsDownloads {
+        ids: ["b1".to_owned()].into(),
+        ..AbsDownloads::default()
+    });
     let read = books_list(AbsSort::Added);
     deliver(
         &mut ui,

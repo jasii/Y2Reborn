@@ -1,0 +1,235 @@
+//! Listening to a downloaded book: what is heard without the server becomes local sessions
+//! (`reborn_platform::audiobookshelf_local`), kept in `state/audiobookshelf-local.json` and
+//! sent with `POST /api/session/local-all` on the next Wi-Fi connection. The place also goes
+//! into the player's record of the item (`abs_play`), so it stays tied to the server's book.
+use crate::*;
+use reborn_core::audiobookshelf_play as play;
+use reborn_platform::audiobookshelf::{Error, LocalSessionResult};
+use reborn_platform::audiobookshelf_local::{Local, FILE};
+use reborn_platform::audiobookshelf_sync as sync;
+use std::sync::mpsc::{channel, Receiver};
+
+/// The local record is written to flash at most this often while a book plays.
+const WRITE_EVERY: Duration = Duration::from_secs(60);
+
+/// Sessions are offered to the server again no sooner than this after a failure.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+type Sent = (Vec<String>, Result<Vec<LocalSessionResult>, Error>);
+
+pub(crate) struct AbsLocal {
+    local: Local,
+    file: PathBuf,
+    ticked: Option<Instant>,
+    written: Instant,
+    unwritten: bool,
+    sending: Option<Receiver<Sent>>,
+    retry_at: Option<Instant>,
+    /// The file was damaged and set aside; the player says so once.
+    damaged: bool,
+}
+
+impl AbsLocal {
+    pub(crate) fn load(root: &Path) -> AbsLocal {
+        let file = root.join(FILE);
+        let (local, damaged) = Local::load_checked(&file);
+        AbsLocal {
+            local,
+            file,
+            ticked: None,
+            written: Instant::now(),
+            unwritten: true,
+            sending: None,
+            retry_at: None,
+            damaged,
+        }
+    }
+}
+
+fn clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+impl Runtime {
+    /// The server's item of the downloaded book that is loaded.
+    pub(crate) fn abs_local_item(&self) -> Option<String> {
+        let book = self.model.book.as_ref()?;
+        if play::item_of_key(&book.key).is_some() {
+            return None;
+        }
+        sync::item_of_file(book.parts.first()?)
+    }
+
+    fn abs_local_write(&mut self, now: bool) {
+        let local = &mut self.abs_local;
+        if !local.unwritten || !(now || local.written.elapsed() >= WRITE_EVERY) {
+            return;
+        }
+        local.unwritten = false;
+        local.written = Instant::now();
+        if let Err(e) = local.local.save(&local.file) {
+            self.log.emit(
+                Level::Warn,
+                "audiobookshelf",
+                "local_not_saved",
+                &e.to_string(),
+                None,
+                json!({}),
+            );
+        }
+    }
+
+    /// Once per tick: what is heard of a downloaded book, and the sessions waiting to go.
+    pub(crate) fn abs_local_tick(&mut self) {
+        if std::mem::take(&mut self.abs_local.damaged) {
+            self.ui
+                .flash("Offline listening record was damaged; kept as .bad");
+        }
+        self.abs_local_listen();
+        self.abs_local_send();
+        let dropped = self.abs_local.local.take_dropped();
+        if dropped > 0 {
+            self.ui.flash(format!(
+                "{dropped} oldest offline listening sessions dropped"
+            ));
+        }
+    }
+
+    fn abs_local_listen(&mut self) {
+        let now = Instant::now();
+        let seen = self.abs_local.ticked.replace(now);
+        let dt = seen.map_or(0., |at| {
+            now.saturating_duration_since(at).as_secs_f64().min(5.)
+        });
+        let playing = self.model.playback == PlaybackState::Playing;
+        let item = self.abs_local_item();
+        if self.abs_local.local.open_item() != item.as_deref() && self.abs_local.local.close() {
+            self.abs_local.unwritten = true;
+            self.abs_local_write(true);
+        }
+        let Some(item) = item else {
+            return;
+        };
+        let Some((listening, part)) = self.model.book_part() else {
+            return;
+        };
+        let at = play::book_ms(&listening.part_ms, part, self.model.position_ms) as f64 / 1000.;
+        let duration = listening.part_ms.iter().sum::<u64>() as f64 / 1000.;
+        let (title, author) = (listening.title.clone(), listening.author.clone());
+        let stamp = clock_ms();
+        let local = &mut self.abs_local;
+        if local.local.open_item().is_none() {
+            let id = format!("local-{stamp}-{item}");
+            local
+                .local
+                .begin(id, &item, (&title, &author, duration), at, stamp);
+        }
+        if local.local.heard(if playing { dt } else { 0. }, at, stamp) && playing {
+            local.unwritten = true;
+        }
+        if playing {
+            self.abs_remember(&item, at, false);
+        }
+        self.abs_write(false);
+        self.abs_local_write(false);
+    }
+
+    /// The last part of a downloaded book ended.
+    pub(crate) fn abs_local_ended(&mut self) {
+        let Some(item) = self.abs_local_item() else {
+            return;
+        };
+        let duration = self
+            .model
+            .book
+            .as_ref()
+            .map_or(0., |b| b.part_ms.iter().sum::<u64>() as f64 / 1000.);
+        self.abs_local.local.finish_open();
+        self.abs_local.local.close();
+        self.abs_local.unwritten = true;
+        self.abs_remember(&item, duration, true);
+        self.abs_write(true);
+        self.abs_local_write(true);
+    }
+
+    fn abs_local_send(&mut self) {
+        if let Some(inbox) = &self.abs_local.sending {
+            let Ok((ids, result)) = inbox.try_recv() else {
+                return;
+            };
+            self.abs_local.sending = None;
+            match result {
+                Ok(results) => {
+                    // Accepted, or refused for good: neither is sent again.
+                    let done: Vec<String> = results
+                        .iter()
+                        .map(|r| r.id.clone())
+                        .filter(|id| ids.contains(id))
+                        .collect();
+                    self.abs_local.local.sent(&done);
+                    self.abs_local.unwritten = true;
+                    self.abs_local_write(true);
+                }
+                Err(_) => self.abs_local.retry_at = Some(Instant::now() + RETRY_AFTER),
+            }
+            return;
+        }
+        let waiting = self.abs_local.local.pending();
+        if waiting.is_empty() || !self.abs_online() {
+            return;
+        }
+        if self
+            .abs_local
+            .retry_at
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        let state = &self.audiobookshelf.state;
+        let (Some(credentials), Some(device)) = (
+            state.credentials.clone(),
+            state.device(env!("CARGO_PKG_VERSION")),
+        ) else {
+            return;
+        };
+        let ids: Vec<String> = waiting.iter().map(|s| s.id.clone()).collect();
+        let sessions: Vec<_> = waiting.iter().map(|s| s.to_session(&device)).collect();
+        let (outbox, inbox) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("audiobookshelf-local".into())
+            .spawn(move || {
+                let result =
+                    reborn_platform::audiobookshelf::Client::from_credentials(&credentials)
+                        .and_then(|client| client.sync_local_sessions(&sessions, &device));
+                let _ = outbox.send((ids, result));
+            });
+        if spawned.is_ok() {
+            self.abs_local.sending = Some(inbox);
+        } else {
+            self.abs_local.retry_at = Some(Instant::now() + RETRY_AFTER);
+        }
+    }
+
+    /// Signing out: the sessions of the old account go.
+    pub(crate) fn abs_local_forget(&mut self) {
+        self.abs_local.local = Local::default();
+        self.abs_local.sending = None;
+        let _ = std::fs::remove_file(&self.abs_local.file);
+        self.abs_local.unwritten = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_player_has_nothing_to_send() {
+        let dir = std::env::temp_dir().join("abs-local-none");
+        let local = AbsLocal::load(&dir);
+        assert!(local.local.pending().is_empty());
+        assert!(local.sending.is_none());
+    }
+}

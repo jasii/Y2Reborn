@@ -49,7 +49,7 @@ pub(crate) struct AbsPlay {
     session: Option<Session>,
     /// Seconds listened in a session the server lost, told with the next one.
     carry: f64,
-    progress: Progress,
+    pub(crate) progress: Progress,
     progress_file: PathBuf,
     unwritten: bool,
     written: Instant,
@@ -123,6 +123,10 @@ impl Runtime {
         if self.model.book.as_ref().is_some_and(|b| b.key == key) {
             return self.abs_jump(start);
         }
+        // A book on the player plays from its files, with or without Wi-Fi.
+        if let Some(local) = self.abs_local_key(item) {
+            return self.abs_start_local(item, &local, start);
+        }
         let state = &self.audiobookshelf.state;
         let credentials = state
             .credentials
@@ -158,7 +162,7 @@ impl Runtime {
     }
 
     /// A start in the book that is loaded: continuing keeps the place, the others move to it.
-    fn abs_jump(&mut self, start: BookStart) -> Result<(), String> {
+    pub(crate) fn abs_jump(&mut self, start: BookStart) -> Result<(), String> {
         let Some(listening) = self.model.book.as_ref() else {
             return Ok(());
         };
@@ -280,8 +284,14 @@ impl Runtime {
     /// The last part of a book ended: the server hears it is finished.
     pub(crate) fn abs_book_ended(&mut self, key: &str) {
         let Some(item) = play::item_of_key(key).map(str::to_owned) else {
+            // A downloaded book: what was heard goes to the server later.
+            if let Some(item) = self.abs_local_item() {
+                self.abs_local_ended();
+                self.abs_keep_next(&item);
+            }
             return;
         };
+        self.abs_keep_next(&item);
         if self.abs_play.session.is_some() {
             self.abs_end_session(true);
             return;
@@ -312,7 +322,7 @@ impl Runtime {
     // ------------------------------------------------------- local progress
 
     /// Note where the listener is (written to flash by `abs_write`).
-    fn abs_remember(&mut self, item: &str, seconds: f64, finished: bool) {
+    pub(crate) fn abs_remember(&mut self, item: &str, seconds: f64, finished: bool) {
         if self
             .abs_play
             .progress
@@ -323,7 +333,7 @@ impl Runtime {
     }
 
     /// Write the places when something changed: at once when `now`, else at most once a minute.
-    fn abs_write(&mut self, now: bool) {
+    pub(crate) fn abs_write(&mut self, now: bool) {
         let play = &mut self.abs_play;
         if !play.unwritten || !(now || play.written.elapsed() >= WRITE_EVERY) {
             return;

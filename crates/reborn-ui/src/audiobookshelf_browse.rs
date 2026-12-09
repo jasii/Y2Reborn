@@ -5,6 +5,7 @@ pub use reborn_core::AbsRead;
 use std::collections::HashMap;
 
 pub use crate::audiobookshelf_bookmarks::AbsBookmark;
+pub use crate::audiobookshelf_downloads::{AbsDownloads, DownloadState};
 pub use crate::navidrome_browse::{named, OFFLINE};
 
 /// The first part of a cover's address in `Ui::take_wanted_logos`; the application fetches what
@@ -29,6 +30,8 @@ pub struct AbsProgress {
     pub finished: bool,
     /// Taken off Continue Listening.
     pub hidden: bool,
+    /// When the server last heard of it, milliseconds since the Unix epoch (0 when unknown).
+    pub updated_ms: i64,
 }
 
 /// A book (or podcast) as a row shows it.
@@ -43,7 +46,7 @@ pub struct AbsBook {
     pub sequence: String,
     pub seconds: u32,
     pub progress: Option<AbsProgress>,
-    /// The book is on the player (downloads come with a later step; nothing sets this yet).
+    /// The book is whole on the player (set from the downloads as a page arrives).
     pub downloaded: bool,
     /// A podcast: its page lists episodes.
     pub podcast: bool,
@@ -232,6 +235,8 @@ pub struct AbsBrowse {
     pub query: String,
     /// The Bookmarks page lists the newest first instead of by place in the book.
     pub bookmarks_by_added: bool,
+    /// The books on the player and the downloads under way.
+    pub downloads: AbsDownloads,
 }
 
 impl AbsBrowse {
@@ -356,6 +361,22 @@ impl AbsBrowse {
             }
             (data, _) => entry.data = Some(data),
         }
+        self.mark_downloaded();
+    }
+
+    /// The downloads changed: the pages say which books are on the player. Whether it changed.
+    pub fn set_downloads(&mut self, downloads: AbsDownloads) -> bool {
+        if downloads == self.downloads {
+            return false;
+        }
+        self.downloads = downloads;
+        self.mark_downloaded();
+        true
+    }
+
+    fn mark_downloaded(&mut self) {
+        let ids = self.downloads.ids.clone();
+        self.each_book(|_| true, |book| book.downloaded = ids.contains(&book.id));
     }
 
     /// A request failed: the page shows `why`.

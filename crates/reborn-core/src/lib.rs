@@ -734,6 +734,17 @@ pub enum AudiobookshelfRequest {
         item: String,
         time: u32,
     },
+    /// Download a book to the player (`title`: what the status line says).
+    Download {
+        item: String,
+        title: String,
+    },
+    /// Take a downloaded book off the player, or drop its download that is waiting or running.
+    RemoveDownload {
+        item: String,
+    },
+    /// Stop every download that is waiting or running.
+    CancelDownloads,
 }
 
 impl std::fmt::Debug for AudiobookshelfRequest {
@@ -756,6 +767,9 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::AddBookmark { time, .. } => write!(f, "AddBookmark({time})"),
             Self::RenameBookmark { time, .. } => write!(f, "RenameBookmark({time})"),
             Self::DeleteBookmark { time, .. } => write!(f, "DeleteBookmark({time})"),
+            Self::Download { .. } => f.write_str("Download"),
+            Self::RemoveDownload { .. } => f.write_str("RemoveDownload"),
+            Self::CancelDownloads => f.write_str("CancelDownloads"),
         }
     }
 }

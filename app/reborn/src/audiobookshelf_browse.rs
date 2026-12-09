@@ -335,6 +335,7 @@ fn progress_record(p: &MediaProgress) -> AbsProgress {
         seconds: whole(p.current_time),
         finished: p.is_finished,
         hidden: p.hide_from_continue_listening,
+        updated_ms: p.last_update,
     }
 }
 
@@ -724,6 +725,8 @@ fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelive
         other => whole_page(
             read,
             match other {
+                // Read from the player, never from the server.
+                AbsRead::Downloaded => AbsData::Books(Vec::new()),
                 AbsRead::Shelf(id) => {
                     let sections = client.personalized(library)?;
                     let shelf = section(&sections, id).map(|s| &s.shelf);
@@ -895,6 +898,11 @@ impl Runtime {
 
     /// A browse page asks for a read.
     pub(crate) fn audiobookshelf_browse(&mut self, library: String, read: AbsRead) {
+        // Downloaded books read from the player; so does a book's page when the server is out
+        // of reach.
+        if self.abs_reads_local(&read) && self.abs_read_local(&read) {
+            return;
+        }
         let call = Call::Browse {
             library,
             read: read.clone(),
@@ -933,7 +941,9 @@ impl Runtime {
                     self.ui.abs.apply(delivered);
                 }
                 (Key::Browse(_, read), Err(error)) => {
-                    self.ui.abs.fail(&read, error.to_string());
+                    if !self.abs_read_local(&read) {
+                        self.ui.abs.fail(&read, error.to_string());
+                    }
                 }
                 // The next frame asks again and finds the file.
                 (Key::Cover(_), Ok(Answer::Cover(true))) => {}

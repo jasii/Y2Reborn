@@ -26,6 +26,9 @@ mod audiobookshelf_bookmarks_tests;
 pub mod audiobookshelf_browse;
 #[cfg(test)]
 mod audiobookshelf_browse_tests;
+mod audiobookshelf_downloads;
+#[cfg(test)]
+mod audiobookshelf_downloads_tests;
 mod audiobookshelf_select;
 #[cfg(test)]
 mod audiobookshelf_tests;
