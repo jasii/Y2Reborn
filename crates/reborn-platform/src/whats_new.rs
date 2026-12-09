@@ -2,7 +2,7 @@
 //! → What's New, Y2Linux #128). One small request, the same bounded fetch as the radio directory.
 use serde::Deserialize;
 
-const RELEASES: &str = "https://api.github.com/repos/SchulzCode/Y2Linux/releases?per_page=30";
+const RELEASES: &str = "https://api.github.com/repos/jasii/Y2Linux/releases?per_page=30";
 
 #[derive(Deserialize)]
 struct Release {
