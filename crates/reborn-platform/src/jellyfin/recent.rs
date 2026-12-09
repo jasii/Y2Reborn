@@ -78,6 +78,7 @@ printf '\n200'"#,
             user_id: "u1".into(),
             access_token: "t".into(),
             username: String::new(),
+            net: Default::default(),
         };
         let client = Client::from_credentials(&creds)
             .expect("client")

@@ -1,6 +1,7 @@
 //! Immich HTTP client and `Immich.json` account import.
 
 use crate::curl_exchange;
+use crate::endpoints::{Endpoints, ImportNet, Net};
 use crate::subsonic;
 use reborn_core::video_cast::{ImmichAlbum, ImmichAsset};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,16 @@ pub struct Credentials {
     #[serde(default)]
     pub alt_url: Option<String>,
     pub api_key: String,
+    /// Local address, external list and custom headers; `url`/`alt_url` stay for older builds.
+    #[serde(flatten)]
+    pub net: Endpoints,
+}
+
+impl Credentials {
+    /// The settings in use: the typed ones, or the legacy pair of an old file.
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, self.alt_url.as_deref())
+    }
 }
 
 #[derive(Deserialize)]
@@ -49,29 +60,25 @@ struct ImportSpec {
     #[serde(default)]
     alt_url: Option<String>,
     api_key: String,
+    #[serde(flatten)]
+    net: ImportNet,
 }
 
 #[derive(Clone)]
 pub struct Client {
-    bases: Vec<String>,
+    net: Net,
     api_key: String,
     curl: String,
 }
 
 impl Client {
     pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
-        let mut bases = vec![trim_slash(&creds.url)];
-        if let Some(alt) = &creds.alt_url {
-            let trimmed = trim_slash(alt);
-            if !trimmed.is_empty() && !bases.contains(&trimmed) {
-                bases.push(trimmed);
-            }
-        }
-        if bases[0].is_empty() || creds.api_key.is_empty() {
+        let net = Net::for_service("immich", creds.endpoints());
+        if net.is_empty() || creds.api_key.is_empty() {
             return Err(Error::SignInRequired);
         }
         Ok(Self {
-            bases,
+            net,
             api_key: creds.api_key.clone(),
             curl: "curl".to_owned(),
         })
@@ -90,8 +97,10 @@ impl Client {
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let mut last_err = Error::Network("no server URL".into());
-        let headers = [format!("x-api-key: {}", self.api_key)];
-        for base in &self.bases {
+        let headers = self
+            .net
+            .with_headers(vec![format!("x-api-key: {}", self.api_key)]);
+        for base in &self.net.bases() {
             let url = format!("{base}{path}");
             let reply = curl_exchange::request(
                 &self.curl,
@@ -122,6 +131,7 @@ impl Client {
             if !(200..300).contains(&http) {
                 return Err(Error::Http(http));
             }
+            self.net.good(base);
             return Ok(bytes);
         }
         Err(last_err)
@@ -237,7 +247,7 @@ impl Client {
     pub fn cast_url(&self, asset_id: &str) -> String {
         format!(
             "{}/api/assets/{}/thumbnail?size=preview&apiKey={}",
-            self.bases[0],
+            self.net.first(),
             encode_component(asset_id),
             encode_component(&self.api_key)
         )
@@ -453,10 +463,16 @@ pub fn import_if_present(root: &Path, state: &Path) -> Result<Option<Credentials
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
     let spec: ImportSpec =
         serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+    let net = spec
+        .net
+        .checked(&spec.url, spec.alt_url.as_deref())
+        .map_err(Error::BadResponse)?;
+    let (url, alt_url) = net.legacy_pair();
     let creds = Credentials {
-        url: trim_slash(&spec.url),
-        alt_url: spec.alt_url.as_deref().map(trim_slash),
+        url,
+        alt_url,
         api_key: spec.api_key,
+        net: net.for_state(),
     };
     save_credentials(state, &creds)?;
     let _ = fs::remove_file(&file);
@@ -482,10 +498,6 @@ fn find_import_file(root: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn trim_slash(s: &str) -> String {
-    s.trim().trim_end_matches('/').to_owned()
 }
 
 fn encode_component(s: &str) -> String {
@@ -536,7 +548,7 @@ mod tests {
         let dir = sandbox("immich-big");
         let script = fake_curl(&dir, "cat >/dev/null; yes aaaaaaaaaaaaaaaa");
         let client = Client {
-            bases: vec!["http://im:2283".into()],
+            net: Net::fixed("http://im:2283"),
             api_key: "k".into(),
             curl: script,
         };
@@ -558,12 +570,88 @@ case "$req" in
 esac"#,
         );
         let client = Client {
-            bases: vec!["http://im:2283".into()],
+            net: Net::fixed("http://im:2283"),
             api_key: "k".into(),
             curl: script,
         };
         let photos = client.album_assets("al").expect("album");
         assert_eq!(photos.len(), 1);
         assert_eq!(photos[0].id, "p1");
+    }
+
+    fn typed_net(home: bool) -> Net {
+        let ep = Endpoints {
+            auto_switch: true,
+            local: Some(crate::endpoints::Local {
+                ssid: "Home".into(),
+                url: "http://lan.example:2283".into(),
+            }),
+            external: vec!["http://a.example".into(), "http://b.example".into()],
+            headers: vec![crate::endpoints::Header {
+                name: "X-Proxy".into(),
+                value: "hdr-secret".into(),
+            }],
+        };
+        let name = home.then(|| "Home".to_owned());
+        Net::new(ep).with_ssid(std::sync::Arc::new(move || name.clone()))
+    }
+
+    #[test]
+    fn headers_ride_every_request_and_a_network_failure_moves_to_the_next_address() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("immich-net");
+        let seen = dir.join("seen");
+        let script = format!(
+            "cfg=$(cat)\necho \"$cfg\" >> '{}'\n\
+             case \"$cfg\" in *lan.example*|*a.example*) exit 7;; esac\n\
+             printf '[]\\n200'",
+            seen.display()
+        );
+        let client = Client {
+            net: typed_net(true),
+            api_key: "k".into(),
+            curl: fake_curl(&dir, &script),
+        };
+        client.albums().expect("albums");
+        let log = fs::read_to_string(&seen).expect("seen");
+        let urls: Vec<&str> = log.lines().filter(|l| l.starts_with("url")).collect();
+        assert_eq!(urls.len(), 3, "{urls:?}");
+        assert!(urls[0].contains("lan.example") && urls[2].contains("b.example"));
+        assert_eq!(log.matches("X-Proxy: hdr-secret").count(), 3);
+        // The next call starts at the address that answered.
+        client.albums().expect("again");
+        let log = fs::read_to_string(&seen).expect("seen");
+        assert_eq!(log.lines().filter(|l| l.starts_with("url")).count(), 4);
+        assert_eq!(client.net.current().as_deref(), Some("http://b.example"));
+    }
+
+    #[test]
+    fn away_from_home_the_local_address_is_not_tried() {
+        let net = typed_net(false);
+        assert_eq!(net.bases(), ["http://a.example", "http://b.example"]);
+    }
+
+    #[test]
+    fn old_state_and_import_files_read_as_before() {
+        let old: Credentials =
+            serde_json::from_str(r#"{"url":"http://a/","alt_url":"http://b","api_key":"k"}"#)
+                .expect("old state");
+        assert_eq!(old.endpoints().ordered(None), ["http://a", "http://b"]);
+        let spec: ImportSpec =
+            serde_json::from_str(r#"{"url":"http://a/","api_key":"k"}"#).expect("old import");
+        let ep = spec.net.endpoints(&spec.url, spec.alt_url.as_deref());
+        assert_eq!(ep.external, ["http://a"]);
+        let new: ImportSpec = serde_json::from_str(
+            r#"{"url":"http://a","api_key":"k","external":["http://z"],
+                "local":{"ssid":"Home","url":"http://l"},"headers":{"X-A":"v"}}"#,
+        )
+        .expect("new import");
+        let ep = new.net.checked(&new.url, None).expect("valid");
+        assert_eq!(ep.external, ["http://z"]);
+        assert_eq!(ep.headers.len(), 1);
+        let bad: ImportSpec =
+            serde_json::from_str(r#"{"url":"http://a","api_key":"k","headers":{"Host":"x"}}"#)
+                .expect("bad import");
+        assert!(bad.net.checked(&bad.url, None).is_err());
     }
 }

@@ -245,6 +245,8 @@ struct ImportFile {
     alt_url: Option<String>,
     user: String,
     password: String,
+    #[serde(flatten)]
+    net: crate::endpoints::ImportNet,
 }
 
 /// An import file read and checked, not signed in yet. Not `Debug`: it holds a password.
@@ -252,6 +254,8 @@ pub struct Pending {
     pub file: PathBuf,
     pub url: String,
     pub alt_url: Option<String>,
+    /// All the networking the file asked for (`url`/`alt_url` are its first two addresses).
+    pub net: crate::endpoints::Endpoints,
     pub user: String,
     pub password: String,
 }
@@ -299,11 +303,14 @@ fn read_import(path: &Path) -> Result<Pending, String> {
         .map(|alt| alt.trim().to_owned())
         .filter(|alt| !alt.is_empty());
     // The addresses are checked here, so a typo in the file doesn't wait for the network.
-    crate::audiobookshelf::Client::new(&file.url, alt_url.as_deref()).map_err(|e| e.to_string())?;
+    let net = file.net.checked(&file.url, alt_url.as_deref())?;
+    crate::audiobookshelf::Client::with_endpoints(net.clone()).map_err(|e| e.to_string())?;
+    let (url, alt_url) = net.legacy_pair();
     Ok(Pending {
         file: path.to_owned(),
-        url: file.url.trim().trim_end_matches('/').to_owned(),
+        url,
         alt_url,
+        net,
         user: user.to_owned(),
         password: file.password,
     })
@@ -328,6 +335,7 @@ mod tests {
             user_id: user_id.into(),
             access: "access-token-secret".into(),
             refresh: "refresh-token-secret".into(),
+            net: Default::default(),
         }
     }
 

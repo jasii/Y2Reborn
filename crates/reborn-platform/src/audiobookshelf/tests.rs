@@ -91,6 +91,7 @@ fn credentials() -> Credentials {
         user_id: "usr_1".into(),
         access: "ACCESS-TOK".into(),
         refresh: "REFRESH-TOK".into(),
+        net: Default::default(),
     }
 }
 
@@ -1499,4 +1500,81 @@ fn download_failures_map_to_our_errors() {
         ),
         Err(Error::InvalidUrl)
     );
+}
+
+// ------------------------------------------------------------- networking
+
+fn typed_credentials() -> Credentials {
+    let mut credentials = credentials();
+    credentials.net = crate::endpoints::Endpoints {
+        auto_switch: true,
+        local: Some(crate::endpoints::Local {
+            ssid: "Home".into(),
+            url: "http://192.168.1.9:13378/".into(),
+        }),
+        external: vec![
+            "https://abs.example/".into(),
+            "http://100.64.0.1:13378".into(),
+        ],
+        headers: vec![crate::endpoints::Header {
+            name: "X-Access".into(),
+            value: "hdr-secret".into(),
+        }],
+    };
+    credentials
+}
+
+#[test]
+fn custom_headers_go_on_every_request_and_the_local_address_leads_on_its_wifi() {
+    let dir = sandbox("net");
+    put(&dir, "last", 200, fixture!("libraries"));
+    let program = recorder(&dir);
+    let home: crate::endpoints::SsidFn = Arc::new(|| Some("Home".to_owned()));
+    let c = Client::from_credentials(&typed_credentials())
+        .expect("client")
+        .with_curl(&program)
+        .with_ssid(home);
+    c.libraries().expect("libraries");
+    c.libraries().expect("again");
+    for n in 1..=2 {
+        let sent = stdin(&dir, n);
+        assert!(sent.contains("X-Access: hdr-secret"), "{sent}");
+        assert!(sent.contains("192.168.1.9:13378"), "{sent}");
+        assert!(!fs::read_to_string(dir.join(format!("argv.{n}")))
+            .expect("argv")
+            .contains("hdr-secret"));
+    }
+    assert_eq!(c.base(), "http://192.168.1.9:13378");
+}
+
+#[test]
+fn off_the_local_wifi_the_external_addresses_are_used_in_order() {
+    let dir = sandbox("net-away");
+    put(&dir, "last", 200, fixture!("libraries"));
+    let program = recorder(&dir);
+    let away: crate::endpoints::SsidFn = Arc::new(|| Some("Cafe".to_owned()));
+    let c = Client::from_credentials(&typed_credentials())
+        .expect("client")
+        .with_curl(&program)
+        .with_ssid(away);
+    c.libraries().expect("libraries");
+    assert!(stdin(&dir, 1).contains("https://abs.example"));
+    assert!(!stdin(&dir, 1).contains("192.168.1.9"));
+}
+
+#[test]
+fn an_old_file_without_typed_addresses_reads_as_before() {
+    let old: Credentials = serde_json::from_str(
+        r#"{"url":"https://lan.example","alt_url":"http://100.64.0.1:13378","user":"u",
+            "user_id":"1","access":"a","refresh":"r"}"#,
+    )
+    .expect("old file");
+    assert_eq!(
+        old.endpoints().ordered(Some("Home")),
+        ["https://lan.example", "http://100.64.0.1:13378"]
+    );
+    let c = Client::from_credentials(&old).expect("client");
+    let saved = c.credentials();
+    assert_eq!(saved.url, "https://lan.example");
+    assert_eq!(saved.alt_url.as_deref(), Some("http://100.64.0.1:13378"));
 }

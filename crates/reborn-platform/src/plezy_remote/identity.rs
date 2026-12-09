@@ -126,10 +126,14 @@ fn plex_identity(creds: &plex::Credentials, curl: &str) -> Result<Identity, Erro
 /// The Jellyfin secret from the server id (`/System/Info/Public`) and the signed-in user id.
 fn jellyfin_identity(creds: &jellyfin::Credentials, curl: &str) -> Result<Identity, Error> {
     let mut last = Error::Network("no Jellyfin URL".into());
-    let bases = std::iter::once(&creds.url).chain(creds.alt_url.iter());
-    for base in bases.filter(|b| !b.is_empty()) {
-        let url = format!("{}/System/Info/Public", base.trim_end_matches('/'));
-        let info = match get(curl, &url, &["Accept: application/json".to_owned()]) {
+    let endpoints = creds.endpoints();
+    let headers = ["Accept: application/json".to_owned()]
+        .into_iter()
+        .chain(endpoints.header_lines())
+        .collect::<Vec<_>>();
+    for base in endpoints.ordered(crate::wifi::current_ssid().as_deref()) {
+        let url = format!("{base}/System/Info/Public");
+        let info = match get(curl, &url, &headers) {
             Ok(raw) => serde_json::from_slice::<JellyfinInfo>(&raw)
                 .map_err(|e| Error::Protocol(e.to_string()))?,
             Err(e) => {

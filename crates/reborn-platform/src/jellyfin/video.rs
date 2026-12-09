@@ -49,7 +49,7 @@ impl Client {
         start_ms: u64,
         play_session: &str,
     ) -> (String, String, String) {
-        let base = &self.bases[0];
+        let base = &self.net.first();
         let id = encode_component(item_id);
         let tok = encode_component(&self.token);
         let mut params = stream_params(options);
@@ -266,11 +266,12 @@ fn parse_ids(raw: &[u8]) -> Result<Vec<String>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoints::Net;
     use reborn_core::video_player::Quality;
 
     fn client() -> Client {
         Client {
-            bases: vec!["http://jf:8096".into()],
+            net: Net::fixed("http://jf:8096"),
             user_id: String::new(),
             token: "tok".into(),
             curl: String::new(),

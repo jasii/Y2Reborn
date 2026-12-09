@@ -245,6 +245,7 @@ mod tests {
             user_id: "u1".into(),
             access: access.into(),
             refresh: "r".into(),
+            net: Default::default(),
         }
     }
 

@@ -3,6 +3,7 @@
 //! `plezy_remote`.
 
 use crate::curl_exchange;
+use crate::endpoints::{Endpoints, ImportNet, Net};
 use crate::subsonic;
 use reborn_core::video_cast::{
     CastTarget, CastTargetKind, MediaItem, MediaKind, RemoteState, TransportCommand,
@@ -82,6 +83,9 @@ pub struct Credentials {
     pub user_uuid: String,
     #[serde(default)]
     pub user_title: String,
+    /// Local address, external list and custom headers; `url`/`alt_url` stay for older builds.
+    #[serde(flatten)]
+    pub net: Endpoints,
 }
 
 /// Hand-written so a token can never reach a log through `{:?}`.
@@ -97,6 +101,13 @@ impl std::fmt::Debug for Credentials {
 }
 
 impl Credentials {
+    /// The typed addresses and headers in use: the typed ones, or the legacy `url`/`alt_url` of
+    /// an old file. (`url` also remembers the address the last probe chose; once typed
+    /// addresses are saved, they alone are the typed list.)
+    pub fn endpoints(&self) -> Endpoints {
+        self.net.or_legacy(&self.url, self.alt_url.as_deref())
+    }
+
     /// The token for plex.tv account calls: the stored account token, else (an older file)
     /// the server token, which was the account token then.
     pub fn account_token(&self) -> &str {
@@ -115,6 +126,8 @@ struct ImportSpec {
     #[serde(default)]
     alt_url: Option<String>,
     token: String,
+    #[serde(flatten)]
+    net: ImportNet,
 }
 
 /// A discovered Plex Companion target.
@@ -133,6 +146,8 @@ pub struct CompanionClient {
 pub struct Client {
     /// Server addresses in the order tried; the first is the one casts use.
     bases: Vec<String>,
+    /// The typed settings: custom headers for every server call, and the address that answered.
+    net: Net,
     token: String,
     machine_id: String,
     curl: String,
@@ -142,6 +157,7 @@ pub struct Client {
 
 impl Client {
     pub fn from_credentials(creds: &Credentials) -> Result<Self, Error> {
+        let net = Net::for_service("plex", creds.endpoints());
         let mut bases: Vec<String> = connections::candidates(creds)
             .into_iter()
             .map(|(base, _)| base)
@@ -153,11 +169,18 @@ impl Client {
             let base = bases.remove(at);
             bases.insert(0, base);
         }
+        // On the home Wi-Fi the typed local address goes before everything else.
+        let ssid = crate::wifi::current_ssid();
+        if let Some(local) = creds.endpoints().active_local(ssid.as_deref()) {
+            bases.retain(|b| *b != local);
+            bases.insert(0, local);
+        }
         if bases.is_empty() || creds.token.is_empty() {
             return Err(Error::SignInRequired);
         }
         Ok(Self {
             bases,
+            net,
             token: creds.token.clone(),
             machine_id: creds.machine_id.clone(),
             curl: "curl".to_owned(),
@@ -185,8 +208,19 @@ impl Client {
     }
 
     pub fn fetch_machine_id(url: &str, token: &str, curl: &str) -> Result<String, Error> {
+        Self::fetch_machine_id_with(url, token, &Endpoints::default(), curl)
+    }
+
+    /// [`fetch_machine_id`](Self::fetch_machine_id) sending `net`'s custom headers.
+    pub fn fetch_machine_id_with(
+        url: &str,
+        token: &str,
+        net: &Endpoints,
+        curl: &str,
+    ) -> Result<String, Error> {
         let tmp = Client {
             bases: vec![trim_slash(url)],
+            net: Net::new(net.clone()),
             token: token.to_owned(),
             machine_id: String::new(),
             curl: curl.to_owned(),
@@ -213,8 +247,11 @@ impl Client {
         let mut last_err = Error::Network("no server URL".into());
         for base in &self.bases {
             let url = format!("{base}{path}");
-            match self.send_url(method, &url, Some(&self.token)) {
-                Ok(bytes) => return Ok(bytes),
+            match self.send_url(method, &url, Some(&self.token), &self.net.headers()) {
+                Ok(bytes) => {
+                    self.net.good(base);
+                    return Ok(bytes);
+                }
                 Err(e @ Error::SignInRequired) | Err(e @ Error::Http(_)) => return Err(e),
                 Err(e) => last_err = e,
             }
@@ -224,13 +261,22 @@ impl Client {
 
     /// One request. `token` is the account token for the server; a companion client gets
     /// `None`: it is a LAN device, not the account's server.
-    fn send_url(&self, method: &str, url: &str, token: Option<&str>) -> Result<Vec<u8>, Error> {
+    /// `custom` are the typed custom headers: only calls to the server itself pass them, never a
+    /// companion client on the LAN.
+    fn send_url(
+        &self,
+        method: &str,
+        url: &str,
+        token: Option<&str>,
+        custom: &[String],
+    ) -> Result<Vec<u8>, Error> {
         let mut headers = Vec::new();
         if let Some(token) = token {
             headers.push(format!("X-Plex-Token: {token}"));
         }
         headers.push("Accept: application/json".to_owned());
         headers.push(format!("X-Plex-Client-Identifier: {CLIENT_ID}"));
+        headers.extend(custom.iter().cloned());
         let (http, body) = curl_exchange::request(
             &self.curl,
             method,
@@ -411,7 +457,8 @@ impl Client {
     /// must run before the receiver is told to load the stream.
     pub fn prepare_cast(&self, stream_url: &str) -> Result<(), Error> {
         let url = stream_url.replacen("/start.m3u8?", "/decision?", 1);
-        self.send_url("GET", &url, None).map(|_| ())
+        self.send_url("GET", &url, None, &self.net.headers())
+            .map(|_| ())
     }
 
     /// Report playback progress back to Plex (`/:/timeline`) so watch state stays in sync when
@@ -504,7 +551,7 @@ impl Client {
             pq.media_container.play_queue_id,
             encode_component(&self.token),
         );
-        self.send_url("GET", &url, Some(&self.token))?;
+        self.send_url("GET", &url, Some(&self.token), &[])?;
         Ok(())
     }
 
@@ -542,7 +589,7 @@ impl Client {
                 format!("{base}/player/playback/setParameters?volume={vol}&commandID={cmd_id}")
             }
         };
-        self.send_url("GET", &url, None)?;
+        self.send_url("GET", &url, None, &[])?;
         Ok(())
     }
 
@@ -552,7 +599,7 @@ impl Client {
             "http://{}:{}/player/timeline/poll?wait=0&commandID={cmd_id}",
             client.host, client.port
         );
-        let raw = self.send_url("GET", &url, None)?;
+        let raw = self.send_url("GET", &url, None, &[])?;
         let text = String::from_utf8_lossy(&raw);
         Ok(remote_state_from_poll(client, &text))
     }
@@ -852,10 +899,17 @@ pub fn import_if_present(
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
     let spec: ImportSpec =
         serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
-    let machine_id = Client::fetch_machine_id(&spec.url, &spec.token, curl).unwrap_or_default();
+    let net = spec
+        .net
+        .checked(&spec.url, spec.alt_url.as_deref())
+        .map_err(Error::BadResponse)?;
+    let (url, alt_url) = net.legacy_pair();
+    let machine_id =
+        Client::fetch_machine_id_with(&url, &spec.token, &net, curl).unwrap_or_default();
     let creds = Credentials {
-        url: trim_slash(&spec.url),
-        alt_url: spec.alt_url.as_deref().map(trim_slash),
+        url,
+        alt_url,
+        net: net.for_state(),
         token: spec.token,
         machine_id,
         ..Credentials::default()
@@ -992,6 +1046,7 @@ mod tests {
     fn cast_urls_carry_chromecast_identity() {
         let client = Client {
             bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
             token: "tok en".into(),
             machine_id: String::new(),
             curl: String::new(),
@@ -1142,6 +1197,7 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         let script = fake_curl(&dir, &format!("cat > '{}'\nprintf '\\n200'", log.display()));
         let client = Client {
             bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
             token: "SECRET".into(),
             machine_id: "srv".into(),
             curl: script,
@@ -1180,6 +1236,7 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         let script = fake_curl(&dir, &format!("cat >/dev/null; printf '%s\\n200' '{body}'"));
         let client = Client {
             bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
             token: "t".into(),
             machine_id: String::new(),
             curl: script,
@@ -1216,6 +1273,7 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         );
         let client = Client {
             bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
             token: "t".into(),
             machine_id: String::new(),
             curl: script,
