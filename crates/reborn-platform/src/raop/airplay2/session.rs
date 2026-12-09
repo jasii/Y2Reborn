@@ -375,6 +375,23 @@ fn call_peers(client: &mut Client, uri: &str, local: Ipv4Addr) -> Result<(), Err
 /// written to. `pairing` is what a PIN pairing left (without it the receiver must take transient
 /// pairing, or the answer is [`Error::PinNeeded`]). The receiver's clock is NTP if it accepts,
 /// else PTP with us the master.
+/// Open an authenticated, encrypted AirPlay 2 control connection (used for AirPlay 2 video).
+pub fn open_control(
+    address: Ipv4Addr,
+    port: u16,
+    pairing: Option<&Pairing>,
+) -> Result<Client, Error> {
+    let target = Target {
+        address,
+        port,
+        volume: 0,
+    };
+    let mut conn = open(&target)?;
+    let info = read_info(&mut conn.client)?;
+    authenticate(&mut conn.client, &info, pairing)?;
+    Ok(conn.client)
+}
+
 pub fn connect(target: &Target, pairing: Option<&Pairing>) -> Result<Stream, Error> {
     match attempt(target, pairing, Timing::Ntp) {
         Err(Error::TimingUnsupported(_)) => attempt(target, pairing, Timing::Ptp),
