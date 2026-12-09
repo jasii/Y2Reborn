@@ -798,10 +798,13 @@ pub(crate) fn no_account(name: &str) -> Page {
 pub(crate) fn read_failed(title: &str, why: &str, retry: &str) -> Page {
     // "Sign in to <service> first": the server turned the saved login away.
     if why.starts_with("Sign in to ") {
-        return Page::failed("Sign-in Ended", "The server no longer accepts this account.")
-            .with_rows(vec![
-                row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron)
-            ]);
+        return Page::failed(
+            "Sign-in Ended",
+            "The server no longer accepts this account.",
+        )
+        .with_rows(vec![
+            row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron)
+        ]);
     }
     let rows = if why == crate::navidrome_browse::OFFLINE {
         vec![row("Connect to Wi-Fi", "svc_wifi", "").with_kind(RowKind::Chevron)]

@@ -194,7 +194,14 @@ fn transport(c: &mut Canvas, ui: &Ui, (x, cy): (f32, f32), interactive: bool) {
         crate::video_player::SKIP_FORWARD_SECS
     );
     c.text_mid(hint_x, cy - 10., w, &skip, Face::R13, color::MUTED);
-    c.text_mid(hint_x, cy + 10., w, "Select for Options", Face::R13, color::MUTED);
+    c.text_mid(
+        hint_x,
+        cy + 10.,
+        w,
+        "Select for Options",
+        Face::R13,
+        color::MUTED,
+    );
 }
 
 /// Home's card beside the menu while a cast video holds Now Playing: its poster, title,

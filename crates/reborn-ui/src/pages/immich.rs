@@ -118,7 +118,9 @@ fn targets(ui: &Ui) -> Page {
     let wifi = || row("Connect to Wi-Fi", "svc_wifi", "").with_kind(RowKind::Chevron);
     match &ui.immich.targets {
         Load::Loading => Page::busy("Searching…", "Looking for Chromecast and AirPlay screens."),
-        Load::Failed(why) => Page::failed("Couldn't List Screens", why.clone()).with_rows(vec![wifi()]),
+        Load::Failed(why) => {
+            Page::failed("Couldn't List Screens", why.clone()).with_rows(vec![wifi()])
+        }
         Load::Ready(list) if !list.iter().any(shows_photos) => Page::hero(
             "No Screens Found",
             "Make sure your Chromecast or AirPlay TV is on the same Wi-Fi.",
@@ -167,5 +169,9 @@ fn viewer(ui: &Ui) -> Page {
         row("Previous Photo", "im_ss_prev", ""),
         row("Stop Casting", "im_ss_stop", ""),
     ];
-    Page::hero(title, format!("Playing on {} \u{b7} {}", ss.target_name, pos)).with_rows(rows)
+    Page::hero(
+        title,
+        format!("Playing on {} \u{b7} {}", ss.target_name, pos),
+    )
+    .with_rows(rows)
 }
