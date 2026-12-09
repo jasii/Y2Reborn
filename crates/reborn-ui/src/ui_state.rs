@@ -640,7 +640,7 @@ impl Ui {
         reborn_core::Accounts {
             navidrome: self.navidrome.signed_in,
             audiobookshelf: self.audiobookshelf.signed_in,
-            subwave: self.radio.stations.iter().any(|s| s.subwave),
+            subwave: !self.radio.subwave_stations.is_empty(),
             jellyfin: self.jf.signed_in,
             plex: self.plex.signed_in,
             immich: self.immich.signed_in,

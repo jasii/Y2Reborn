@@ -10822,3 +10822,15 @@ fn an_airplay_2_output_is_named_by_its_receiver_and_the_player_says_it_casts() {
     assert_eq!(crate::views_playing::casting_to(&m), Some("Den"));
     assert_eq!(crate::pages::output_name(&ui, &m), "Den");
 }
+
+/// Home shows SubWave once a SubWave station is saved, even before Radio's list is loaded.
+#[test]
+fn home_shows_subwave_from_saved_stations() {
+    let mut ui = Ui::default();
+    assert!(!ui.accounts().subwave);
+    let mut saved = station("JASWave", "");
+    saved.subwave = true;
+    ui.radio.subwave_stations = vec![saved];
+    assert!(ui.radio.stations.is_empty());
+    assert!(ui.accounts().subwave);
+}
