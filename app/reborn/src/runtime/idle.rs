@@ -30,6 +30,8 @@ impl Runtime {
             || self.navidrome_syncing()
             || self.any_casting_active()
             || self.web_setup.is_running()
+            || self.ui.wifi_ssh.enabled
+            || reborn_platform::wifi_ssh::ssh_connected()
             // The receiver is on Wi-Fi for as long as the output is on it.
             || matches!(self.model.output, AudioOutput::AirPlay(_));
         if streaming && self.wifi_idle_off {
@@ -190,6 +192,8 @@ impl Runtime {
             || self.navidrome_syncing()
             || self.any_casting_active()
             || self.web_setup.is_running()
+            || self.ui.wifi_ssh.enabled
+            || reborn_platform::wifi_ssh::ssh_connected()
             || self.query.is_some();
         // Headphones connected: a pause stays awake a while, so their own
         // play button can continue (asleep, the radio is off). The hold

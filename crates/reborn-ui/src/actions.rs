@@ -880,6 +880,12 @@ impl Ui {
         if key == "web_setup_stop" {
             return Effect::StopWebSetup;
         }
+        if key == "wifi_ssh_toggle" {
+            return Effect::WifiSshToggle;
+        }
+        if key == "wifi_ssh_pw_toggle" {
+            return Effect::WifiSshPasswordToggle;
+        }
         if let Some(screen) = route(key) {
             Self::go(m, screen, "");
             if screen == Screen::Balance {

@@ -663,6 +663,16 @@ pub struct WebSetupView {
     pub error: Option<String>,
 }
 
+/// Toggleable Wi-Fi SSH listener state shown on `Screen::WifiSsh`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiSshView {
+    pub enabled: bool,
+    pub address: String,
+    pub password_enabled: bool,
+    pub password: String,
+    pub error: Option<String>,
+}
+
 /// Presentation-owned transient state. Playback, queue, navigation, settings,
 /// and screen state remain authoritative in `AppModel`; services are reached
 /// only through the typed `Effect` returned by `action`.
@@ -726,6 +736,7 @@ pub struct Ui {
     pub plex: plex::PlexState,
     pub immich: immich::ImmichState,
     pub web_setup: WebSetupView,
+    pub wifi_ssh: WifiSshView,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
@@ -987,6 +998,7 @@ fn route(key: &str) -> Option<Screen> {
         reborn_core::PLEX_PLACE => Screen::PlexRoot,
         reborn_core::IMMICH_PLACE => Screen::ImmichRoot,
         "web_setup" => Screen::WebSetup,
+        "wifi_ssh" => Screen::WifiSsh,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

@@ -141,6 +141,8 @@ pub enum Screen {
     PlexSearch,
     /// Built-in HTTPS Web Setup page (QR code + 6-digit PIN).
     WebSetup,
+    /// Settings > System > Wi-Fi SSH: toggleable Wi-Fi Dropbear SSH listener.
+    WifiSsh,
     /// Immich photo casting & slideshow root.
     ImmichRoot,
     /// An Immich album or photo list (Recent, Favorites, Album).

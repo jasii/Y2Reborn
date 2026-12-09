@@ -237,6 +237,7 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::PlexRemote => keys!("plex_remote"),
         Screen::PlexSearch => keys!("plex_search"),
         Screen::WebSetup => keys!("web_setup"),
+        Screen::WifiSsh => keys!("wifi_ssh"),
         Screen::ImmichRoot => keys!("immich_library"),
         Screen::ImmichList => keys!("immich_list"),
         Screen::ImmichViewer => keys!("immich_viewer"),
@@ -942,6 +943,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::PlexRemote => "Remote Control".into(),
         Screen::PlexSearch => format!("Search \u{201c}{filter}\u{201d}"),
         Screen::WebSetup => "Web Setup".into(),
+        Screen::WifiSsh => "Wi-Fi SSH".into(),
         Screen::ImmichRoot => "Immich".into(),
         Screen::ImmichList => m
             .navigation

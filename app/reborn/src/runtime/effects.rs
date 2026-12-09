@@ -143,6 +143,62 @@ impl Runtime {
             Effect::Plex(request) => self.plex_request(request)?,
             Effect::StartWebSetup => self.start_web_setup(),
             Effect::StopWebSetup => self.stop_web_setup(),
+            Effect::WifiSshToggle => {
+                if self.ui.wifi_ssh.enabled {
+                    reborn_platform::wifi_ssh::stop();
+                    self.ui.wifi_ssh.enabled = false;
+                    self.ui.wifi_ssh.address.clear();
+                    self.ui.wifi_ssh.error = None;
+                } else {
+                    if self.ui.wifi_ssh.password_enabled && self.ui.wifi_ssh.password.is_empty() {
+                        self.ui.wifi_ssh.password = reborn_platform::wifi_ssh::random_password();
+                    }
+                    let pw = self
+                        .ui
+                        .wifi_ssh
+                        .password_enabled
+                        .then_some(self.ui.wifi_ssh.password.as_str());
+                    match reborn_platform::wifi_ssh::start(pw) {
+                        Ok(addr) => {
+                            self.ui.wifi_ssh.enabled = true;
+                            self.ui.wifi_ssh.address = addr;
+                            self.ui.wifi_ssh.error = None;
+                        }
+                        Err(why) => {
+                            self.ui.wifi_ssh.error = Some(why.clone());
+                            self.ui.flash(why);
+                        }
+                    }
+                }
+                self.dirty.mark_both();
+            }
+            Effect::WifiSshPasswordToggle => {
+                self.ui.wifi_ssh.password_enabled = !self.ui.wifi_ssh.password_enabled;
+                if self.ui.wifi_ssh.password_enabled {
+                    self.ui.wifi_ssh.password = reborn_platform::wifi_ssh::random_password();
+                } else {
+                    self.ui.wifi_ssh.password.clear();
+                }
+                if self.ui.wifi_ssh.enabled {
+                    let pw = self
+                        .ui
+                        .wifi_ssh
+                        .password_enabled
+                        .then_some(self.ui.wifi_ssh.password.as_str());
+                    match reborn_platform::wifi_ssh::start(pw) {
+                        Ok(addr) => {
+                            self.ui.wifi_ssh.address = addr;
+                            self.ui.wifi_ssh.error = None;
+                        }
+                        Err(why) => {
+                            self.ui.wifi_ssh.enabled = false;
+                            self.ui.wifi_ssh.error = Some(why.clone());
+                            self.ui.flash(why);
+                        }
+                    }
+                }
+                self.dirty.mark_both();
+            }
             Effect::Immich(request) => self.immich_request(request)?,
             Effect::Batch(effects) => {
                 for effect in effects {
