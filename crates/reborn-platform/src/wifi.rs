@@ -14,6 +14,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+        Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -353,6 +354,41 @@ fn ssid_text(encoded: &str) -> Option<String> {
 }
 pub fn enabled() -> bool {
     Paths::default().power().unwrap_or(false)
+}
+
+/// How long the Wi-Fi name is reused: clients ask on every request.
+const SSID_CACHE: Duration = Duration::from_secs(5);
+
+/// The `ssid=` of a supplicant STATUS answer while the link is up.
+fn status_ssid(text: &str) -> Option<String> {
+    let mut ssid = None;
+    let mut completed = false;
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        match k {
+            "wpa_state" => completed = v == "COMPLETED",
+            "ssid" => ssid = ssid_text(v),
+            _ => {}
+        }
+    }
+    ssid.filter(|_| completed)
+}
+
+/// The Wi-Fi network the player is joined to, `None` when not joined or the supplicant can't be
+/// asked. Cached for a few seconds so every request can call it.
+pub fn current_ssid() -> Option<String> {
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ssid)) = cache.as_ref() {
+        if at.elapsed() < SSID_CACHE {
+            return ssid.clone();
+        }
+    }
+    let ssid = Control::open()
+        .and_then(|c| c.request("STATUS"))
+        .ok()
+        .and_then(|text| status_ssid(&text));
+    *cache = Some((Instant::now(), ssid.clone()));
+    ssid
 }
 
 /// Whether the supplicant control interface exists (diagnostic probe).
@@ -2059,6 +2095,13 @@ mod tests {
             .step(&fake.paths, &mut s, now + Duration::from_secs(16))
             .unwrap_err()
             .contains("startup timed out"));
+    }
+    #[test]
+    fn status_ssid_needs_a_completed_link() {
+        let up = "wpa_state=COMPLETED\nssid=Caf\\xc3\\xa9\nip_address=10.0.0.4\n";
+        assert_eq!(status_ssid(up).as_deref(), Some("Caf\u{e9}"));
+        assert_eq!(status_ssid("wpa_state=SCANNING\nssid=Home\n"), None);
+        assert_eq!(status_ssid("wpa_state=COMPLETED\n"), None);
     }
     #[test]
     fn scan_failure_and_malformed_results_are_errors() {

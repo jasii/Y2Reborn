@@ -19,6 +19,7 @@ pub mod client;
 pub mod codecs;
 pub mod contract;
 mod curl_exchange;
+pub mod endpoints;
 pub mod fm;
 pub mod geo;
 pub mod haptics;
