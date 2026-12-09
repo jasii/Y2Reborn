@@ -23,6 +23,14 @@ impl Chooser { pub fn order(&self, ep:&Endpoints, ssid:Option<&str>) -> Vec<Stri
 Serde: stored state keeps legacy `url`/`alt_url` readable (migration) and writes the new fields
 (`auto_switch`, `local`, `external`). Reading an old file must give the same behavior as today.
 
+## Layout revision (Joseph, 2026-12-09, Radarr-app style; supersedes card layout below)
+Per service, sections in this order:
+- CONNECTION: Primary address (= external[0]), credentials as today, Custom headers (optional, name/value pairs sent on EVERY request to that service, on every address). Extra fallback addresses (external[1..]) under "Backup addresses".
+- Status box: "Connected to local address" / "Connected to primary address" / "Not connected", with URL and server version when known. "Test connection" button.
+- LOCAL NETWORK: "Local connection switching" toggle (= auto_switch, default on; use local address while on home Wi-Fi), Local connection address (local.url), Local network SSID (local.ssid) with "Use current Wi-Fi" button (fills the Y2's SSID).
+So add to the model: `headers: Vec<Header{name,value}>` (<= 8, name token chars only, no CR/LF in value, block Host/Content-Length/Transfer-Encoding/Connection; values are secret like tokens: never returned by /status, only names + masked flag). Clients apply headers on every request (Plex, Jellyfin, Immich, Audiobookshelf, Navidrome, SubWave, incl. image/stream fetches where practical). Import files get optional `headers: {"Name":"value"}`.
+Step 4 adds `POST /test/<service>`: server-side probe from the Y2 of the ordered addresses; returns {ok, address, kind: "local"|"primary"|"backup", version?, error?}.
+
 ## Clients
 Plex, Jellyfin, Immich, Audiobookshelf already iterate `bases: Vec<String>` (main then alt) in their
 send loops. Replace the construction of `bases` with `Endpoints::ordered(current ssid)` through a shared
