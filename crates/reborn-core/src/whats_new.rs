@@ -17,8 +17,14 @@ pub enum Line {
 }
 
 /// The release title for a version: "1.0.0-beta.9.3.35" (also as Reborn's build label,
-/// "1.0.0-beta.9.3.35-product-ui-v3") is "Y2Linux 1.0 Beta 9.3.35".
+/// "1.0.0-beta.9.3.35-product-ui-v3") is "Y2Linux 1.0 Beta 9.3.35". A fork release
+/// "1.0.0-jasii.6" is titled like its GitHub release, "Y2Linux v1.0.0-jasii.6".
 pub fn release_title(version: &str) -> Option<String> {
+    if let Some(n) = version.strip_prefix("1.0.0-jasii.") {
+        let n = n.split(['-', '+']).next()?;
+        return (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .then(|| format!("Y2Linux v1.0.0-jasii.{n}"));
+    }
     let beta = version
         .strip_prefix("1.0.0-beta.")?
         .split(['-', '+'])

@@ -17,6 +17,11 @@ fn a_version_names_its_release() {
     assert_eq!(release_title("1.0.0-beta.").as_deref(), None);
     assert_eq!(release_title("2.0.0").as_deref(), None);
     assert_eq!(release_title("dev").as_deref(), None);
+    assert_eq!(
+        release_title("1.0.0-jasii.6-product-ui-v3").as_deref(),
+        Some("Y2Linux v1.0.0-jasii.6")
+    );
+    assert_eq!(release_title("1.0.0-jasii.").as_deref(), None);
 }
 
 #[test]
