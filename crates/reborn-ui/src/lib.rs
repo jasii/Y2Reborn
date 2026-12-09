@@ -81,6 +81,7 @@ mod views_audiobookshelf;
 mod views_books;
 mod views_buttons;
 mod views_coverflow;
+mod views_immich;
 mod views_library;
 mod views_navidrome;
 mod views_playing;
@@ -487,6 +488,8 @@ pub struct RadioView {
     /// Title of the station list on screen.
     pub title: String,
     pub stations: Vec<reborn_core::RadioStation>,
+    /// Saved SUB/WAVE stations, kept in sync regardless of which Radio list is on screen.
+    pub subwave_stations: Vec<reborn_core::RadioStation>,
     /// Countries or genres of the directory.
     pub categories: Vec<RadioCategory>,
     pub genres: bool,

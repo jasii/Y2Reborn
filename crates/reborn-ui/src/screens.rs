@@ -138,6 +138,9 @@ fn native_screen(
         | Screen::NavidromePlaylist
         | Screen::NavidromeSynced
         | Screen::NavidromeSearch => crate::views_navidrome::screen(c, ui, m, tracks, interactive),
+        Screen::ImmichList | Screen::ImmichViewer => {
+            crate::views_immich::screen(c, ui, m, tracks, interactive)
+        }
         Screen::AudiobookshelfRoot
         | Screen::AudiobookshelfList
         | Screen::AudiobookshelfBook

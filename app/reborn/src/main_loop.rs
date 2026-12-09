@@ -420,6 +420,7 @@ pub(crate) fn run() -> Result<(), String> {
     rt.immich_init_ui();
     rt.immich_import(&jf_root);
     rt.subwave_import();
+    rt.ui.radio.subwave_stations = rt.subwave_stations();
     if !rt.model.settings.theme.is_empty() {
         let id = rt.model.settings.theme.clone();
         // A skin on a missing SD card or a refused skin falls back to Reborn's
@@ -1027,6 +1028,18 @@ impl MainLoop {
                         let file = crate::audiobookshelf_downloads::local_cover(what)
                             .or_else(|| rt.audiobookshelf.cover(online, &cache, key, what));
                         if let Some(file) = file {
+                            jobs.push(artwork::Job {
+                                thumb: key,
+                                art: artwork::Art::Logo(file),
+                                cache: cache.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    // An Immich thumbnail: fetched through the Immich worker.
+                    if let Some(asset_id) = url.strip_prefix(reborn_ui::immich::COVER_PREFIX) {
+                        let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
+                        if let Some(file) = rt.immich.thumb(&cache, online, key, asset_id) {
                             jobs.push(artwork::Job {
                                 thumb: key,
                                 art: artwork::Art::Logo(file),
@@ -2188,6 +2201,7 @@ impl MainLoop {
                     rt.navidrome_import();
                     rt.audiobookshelf_import();
                     rt.subwave_import();
+                    rt.ui.radio.subwave_stations = rt.subwave_stations();
                     rt.retry_saved_skin();
                     rt.ui.invalidate_catalog();
                     if let Some(worker) = &mut rt.thumbs {

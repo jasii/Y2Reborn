@@ -175,6 +175,7 @@ pub struct ImmichAlbum {
     pub id: String,
     pub name: String,
     pub count: u32,
+    pub thumb_id: Option<String>,
 }
 
 /// An Immich photo asset.

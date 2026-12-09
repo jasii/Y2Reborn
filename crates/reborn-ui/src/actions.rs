@@ -859,19 +859,16 @@ impl Ui {
                 Self::go(m, Screen::SubWave, "");
                 return Effect::None;
             }
-            let mut subwaves = self
-                .radio
-                .stations
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.subwave);
-            if let (Some((idx, _)), None) = (subwaves.next(), subwaves.next()) {
-                let effect = self.radio_select(m, &format!("radio_station:{idx}"));
+            if self.radio.subwave_stations.len() == 1 {
+                self.radio.stations = self.radio.subwave_stations.clone();
+                let effect = self.radio_select(m, "radio_station:0");
                 Self::go(m, Screen::SubWave, "");
                 return effect;
             }
+            self.radio.title = "My Stations".into();
+            self.radio.last_request = Some(reborn_core::RadioRequest::Own);
             Self::go(m, Screen::RadioStations, "");
-            return Effect::None;
+            return Effect::Radio(reborn_core::RadioRequest::Own);
         }
         if key == "web_setup_start" {
             return Effect::StartWebSetup;
