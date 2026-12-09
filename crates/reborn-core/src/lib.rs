@@ -83,9 +83,10 @@ impl CodecPreference {
     }
 }
 
-/// Fork switch: official Wi-Fi software updates would replace this build, so they are off. Read by the
-/// update worker (no check, no download), the update watch and the Software Update page.
-pub const OFFICIAL_UPDATES: bool = false;
+/// Fork switch for Wi-Fi software updates. On: the platform's feed is the fork's own signed
+/// jasii/Y2Linux releases, so an update keeps this build. Read by the update worker, the update watch
+/// and the Software Update page.
+pub const OFFICIAL_UPDATES: bool = true;
 /// What the Software Update page and its row say while `OFFICIAL_UPDATES` is off.
 pub const UPDATES_OFF_TEXT: &str = "Updates are off in this build";
 
