@@ -1,6 +1,16 @@
+> [!CAUTION]
 > **USE AT YOUR OWN RISK.** I vibecoded the whole thing, so please be aware of that. This is a mostly personal fork of [SchulzCode/Y2Reborn](https://github.com/SchulzCode/Y2Reborn).
 >
-> I have no interest in local music playing and wanted a streaming device for myself from my self-hosted services. Please do not create any issues, feature requests, or contribute here. I will ignore them. Direct those to the original project. Thank you SchulzCode for Linux on the Y2!
+> **I have no interest in local music playing and wanted a streaming device for myself from my self-hosted services. Please do not create any issues, feature requests, or contribute here — I will ignore them. Direct those to the original project. Thank you SchulzCode for Linux on the Y2!**
+
+## Fork Features
+
+- **HTTPS Web Setup (`Settings → Web Setup`)**: QR code + 6-digit PIN pairing over HTTPS to configure Navidrome, Audiobookshelf, SubWave, Jellyfin, Plex, Immich, and SSH public keys from your phone or laptop browser.
+- **Standalone SubWave App**: Dedicated Home screen app separate from Radio with multiple stations, auto-connect default station, Likes, Lyrics, and Song Requests.
+- **Immich Photo Casting**: Browse Recent Photos, Favorites, and Albums with live thumbnails, start slideshows, enable a charging screensaver, and cast photos to Chromecast or AirPlay 1 & 2.
+- **Jellyfin, Plex & Plezy Video Casting**: Browse libraries and cast to native Jellyfin/Plex/Plezy apps, Chromecast, or AirPlay 1 & 2 with click-wheel remote controls and quick Stop Casting / Disconnect actions.
+- **Wi-Fi SSH (`Settings → System → Remote Access`)**: Toggleable Wi-Fi SSH with key auth or temporary session passwords, plus wake-locks so Wi-Fi/device sleep doesn't interrupt casting, Web Setup, or active SSH sessions.
+- **Audiobookshelf & Search Enhancements**: Fast HTTP Range startup with on-device caching, Series/Author links, and search filters across local, Navidrome, and Audiobookshelf libraries.
 
 # Y2Reborn
 
