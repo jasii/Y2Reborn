@@ -26,6 +26,8 @@ pub struct InfoState {
 
 /// A body line scrolled one detent at a time.
 const SCROLL_KEY: &str = "mi_scroll";
+/// The Try Again button of details that could not be read.
+const RETRY_KEY: &str = "mi_retry";
 
 // The layout on the 480 x 360 screen.
 pub(crate) const POSTER: (f32, f32, f32, f32) = (16., 46., 96., 144.);
@@ -35,7 +37,9 @@ const BUTTON_Y: f32 = 160.;
 const BUTTON_H: f32 = 30.;
 pub(crate) const BODY_TOP: f32 = 202.;
 pub(crate) const LINE_H: f32 = 19.;
-pub(crate) const BODY_LINES: usize = 8;
+pub(crate) const BODY_LINES: usize = 7;
+/// The overview is cut to this many lines: the people and the place below it stay in reach.
+const OVERVIEW_LINES: usize = 3;
 pub(crate) const BODY_X: f32 = 20.;
 pub(crate) const BODY_W: f32 = 432.;
 
@@ -177,6 +181,18 @@ impl Ui {
 
     /// Select on the Info screen: its actions do what the list's own rows do.
     pub(crate) fn media_info_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        if key == RETRY_KEY {
+            let Some(target) = Target::from_filter(&m.navigation.filter) else {
+                return Effect::None;
+            };
+            self.media_info
+                .details
+                .insert(target.cache_key(), Load::Loading);
+            return Effect::MediaInfo {
+                service: target.service,
+                item_id: target.id,
+            };
+        }
         if key.starts_with("px_") {
             self.plex_select(m, key)
         } else if key.starts_with("jf_") {
@@ -224,6 +240,10 @@ fn actions(v: &View) -> Vec<Item> {
         };
         return vec![Item::new("Seasons", key).with_kind(RowKind::Chevron)];
     }
+    // Without its details the item is not offered for play: try them again first.
+    if matches!(v.details, Some(Load::Failed(_))) {
+        return vec![Item::new("Try Again", RETRY_KEY)];
+    }
     let prefix = if px { "px" } else { "jf" };
     let mut out = Vec::new();
     if let Some(item) = v.item.filter(|i| i.resume_ticks > 0) {
@@ -244,8 +264,12 @@ pub(crate) struct Line {
 }
 
 fn wrapped(out: &mut Vec<Line>, text: &str, face: Face, color: u32) {
+    wrapped_to(out, text, (face, color), 60);
+}
+
+fn wrapped_to(out: &mut Vec<Line>, text: &str, (face, color): (Face, u32), most: usize) {
     for paragraph in text.lines().filter(|p| !p.trim().is_empty()) {
-        for line in text::wrap(face, paragraph, BODY_W, 60) {
+        for line in text::wrap(face, paragraph, BODY_W, most) {
             out.push(Line {
                 text: line,
                 face,
@@ -304,7 +328,8 @@ pub(crate) fn body_lines(v: &View) -> Vec<Line> {
     if !d.genres.is_empty() {
         wrapped(&mut out, &d.genres.join(", "), Face::S13, color::TEXT);
     }
-    wrapped(&mut out, &d.overview, Face::R13, color::TEXT);
+    let overview = (Face::R13, color::TEXT);
+    wrapped_to(&mut out, &d.overview, overview, OVERVIEW_LINES);
     let directing = if d.directors.len() > 1 {
         "Directors"
     } else {
