@@ -6,6 +6,7 @@
 //! manifest (`reborn_platform::audiobookshelf_sync`) ties its folder to the server's item, so
 //! what is heard goes back to the right book (`audiobookshelf_local`).
 use crate::*;
+use reborn_core::audiobookshelf_episode::is_episode;
 use reborn_core::audiobookshelf_play as play;
 use reborn_core::{books, AbsRead, BookStart};
 use reborn_platform::audiobookshelf::Client;
@@ -181,7 +182,7 @@ impl Runtime {
 
     // -------------------------------------------------------------- requests
 
-    fn abs_downloads_handle(&self) -> Result<&Handle, String> {
+    pub(crate) fn abs_downloads_handle(&self) -> Result<&Handle, String> {
         self.audiobookshelf
             .downloads
             .handle
@@ -189,8 +190,37 @@ impl Runtime {
             .ok_or_else(|| "The download worker isn't running".to_owned())
     }
 
+    /// Every item whole on the player or queued for download.
+    pub(crate) fn abs_held(&self) -> std::collections::HashSet<String> {
+        let downloads = &self.audiobookshelf.downloads;
+        let whole = downloads.books.iter().filter(|d| d.book.complete);
+        whole
+            .map(|d| d.item.clone())
+            .chain(downloads.queue.iter().cloned())
+            .collect()
+    }
+
+    /// Queue episodes for download and take others off the player, for the automatic download.
+    /// Whether the worker took it all.
+    pub(crate) fn abs_auto_send(&mut self, jobs: Vec<Job>, remove: &[String]) -> bool {
+        let Ok(handle) = self.abs_downloads_handle() else {
+            return false;
+        };
+        let wake = !jobs.is_empty();
+        let mut sent = jobs.is_empty() || handle.send(Command::Enqueue(jobs));
+        for item in remove {
+            sent &= handle.send(Command::Remove(item.clone()));
+        }
+        if wake {
+            // A radio the idle power-down switched off comes back for the download.
+            self.wifi_idle_restore();
+        }
+        sent
+    }
+
     /// Download a book to the player.
     pub(crate) fn abs_download(&mut self, item: String, title: String) -> Result<(), String> {
+        self.abs_podcasts_claim(&item);
         if self.audiobookshelf.state.credentials.is_none() {
             return Err("Sign in to Audiobookshelf first".into());
         }
@@ -255,7 +285,7 @@ impl Runtime {
     /// setting asks for them.
     pub(crate) fn abs_keep_next(&mut self, item: &str) {
         let count = usize::from(self.audiobookshelf.state.settings.keep_next);
-        if count == 0 {
+        if count == 0 || is_episode(item) {
             return;
         }
         if let Ok(handle) = self.abs_downloads_handle() {
@@ -448,8 +478,10 @@ impl Runtime {
     pub(crate) fn abs_reads_local(&self, read: &AbsRead) -> bool {
         match read {
             AbsRead::Downloaded => true,
+            // An episode is no item of the server: its page is the player's own.
             AbsRead::Book(id) => {
-                !self.abs_online() && self.audiobookshelf.downloads.whole(id).is_some()
+                (is_episode(id) || !self.abs_online())
+                    && self.audiobookshelf.downloads.whole(id).is_some()
             }
             _ => false,
         }

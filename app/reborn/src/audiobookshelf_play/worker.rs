@@ -2,6 +2,7 @@
 //! that keep the server's place current and the session's end. One call at a time, in order, so
 //! a report never overtakes the one before it.
 
+use reborn_core::audiobookshelf_episode::split_item;
 use reborn_core::audiobookshelf_play::{self as play, AbsChapter, AbsPart, Stamped};
 use reborn_core::books::Span;
 use reborn_core::BookStart;
@@ -163,8 +164,9 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
             device,
             now_ms,
         } => {
-            let session = client.play(&item, None, &device)?;
-            let server = client.progress(&item, None).ok().flatten();
+            let (show, episode) = split_item(&item);
+            let session = client.play(show, episode, &device)?;
+            let server = client.progress(show, episode).ok().flatten();
             let server = server.map(|p| Stamped {
                 seconds: if p.is_finished { 0. } else { p.current_time },
                 updated_ms: p.last_update,
@@ -172,7 +174,8 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
             started(&item, session, start, server, local, now_ms).map(Answer::Started)
         }
         Call::Reopen { item, device } => {
-            let session = client.play(&item, None, &device)?;
+            let (show, episode) = split_item(&item);
+            let session = client.play(show, episode, &device)?;
             Ok(Answer::Reopened {
                 session: session.id,
                 duration: session.duration,
@@ -191,7 +194,8 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
                 None => Ok(()),
             };
             if let Some(item) = finished {
-                client.update_progress(&item, None, &ProgressUpdate::finished(true))?;
+                let (show, episode) = split_item(&item);
+                client.update_progress(show, episode, &ProgressUpdate::finished(true))?;
             }
             closed.map(|()| Answer::Done)
         }
@@ -213,7 +217,7 @@ fn started(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| item.to_owned());
     let author = session.display_author.clone().unwrap_or_default();
-    let parts = parts_of(item, &title, &author, &session.audio_tracks);
+    let parts = parts_of(split_item(item).0, &title, &author, &session.audio_tracks);
     if parts.is_empty() {
         return Err(Error::BadResponse("the book has no audio files".into()));
     }

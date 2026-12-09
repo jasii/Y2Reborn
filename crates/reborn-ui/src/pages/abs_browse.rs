@@ -133,7 +133,7 @@ fn episode_row(e: &AbsEpisode, with_show: bool) -> Item {
     }
     row(
         &e.title,
-        &format!("abs_episode:{}", e.id),
+        &crate::audiobookshelf_episodes::row_key(e),
         detail.join(" \u{b7} "),
     )
 }
@@ -324,6 +324,9 @@ fn list(ui: &Ui, filter: &str) -> Page {
         };
         if rows.is_empty() {
             return Page::hero(empty_title(&read), empty_body(&read));
+        }
+        if let AbsRead::Podcast(show) = &read {
+            rows.insert(0, crate::audiobookshelf_episodes::follow_row(ui, show));
         }
         batch_tail(entry, &mut rows);
         Page::rows(rows)

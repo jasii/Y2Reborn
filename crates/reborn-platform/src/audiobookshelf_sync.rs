@@ -9,6 +9,7 @@
 //! at a time; the player talks to it through [`Handle`].
 
 mod engine;
+mod episodes;
 mod manifest;
 #[cfg(test)]
 mod tests;
@@ -19,11 +20,12 @@ pub use engine::{
 };
 pub use manifest::{
     file_name, folder_of, item_of_file, load_or_set_aside, part_of, publish, Book, Chapter, File,
-    Job, Keep, Manifest, BOOKS_DIR, COVER_FILE, MANIFEST,
+    Job, Keep, Manifest, BOOKS_DIR, COVER_FILE, MANIFEST, PODCASTS_DIR,
 };
 
 use crate::audiobookshelf::{Client, Error, Filter, ItemsQuery, LibraryItem, MediaType};
 use crate::navidrome_stream::{self, Network};
+use reborn_core::audiobookshelf_episode::{is_episode, split_item};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -46,6 +48,9 @@ pub struct ClientRemote {
 
 impl Remote for ClientRemote {
     fn resolve(&self, item: &str) -> Result<Resolved, Error> {
+        if is_episode(item) {
+            return episodes::resolve(&self.client, item);
+        }
         let item = self.client.item(item)?;
         if item.media_type == MediaType::Podcast {
             return Err(Error::BadResponse(
@@ -63,12 +68,12 @@ impl Remote for ClientRemote {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64, Error> {
-        let path = Client::file_download_path(item, ino);
+        let path = Client::file_download_path(split_item(item).0, ino);
         self.client.download_file(&path, dest, cancel, progress)
     }
 
     fn cover(&self, item: &str, dest: &Path) -> Result<(), Error> {
-        let path = Client::cover_path(item, Some(COVER_SIZE));
+        let path = Client::cover_path(split_item(item).0, Some(COVER_SIZE));
         let stop = AtomicBool::new(false);
         self.client
             .download_file(&path, dest, &stop, &mut |_| {})
@@ -76,6 +81,9 @@ impl Remote for ClientRemote {
     }
 
     fn next_books(&self, item: &str, count: usize) -> Result<Vec<Next>, Error> {
+        if is_episode(item) {
+            return Ok(Vec::new());
+        }
         let this = self.client.item(item)?;
         if let Some(series) = this.media.metadata.series.first() {
             let query = ItemsQuery {

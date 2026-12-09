@@ -121,6 +121,9 @@ impl Ui {
                 if let Some(effect) = self.abs_bookmark_select(m, key) {
                     return effect;
                 }
+                if let Some(effect) = self.abs_episode_select(m, key) {
+                    return effect;
+                }
                 let chapter = key
                     .strip_prefix("abs_chapter:")
                     .and_then(|n| n.parse::<usize>().ok());
@@ -223,6 +226,9 @@ impl Ui {
         if key.starts_with("abs_bookmark:") {
             return crate::audiobookshelf_bookmarks::menu_rows();
         }
+        if key.starts_with(crate::audiobookshelf_episodes::ROW) {
+            return self.abs_episode_rows(key);
+        }
         let Some(book) = book_id_of_key(key).and_then(|id| self.abs.find_book(&id)) else {
             return Vec::new();
         };
@@ -249,6 +255,9 @@ impl Ui {
     ) -> Effect {
         Self::close_modal(m);
         if let Some(effect) = self.abs_bookmark_action(m, key, choice) {
+            return effect;
+        }
+        if let Some(effect) = self.abs_episode_action(m, key, choice) {
             return effect;
         }
         match choice {

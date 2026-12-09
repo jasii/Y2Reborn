@@ -814,8 +814,8 @@ download at a time, an engine over a `Remote` trait for tests, a manifest writte
   server answers (accepted or refused) are forgotten, the rest are tried again after a minute. A
   book finished offline is marked finished by its session (`currentTime` at the end).
 - Known limits: one download runs at a time; a book listened to on two devices offline takes the
-  server's newer place only at the start of a book; podcast episodes are not downloaded by this
-  step.
+  server's newer place only at the start of a book; podcast episodes download too (see
+  Audiobookshelf podcasts).
 - Safety: a server file id names a file by its letters, digits, `-` and `_` only, and every path the
   worker writes or deletes must stay inside the book's folder below `Audiobooks`: a manifest entry
   that does not is dropped at load and never touched.
@@ -841,3 +841,43 @@ Code: `crates/reborn-ui/src/audiobookshelf_stats.rs` (the page: rows and text ba
 - Dates are the server's `YYYY-MM-DD` keys and the player's clock read as UTC, so a listener far
   from UTC may see a day's bar one day off around midnight. A listener with no listening sees
   "No Listening Yet". Offline the page shows the usual Connect to Wi-Fi row (stats need the server).
+
+## Audiobookshelf podcasts
+
+Episodes of a podcast play, download and sync like books. Code:
+`crates/reborn-core/src/audiobookshelf_episode.rs`,
+`crates/reborn-ui/src/audiobookshelf_episodes.rs`,
+`crates/reborn-platform/src/audiobookshelf_podcasts.rs`,
+`crates/reborn-platform/src/audiobookshelf_sync/episodes.rs` and
+`app/reborn/src/audiobookshelf_podcasts.rs`.
+
+- One id for an episode: the player names an episode by its show and itself, `li_show~ep_episode`.
+  A book's id has no `~`, so the same strings key the play session, the place on the player
+  (`state/audiobookshelf-progress.json`), the download manifest and the offline sessions. The
+  worker splits the id where it talks to the server: `POST /api/items/{show}/play/{episode}`,
+  `/api/me/progress/{show}/{episode}` and a `podcast` local session with `episodeId`.
+- Browse: Podcasts and Latest Episodes were there already; the podcast page lists the episodes
+  newest first with a Played marker. Select on an episode plays it (resume, from the server's place
+  when that is newer). The row menu (hold Select) has Play or Continue, Start Over, Download or
+  Remove Download, and Mark Played or Mark Not Played. A finished episode is marked finished on
+  the server when it ends.
+- Download: an episode downloads like a book, into
+  `<storage>/Podcasts/<Podcast>/<Episode>/NN <file name>` with the show's `cover.jpg`. The same
+  name sanitizing, the free-space check and the containment rule apply (the folder must stay below
+  `Audiobooks` or `Podcasts`). Remove Download prunes empty folders up to `Podcasts`. The Downloaded
+  list also shows episodes (the show is the author), and their pages read from the player.
+- Out of Music: `Podcasts` is a book folder name (`crates/reborn-core/src/books.rs`), so episodes
+  are books in the Audiobooks screen, the show is their series when two are there, and the music
+  library never lists them. The folder names are `Podcasts` and the singular `Podcast`, in any case,
+  and so is any folder of yours with either name.
+- Auto-download: the podcast page has "Auto-download New Episodes" (follow the show). With the
+  Settings switch Auto-download Podcasts on, and only while Wi-Fi is up and a charger is
+  connected, the server is asked for each followed show every 30 minutes (and at once when the
+  charger is plugged in). The newest 3 episodes not played (`KEEP_EPISODES`) are queued; an
+  episode that was brought automatically and has been played or fell behind the newest 3 is taken
+  off again (never one playing, never one the listener downloaded by hand). A failed check is made
+  again after 5 minutes, and an empty or failed read of a show plans nothing. Followed shows and the
+  episodes the automatic download brought are in `state/audiobookshelf-podcasts.json` (a file that
+  does not parse is kept as `.bad` and the player says so); signing out removes it.
+- Known limits: Keep Next Books Offline does not apply to episodes; the number kept (3) is not a
+  setting; a podcast is followed on the player, not by the server's own auto-download flag.

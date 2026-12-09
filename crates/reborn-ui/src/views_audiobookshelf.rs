@@ -66,7 +66,7 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
         c.text_mid_center(x + 19., y + 19., &n.to_string(), Face::R13, color::TEXT);
     } else if row.key.starts_with("abs_stat:") {
         components::icon_tile(c, x, y, 38., 8., color::ACCENT, Icon::Trend, 18.);
-    } else if row.key.starts_with("abs_episode:") {
+    } else if row.key.starts_with("abs_episode:") || row.key == "abs_follow" {
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 18.);
     } else if let Some(AbsRead::Narrator(_)) = row
         .key

@@ -3,6 +3,7 @@ pub mod audiobookshelf;
 pub mod audiobookshelf_account;
 pub mod audiobookshelf_bookmarks;
 pub mod audiobookshelf_local;
+pub mod audiobookshelf_podcasts;
 pub mod audiobookshelf_progress;
 pub mod audiobookshelf_stream;
 pub mod audiobookshelf_sync;

@@ -7,6 +7,7 @@
 use crate::audiobookshelf_bookmarks::{BookmarkCall, Bookmarks};
 use crate::audiobookshelf_browse::{Browser, Call as BrowseCall};
 use crate::audiobookshelf_downloads::Downloads;
+use crate::audiobookshelf_podcasts::AutoPodcasts;
 use crate::*;
 use reborn_core::AudiobookshelfRequest;
 use reborn_platform::audiobookshelf::{Client, Credentials, Error, Library};
@@ -110,6 +111,8 @@ pub struct Audiobookshelf {
     pub(crate) bookmarks: Bookmarks,
     /// The books on the player and the worker that brings them.
     pub(crate) downloads: Downloads,
+    /// The podcasts followed for automatic downloads.
+    pub(crate) podcasts: AutoPodcasts,
     jobs: Option<Sender<Job>>,
     replies: Receiver<Reply>,
     /// The newest request; an older answer is dropped (so is every answer after a sign-out).
@@ -145,6 +148,7 @@ impl Audiobookshelf {
             browser: Browser::start(),
             bookmarks: Bookmarks::load(root),
             downloads: Downloads::start(),
+            podcasts: AutoPodcasts::load(root),
             jobs,
             replies,
             latest: 0,
@@ -244,6 +248,7 @@ impl Runtime {
         self.audiobookshelf_browse_tick();
         self.abs_bookmarks_flush();
         self.abs_downloads_tick();
+        self.abs_podcasts_tick();
         if self.audiobookshelf.import_waiting && self.abs_online() {
             self.audiobookshelf_import();
         }
@@ -396,6 +401,7 @@ impl Runtime {
             AudiobookshelfRequest::SignOut => {
                 self.abs_signing_out();
                 self.abs_local_forget();
+                self.abs_podcasts_forget();
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
@@ -431,6 +437,11 @@ impl Runtime {
                 settings.auto_podcasts = !settings.auto_podcasts;
                 self.audiobookshelf_saved("Couldn't save the setting")?;
             }
+            AudiobookshelfRequest::FollowPodcast {
+                show,
+                title,
+                follow,
+            } => self.abs_follow_podcast(&show, &title, follow)?,
             AudiobookshelfRequest::ClearCache => self.audiobookshelf_clear_cache(),
             AudiobookshelfRequest::Browse { library, read } => {
                 self.audiobookshelf_browse(library, read);
