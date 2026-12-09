@@ -73,15 +73,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
 }
 
 fn media_row(item: &MediaItem, series_ctx: Option<&str>) -> Item {
-    let row_key = match item.kind {
-        Some(MediaKind::Library) => format!("jf_lib:{}\u{1f}{}", item.id, item.title),
-        Some(MediaKind::Series) => format!("jf_series:{}\u{1f}{}", item.id, item.title),
-        Some(MediaKind::Season) => {
-            let sid = item.series_id.as_deref().or(series_ctx).unwrap_or("");
-            format!("jf_season:{sid}\u{1f}{}\u{1f}{}", item.id, item.title)
-        }
-        _ => format!("jf_item:{}\u{1f}{}", item.id, item.title),
-    };
+    let row_key = media_key(item, series_ctx);
     let detail = if item.resume_ticks > 0 {
         format!("{} · {}", item.subtitle, item.resume_clock())
             .trim_start_matches(" · ")
@@ -189,4 +181,17 @@ fn remote(ui: &Ui) -> Page {
         row("Stop Casting", "jf_stop", &r.target_name),
     ];
     Page::hero(&r.title, format!("{} · {}", r.target_name, r.subtitle)).with_rows(rows)
+}
+
+/// The key that opens an item as browsing does: a library, a series, a season or the item.
+pub(crate) fn media_key(item: &MediaItem, series_ctx: Option<&str>) -> String {
+    match item.kind {
+        Some(MediaKind::Library) => format!("jf_lib:{}\u{1f}{}", item.id, item.title),
+        Some(MediaKind::Series) => format!("jf_series:{}\u{1f}{}", item.id, item.title),
+        Some(MediaKind::Season) => {
+            let sid = item.series_id.as_deref().or(series_ctx).unwrap_or("");
+            format!("jf_season:{sid}\u{1f}{}\u{1f}{}", item.id, item.title)
+        }
+        _ => format!("jf_item:{}\u{1f}{}", item.id, item.title),
+    }
 }

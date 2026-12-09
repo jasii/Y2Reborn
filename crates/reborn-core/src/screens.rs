@@ -145,8 +145,15 @@ pub enum Screen {
     PlexTargets,
     /// Dedicated remote control screen while casting Plex.
     PlexRemote,
+    /// The cast video player's options (`filter`: "", "audio", "subs", "chapters",
+    /// "speed" or "quality").
+    VideoOptions,
     /// Searching Plex (`filter`: the query).
     PlexSearch,
+    /// Plezy Remote: hosts heard on the LAN, connection state and remote actions.
+    PlezyHosts,
+    /// Plezy Remote D-pad: the wheel and buttons drive the connected Plezy host.
+    PlezyRemote,
     /// Built-in HTTPS Web Setup page (QR code + 6-digit PIN).
     WebSetup,
     /// Settings > System > Wi-Fi SSH: toggleable Wi-Fi Dropbear SSH listener.

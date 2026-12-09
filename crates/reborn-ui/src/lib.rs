@@ -56,6 +56,7 @@ mod play_options;
 pub mod playlist_index;
 mod playlists_ui;
 pub mod plex;
+mod plezy;
 pub mod qr;
 mod quick_menu;
 mod reorder;
@@ -68,6 +69,7 @@ mod rows;
 mod screens;
 mod search;
 mod search_flow;
+mod search_media;
 mod selects;
 mod settings_help;
 pub mod skin;
@@ -77,6 +79,7 @@ pub mod theme;
 mod time_zone;
 mod ui_state;
 mod up_next;
+mod video_player;
 mod views_audiobookshelf;
 mod views_books;
 mod views_buttons;
@@ -94,6 +97,7 @@ mod views_settings;
 mod views_storage;
 mod views_subwave;
 mod views_system;
+pub mod views_video_cast;
 pub mod views_videos;
 pub mod whats_new;
 
@@ -681,6 +685,14 @@ pub struct WifiSshView {
 /// only through the typed `Effect` returned by `action`.
 #[derive(Default)]
 pub struct Ui {
+    /// The cast video player Now Playing can show.
+    pub cast_video: reborn_core::video_player::VideoPlayer,
+    /// When local music last started, on `np_seq`'s count.
+    pub music_seq: u64,
+    /// Counts Now Playing starts (music or video); the newest wins.
+    pub np_seq: u64,
+    /// When Previous/Next last changed the episode (a hold repeats).
+    pub video_hold_at: Option<Instant>,
     pub lyrics: lyrics::View,
     /// Reborn Light: Reborn's own look in light colours (Y2Linux #112, `light`).
     pub light: bool,

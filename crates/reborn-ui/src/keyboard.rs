@@ -94,6 +94,11 @@ pub enum Purpose {
     AirPlayPin {
         name: String,
     },
+    /// The 4-digit PIN of a protected Plex Home user (`name`: the user).
+    PlexPin {
+        uuid: String,
+        name: String,
+    },
     /// The song asked of a SUB/WAVE station: up to its 280 characters.
     SubWaveRequest,
     /// The name a SUB/WAVE request goes under (optional).
@@ -130,6 +135,7 @@ impl Purpose {
             Self::AudiobookshelfUser { .. } => 64,
             Self::DeviceName => DEVICE_NAME_MAX_BYTES,
             Self::AirPlayPin { .. } => 8,
+            Self::PlexPin { .. } => 4,
             Self::SubWaveRequest => REQUEST_MAX,
             Self::SubWaveName => REQUESTER_MAX,
         }
@@ -149,6 +155,7 @@ impl Purpose {
                 | Self::LastFmPassword { .. }
                 | Self::NavidromePassword { .. }
                 | Self::AudiobookshelfPassword { .. }
+                | Self::PlexPin { .. }
         )
     }
     pub fn done_label(&self) -> &'static str {
@@ -175,6 +182,7 @@ impl Purpose {
             | Self::AudiobookshelfAltServer => "Save",
             Self::DeviceName => "Save",
             Self::AirPlayPin { .. } => "Pair",
+            Self::PlexPin { .. } => "Switch",
             Self::SubWaveRequest => "Send",
             Self::SubWaveName => "Save",
         }
@@ -204,6 +212,7 @@ impl Purpose {
             Self::AudiobookshelfPassword { .. } => "Audiobookshelf Password".into(),
             Self::DeviceName => "Name".into(),
             Self::AirPlayPin { .. } => "AirPlay Code".into(),
+            Self::PlexPin { .. } => "Plex PIN".into(),
             Self::SubWaveRequest => "Request a Song".into(),
             Self::SubWaveName => "Your Name".into(),
         }
@@ -240,6 +249,7 @@ impl Purpose {
             Self::AudiobookshelfUser { .. } => "User name".into(),
             Self::DeviceName => "What cars and headphones show (empty: Y2Linux)".into(),
             Self::AirPlayPin { name } => format!("Code shown on “{name}”"),
+            Self::PlexPin { name, .. } => format!("PIN for “{name}”"),
             Self::SubWaveRequest => "A song, an artist or a mood".into(),
             Self::SubWaveName => "Shown to the DJ with a request (empty: none)".into(),
         }
@@ -330,7 +340,10 @@ impl Keyboard {
 
     pub fn new(purpose: Purpose, text: impl Into<String>) -> Self {
         // A code is digits: the keys start on them.
-        let layer = if matches!(purpose, Purpose::AirPlayPin { .. }) {
+        let layer = if matches!(
+            purpose,
+            Purpose::AirPlayPin { .. } | Purpose::PlexPin { .. }
+        ) {
             Layer::Digits
         } else {
             Layer::Letters

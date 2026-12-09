@@ -5,10 +5,11 @@
 //! Engineering detail is never placed here; it belongs to `diagnostics`.
 mod abs_browse;
 mod immich;
-mod jellyfin;
+pub(crate) mod jellyfin;
 mod library;
 mod navidrome;
-mod plex;
+pub(crate) mod plex;
+mod plezy;
 mod radio;
 use crate::{
     components::output_label, BluetoothDeviceView, CastPhase, Item, NetworkView, RowKind, Ui,
@@ -43,7 +44,7 @@ impl Page {
             ..Default::default()
         }
     }
-    fn hero(title: impl Into<String>, body: impl Into<String>) -> Self {
+    pub(crate) fn hero(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
             hero: Some(Hero {
                 title: title.into(),
@@ -52,7 +53,7 @@ impl Page {
             ..Default::default()
         }
     }
-    fn with_rows(mut self, rows: Vec<Item>) -> Self {
+    pub(crate) fn with_rows(mut self, rows: Vec<Item>) -> Self {
         self.rows = rows;
         self
     }
@@ -226,6 +227,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         )),
         Screen::Music => Page::rows(music(ui, m, tracks)),
         Screen::HomeMenu => home_menu(ui, m, tracks),
+        Screen::NowPlaying if ui.video_takeover(m) => Page::default(),
         Screen::NowPlaying if m.current().is_none() => Page::hero(
             "Nothing Playing",
             "Choose an album, artist or song to start listening.",
@@ -269,6 +271,8 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         | Screen::PlexTargets
         | Screen::PlexRemote
         | Screen::PlexSearch => plex::page(ui, m),
+        Screen::PlezyHosts | Screen::PlezyRemote => plezy::page(ui, m),
+        Screen::VideoOptions => crate::views_video_cast::options_page(ui, m),
         Screen::WebSetup => web_setup(ui),
         Screen::WifiSsh => wifi_ssh(ui),
         Screen::ImmichRoot | Screen::ImmichList | Screen::ImmichViewer | Screen::ImmichTargets => {

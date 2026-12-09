@@ -1,15 +1,16 @@
-//! Plex & Plezy Companion UI state and interactions.
+//! Plex Companion UI state and interactions, and the Plezy Remote state (`crate::plezy`).
 
 use crate::navidrome_browse::Load;
 use crate::{Action, AppModel, Effect, Screen, Ui};
 use reborn_core::video_cast::{
-    CastTarget, MediaItem, PlexRead, PlexRequest, RemoteState, TransportCommand,
+    CastTarget, MediaItem, PlexHomeUser, PlexRead, PlexRequest, PlezyHost, PlezyLink, RemoteState,
+    TransportCommand,
 };
 use std::collections::HashMap;
 
 const TICKS_PER_MS: u64 = 10_000;
 
-/// UI state for Plex browsing and Plex/Plezy Companion remote control.
+/// UI state for Plex browsing, Plex Companion remote control and Plezy Remote.
 #[derive(Default)]
 pub struct PlexState {
     pub signed_in: bool,
@@ -19,7 +20,21 @@ pub struct PlexState {
     pub entries: HashMap<String, Load<Vec<MediaItem>>>,
     pub items: HashMap<String, Load<MediaItem>>,
     pub scrub_mode: bool,
+    pub plezy_hosts: Vec<PlezyHost>,
+    pub plezy_link: PlezyLink,
+    pub plezy_host: Option<PlezyHost>,
+    /// The signed-in server's name, the active Home user and how the server is reached
+    /// ("Local", "Remote", "Relay", "Checking…", "Unreachable" or empty).
+    pub server_name: String,
+    pub user_title: String,
+    pub user_uuid: String,
+    pub reach: String,
+    /// The Switch User list; `None` until first asked for.
+    pub users: Option<Load<Vec<PlexHomeUser>>>,
 }
+
+/// The Switch User list's filter on `Screen::PlexList`.
+pub(crate) const USERS_KEY: &str = "users";
 
 pub(crate) fn read_key(read: &PlexRead) -> String {
     match read {
@@ -30,6 +45,7 @@ pub(crate) fn read_key(read: &PlexRead) -> String {
         PlexRead::Children(id) => format!("children:{id}"),
         PlexRead::Item(id) => format!("item:{id}"),
         PlexRead::Search(q) => format!("search:{q}"),
+        PlexRead::SearchIn { library, query } => format!("search:{library}:{query}"),
         PlexRead::Clients => "clients".into(),
     }
 }
@@ -60,6 +76,13 @@ impl PlexState {
                 self.items.insert(id.to_owned(), Load::Failed(why));
             }
         }
+    }
+
+    pub fn apply_users(&mut self, result: Result<Vec<PlexHomeUser>, String>) {
+        self.users = Some(match result {
+            Ok(list) => Load::Ready(list),
+            Err(why) => Load::Failed(why),
+        });
     }
 
     pub fn apply_clients(&mut self, result: Result<Vec<CastTarget>, String>) {
@@ -109,6 +132,19 @@ impl Ui {
                 Self::go(m, Screen::PlexTargets, "");
                 return self.plex_ask(PlexRead::Clients);
             }
+            "pz_open" => return self.plezy_open(m),
+            "px_reprobe" => return Effect::Plex(PlexRequest::Reprobe),
+            "px_users" => {
+                Self::go(m, Screen::PlexList, format!("{USERS_KEY}\u{1f}Switch User"));
+                self.plex.users = Some(Load::Loading);
+                return Effect::Plex(PlexRequest::Users);
+            }
+            "px_remote"
+                if self.cast_video.active
+                    && crate::video_player::is_video_target(&self.plex.remote.target_id) =>
+            {
+                return self.video_select(m, "vp_show");
+            }
             "px_remote" => {
                 Self::go(m, Screen::PlexRemote, "");
                 return Effect::None;
@@ -144,6 +180,9 @@ impl Ui {
                 }
             }
         }
+        if let Some(uuid) = key.strip_prefix("px_user:") {
+            return self.px_switch_user(uuid);
+        }
         if let Some(rest) = key.strip_prefix("px_lib:") {
             let (id, title) = rest.split_once('\u{1f}').unwrap_or((rest, "Library"));
             Self::go(m, Screen::PlexList, format!("lib:{id}\u{1f}{title}"));
@@ -172,6 +211,28 @@ impl Ui {
         Effect::None
     }
 
+    /// Switch to a Home user; a protected one first asks for its PIN on the keyboard.
+    fn px_switch_user(&mut self, uuid: &str) -> Effect {
+        let Some(Load::Ready(list)) = &self.plex.users else {
+            return Effect::None;
+        };
+        let Some(user) = list.iter().find(|u| u.uuid == uuid).cloned() else {
+            return Effect::None;
+        };
+        if user.protected {
+            let purpose = crate::keyboard::Purpose::PlexPin {
+                uuid: user.uuid,
+                name: user.title,
+            };
+            self.keyboard = Some(crate::keyboard::Keyboard::new(purpose, ""));
+            return Effect::None;
+        }
+        Effect::Plex(PlexRequest::SwitchUser {
+            uuid: user.uuid,
+            pin: None,
+        })
+    }
+
     fn px_cast(&mut self, m: &mut AppModel, item_id: &str, start_ms: u64) -> Effect {
         let Some(target) = self.plex.target.clone() else {
             self.flash("Pick a Cast Target first");
@@ -188,7 +249,16 @@ impl Ui {
             self.plex.remote.position_ticks = start_ms * TICKS_PER_MS;
             self.plex.remote.paused = false;
         }
-        Self::go(m, Screen::PlexRemote, "");
+        if crate::video_player::is_video_target(&target.id) {
+            let item = match self.plex.items.get(item_id) {
+                Some(Load::Ready(item)) => Some(item.clone()),
+                _ => None,
+            };
+            let service = reborn_core::video_player::VideoService::Plex;
+            self.start_video_cast(m, service, &target, item.as_ref(), item_id, start_ms);
+        } else {
+            Self::go(m, Screen::PlexRemote, "");
+        }
         Effect::Plex(PlexRequest::Cast {
             item_id: item_id.to_owned(),
             target_id: target.id,

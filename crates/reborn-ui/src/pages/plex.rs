@@ -1,4 +1,4 @@
-//! Plex & Plezy Companion pages: Root, List, Item, Targets, and Remote Control.
+//! Plex pages: Root, List, Item, Targets (Plex Companion), and Remote Control.
 
 use crate::navidrome_browse::Load;
 use crate::pages::Page;
@@ -21,21 +21,36 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
 }
 
 fn root(ui: &Ui) -> Page {
+    let plezy = row("Plezy Remote", "pz_open", "").with_kind(RowKind::Chevron);
     if !ui.plex.signed_in {
         return Page::hero(
             "Plex",
-            "Copy Plex.json to Internal Storage or the SD card to sign in.",
-        );
+            "Sign in with Plex in Web Setup, or copy Plex.json to Internal Storage.",
+        )
+        .with_rows(vec![plezy]);
     }
     let target_name = ui
         .plex
         .target
         .as_ref()
         .map_or("None selected", |t| t.name.as_str());
+    let server = if ui.plex.server_name.is_empty() {
+        "Server"
+    } else {
+        ui.plex.server_name.as_str()
+    };
+    let user = if ui.plex.user_title.is_empty() {
+        "Account owner"
+    } else {
+        ui.plex.user_title.as_str()
+    };
     let mut rows = vec![
         row("Continue Watching", "px_continue", "").with_kind(RowKind::Chevron),
         row("Libraries", "px_libraries", "").with_kind(RowKind::Chevron),
         row("Cast Target", "px_targets", target_name).with_kind(RowKind::Chevron),
+        plezy,
+        row("Switch User", "px_users", user).with_kind(RowKind::Chevron),
+        row(server, "px_reprobe", &ui.plex.reach),
     ];
     if ui.plex.remote.active {
         let state = if ui.plex.remote.paused {
@@ -58,6 +73,9 @@ fn root(ui: &Ui) -> Page {
 
 fn list(ui: &Ui, filter: &str) -> Page {
     let key = filter.split('\u{1f}').next().unwrap_or(filter);
+    if key == crate::plex::USERS_KEY {
+        return users(ui);
+    }
     match ui.plex.entries.get(key) {
         None | Some(Load::Loading) => Page::hero("Loading…", "Asking the Plex server."),
         Some(Load::Failed(why)) => Page::hero("Couldn't Reach Plex", why.clone()),
@@ -68,14 +86,32 @@ fn list(ui: &Ui, filter: &str) -> Page {
     }
 }
 
-fn media_row(item: &MediaItem) -> Item {
-    let row_key = match item.kind {
-        Some(MediaKind::Library) => format!("px_lib:{}\u{1f}{}", item.id, item.title),
-        Some(MediaKind::Series | MediaKind::Season) => {
-            format!("px_children:{}\u{1f}{}", item.id, item.title)
+fn users(ui: &Ui) -> Page {
+    match ui.plex.users.as_ref().unwrap_or(&Load::Loading) {
+        Load::Loading => Page::hero("Loading…", "Asking plex.tv for Plex Home users."),
+        Load::Failed(why) => Page::hero("Couldn't List Users", why.clone()),
+        Load::Ready(list) if list.is_empty() => {
+            Page::hero("No Plex Home", "This account has no other users.")
         }
-        _ => format!("px_item:{}\u{1f}{}", item.id, item.title),
-    };
+        Load::Ready(list) => Page::rows(
+            list.iter()
+                .map(|u| {
+                    let mut tags = Vec::new();
+                    if u.uuid == ui.plex.user_uuid || (ui.plex.user_uuid.is_empty() && u.admin) {
+                        tags.push("Active");
+                    }
+                    if u.protected {
+                        tags.push("PIN");
+                    }
+                    row(&u.title, format!("px_user:{}", u.uuid), tags.join(" · "))
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn media_row(item: &MediaItem) -> Item {
+    let row_key = media_key(item);
     let detail = if item.resume_ticks > 0 {
         format!("{} · {}", item.subtitle, item.resume_clock())
             .trim_start_matches(" · ")
@@ -125,11 +161,11 @@ fn item_page(ui: &Ui, filter: &str) -> Page {
 
 fn targets(ui: &Ui) -> Page {
     match &ui.plex.targets {
-        Load::Loading => Page::hero("Searching…", "Looking for Plex & Plezy Companion players."),
+        Load::Loading => Page::hero("Searching…", "Looking for Plex Companion players."),
         Load::Failed(why) => Page::hero("Couldn't List Targets", why.clone()),
         Load::Ready(list) if list.is_empty() => Page::hero(
             "No Active Players",
-            "Open Plex or Plezy on your TV, Apple TV, or desktop, then try again.",
+            "Open Plex on your TV, Apple TV, or desktop, then try again. For Plezy, use Plezy Remote.",
         ),
         Load::Ready(list) => {
             let current = ui.plex.target.as_ref().map(|t| t.id.as_str());
@@ -183,4 +219,15 @@ fn remote(ui: &Ui) -> Page {
         row("Stop Casting", "px_stop", &r.target_name),
     ];
     Page::hero(&r.title, format!("{} · {}", r.target_name, r.subtitle)).with_rows(rows)
+}
+
+/// The key that opens an item as browsing does: a library, its children or the item.
+pub(crate) fn media_key(item: &MediaItem) -> String {
+    match item.kind {
+        Some(MediaKind::Library) => format!("px_lib:{}\u{1f}{}", item.id, item.title),
+        Some(MediaKind::Series | MediaKind::Season) => {
+            format!("px_children:{}\u{1f}{}", item.id, item.title)
+        }
+        _ => format!("px_item:{}\u{1f}{}", item.id, item.title),
+    }
 }

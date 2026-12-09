@@ -91,6 +91,8 @@ pub(crate) struct VideoCast {
     paused: bool,
     /// Content type of the last chromecast load, for failure logs.
     content_type: String,
+    /// Playback rate to set once the receiver reports the new load (a load resets it).
+    pending_rate: Option<f32>,
 }
 
 impl VideoCast {
@@ -123,6 +125,7 @@ impl VideoCast {
             position_ms: 0,
             paused: false,
             content_type: String::new(),
+            pending_rate: None,
         }
     }
 }
@@ -314,6 +317,7 @@ impl Runtime {
         };
         let addr = SocketAddr::new(std::net::IpAddr::V4(dev.address), dev.port);
         let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
+        self.video_cast.pending_rate = None;
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
@@ -381,6 +385,7 @@ impl Runtime {
             .video_cast
             .requests
             .send(Request::Close { stop_app: true });
+        self.video_cast.pending_rate = None;
         self.video_cast.epoch += 1;
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
@@ -511,6 +516,48 @@ impl Runtime {
         }
     }
 
+    /// Chromecast playback speed (`percent` of normal), best effort: not every receiver app
+    /// honours it.
+    pub(crate) fn video_cast_rate(&mut self, percent: u16) {
+        if self
+            .video_cast
+            .active_target
+            .as_deref()
+            .is_some_and(|id| id.starts_with("cc:"))
+        {
+            let rate = f32::from(percent) / 100.0;
+            let _ = self.video_cast.requests.send(Request::Rate(rate));
+        }
+    }
+
+    /// Set the speed again when the receiver reports the load just sent.
+    pub(crate) fn video_cast_rate_after_load(&mut self, percent: u16) {
+        self.video_cast.pending_rate = Some(f32::from(percent) / 100.0);
+    }
+
+    /// The source being reported on (its duration may arrive late).
+    pub(crate) fn video_cast_source_mut(&mut self) -> Option<&mut VideoSource> {
+        self.video_cast.source.as_mut()
+    }
+
+    /// Report the position to the server now (before another video takes the reports).
+    pub(crate) fn video_cast_report_now(&mut self) {
+        let pos_ms = self.video_cast.position_ms;
+        let paused = self.video_cast.paused;
+        match self.video_cast.source.clone() {
+            Some(VideoSource::Jellyfin { item_id }) => {
+                self.jellyfin_report_progress(&item_id, pos_ms * TICKS_PER_MS, paused);
+            }
+            Some(VideoSource::Plex {
+                item_id,
+                duration_ms,
+            }) => {
+                self.plex_report_progress(&item_id, pos_ms, duration_ms, paused);
+            }
+            Some(VideoSource::Photo) | None => {}
+        }
+    }
+
     pub(crate) fn video_cast_tick(&mut self) {
         let mut changed = false;
         while let Ok(reply) = self.video_cast.replies.try_recv() {
@@ -519,6 +566,9 @@ impl Runtime {
             }
             match reply.event {
                 Event::Status(st) => {
+                    if let Some(rate) = self.video_cast.pending_rate.take() {
+                        let _ = self.video_cast.requests.send(Request::Rate(rate));
+                    }
                     self.video_cast.position_ms = st.position_ms;
                     self.video_cast.paused = st.state == PlayerState::Paused;
                     self.sync_remote_ui(
@@ -535,9 +585,19 @@ impl Runtime {
                         Some(VideoSource::Plex { .. }) => self.ui.plex.remote.volume = pct,
                         Some(VideoSource::Photo) | None => {}
                     }
+                    if self.ui.cast_video.active {
+                        self.ui.cast_video.volume = pct;
+                    }
                     changed = true;
                 }
-                Event::Ended { .. } | Event::Lost(_) => {
+                Event::Ended { .. } => {
+                    self.video_cast_report_now();
+                    if !self.video_cast_finished() {
+                        self.clear_remote_ui();
+                    }
+                    changed = true;
+                }
+                Event::Lost(_) => {
                     self.clear_remote_ui();
                     changed = true;
                 }
@@ -610,24 +670,19 @@ impl Runtime {
             && self.video_cast.last_report.elapsed() >= PROGRESS_REPORT_INTERVAL
         {
             self.video_cast.last_report = Instant::now();
-            let pos_ms = self.video_cast.position_ms;
-            let paused = self.video_cast.paused;
-            match self.video_cast.source.clone() {
-                Some(VideoSource::Jellyfin { item_id }) => {
-                    self.jellyfin_report_progress(&item_id, pos_ms * TICKS_PER_MS, paused);
-                }
-                Some(VideoSource::Plex {
-                    item_id,
-                    duration_ms,
-                }) => {
-                    self.plex_report_progress(&item_id, pos_ms, duration_ms, paused);
-                }
-                Some(VideoSource::Photo) | None => {}
-            }
+            self.video_cast_report_now();
         }
     }
 
     fn sync_remote_ui(&mut self, pos_ticks: u64, dur_ticks: Option<u64>, paused: bool) {
+        if self.ui.cast_video.active {
+            let v = &mut self.ui.cast_video;
+            v.position_ms = pos_ticks / TICKS_PER_MS;
+            if let Some(d) = dur_ticks.filter(|d| *d > 0) {
+                v.duration_ms = d / TICKS_PER_MS;
+            }
+            v.paused = paused;
+        }
         match &self.video_cast.source {
             Some(VideoSource::Jellyfin { .. }) => {
                 self.ui.jf.remote.position_ticks = pos_ticks;
@@ -652,6 +707,9 @@ impl Runtime {
             Some(VideoSource::Jellyfin { .. }) => self.ui.jf.remote.active = false,
             Some(VideoSource::Plex { .. }) => self.ui.plex.remote.active = false,
             Some(VideoSource::Photo) | None => {}
+        }
+        if self.video_cast.source.is_some() {
+            self.ui.cast_video.active = false;
         }
         self.video_cast.active_target = None;
         self.video_cast.source = None;

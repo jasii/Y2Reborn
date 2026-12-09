@@ -35,6 +35,7 @@ pub mod navidrome_stream;
 pub mod navidrome_sync;
 pub mod playlists;
 pub mod plex;
+pub mod plezy_remote;
 pub mod power;
 pub mod radio;
 mod radiod;

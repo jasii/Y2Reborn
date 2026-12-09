@@ -44,59 +44,111 @@ const HEADING: &str = "heading:";
 /// Results each section shows on the whole search page; See All shows the rest.
 pub const SECTION_PREVIEW: usize = 4;
 
+/// A Jellyfin or Plex library the search can be narrowed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchLibrary {
+    pub id: String,
+    pub name: String,
+}
+
+/// The sources the search can query now, as the filter offers them.
+#[derive(Clone, Debug, Default)]
+pub struct SearchSources {
+    pub navidrome: bool,
+    pub abs: bool,
+    /// Signed in to Jellyfin: its libraries, as far as they are known.
+    pub jellyfin: Option<Vec<SearchLibrary>>,
+    /// Signed in to Plex: its libraries, as far as they are known.
+    pub plex: Option<Vec<SearchLibrary>>,
+}
+
 /// Which libraries the built-in Search queries.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SearchFilter {
     #[default]
     All,
     Local,
     Navidrome,
     Audiobookshelf,
+    /// Jellyfin: every library, or one.
+    Jellyfin(Option<SearchLibrary>),
+    /// Plex: every library, or one.
+    Plex(Option<SearchLibrary>),
 }
 
 impl SearchFilter {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::All => "All",
-            Self::Local => "Local",
-            Self::Navidrome => "Navidrome",
-            Self::Audiobookshelf => "Audiobookshelf",
+            Self::All => "All".into(),
+            Self::Local => "Local".into(),
+            Self::Navidrome => "Navidrome".into(),
+            Self::Audiobookshelf => "Audiobookshelf".into(),
+            Self::Jellyfin(None) => "Jellyfin".into(),
+            Self::Plex(None) => "Plex".into(),
+            Self::Jellyfin(Some(lib)) => format!("Jellyfin · {}", lib.name),
+            Self::Plex(Some(lib)) => format!("Plex · {}", lib.name),
         }
     }
 
-    pub fn next(self, navidrome_online: bool, abs_online: bool) -> Self {
-        match self {
-            Self::All => Self::Local,
-            Self::Local => {
-                if navidrome_online {
-                    Self::Navidrome
-                } else if abs_online {
-                    Self::Audiobookshelf
-                } else {
-                    Self::All
-                }
-            }
-            Self::Navidrome => {
-                if abs_online {
-                    Self::Audiobookshelf
-                } else {
-                    Self::All
-                }
-            }
-            Self::Audiobookshelf => Self::All,
+    /// Every filter the sources offer, in the order Filter steps through them.
+    pub fn options(sources: &SearchSources) -> Vec<Self> {
+        let mut out = vec![Self::All, Self::Local];
+        if sources.navidrome {
+            out.push(Self::Navidrome);
         }
+        if sources.abs {
+            out.push(Self::Audiobookshelf);
+        }
+        if let Some(libs) = &sources.jellyfin {
+            out.push(Self::Jellyfin(None));
+            out.extend(libs.iter().cloned().map(|l| Self::Jellyfin(Some(l))));
+        }
+        if let Some(libs) = &sources.plex {
+            out.push(Self::Plex(None));
+            out.extend(libs.iter().cloned().map(|l| Self::Plex(Some(l))));
+        }
+        out
     }
 
-    pub fn includes_local(self) -> bool {
+    /// The filter after this one; past the last, or when this one is gone, All.
+    pub fn next(&self, sources: &SearchSources) -> Self {
+        let options = Self::options(sources);
+        options
+            .iter()
+            .position(|o| o == self)
+            .and_then(|i| options.get(i + 1))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn includes_local(&self) -> bool {
         matches!(self, Self::All | Self::Local)
     }
 
-    pub fn includes_navidrome(self) -> bool {
+    pub fn includes_navidrome(&self) -> bool {
         matches!(self, Self::All | Self::Navidrome)
     }
 
-    pub fn includes_abs(self) -> bool {
+    pub fn includes_abs(&self) -> bool {
         matches!(self, Self::All | Self::Audiobookshelf)
+    }
+
+    /// Whether Jellyfin is searched and in which library (`Some(None)`: all of them).
+    pub fn jellyfin_scope(&self) -> Option<Option<&str>> {
+        match self {
+            Self::All => Some(None),
+            Self::Jellyfin(lib) => Some(lib.as_ref().map(|l| l.id.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether Plex is searched and in which library (`Some(None)`: all of them).
+    pub fn plex_scope(&self) -> Option<Option<&str>> {
+        match self {
+            Self::All => Some(None),
+            Self::Plex(lib) => Some(lib.as_ref().map(|l| l.id.as_str())),
+            _ => None,
+        }
     }
 }
 

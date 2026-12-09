@@ -138,7 +138,7 @@ impl Ui {
             } else {
                 Vec::new()
             };
-            c.set_search_remote(self.search_filter, sections);
+            c.set_search_remote(self.search_filter.clone(), sections);
         }
         c.ensure(m, tracks);
     }
@@ -350,7 +350,12 @@ impl Ui {
 
     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
         if m.screen == Screen::NowPlaying {
-            return self.playing_rows(m, tracks);
+            let mut rows = self.playing_rows(m, tracks);
+            if self.cast_video.active {
+                let label = format!("Video on {}", self.cast_video.target_name);
+                rows.insert(0, Item::new(label, "vp_show"));
+            }
+            return rows;
         }
         let selected_key = m.navigation.context_key.clone().or_else(|| {
             m.navigation

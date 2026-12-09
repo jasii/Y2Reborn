@@ -219,6 +219,17 @@ pub fn transport(kind: &str, request: u64, media_session: i64) -> String {
     json!({"type": kind, "requestId": request, "mediaSessionId": media_session}).to_string()
 }
 
+/// The media session's playback speed (1.0 normal).
+pub fn set_playback_rate(request: u64, media_session: i64, rate: f64) -> String {
+    json!({
+        "type": "SET_PLAYBACK_RATE",
+        "requestId": request,
+        "mediaSessionId": media_session,
+        "playbackRate": rate,
+    })
+    .to_string()
+}
+
 pub fn seek(request: u64, media_session: i64, to_ms: u64) -> String {
     json!({
         "type": "SEEK",

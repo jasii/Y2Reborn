@@ -341,6 +341,7 @@ pub(crate) fn run() -> Result<(), String> {
         jellyfin: jellyfin::Jellyfin::load(&root),
         plex: plex::Plex::load(&root),
         video_cast: video_cast::VideoCast::new(),
+        video_player: video_player::VideoPlayerWork::new(),
         web_setup: web_setup::WebSetup::default(),
         immich: immich::Immich::load(&root),
         cast: cast::Cast::load(&root),
@@ -1036,6 +1037,19 @@ impl MainLoop {
                         }
                         continue;
                     }
+                    // A cast video's poster: fetched from its Plex or Jellyfin server.
+                    if let Some(what) = url.strip_prefix(reborn_ui::views_video_cast::POSTER_PREFIX)
+                    {
+                        let clients = (rt.plex.client(), rt.jellyfin.client());
+                        if let Some(file) = rt.video_player.poster(&cache, key, what, clients) {
+                            jobs.push(artwork::Job {
+                                thumb: key,
+                                art: artwork::Art::Logo(file),
+                                cache: cache.clone(),
+                            });
+                        }
+                        continue;
+                    }
                     // An Immich thumbnail: fetched through the Immich worker.
                     if let Some(asset_id) = url.strip_prefix(reborn_ui::immich::COVER_PREFIX) {
                         let online = rt.ui.wifi.status != reborn_ui::WifiStatus::Disconnected;
@@ -1707,6 +1721,7 @@ impl MainLoop {
         rt.jellyfin_tick();
         rt.plex_tick();
         rt.video_cast_tick();
+        rt.video_player_tick();
         rt.web_setup_tick();
         rt.immich_tick();
         rt.abs_play_tick();

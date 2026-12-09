@@ -104,6 +104,17 @@ impl Ui {
                 return effect;
             }
         }
+        if m.screen == Screen::NowPlaying && m.navigation.modal.is_none() && self.video_takeover(m)
+        {
+            if let Some(effect) = self.video_player_action(m, action) {
+                return effect;
+            }
+        }
+        if m.screen == Screen::PlezyRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.plezy_remote_action(m, action) {
+                return effect;
+            }
+        }
         if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
             if let Some(effect) = self.immich_viewer_action(action) {
                 return effect;
@@ -202,6 +213,17 @@ impl Ui {
                 return effect;
             }
         }
+        if m.screen == Screen::NowPlaying && m.navigation.modal.is_none() && self.video_takeover(m)
+        {
+            if let Some(effect) = self.video_player_action(m, action) {
+                return effect;
+            }
+        }
+        if m.screen == Screen::PlezyRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.plezy_remote_action(m, action) {
+                return effect;
+            }
+        }
         if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
             if let Some(effect) = self.immich_viewer_action(action) {
                 return effect;
@@ -250,6 +272,10 @@ impl Ui {
         if m.navigation.modal.is_some() {
             return self.modal_action(m, tracks);
         }
+        if m.screen == Screen::NowPlaying && self.video_takeover(m) {
+            Self::go(m, Screen::VideoOptions, "");
+            return Effect::None;
+        }
         if m.screen == Screen::NowPlaying && m.current().is_some() {
             // Select on Now Playing opens its options; the wheel is volume
             // (or seeks: Customize > Now Playing Wheel).
@@ -288,6 +314,10 @@ impl Ui {
         }
         if m.screen == Screen::HomeMenu {
             self.start_home_move(m);
+            return;
+        }
+        if m.screen == Screen::NowPlaying && self.video_takeover(m) {
+            Self::go(m, Screen::VideoOptions, "");
             return;
         }
         if m.screen == Screen::NowPlaying {
@@ -645,6 +675,12 @@ impl Ui {
         ) {
             return self.plex_select(m, key);
         }
+        if m.screen == Screen::VideoOptions || key.starts_with("vp_") {
+            return self.video_select(m, key);
+        }
+        if matches!(m.screen, Screen::PlezyHosts | Screen::PlezyRemote) {
+            return self.plezy_select(m, key);
+        }
         if matches!(
             m.screen,
             Screen::ImmichRoot | Screen::ImmichList | Screen::ImmichViewer | Screen::ImmichTargets
@@ -925,16 +961,15 @@ impl Ui {
             }
             // See All: that section alone, Back returns (#44).
             Screen::Search if key == catalog::SEARCH_FILTER => {
-                let online = self.is_online();
-                let nd_on = online && self.navidrome.signed_in;
-                let abs_on = online && self.abs.library().is_some();
-                self.search_filter = self.search_filter.next(nd_on, abs_on);
+                self.search_filter = self.search_filter.next(&self.search_sources());
                 let (query, _) = catalog::search_parts(&m.navigation.filter);
                 let query = query.to_owned();
                 return self.search_remote(&query, 1);
             }
             Screen::Search if key.starts_with("nd_") => return self.navidrome_select(m, key),
             Screen::Search if key.starts_with("abs_") => return self.abs_select(m, key),
+            Screen::Search if key.starts_with("jf_") => return self.jellyfin_select(m, key),
+            Screen::Search if key.starts_with("px_") => return self.plex_select(m, key),
             Screen::Search if key.starts_with(catalog::SEARCH_SEE_ALL) => {
                 let (query, _) = catalog::search_parts(&m.navigation.filter);
                 let section = &key[catalog::SEARCH_SEE_ALL.len()..];
