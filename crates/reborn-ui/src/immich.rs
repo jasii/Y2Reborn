@@ -30,6 +30,9 @@ pub struct SlideshowState {
 pub struct ImmichState {
     pub signed_in: bool,
     pub target: Option<CastTarget>,
+    /// True once the user explicitly picks "This Y2" or a cast device, so discovery won't
+    /// override their choice.
+    pub target_chosen: bool,
     pub targets: Load<Vec<CastTarget>>,
     pub albums: Load<Vec<ImmichAlbum>>,
     pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
@@ -41,6 +44,7 @@ impl Default for ImmichState {
         Self {
             signed_in: false,
             target: None,
+            target_chosen: false,
             targets: Load::Loading,
             albums: Load::Loading,
             lists: HashMap::new(),
@@ -80,7 +84,7 @@ impl ImmichState {
     pub fn apply_targets(&mut self, result: Result<Vec<CastTarget>, String>) {
         match result {
             Ok(list) => {
-                if self.target.is_none() {
+                if !self.target_chosen && self.target.is_none() {
                     self.target = list.first().cloned();
                 }
                 self.targets = Load::Ready(list);
@@ -188,6 +192,7 @@ impl Ui {
             }
             "im_target_clear" => {
                 self.immich.target = None;
+                self.immich.target_chosen = true;
                 Self::back(m);
                 return Effect::None;
             }
@@ -197,6 +202,7 @@ impl Ui {
             if let Load::Ready(list) = &self.immich.targets {
                 if let Some(t) = list.iter().find(|t| t.id == id).cloned() {
                     self.immich.target = Some(t);
+                    self.immich.target_chosen = true;
                     Self::back(m);
                     return Effect::None;
                 }
@@ -259,12 +265,14 @@ impl Ui {
     }
 
     fn cast_immich_video(&mut self, m: &mut AppModel, asset: &ImmichAsset) -> Effect {
-        let Some(target) = self.immich.target.clone() else {
-            self.flash("Choose a device first");
-            Self::go(m, Screen::ImmichTargets, "");
-            return Effect::None;
-        };
         self.immich.slideshow.active = false;
+        let Some(target) = self.immich.target.clone() else {
+            self.flash("Loading video…");
+            return Effect::Immich(ImmichRequest::PlayLocalVideo {
+                asset_id: asset.id.clone(),
+                title: asset.title.clone(),
+            });
+        };
         self.flash(if m.settings.immich_cast_mode == ImmichCastMode::Relay {
             "Casting video (may stutter on weak Wi-Fi)"
         } else {
@@ -283,10 +291,9 @@ impl Ui {
         assets: Vec<ImmichAsset>,
         start_index: usize,
     ) -> Effect {
-        let Some(target) = self.immich.target.clone() else {
-            self.flash("Choose a device first");
-            Self::go(m, Screen::ImmichTargets, "");
-            return Effect::None;
+        let (target_name, target_id) = match &self.immich.target {
+            Some(t) => (t.name.clone(), t.id.clone()),
+            None => ("This Y2".to_owned(), String::new()),
         };
         let interval_secs = if self.immich.slideshow.interval_secs == 0 {
             10
@@ -298,15 +305,15 @@ impl Ui {
             paused: false,
             assets: assets.clone(),
             index: start_index.min(assets.len().saturating_sub(1)),
-            target_name: target.name,
-            target_id: target.id.clone(),
+            target_name,
+            target_id: target_id.clone(),
             interval_secs,
         };
         Self::go(m, Screen::ImmichViewer, "");
         Effect::Immich(ImmichRequest::StartSlideshow {
             assets,
             start_index,
-            target_id: target.id,
+            target_id,
             interval_secs,
         })
     }
@@ -334,8 +341,10 @@ mod tests {
     #[test]
     fn casting_mode_toggles_between_relay_and_direct_and_videos_cast_individually() {
         let mut ui = Ui::default();
-        let mut m = AppModel::default();
-        m.screen = Screen::ImmichRoot;
+        let mut m = AppModel {
+            screen: Screen::ImmichRoot,
+            ..Default::default()
+        };
         ui.immich.signed_in = true;
         ui.immich.target = Some(CastTarget {
             id: "cc:living".into(),
@@ -380,8 +389,10 @@ mod tests {
     #[test]
     fn charging_screensaver_requires_album_selection_and_toggles_order() {
         let mut ui = Ui::default();
-        let mut m = AppModel::default();
-        m.screen = Screen::ImmichRoot;
+        let mut m = AppModel {
+            screen: Screen::ImmichRoot,
+            ..Default::default()
+        };
         ui.immich.signed_in = true;
         assert!(!m.settings.immich_charging_screensaver);
 
@@ -435,5 +446,49 @@ mod tests {
             }
         );
         assert!(!m.settings.immich_charging_screensaver);
+    }
+
+    #[test]
+    fn photos_and_videos_can_be_viewed_on_device_without_a_cast_target() {
+        let mut ui = Ui::default();
+        let mut m = AppModel::default();
+        ui.immich.signed_in = true;
+        ui.immich.apply_assets(
+            "recent",
+            Ok(vec![ImmichAsset {
+                id: "p1".into(),
+                title: "Photo".into(),
+                date: "2026-06-01".into(),
+                is_favorite: false,
+                is_video: false,
+            }]),
+        );
+        let eff = ui.immich_select(&mut m, "im_photo:recent\u{1f}0");
+        assert_eq!(m.screen, Screen::ImmichViewer);
+        assert_eq!(ui.immich.slideshow.target_name, "This Y2");
+        assert!(matches!(
+            eff,
+            Effect::Immich(ImmichRequest::StartSlideshow { ref target_id, .. })
+                if target_id.is_empty()
+        ));
+
+        ui.immich.apply_assets(
+            "videos",
+            Ok(vec![ImmichAsset {
+                id: "v1".into(),
+                title: "Clip".into(),
+                date: "2026-06-01".into(),
+                is_favorite: false,
+                is_video: true,
+            }]),
+        );
+        let eff = ui.immich_select(&mut m, "im_photo:videos\u{1f}0");
+        assert_eq!(
+            eff,
+            Effect::Immich(ImmichRequest::PlayLocalVideo {
+                asset_id: "v1".into(),
+                title: "Clip".into(),
+            })
+        );
     }
 }

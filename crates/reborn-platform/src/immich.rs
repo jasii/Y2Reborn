@@ -288,6 +288,43 @@ impl Client {
                 .with_headers(vec![format!("x-api-key: {}", self.api_key)]),
         }
     }
+
+    /// Download `/api/assets/<id>/video/playback` to `dest` for local playback on the Y2.
+    pub fn download_video(&self, asset_id: &str, dest: &Path) -> Result<u64, Error> {
+        let path = format!("/api/assets/{}/video/playback", encode_component(asset_id));
+        let headers = self
+            .net
+            .with_headers(vec![format!("x-api-key: {}", self.api_key)]);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut last_err = Error::Network("no Immich URL".into());
+        for base in self.net.bases() {
+            let url = format!("{base}{path}");
+            let mut config = subsonic::config_line("url", &url);
+            for h in &headers {
+                config.push_str(&subsonic::config_line("header", h));
+            }
+            match subsonic::download_with_config(&self.curl, &config, dest, &cancel, &mut |_| {}) {
+                Ok(bytes) => {
+                    self.net.good(&base);
+                    return Ok(bytes);
+                }
+                Err(e) => {
+                    let retry = matches!(
+                        e,
+                        subsonic::Error::Dns
+                            | subsonic::Error::Connect
+                            | subsonic::Error::Timeout
+                            | subsonic::Error::Tls
+                    );
+                    last_err = Error::Network(e.to_string());
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
 }
 
 /// Upstream video details for [`PhotoHost`] relay mode (never logged: carries `x-api-key`).

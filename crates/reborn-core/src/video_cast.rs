@@ -474,6 +474,10 @@ pub enum ImmichRequest {
         title: String,
         target_id: String,
     },
+    PlayLocalVideo {
+        asset_id: String,
+        title: String,
+    },
     StartSlideshow {
         assets: Vec<ImmichAsset>,
         start_index: usize,
