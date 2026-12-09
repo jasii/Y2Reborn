@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 pub const IMPORT_FILE: &str = "Immich.json";
 pub const STATE_FILE: &str = "state/immich.json";
+/// Album photos are searched this many at a time, up to `ALBUM_PAGES` pages.
+const ALBUM_PAGE: u32 = 250;
+const ALBUM_PAGES: u32 = 8;
 const TIMEOUT_SECONDS: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,17 +142,39 @@ impl Client {
             .collect())
     }
 
+    /// An album's photos. Immich 2+ no longer lists them in `GET /api/albums/{id}`, so they are
+    /// searched by album, a page at a time; an older server's inline list is used when present.
     pub fn album_assets(&self, album_id: &str) -> Result<Vec<ImmichAsset>, Error> {
         let path = format!("/api/albums/{}", encode_component(album_id));
         let raw = self.send_raw("GET", &path, None, subsonic::JSON_MAX_BYTES)?;
         let record: AlbumDetailRecord =
             serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(record
-            .assets
-            .into_iter()
-            .filter(|a| a.asset_type.eq_ignore_ascii_case("IMAGE"))
-            .map(AssetRecord::into_asset)
-            .collect())
+        if !record.assets.is_empty() {
+            return Ok(record
+                .assets
+                .into_iter()
+                .filter(|a| a.asset_type.eq_ignore_ascii_case("IMAGE"))
+                .map(AssetRecord::into_asset)
+                .collect());
+        }
+        let mut photos = Vec::new();
+        for page in 1..=ALBUM_PAGES {
+            let body = serde_json::json!({
+                "albumIds": [album_id],
+                "type": "IMAGE",
+                "size": ALBUM_PAGE,
+                "page": page,
+                "withExif": false,
+            })
+            .to_string();
+            let batch = self.search_metadata(&body)?;
+            let last = batch.len() < ALBUM_PAGE as usize;
+            photos.extend(batch);
+            if last {
+                break;
+            }
+        }
+        Ok(photos)
     }
 
     pub fn recent_photos(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
@@ -381,7 +406,7 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
-pub fn import_if_present(root: &Path) -> Result<Option<Credentials>, Error> {
+pub fn import_if_present(root: &Path, state: &Path) -> Result<Option<Credentials>, Error> {
     let Some(file) = find_import_file(root) else {
         return Ok(None);
     };
@@ -393,7 +418,7 @@ pub fn import_if_present(root: &Path) -> Result<Option<Credentials>, Error> {
         alt_url: spec.alt_url.as_deref().map(trim_slash),
         api_key: spec.api_key,
     };
-    save_credentials(root, &creds)?;
+    save_credentials(state, &creds)?;
     let _ = fs::remove_file(&file);
     Ok(Some(creds))
 }
@@ -465,5 +490,28 @@ mod tests {
         };
         let got = client.send_raw("GET", "/api/x", None, 4096);
         assert_eq!(got, Err(Error::BadResponse("reply too large".into())));
+    }
+
+    #[test]
+    fn an_album_without_inline_assets_is_searched_by_album() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("immich-album");
+        let script = fake_curl(
+            &dir,
+            r#"req="$(cat) $*"
+case "$req" in
+  *search*) printf '{"assets":{"items":[{"id":"p1","type":"IMAGE",'
+    printf '"originalFileName":"A.JPG"}]}}\n200' ;;
+  *) printf '{"id":"al","albumName":"Trip","assetCount":1}\n200' ;;
+esac"#,
+        );
+        let client = Client {
+            bases: vec!["http://im:2283".into()],
+            api_key: "k".into(),
+            curl: script,
+        };
+        let photos = client.album_assets("al").expect("album");
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].id, "p1");
     }
 }

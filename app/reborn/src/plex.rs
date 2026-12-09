@@ -185,7 +185,7 @@ impl Runtime {
     }
 
     pub(crate) fn plex_import(&mut self, root: &Path) {
-        match plex::import_if_present(root, "curl") {
+        match plex::import_if_present(root, &self.root, "curl") {
             Ok(Some(creds)) => {
                 self.plex.client = Client::from_credentials(&creds).ok();
                 self.plex.creds = Some(creds);

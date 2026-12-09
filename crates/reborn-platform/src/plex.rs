@@ -800,7 +800,11 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
-pub fn import_if_present(root: &Path, curl: &str) -> Result<Option<Credentials>, Error> {
+pub fn import_if_present(
+    root: &Path,
+    state: &Path,
+    curl: &str,
+) -> Result<Option<Credentials>, Error> {
     let Some(file) = find_import_file(root) else {
         return Ok(None);
     };
@@ -814,7 +818,7 @@ pub fn import_if_present(root: &Path, curl: &str) -> Result<Option<Credentials>,
         token: spec.token,
         machine_id,
     };
-    save_credentials(root, &creds)?;
+    save_credentials(state, &creds)?;
     let _ = fs::remove_file(&file);
     Ok(Some(creds))
 }

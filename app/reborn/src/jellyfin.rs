@@ -202,7 +202,7 @@ impl Runtime {
     }
 
     pub(crate) fn jellyfin_import(&mut self, root: &Path) {
-        match jellyfin::import_if_present(root, "curl") {
+        match jellyfin::import_if_present(root, &self.root, "curl") {
             Ok(Some(creds)) => {
                 self.jellyfin.client = Client::from_credentials(&creds).ok();
                 self.jellyfin.creds = Some(creds);

@@ -1,11 +1,60 @@
 //! Built-in HTTPS Web Setup controller in `app/reborn`.
 
 use crate::Runtime;
-use reborn_platform::web_setup::{Server, Service, ServiceStatus, WebSetupEvent, DEFAULT_PORT};
+use reborn_core::RadioScan;
+use reborn_platform::web_setup::{
+    Server, Service, ServiceStatus, WebSetupEvent, WifiJoinState, WifiNetwork, WifiSnapshot,
+    DEFAULT_PORT,
+};
+use reborn_platform::wifi::{self, JoinOutcome};
 
 #[derive(Default)]
 pub(crate) struct WebSetup {
     server: Option<Server>,
+    /// Last Wi-Fi snapshot handed to the server, to push only on change.
+    last_wifi: Option<WifiSnapshot>,
+}
+
+fn wifi_snapshot(s: &wifi::Status) -> WifiSnapshot {
+    let mut best: Vec<WifiNetwork> = Vec::new();
+    for n in s.networks.iter().filter(|n| !n.ssid.is_empty()) {
+        let needs = n.password_required();
+        let net = WifiNetwork {
+            ssid: n.ssid.clone(),
+            signal: n.signal,
+            security: match needs {
+                Some(true) => "psk",
+                Some(false) => "open",
+                None => "unsupported",
+            }
+            .into(),
+            saved: n.saved_id.is_some(),
+            supported: needs.is_some(),
+            needs_password: needs == Some(true),
+        };
+        match best.iter_mut().find(|b| b.ssid == net.ssid) {
+            Some(old) if old.signal >= net.signal => {}
+            Some(old) => *old = net,
+            None => best.push(net),
+        }
+    }
+    best.sort_by_key(|n| std::cmp::Reverse(n.signal));
+    WifiSnapshot {
+        connected_ssid: s.ssid.clone(),
+        networks: best,
+        scanning: matches!(s.scan, RadioScan::Starting | RadioScan::Scanning),
+        join: s.join.as_ref().map(|j| WifiJoinState {
+            ssid: j.ssid.clone(),
+            outcome: match j.outcome {
+                JoinOutcome::Checking => "checking",
+                JoinOutcome::Joined => "joined",
+                JoinOutcome::WrongPassword => "wrong_password",
+                JoinOutcome::NotFound => "not_found",
+                JoinOutcome::Failed => "failed",
+            }
+            .into(),
+        }),
+    }
 }
 
 impl WebSetup {
@@ -42,6 +91,8 @@ impl Runtime {
                 self.ui.web_setup.saved = 0;
                 self.ui.web_setup.error = None;
                 self.web_setup.server = Some(server);
+                self.web_setup.last_wifi = None;
+                self.web_setup_push_wifi();
             }
             Err(why) => {
                 self.ui.web_setup.error = Some(why.clone());
@@ -60,7 +111,41 @@ impl Runtime {
         self.dirty.mark_both();
     }
 
+    /// Pushes the Wi-Fi state to the page when it changed since the last push.
+    pub(crate) fn web_setup_push_wifi(&mut self) {
+        let Some(server) = &self.web_setup.server else {
+            return;
+        };
+        let snap = wifi_snapshot(&self.wifi_state);
+        if self.web_setup.last_wifi.as_ref() != Some(&snap) {
+            server.update_wifi(snap.clone());
+            self.web_setup.last_wifi = Some(snap);
+        }
+    }
+
+    fn web_setup_wifi_join(&mut self, ssid: String, password: String, hidden: bool) {
+        let saved = self
+            .wifi_state
+            .networks
+            .iter()
+            .find(|n| n.ssid == ssid)
+            .and_then(|n| n.saved_id);
+        let command = match saved {
+            Some(id) if password.is_empty() => wifi::Command::Saved(id),
+            _ => wifi::Command::Connect {
+                ssid: ssid.clone(),
+                password,
+                hidden,
+            },
+        };
+        match self.wifi.as_ref().map(|w| w.commands.try_send(command)) {
+            Some(Ok(())) => self.ui.flash(format!("Joining {ssid}...")),
+            _ => self.ui.flash("Wi-Fi unavailable"),
+        }
+    }
+
     pub(crate) fn web_setup_tick(&mut self) {
+        self.web_setup_push_wifi();
         let mut events = Vec::new();
         if let Some(server) = &self.web_setup.server {
             while let Ok(ev) = server.events.try_recv() {
@@ -73,6 +158,20 @@ impl Runtime {
         let import_root = self.model.settings.music_directory.clone();
         for ev in events {
             match ev {
+                WebSetupEvent::WifiScan => {
+                    let sent = self
+                        .wifi
+                        .as_ref()
+                        .map(|w| w.commands.try_send(wifi::Command::Scan));
+                    if !matches!(sent, Some(Ok(()))) {
+                        self.ui.flash("Wi-Fi unavailable");
+                    }
+                }
+                WebSetupEvent::WifiJoin {
+                    ssid,
+                    password,
+                    hidden,
+                } => self.web_setup_wifi_join(ssid, password, hidden),
                 WebSetupEvent::Saved(svc) => {
                     self.ui.web_setup.saved += 1;
                     match svc {

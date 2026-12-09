@@ -104,6 +104,14 @@ pub enum Screen {
     Navidrome,
     /// Settings > Audiobookshelf: account, connection test, libraries, cache and downloads.
     Audiobookshelf,
+    /// Settings > Jellyfin: the account, Open, Web Setup and Sign Out.
+    JellyfinAccount,
+    /// Settings > Plex: the account, Open, Web Setup and Sign Out.
+    PlexAccount,
+    /// Settings > Immich: the account, Open, Web Setup and Sign Out.
+    ImmichAccount,
+    /// Settings > SUB/WAVE: its stations, Open and Web Setup.
+    SubWaveAccount,
     /// The Audiobookshelf library: shelves, Books, Authors, Narrators, Series and Search.
     AudiobookshelfRoot,
     /// An Audiobookshelf list (`filter`: the read it shows, `AbsRead::key`, then `\u{1f}` and the

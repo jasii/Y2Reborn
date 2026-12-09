@@ -509,6 +509,9 @@ pub struct RadioView {
     pub song: Option<(String, String)>,
     /// The album of the song, when the station's own feed names it (SUB/WAVE).
     pub album: String,
+    /// When the song went on air (ms since 1970) and how long it runs (ms), when the
+    /// station's own feed says both (SUB/WAVE).
+    pub song_time: Option<(u64, u64)>,
     /// The station's DJ is on the air between songs (SUB/WAVE): no song to show.
     pub segment: Option<RadioSegment>,
     /// The station whose details Station Info shows.
@@ -991,6 +994,10 @@ fn route(key: &str) -> Option<Screen> {
         "lastfm" => Screen::LastFm,
         "navidrome" => Screen::Navidrome,
         "audiobookshelf" => Screen::Audiobookshelf,
+        "jellyfin_account" => Screen::JellyfinAccount,
+        "plex_account" => Screen::PlexAccount,
+        "immich_account" => Screen::ImmichAccount,
+        "subwave_account" => Screen::SubWaveAccount,
         reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
         reborn_core::AUDIOBOOKSHELF_PLACE => Screen::AudiobookshelfRoot,
         reborn_core::SUBWAVE_PLACE => Screen::SubWave,
@@ -1050,6 +1057,9 @@ fn confirm_action(name: &str) -> Option<ConfirmAction> {
         "clear_cache" => ConfirmAction::ClearCache,
         "navidrome_sign_out" => ConfirmAction::NavidromeSignOut,
         "audiobookshelf_sign_out" => ConfirmAction::AudiobookshelfSignOut,
+        "jellyfin_sign_out" => ConfirmAction::JellyfinSignOut,
+        "plex_sign_out" => ConfirmAction::PlexSignOut,
+        "immich_sign_out" => ConfirmAction::ImmichSignOut,
         "update_apply" | "update_cancel" | "update_rollback" | "storage_benchmark"
         | "library_benchmark" | "internal_setup" | "sd_repair" => {
             ConfirmAction::Platform(platform_task(name))
@@ -1076,7 +1086,11 @@ fn confirm_label(action: ConfirmAction) -> &'static str {
         ConfirmAction::ForgetAllBluetooth => "Remove All",
         ConfirmAction::ResetSettings => "Reset",
         ConfirmAction::ClearCache => "Clear",
-        ConfirmAction::NavidromeSignOut | ConfirmAction::AudiobookshelfSignOut => "Sign Out",
+        ConfirmAction::NavidromeSignOut
+        | ConfirmAction::AudiobookshelfSignOut
+        | ConfirmAction::JellyfinSignOut
+        | ConfirmAction::PlexSignOut
+        | ConfirmAction::ImmichSignOut => "Sign Out",
         ConfirmAction::DeletePlaylist => "Delete",
         ConfirmAction::ClearPlaylist => "Clear",
         ConfirmAction::PowerOff => "Power Off",
@@ -1143,6 +1157,18 @@ fn confirm_copy(action: ConfirmAction) -> (&'static str, &'static str) {
         ConfirmAction::AudiobookshelfSignOut => (
             "Sign Out of Audiobookshelf?",
             "The saved login is removed from the player. Books already downloaded stay.",
+        ),
+        ConfirmAction::JellyfinSignOut => (
+            "Sign Out of Jellyfin?",
+            "The saved login is removed from the player. Add it again in Web Setup.",
+        ),
+        ConfirmAction::PlexSignOut => (
+            "Sign Out of Plex?",
+            "The saved login is removed from the player. Add it again in Web Setup.",
+        ),
+        ConfirmAction::ImmichSignOut => (
+            "Sign Out of Immich?",
+            "The saved login is removed from the player. Add it again in Web Setup.",
         ),
         ConfirmAction::PowerOff => ("Power Off?", "Your queue and position are saved."),
         ConfirmAction::Reboot => ("Restart?", "Your queue and position are saved."),

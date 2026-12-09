@@ -281,6 +281,10 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::LastFm => lastfm(ui, m),
         Screen::Navidrome => navidrome(ui),
         Screen::Audiobookshelf => audiobookshelf(ui, m),
+        Screen::JellyfinAccount => media_account(ui, MediaAccount::Jellyfin),
+        Screen::PlexAccount => media_account(ui, MediaAccount::Plex),
+        Screen::ImmichAccount => media_account(ui, MediaAccount::Immich),
+        Screen::SubWaveAccount => subwave_account(ui),
         Screen::Equalizer => equalizer(ui, m),
         Screen::Crossfade => crossfade(m),
         Screen::Balance => balance(m),
@@ -702,6 +706,103 @@ fn abs_libraries(a: &crate::AudiobookshelfView) -> Page {
             })
             .collect(),
     )
+}
+
+/// The media services whose account page only signs out (the sign-in is in Web Setup).
+#[derive(Clone, Copy)]
+pub(crate) enum MediaAccount {
+    Jellyfin,
+    Plex,
+    Immich,
+}
+
+impl MediaAccount {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "Jellyfin",
+            Self::Plex => "Plex",
+            Self::Immich => "Immich",
+        }
+    }
+
+    fn signed_in(self, ui: &Ui) -> bool {
+        match self {
+            Self::Jellyfin => ui.jf.signed_in,
+            Self::Plex => ui.plex.signed_in,
+            Self::Immich => ui.immich.signed_in,
+        }
+    }
+
+    fn place(self) -> &'static str {
+        match self {
+            Self::Jellyfin => reborn_core::JELLYFIN_PLACE,
+            Self::Plex => reborn_core::PLEX_PLACE,
+            Self::Immich => reborn_core::IMMICH_PLACE,
+        }
+    }
+
+    fn sign_out(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "confirm:jellyfin_sign_out",
+            Self::Plex => "confirm:plex_sign_out",
+            Self::Immich => "confirm:immich_sign_out",
+        }
+    }
+}
+
+/// The hero a service shows until its account is added in Web Setup.
+fn no_account(name: &str) -> Page {
+    Page::hero(
+        format!("No {name} Account"),
+        "Add your server in Settings \u{203a} Web Setup.",
+    )
+    .with_rows(vec![
+        row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron)
+    ])
+}
+
+/// Settings > Jellyfin / Plex / Immich: Open, Web Setup and Sign Out, or how to add the account.
+fn media_account(ui: &Ui, service: MediaAccount) -> Page {
+    let name = service.name();
+    if !service.signed_in(ui) {
+        return no_account(name);
+    }
+    Page::rows(vec![
+        row(&format!("Open {name}"), service.place(), "").with_kind(RowKind::Chevron),
+        row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
+        row("Sign Out", service.sign_out(), ""),
+    ])
+}
+
+/// Settings > SUB/WAVE: the stations, Open and Web Setup. Stations are removed from Radio.
+fn subwave_account(ui: &Ui) -> Page {
+    let stations = &ui.radio.subwave_stations;
+    if stations.is_empty() {
+        return no_account("SUB/WAVE");
+    }
+    Page::rows(vec![
+        row(
+            "Stations",
+            "subwave_stations",
+            crate::components::count(stations.len(), "station", "stations"),
+        )
+        .with_kind(RowKind::Chevron),
+        row("Open SUB/WAVE", reborn_core::SUBWAVE_PLACE, "").with_kind(RowKind::Chevron),
+        row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
+    ])
+}
+
+/// A service's row on Settings > Library: Signed in, or Not set up.
+fn signed_summary(signed_in: bool) -> String {
+    if signed_in { "Signed in" } else { "Not set up" }.to_owned()
+}
+
+/// SUB/WAVE's row on Settings > Library: how many stations, or Not set up.
+fn subwave_summary(ui: &Ui) -> String {
+    match ui.radio.subwave_stations.len() {
+        0 => "Not set up".to_owned(),
+        n => crate::components::count(n, "station", "stations"),
+    }
 }
 
 /// Audiobookshelf's row on Settings > Library: the account, or Off.

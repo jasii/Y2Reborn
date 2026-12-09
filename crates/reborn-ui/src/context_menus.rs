@@ -104,6 +104,15 @@ impl Ui {
                     ConfirmAction::AudiobookshelfSignOut => {
                         Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::SignOut)
                     }
+                    ConfirmAction::JellyfinSignOut => {
+                        Effect::Jellyfin(reborn_core::video_cast::JellyfinRequest::Forget)
+                    }
+                    ConfirmAction::PlexSignOut => {
+                        Effect::Plex(reborn_core::video_cast::PlexRequest::Forget)
+                    }
+                    ConfirmAction::ImmichSignOut => {
+                        Effect::Immich(reborn_core::video_cast::ImmichRequest::Forget)
+                    }
                     ConfirmAction::DeletePlaylist => match self.playlists.target.take() {
                         Some(path) => {
                             Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Delete(path)))

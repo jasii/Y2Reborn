@@ -493,6 +493,8 @@ impl Ui {
         );
         let wraps = match m.settings.wrap_around {
             _ if scale => false,
+            // The SubWave actions (Like, Lyrics, Request, name, Stations) stop at their ends.
+            _ if !modal && m.screen == Screen::SubWave => false,
             WrapAround::Off => false,
             WrapAround::Menus => modal || !Self::is_long_list(m.screen),
             WrapAround::Everywhere => true,
@@ -871,6 +873,10 @@ impl Ui {
                 Self::go(m, Screen::SubWave, "");
                 return Effect::Radio(reborn_core::RadioRequest::PlayStation(Box::new(station)));
             }
+            Self::go(m, Screen::SubWaveStations, "");
+            return Effect::None;
+        }
+        if key == "subwave_stations" && m.screen == Screen::SubWaveAccount {
             Self::go(m, Screen::SubWaveStations, "");
             return Effect::None;
         }

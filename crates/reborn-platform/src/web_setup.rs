@@ -12,7 +12,7 @@ use openssl::rsa::Rsa;
 use openssl::ssl::{SslAcceptor, SslMethod};
 use openssl::x509::extension::SubjectAlternativeName;
 use openssl::x509::{X509Builder, X509NameBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -21,11 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 8443;
 const CERT_FILE: &str = "state/web_setup_cert.pem";
 const KEY_FILE: &str = "state/web_setup_key.pem";
+/// Minimum gap between two accepted `/wifi/join` requests.
+const JOIN_MIN_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -50,10 +52,90 @@ pub struct ServiceStatus {
     pub ssh_key: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One Wi-Fi network as the page sees it. Never carries a password or a saved key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: i32,
+    pub security: String,
+    pub saved: bool,
+    pub supported: bool,
+    pub needs_password: bool,
+}
+
+/// The owner's last join and how it ended (`checking`, `joined`, `wrong_password`,
+/// `not_found`, `failed`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WifiJoinState {
+    pub ssid: String,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WifiSnapshot {
+    pub connected_ssid: String,
+    pub networks: Vec<WifiNetwork>,
+    pub scanning: bool,
+    pub join: Option<WifiJoinState>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum WebSetupEvent {
     Saved(Service),
     Forget(Service),
+    WifiScan,
+    WifiJoin {
+        ssid: String,
+        password: String,
+        hidden: bool,
+    },
+}
+
+/// Hand-written so a Wi-Fi password can never reach a log through `{:?}`.
+impl std::fmt::Debug for WebSetupEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Saved(svc) => f.debug_tuple("Saved").field(svc).finish(),
+            Self::Forget(svc) => f.debug_tuple("Forget").field(svc).finish(),
+            Self::WifiScan => f.write_str("WifiScan"),
+            Self::WifiJoin { ssid, hidden, .. } => f
+                .debug_struct("WifiJoin")
+                .field("ssid", ssid)
+                .field("password", &"<redacted>")
+                .field("hidden", hidden)
+                .finish(),
+        }
+    }
+}
+
+/// State shared between the app and the request threads.
+#[derive(Default)]
+struct Shared {
+    status: Mutex<ServiceStatus>,
+    wifi: Mutex<WifiSnapshot>,
+    last_join: Mutex<Option<Instant>>,
+}
+
+impl Shared {
+    /// True (and records the time) when a join may go ahead now.
+    fn allow_join(&self, now: Instant) -> bool {
+        let Ok(mut last) = self.last_join.lock() else {
+            return false;
+        };
+        if last.is_some_and(|t| now.duration_since(t) < JOIN_MIN_GAP) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    cookie: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
 }
 
 pub struct Server {
@@ -61,7 +143,7 @@ pub struct Server {
     pub code: String,
     pub events: Receiver<WebSetupEvent>,
     stop: Arc<AtomicBool>,
-    status: Arc<Mutex<ServiceStatus>>,
+    shared: Arc<Shared>,
 }
 
 impl Server {
@@ -92,11 +174,14 @@ impl Server {
         let session_token = random_hex(16);
         let address = format!("https://{ip}:{actual_port}");
         let stop = Arc::new(AtomicBool::new(false));
-        let status = Arc::new(Mutex::new(initial_status));
+        let shared = Arc::new(Shared {
+            status: Mutex::new(initial_status),
+            ..Shared::default()
+        });
         let (tx, rx) = channel();
 
         let stop_bg = Arc::clone(&stop);
-        let status_bg = Arc::clone(&status);
+        let shared_bg = Arc::clone(&shared);
         let code_bg = code.clone();
         thread::Builder::new()
             .name("web-setup".into())
@@ -108,7 +193,7 @@ impl Server {
                     import_root,
                     code_bg,
                     session_token,
-                    status_bg,
+                    shared_bg,
                     tx,
                 );
             })
@@ -119,12 +204,18 @@ impl Server {
             code,
             events: rx,
             stop,
-            status,
+            shared,
         })
     }
 
     pub fn update_status(&self, next: ServiceStatus) {
-        if let Ok(mut guard) = self.status.lock() {
+        if let Ok(mut guard) = self.shared.status.lock() {
+            *guard = next;
+        }
+    }
+
+    pub fn update_wifi(&self, next: WifiSnapshot) {
+        if let Ok(mut guard) = self.shared.wifi.lock() {
             *guard = next;
         }
     }
@@ -148,7 +239,7 @@ fn accept_loop(
     import_root: PathBuf,
     pin: String,
     session_token: String,
-    status: Arc<Mutex<ServiceStatus>>,
+    shared: Arc<Shared>,
     tx: Sender<WebSetupEvent>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -161,7 +252,7 @@ fn accept_loop(
                 let root = import_root.clone();
                 let pin_c = pin.clone();
                 let tok_c = session_token.clone();
-                let st_c = Arc::clone(&status);
+                let st_c = Arc::clone(&shared);
                 let tx_c = tx.clone();
                 let _ = thread::Builder::new()
                     .name("web-setup-req".into())
@@ -184,12 +275,20 @@ fn handle_client(
     import_root: &Path,
     pin: &str,
     session_token: &str,
-    status: &Mutex<ServiceStatus>,
+    shared: &Shared,
     tx: &Sender<WebSetupEvent>,
 ) {
-    let Some((method, path, cookie, body)) = read_http_request(stream) else {
+    let Some(req) = read_http_request(stream) else {
         return;
     };
+    let Request {
+        method,
+        path,
+        cookie,
+        body,
+        ..
+    } = &req;
+    let (method, path) = (method.as_str(), path.as_str());
     let authed = cookie.as_deref().is_some_and(|c| {
         c.split(';')
             .any(|p| p.trim() == format!("y2_setup={session_token}"))
@@ -200,7 +299,7 @@ fn handle_client(
         struct PinBody {
             pin: String,
         }
-        let Ok(parsed) = serde_json::from_slice::<PinBody>(&body) else {
+        let Ok(parsed) = serde_json::from_slice::<PinBody>(body) else {
             write_json(stream, 400, r#"{"error":"Invalid request"}"#, None);
             return;
         };
@@ -223,13 +322,19 @@ fn handle_client(
         return;
     }
 
+    if path.starts_with("/wifi") {
+        let (code, json) = wifi_route(&req, authed, shared, tx, Instant::now());
+        write_json(stream, code, &json, None);
+        return;
+    }
+
     if !authed {
         write_json(stream, 401, r#"{"error":"Unauthorized"}"#, None);
         return;
     }
 
     if method == "GET" && path == "/status" {
-        let st = status.lock().map(|g| g.clone()).unwrap_or_default();
+        let st = shared.status.lock().map(|g| g.clone()).unwrap_or_default();
         let json = serde_json::json!({
             "navidrome": st.navidrome,
             "audiobookshelf": st.audiobookshelf,
@@ -247,7 +352,7 @@ fn handle_client(
 
     if method == "POST" {
         if let Some(svc_name) = path.strip_prefix("/save/") {
-            match save_service(import_root, svc_name, &body) {
+            match save_service(import_root, svc_name, body) {
                 Ok(svc) => {
                     let _ = tx.send(WebSetupEvent::Saved(svc));
                     write_json(stream, 200, r#"{"ok":true}"#, None);
@@ -269,6 +374,105 @@ fn handle_client(
     }
 
     write_json(stream, 404, r#"{"error":"Not found"}"#, None);
+}
+
+fn json_error(code: u16, msg: &str) -> (u16, String) {
+    (code, serde_json::json!({ "error": msg }).to_string())
+}
+
+/// Routes `/wifi*`. Pure over its inputs so it can be tested without TLS.
+fn wifi_route(
+    req: &Request,
+    authed: bool,
+    shared: &Shared,
+    tx: &Sender<WebSetupEvent>,
+    now: Instant,
+) -> (u16, String) {
+    if !authed {
+        return json_error(401, "Unauthorized");
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/wifi") => {
+            let snap = shared.wifi.lock().map(|g| g.clone()).unwrap_or_default();
+            let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+            (200, json)
+        }
+        ("POST", "/wifi/scan") => {
+            let _ = tx.send(WebSetupEvent::WifiScan);
+            (200, r#"{"ok":true}"#.into())
+        }
+        ("POST", "/wifi/join") => wifi_join(req, shared, tx, now),
+        _ => json_error(404, "Not found"),
+    }
+}
+
+fn wifi_join(
+    req: &Request,
+    shared: &Shared,
+    tx: &Sender<WebSetupEvent>,
+    now: Instant,
+) -> (u16, String) {
+    let is_json = req
+        .content_type
+        .as_deref()
+        .is_some_and(|c| c.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return json_error(400, "Content-Type must be application/json");
+    }
+    let (ssid, password, hidden) = match parse_join(&req.body) {
+        Ok(v) => v,
+        Err(msg) => return json_error(400, msg),
+    };
+    if !shared.allow_join(now) {
+        return json_error(429, "Wait a few seconds before joining again");
+    }
+    let _ = tx.send(WebSetupEvent::WifiJoin {
+        ssid,
+        password,
+        hidden,
+    });
+    (200, r#"{"ok":true}"#.into())
+}
+
+fn parse_join(body: &[u8]) -> Result<(String, String, bool), &'static str> {
+    #[derive(Deserialize)]
+    struct JoinBody {
+        ssid: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        hidden: bool,
+    }
+    let parsed: JoinBody = serde_json::from_slice(body).map_err(|_| "Invalid request")?;
+    validate_ssid(&parsed.ssid)?;
+    validate_password(&parsed.password)?;
+    Ok((parsed.ssid, parsed.password, parsed.hidden))
+}
+
+fn validate_ssid(ssid: &str) -> Result<(), &'static str> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("Network name must be 1 to 32 bytes");
+    }
+    if ssid.chars().any(char::is_control) {
+        return Err("Network name has control characters");
+    }
+    Ok(())
+}
+
+/// Empty (open network), 8 to 63 printable ASCII characters, or exactly 64 hex digits.
+fn validate_password(password: &str) -> Result<(), &'static str> {
+    let printable = password.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    let ok = match password.len() {
+        0 => true,
+        8..=63 => printable,
+        64 => password.bytes().all(|b| b.is_ascii_hexdigit()),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Password must be 8 to 63 characters, or 64 hex digits")
+    }
 }
 
 fn parse_service(name: &str) -> Option<Service> {
@@ -313,9 +517,7 @@ fn save_service(root: &Path, name: &str, body: &[u8]) -> Result<Service, String>
     Ok(svc)
 }
 
-fn read_http_request(
-    stream: &mut openssl::ssl::SslStream<TcpStream>,
-) -> Option<(String, String, Option<String>, Vec<u8>)> {
+fn read_http_request(stream: &mut openssl::ssl::SslStream<TcpStream>) -> Option<Request> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     if reader.read_line(&mut first).ok()? == 0 {
@@ -326,6 +528,7 @@ fn read_http_request(
     let path = parts.next()?.to_owned();
     let mut content_len = 0usize;
     let mut cookie = None;
+    let mut content_type = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -340,6 +543,8 @@ fn read_http_request(
                 content_len = v.trim().parse::<usize>().unwrap_or(0).min(64 * 1024);
             } else if k.trim().eq_ignore_ascii_case("cookie") {
                 cookie = Some(v.trim().to_owned());
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.trim().to_owned());
             }
         }
     }
@@ -347,7 +552,13 @@ fn read_http_request(
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
         return None;
     }
-    Some((method, path, cookie, body))
+    Some(Request {
+        method,
+        path,
+        cookie,
+        content_type,
+        body,
+    })
 }
 
 fn write_html(stream: &mut openssl::ssl::SslStream<TcpStream>, status: u16, body: &str) {
@@ -489,8 +700,32 @@ input{width:100%;box-sizing:border-box;padding:10px;margin:6px 0;border-radius:8
 button{flex:1;padding:10px;border-radius:8px;border:none;background:#0a84ff;color:#fff;font-weight:600;cursor:pointer}
 button.sec{background:#3a3a3c}
 .msg{font-size:.85rem;color:#30d158;min-height:1.1em;margin-top:6px}
+.warn{font-size:.8rem;color:#ff9f0a;margin:8px 0}
+.net{display:flex;align-items:center;gap:8px;padding:10px 4px;
+  border-top:1px solid #2c2c2e;cursor:pointer}
+.net.off{opacity:.45;cursor:default}
+.net .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net .tag{font-size:.75rem;color:#aaa}
+.bars{font-family:monospace;letter-spacing:1px;color:#30d158}
 </style></head><body>
 <h1>Y2Reborn Service Setup</h1>
+<div class="card" id="wifi">
+<h2>Wi-Fi<span class="badge" id="w_cur">...</span></h2>
+<div class="row"><button id="w_scan" onclick="wifiScan()">Scan</button>
+<button class="sec" onclick="wifiForm('',true)">Hidden network</button></div>
+<div id="w_list"></div>
+<div id="w_form" style="display:none">
+<div id="w_title" style="margin-top:10px;font-weight:600;word-break:break-all"></div>
+<input id="w_ssid" placeholder="Network name" maxlength="32" autocomplete="off"
+  style="display:none">
+<input id="w_pw" type="password" placeholder="Password" autocomplete="off">
+<div class="row"><button onclick="wifiJoin()">Join</button>
+<button class="sec" onclick="wifiCancel()">Cancel</button></div>
+</div>
+<div class="msg" id="w_msg"></div>
+<div class="warn">Joining another network may disconnect this page;
+reopen Web Setup on the new network.</div>
+</div>
 <div id="cards"></div>
 <script>
 const SVCS=[
@@ -531,6 +766,64 @@ async function forget(id){
   setTimeout(refresh,400);
 }
 refresh();
+const W={sel:null,hidden:false,last:''};
+const JOIN_TXT={checking:'Checking...',joined:'Joined',wrong_password:'Wrong password',
+  not_found:'Network not found',failed:'Failed'};
+function bars(sig){const n=sig>=-55?4:sig>=-65?3:sig>=-75?2:1;
+  return '▮'.repeat(n)+'▯'.repeat(4-n);}
+function wifiRender(w){
+  document.getElementById('w_cur').textContent=w.connected_ssid||'Not connected';
+  document.getElementById('w_scan').disabled=!!w.scanning;
+  document.getElementById('w_scan').textContent=w.scanning?'Scanning...':'Scan';
+  const seen=new Map();
+  for(const n of w.networks){if(!n.ssid)continue;const o=seen.get(n.ssid);
+    if(!o||n.signal>o.signal)seen.set(n.ssid,n);}
+  const nets=[...seen.values()].sort((a,b)=>b.signal-a.signal);
+  const key=JSON.stringify(nets);
+  if(key!==W.last){
+    W.last=key;
+    const list=document.getElementById('w_list'); list.textContent='';
+    for(const n of nets){
+      const d=document.createElement('div'); d.className='net'+(n.supported?'':' off');
+      const nm=document.createElement('span'); nm.className='nm'; nm.textContent=n.ssid;
+      const tag=document.createElement('span'); tag.className='tag';
+      tag.textContent=!n.supported?'Unsupported':n.saved?'Saved':n.needs_password?'🔒':'Open';
+      const b=document.createElement('span'); b.className='bars'; b.textContent=bars(n.signal);
+      d.append(nm,tag,b);
+      if(n.supported)d.onclick=()=>wifiForm(n.ssid,false,n);
+      list.appendChild(d);
+    }
+  }
+  const m=document.getElementById('w_msg');
+  if(w.join){m.textContent=w.join.ssid+': '+(JOIN_TXT[w.join.outcome]||w.join.outcome);}
+}
+async function wifiPoll(){
+  if(document.hidden)return;
+  try{const r=await fetch('/wifi'); if(r.ok)wifiRender(await r.json());}catch(e){}
+}
+function wifiForm(ssid,hidden,n){
+  W.sel=ssid; W.hidden=hidden;
+  document.getElementById('w_form').style.display='block';
+  document.getElementById('w_title').textContent=hidden?'Hidden network':ssid;
+  const si=document.getElementById('w_ssid'); si.style.display=hidden?'block':'none'; si.value='';
+  const pw=document.getElementById('w_pw'); pw.value='';
+  pw.style.display=(hidden||(n&&n.needs_password&&!n.saved))?'block':'none';
+}
+function wifiCancel(){document.getElementById('w_form').style.display='none';
+  document.getElementById('w_pw').value='';}
+async function wifiScan(){
+  await fetch('/wifi/scan',{method:'POST'}); wifiPoll();
+}
+async function wifiJoin(){
+  const ssid=W.hidden?document.getElementById('w_ssid').value:W.sel;
+  const password=document.getElementById('w_pw').value;
+  const m=document.getElementById('w_msg');
+  const r=await fetch('/wifi/join',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({ssid,password,hidden:W.hidden})});
+  if(r.ok){m.textContent='Joining '+ssid+'...';wifiCancel();}
+  else{const d=await r.json();m.textContent=d.error||'Error';}
+}
+wifiPoll(); setInterval(wifiPoll,2000);
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -543,5 +836,134 @@ mod tests {
         assert_eq!(p.len(), 6);
         assert!(constant_time_eq(b"123456", b"123456"));
         assert!(!constant_time_eq(b"123456", b"123457"));
+    }
+
+    fn req(method: &str, path: &str, ct: Option<&str>, body: &str) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            cookie: None,
+            content_type: ct.map(str::to_owned),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn route(r: &Request, authed: bool, shared: &Shared) -> (u16, String, Vec<WebSetupEvent>) {
+        let (tx, rx) = channel();
+        let (code, body) = wifi_route(r, authed, shared, &tx, Instant::now());
+        (code, body, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn ssid_rules() {
+        assert!(validate_ssid("Home").is_ok());
+        assert!(validate_ssid(&"a".repeat(32)).is_ok());
+        assert!(validate_ssid("").is_err());
+        assert!(validate_ssid(&"a".repeat(33)).is_err());
+        assert!(validate_ssid("bad\nname").is_err());
+        assert!(validate_ssid("nul\u{0}").is_err());
+    }
+
+    #[test]
+    fn password_rules() {
+        assert!(validate_password("").is_ok());
+        assert!(validate_password("12345678").is_ok());
+        assert!(validate_password(&"a".repeat(63)).is_ok());
+        assert!(validate_password("short").is_err());
+        assert!(validate_password(&"g".repeat(64)).is_err());
+        assert!(validate_password(&"A1".repeat(32)).is_ok());
+        assert!(validate_password(&"a".repeat(65)).is_err());
+        assert!(validate_password("pass\tword1").is_err());
+        assert!(validate_password("p\u{e9}ssword12").is_err());
+    }
+
+    #[test]
+    fn join_event_debug_hides_password() {
+        let ev = WebSetupEvent::WifiJoin {
+            ssid: "Home".into(),
+            password: "hunter2hunter2".into(),
+            hidden: false,
+        };
+        let text = format!("{ev:?}");
+        assert!(!text.contains("hunter2"));
+        assert!(text.contains("Home"));
+    }
+
+    #[test]
+    fn wifi_json_has_no_password_field() {
+        let shared = Shared::default();
+        *shared.wifi.lock().unwrap() = WifiSnapshot {
+            connected_ssid: "Home".into(),
+            networks: vec![WifiNetwork {
+                ssid: "Home".into(),
+                signal: -40,
+                security: "psk".into(),
+                saved: true,
+                supported: true,
+                needs_password: true,
+            }],
+            scanning: false,
+            join: None,
+        };
+        let (code, body, _) = route(&req("GET", "/wifi", None, ""), true, &shared);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let net = &v["networks"][0];
+        assert!(net.get("password").is_none() && net.get("psk").is_none());
+        assert!(v.get("password").is_none());
+    }
+
+    #[test]
+    fn wifi_routes_need_auth() {
+        let shared = Shared::default();
+        let (code, _, events) = route(&req("POST", "/wifi/scan", None, ""), false, &shared);
+        assert_eq!(code, 401);
+        assert!(events.is_empty());
+        assert_eq!(route(&req("GET", "/wifi", None, ""), false, &shared).0, 401);
+    }
+
+    #[test]
+    fn scan_sends_event() {
+        let shared = Shared::default();
+        let (code, _, events) = route(&req("POST", "/wifi/scan", None, ""), true, &shared);
+        assert_eq!((code, events), (200, vec![WebSetupEvent::WifiScan]));
+    }
+
+    #[test]
+    fn join_needs_json_content_type_and_valid_body() {
+        let shared = Shared::default();
+        let good = r#"{"ssid":"Home","password":"12345678"}"#;
+        let (code, _, ev) = route(&req("POST", "/wifi/join", None, good), true, &shared);
+        assert_eq!((code, ev.len()), (400, 0));
+        let text = Some("text/plain");
+        assert_eq!(
+            route(&req("POST", "/wifi/join", text, good), true, &shared).0,
+            400
+        );
+        let bad = r#"{"ssid":"Home","password":"short"}"#;
+        let json = Some("application/json; charset=utf-8");
+        assert_eq!(
+            route(&req("POST", "/wifi/join", json, bad), true, &shared).0,
+            400
+        );
+        let (code, _, ev) = route(&req("POST", "/wifi/join", json, good), true, &shared);
+        assert_eq!(code, 200);
+        assert_eq!(
+            ev,
+            vec![WebSetupEvent::WifiJoin {
+                ssid: "Home".into(),
+                password: "12345678".into(),
+                hidden: false
+            }]
+        );
+    }
+
+    #[test]
+    fn join_is_rate_limited() {
+        let shared = Shared::default();
+        let t0 = Instant::now();
+        assert!(shared.allow_join(t0));
+        assert!(!shared.allow_join(t0 + Duration::from_secs(1)));
+        assert!(shared.allow_join(t0 + JOIN_MIN_GAP));
     }
 }
