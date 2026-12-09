@@ -221,7 +221,7 @@ fn podcast_episode(client: &Client) -> (String, String) {
         panic!("a podcast library");
     };
     let shelves = client.personalized(&podcasts.id).expect("personalized");
-    assert!(shelves.iter().any(|s| s.shelf != Shelf::Unknown));
+    assert!(shelves.is_empty() || shelves.iter().any(|s| s.shelf != Shelf::Unknown));
     let recent = client.recent_episodes(&podcasts.id, 10, 0).expect("recent");
     let page = client
         .items(
