@@ -6,7 +6,16 @@
 pub const MASK: &str = "[redacted]";
 
 /// Query keys whose values are secrets.
-const SECRET_KEYS: [&str; 6] = ["auth", "password", "pass", "token", "api_key", "apikey"];
+const SECRET_KEYS: [&str; 8] = [
+    "auth",
+    "password",
+    "pass",
+    "token",
+    "api_key",
+    "apikey",
+    "x-plex-token",
+    "x-emby-token",
+];
 
 /// `text` with the user information of every web address (`user:pass@`) and the value of every
 /// secret query key (`auth=`) replaced by [`MASK`]. Text without either comes back unchanged.
@@ -99,6 +108,18 @@ mod tests {
         let masked = "Failed: GET http://[redacted]@h/x?AUTH=[redacted] \
                       then 'https://h/y?token=[redacted]'";
         assert_eq!(url_secrets(logged), masked);
+    }
+
+    #[test]
+    fn media_server_credentials_in_a_query_are_masked() {
+        let logged = "GET http://pms:32400/x?a=1&X-Plex-Token=abc failed; \
+                      http://jf/Videos/1/stream?Static=true&api_key=k1; \
+                      http://im/thumb?size=preview&apiKey=k2";
+        let masked = url_secrets(logged);
+        for secret in ["abc", "k1", "k2"] {
+            assert!(!masked.contains(secret), "{masked}");
+        }
+        assert!(masked.contains("X-Plex-Token=[redacted]"), "{masked}");
     }
 
     #[test]

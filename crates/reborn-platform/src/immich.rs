@@ -1,12 +1,11 @@
 //! Immich HTTP client and `Immich.json` account import.
 
+use crate::curl_exchange;
 use crate::subsonic;
 use reborn_core::video_cast::{ImmichAlbum, ImmichAsset};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 pub const IMPORT_FILE: &str = "Immich.json";
 pub const STATE_FILE: &str = "state/immich.json";
@@ -88,65 +87,39 @@ impl Client {
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let mut last_err = Error::Network("no server URL".into());
+        let headers = [format!("x-api-key: {}", self.api_key)];
         for base in &self.bases {
             let url = format!("{base}{path}");
-            let mut config = subsonic::config_line("url", &url);
-            config.push_str(&subsonic::config_line(
-                "header",
-                &format!("x-api-key: {}", self.api_key),
-            ));
-            if body.is_some() {
-                config.push_str(&subsonic::config_line(
-                    "header",
-                    "Content-Type: application/json",
-                ));
-            }
-            let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
-            cmd.args(["-X", method])
-                .args(["--max-time", &TIMEOUT_SECONDS.to_string()])
-                .args(["--write-out", "\n%{http_code}"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(json) = body {
-                cmd.args(["--data-raw", json]);
-            }
-            let mut child = match subsonic::spawn_with_config(&mut cmd, &config) {
-                Ok(c) => c,
+            let reply = curl_exchange::request(
+                &self.curl,
+                method,
+                &url,
+                &headers,
+                body,
+                max_bytes,
+                TIMEOUT_SECONDS,
+            );
+            let (http, bytes) = match reply {
+                Ok(reply) => reply,
+                Err(subsonic::Error::TooLarge) => {
+                    return Err(Error::BadResponse("reply too large".into()));
+                }
+                Err(subsonic::Error::Io(s) | subsonic::Error::Tool(s)) => {
+                    last_err = Error::Io(s);
+                    continue;
+                }
                 Err(e) => {
-                    last_err = Error::Io(e.to_string());
+                    last_err = Error::Network(e.to_string());
                     continue;
                 }
             };
-            let mut out = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                let _ = stdout.take(max_bytes as u64 + 16).read_to_end(&mut out);
-            }
-            let stderr = subsonic::read_stderr(&mut child);
-            let status = match child.wait() {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Error::Io(e.to_string());
-                    continue;
-                }
-            };
-            if !status.success() {
-                last_err = Error::Network(subsonic::curl_error(status.code(), &stderr).to_string());
-                continue;
-            }
-            let split = out.iter().rposition(|b| *b == b'\n');
-            let (raw_body, code) =
-                split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
-            let http = String::from_utf8_lossy(code)
-                .trim()
-                .parse::<u16>()
-                .unwrap_or(0);
             if http == 401 {
                 return Err(Error::SignInRequired);
             }
             if !(200..300).contains(&http) {
                 return Err(Error::Http(http));
             }
-            return Ok(raw_body.to_vec());
+            return Ok(bytes);
         }
         Err(last_err)
     }
@@ -295,6 +268,7 @@ impl PhotoHost {
                     }
                     let mut stream = stream;
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut seen = Vec::new();
                     let mut buf = [0u8; 512];
                     while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 8192 {
@@ -399,16 +373,8 @@ pub fn save_credentials(root: &Path, creds: &Credentials) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
     }
-    let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec_pretty(creds).map_err(|e| Error::Io(e.to_string()))?;
-    fs::write(&tmp, data).map_err(|e| Error::Io(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| Error::Io(e.to_string()))?;
-    Ok(())
+    curl_exchange::write_private(&path, &data).map_err(|e| Error::Io(e.to_string()))
 }
 
 pub fn delete_credentials(root: &Path) {
@@ -485,5 +451,19 @@ mod tests {
         assert_eq!(asset.title, "DSC001.JPG");
         assert_eq!(asset.date, "2026-05-01");
         assert!(asset.is_favorite);
+    }
+
+    #[test]
+    fn oversized_preview_is_refused_and_curl_reaped() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("immich-big");
+        let script = fake_curl(&dir, "cat >/dev/null; yes aaaaaaaaaaaaaaaa");
+        let client = Client {
+            bases: vec!["http://im:2283".into()],
+            api_key: "k".into(),
+            curl: script,
+        };
+        let got = client.send_raw("GET", "/api/x", None, 4096);
+        assert_eq!(got, Err(Error::BadResponse("reply too large".into())));
     }
 }
