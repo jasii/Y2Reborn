@@ -1050,9 +1050,14 @@ fn immich_cases(at: At) -> Vec<Case> {
             at(Screen::ImmichRoot, ""),
             |ui, m| {
                 immich_on(ui);
-                ui.immich.charging_screensaver = true;
+                m.settings.immich_charging_screensaver = true;
+                m.settings.immich_screensaver_album =
+                    Some(reborn_core::video_cast::ImmichScreensaverAlbum {
+                        id: "al1".into(),
+                        name: "Harbour Summer".into(),
+                    });
                 slideshow(ui, false);
-                m.navigation.focus = 5;
+                m.navigation.focus = 6;
             },
         ),
         case(

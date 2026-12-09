@@ -4,6 +4,7 @@ use crate::navidrome_browse::Load;
 use crate::{Action, AppModel, Effect, Screen, Ui};
 use reborn_core::video_cast::{
     CastTarget, ImmichAlbum, ImmichAsset, ImmichCastMode, ImmichRead, ImmichRequest,
+    ImmichScreensaverAlbum,
 };
 use std::collections::HashMap;
 
@@ -33,7 +34,6 @@ pub struct ImmichState {
     pub albums: Load<Vec<ImmichAlbum>>,
     pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
     pub slideshow: SlideshowState,
-    pub charging_screensaver: bool,
 }
 
 impl Default for ImmichState {
@@ -45,7 +45,6 @@ impl Default for ImmichState {
             albums: Load::Loading,
             lists: HashMap::new(),
             slideshow: SlideshowState::default(),
-            charging_screensaver: false,
         }
     }
 }
@@ -137,8 +136,22 @@ impl Ui {
                 return Effect::SetImmichCastMode(next);
             }
             "im_screensaver" => {
-                self.immich.charging_screensaver = !self.immich.charging_screensaver;
-                return Effect::None;
+                if m.settings.immich_charging_screensaver {
+                    m.settings.immich_charging_screensaver = false;
+                    self.flash("Charging screensaver off");
+                    return Effect::SetImmichScreensaver {
+                        enabled: false,
+                        album: m.settings.immich_screensaver_album.clone(),
+                    };
+                }
+                Self::go(m, Screen::ImmichList, "ss_albums\u{1f}Screensaver Album");
+                return self.immich_ask(ImmichRead::Albums);
+            }
+            "im_screensaver_order" => {
+                let next = m.settings.immich_screensaver_order.next();
+                m.settings.immich_screensaver_order = next;
+                self.flash(format!("Screensaver order: {}", next.label()));
+                return Effect::SetImmichScreensaverOrder(next);
             }
             "im_slideshow_here" => {
                 let list_key = m
@@ -189,6 +202,21 @@ impl Ui {
                 }
             }
         }
+        if let Some(rest) = key.strip_prefix("im_ss_album:") {
+            let (id, name) = rest.split_once('\u{1f}').unwrap_or((rest, "Album"));
+            let album = ImmichScreensaverAlbum {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            };
+            m.settings.immich_charging_screensaver = true;
+            m.settings.immich_screensaver_album = Some(album.clone());
+            Self::back(m);
+            self.flash(format!("Screensaver: {name}"));
+            return Effect::SetImmichScreensaver {
+                enabled: true,
+                album: Some(album),
+            };
+        }
         if let Some(rest) = key.strip_prefix("im_album:") {
             let (id, name) = rest.split_once('\u{1f}').unwrap_or((rest, "Album"));
             Self::go(m, Screen::ImmichList, format!("album:{id}\u{1f}{name}"));
@@ -221,7 +249,7 @@ impl Ui {
             "recent" => ImmichRead::Recent,
             "favorites" => ImmichRead::Favorites,
             "videos" => ImmichRead::Videos,
-            "albums" => ImmichRead::Albums,
+            "albums" | "ss_albums" => ImmichRead::Albums,
             _ => match key.strip_prefix("album:") {
                 Some(id) => ImmichRead::Album(id.to_owned()),
                 None => return Effect::None,
@@ -307,6 +335,7 @@ mod tests {
     fn casting_mode_toggles_between_relay_and_direct_and_videos_cast_individually() {
         let mut ui = Ui::default();
         let mut m = AppModel::default();
+        m.screen = Screen::ImmichRoot;
         ui.immich.signed_in = true;
         ui.immich.target = Some(CastTarget {
             id: "cc:living".into(),
@@ -346,5 +375,65 @@ mod tests {
                 target_id: "cc:living".into(),
             })
         );
+    }
+
+    #[test]
+    fn charging_screensaver_requires_album_selection_and_toggles_order() {
+        let mut ui = Ui::default();
+        let mut m = AppModel::default();
+        m.screen = Screen::ImmichRoot;
+        ui.immich.signed_in = true;
+        assert!(!m.settings.immich_charging_screensaver);
+
+        // Turning on opens album picker instead of enabling without an album.
+        let eff = ui.immich_select(&mut m, "im_screensaver");
+        assert_eq!(
+            eff,
+            Effect::Immich(ImmichRequest::Browse(ImmichRead::Albums))
+        );
+        assert_eq!(m.screen, Screen::ImmichList);
+        assert!(!m.settings.immich_charging_screensaver);
+
+        // Picking an album enables it and persists the album.
+        let eff = ui.immich_select(&mut m, "im_ss_album:al1\u{1f}Harbour Summer");
+        assert_eq!(
+            eff,
+            Effect::SetImmichScreensaver {
+                enabled: true,
+                album: Some(ImmichScreensaverAlbum {
+                    id: "al1".into(),
+                    name: "Harbour Summer".into(),
+                }),
+            }
+        );
+        assert!(m.settings.immich_charging_screensaver);
+        assert_eq!(m.screen, Screen::ImmichRoot);
+
+        // Order toggles between InOrder and Random.
+        assert_eq!(
+            m.settings.immich_screensaver_order,
+            reborn_core::video_cast::ImmichScreensaverOrder::InOrder
+        );
+        let eff = ui.immich_select(&mut m, "im_screensaver_order");
+        assert_eq!(
+            eff,
+            Effect::SetImmichScreensaverOrder(
+                reborn_core::video_cast::ImmichScreensaverOrder::Random
+            )
+        );
+
+        // Turning off disables without wiping the remembered album.
+        let eff = ui.immich_select(&mut m, "im_screensaver");
+        assert_eq!(
+            eff,
+            Effect::SetImmichScreensaver {
+                enabled: false,
+                album: Some(ImmichScreensaverAlbum {
+                    id: "al1".into(),
+                    name: "Harbour Summer".into(),
+                }),
+            }
+        );
+        assert!(!m.settings.immich_charging_screensaver);
     }
 }

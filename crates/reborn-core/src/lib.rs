@@ -1372,6 +1372,15 @@ pub struct Settings {
     /// How Immich photos and videos reach Chromecast: Relay (default) or Direct.
     #[serde(default)]
     pub immich_cast_mode: video_cast::ImmichCastMode,
+    /// Play the chosen Immich album as a slideshow when plugged in to charge.
+    #[serde(default)]
+    pub immich_charging_screensaver: bool,
+    /// The Immich album used by the charging screensaver.
+    #[serde(default)]
+    pub immich_screensaver_album: Option<video_cast::ImmichScreensaverAlbum>,
+    /// Whether the charging screensaver shows photos in order or randomized.
+    #[serde(default)]
+    pub immich_screensaver_order: video_cast::ImmichScreensaverOrder,
     /// How Albums and Audiobooks present their covers.
     #[serde(default)]
     pub album_view: AlbumView,
@@ -1800,6 +1809,9 @@ impl Default for Settings {
             screen_timeout_seconds: 60,
             battery_saver: BatterySaver::Automatic,
             immich_cast_mode: video_cast::ImmichCastMode::Relay,
+            immich_charging_screensaver: false,
+            immich_screensaver_album: None,
+            immich_screensaver_order: video_cast::ImmichScreensaverOrder::InOrder,
             music_directory: "/data/music".into(),
             replay_gain: ReplayGainMode::Off,
             eq_enabled: false,
@@ -2292,6 +2304,11 @@ pub enum Effect {
     SetScreenTimeout(u32),
     SetBatterySaver(BatterySaver),
     SetImmichCastMode(video_cast::ImmichCastMode),
+    SetImmichScreensaver {
+        enabled: bool,
+        album: Option<video_cast::ImmichScreensaverAlbum>,
+    },
+    SetImmichScreensaverOrder(video_cast::ImmichScreensaverOrder),
     /// Switch to the skin with this id ("" = Reborn's own look).
     SetTheme(String),
     /// Look for installed skins again (the picker opened).
