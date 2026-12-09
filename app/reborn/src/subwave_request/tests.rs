@@ -187,6 +187,7 @@ fn station() -> Saved {
         password: "pw".into(),
         name: "radio.example.com".into(),
         format: reborn_platform::subwave::Format::Mp3,
+        net: Default::default(),
     }
 }
 

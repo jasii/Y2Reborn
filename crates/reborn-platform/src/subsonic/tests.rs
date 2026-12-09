@@ -641,7 +641,69 @@ fn the_sign_in_reaches_curl_on_stdin_and_never_on_its_command_line() {
 #[test]
 fn a_url_is_escaped_for_a_curl_config() {
     assert_eq!(
-        url_config("http://h/a\"b\\c\nd"),
+        url_config("http://h/a\"b\\c\nd", &[]),
         "url = \"http://h/a\\\"b\\\\c\\nd\"\n"
     );
+}
+
+#[test]
+fn endpoints_fall_back_on_network_error_and_remember_good_address() {
+    let dir = sandbox("endpoints");
+    let script = format!(
+        "cfg=$(cat)\n\
+         printf '%s\\n---\\n' \"$cfg\" >> '{0}/calls'\n\
+         case \"$cfg\" in\n\
+         *down.example*) exit 7;;\n\
+         esac\n\
+         printf '%s' '{{\"subsonic-response\":{{\"status\":\"ok\",\"version\":\"1.16.1\",\"serverVersion\":\"0.53.0\"}}}}'",
+        dir.display()
+    );
+    let ep = crate::endpoints::Endpoints {
+        auto_switch: true,
+        local: Some(crate::endpoints::Local {
+            ssid: "Home".into(),
+            url: "http://192.168.1.20:4533".into(),
+        }),
+        external: vec!["https://down.example".into(), "https://up.example".into()],
+        headers: vec![crate::endpoints::Header {
+            name: "X-Access".into(),
+            value: "SECRET".into(),
+        }],
+    };
+    let creds = Credentials::from_password_with(ep, "joe", "pw").expect("creds");
+    let client = Client::from_credentials(&creds)
+        .expect("client")
+        .with_curl(&fake_curl(&dir, &script))
+        .with_ssid(std::sync::Arc::new(|| Some("Away".into())));
+    let info = client.ping().expect("fallback ping");
+    assert_eq!(info.server_version, "0.53.0");
+    // Second call starts at the remembered address instead of retrying down.example.
+    client.ping().expect("remembered ping");
+    let calls = fs::read_to_string(dir.join("calls")).expect("calls");
+    assert_eq!(calls.matches("down.example").count(), 1);
+    assert_eq!(calls.matches("up.example").count(), 2);
+    assert!(calls.contains("header = \"X-Access: SECRET\""));
+}
+
+#[test]
+fn http_errors_do_not_fall_back_to_backup_address() {
+    let dir = sandbox("no-fallback");
+    let script = format!(
+        "cfg=$(cat)\n\
+         printf '%s\\n' \"$cfg\" >> '{0}/calls'\n\
+         printf 'The requested URL returned error: 404\\n' >&2\n\
+         exit 22",
+        dir.display()
+    );
+    let ep = crate::endpoints::Endpoints::from_legacy(
+        "https://first.example",
+        Some("https://second.example"),
+    );
+    let creds = Credentials::from_password_with(ep, "joe", "pw").expect("creds");
+    let client = Client::from_credentials(&creds)
+        .expect("client")
+        .with_curl(&fake_curl(&dir, &script));
+    assert_eq!(client.ping(), Err(Error::Http(404)));
+    let calls = fs::read_to_string(dir.join("calls")).expect("calls");
+    assert!(!calls.contains("second.example"));
 }

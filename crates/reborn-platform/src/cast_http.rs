@@ -68,7 +68,7 @@ pub enum Source {
     /// A file of the player.
     File(PathBuf),
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
-    Stream { client: Client, url: String },
+    Stream { client: Box<Client>, url: String },
 }
 
 impl std::fmt::Debug for Source {
@@ -97,7 +97,10 @@ impl Served {
 
     pub fn stream(client: Client, url: String, playable: Playable) -> Served {
         Served {
-            source: Source::Stream { client, url },
+            source: Source::Stream {
+                client: Box::new(client),
+                url,
+            },
             playable,
         }
     }

@@ -464,6 +464,7 @@ mod tests {
             password: "pw".into(),
             name: "radio.example.com".into(),
             format: reborn_platform::subwave::Format::Mp3,
+            net: Default::default(),
         };
         assert!(!likes.send(&station, Call::Status));
         assert_eq!(likes.in_flight, None);
