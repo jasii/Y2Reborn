@@ -8,6 +8,7 @@
 //! changes them) and the tick saves any change.
 use crate::audiobookshelf_bookmarks::BookmarkCall;
 use crate::*;
+use reborn_core::audiobookshelf_episode::split_item;
 use reborn_core::{AbsRead, AbsSort, ABS_BATCH};
 use reborn_platform::audiobookshelf::{
     AuthorSort, Client, Credentials, Error, Filter, ItemSort, ItemsQuery, LibraryItem,
@@ -268,9 +269,12 @@ fn run(job: Job) -> Reply {
 fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
     match call {
         Call::Browse { library, read } => read_page(client, &library, &read).map(Answer::Browsed),
-        Call::Finish { item, finished } => client
-            .update_progress(&item, None, &ProgressUpdate::finished(finished))
-            .map(|()| Answer::Done),
+        Call::Finish { item, finished } => {
+            let (show, episode) = split_item(&item);
+            client
+                .update_progress(show, episode, &ProgressUpdate::finished(finished))
+                .map(|()| Answer::Done)
+        }
         Call::Hide { progress } => client
             .hide_from_continue_listening(&progress)
             .map(|()| Answer::Done),

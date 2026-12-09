@@ -2,6 +2,7 @@
 pub mod albums;
 pub mod audiobookshelf;
 pub use audiobookshelf::{AbsRead, AbsSort, ABS_BATCH};
+pub mod audiobookshelf_episode;
 pub mod audiobookshelf_play;
 pub use audiobookshelf_play::{AbsChapter, AbsPart, Stamped, ABS_SOURCE};
 pub use buttons::{NowPlayingWheel, ScreenOffButtons};
@@ -704,6 +705,12 @@ pub enum AudiobookshelfRequest {
     NextLocation,
     NextKeepNext,
     ToggleAutoPodcasts,
+    /// Follow a podcast (the server's id of the show) for automatic downloads, or stop.
+    FollowPodcast {
+        show: String,
+        title: String,
+        follow: bool,
+    },
     ClearCache,
     /// A browse page asks for a read of one library.
     Browse {
@@ -760,6 +767,7 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::NextLocation => f.write_str("NextLocation"),
             Self::NextKeepNext => f.write_str("NextKeepNext"),
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
+            Self::FollowPodcast { follow, .. } => write!(f, "FollowPodcast({follow})"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
             Self::SetFinished { finished, .. } => write!(f, "SetFinished({finished})"),

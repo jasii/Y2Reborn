@@ -1,7 +1,7 @@
 //! Audiobooks: which files are books, how they form books and in what order
 //! their parts play.
 //!
-//! A file is a book when a folder named Audiobooks or Hörbücher (any case,
+//! A file is a book when a folder named Audiobooks, Hörbücher or Podcasts (any case,
 //! anywhere in its path) holds it, when it is an `.m4b`, or when its genre
 //! says Audiobook or Hörbuch. Nothing here is stored: it follows from the
 //! path and the tags, so a rule change needs no rescan.
@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::HashMap, path::Path};
 
 /// Folder names (folded) that hold audiobooks.
-const FOLDERS: [&str; 11] = [
+const FOLDERS: [&str; 13] = [
+    "podcasts",
+    "podcast",
     "audiobooks",
     "audiobook",
     "audio books",
@@ -1136,6 +1138,21 @@ mod tests {
         let mut tagged = file("/m/Music/Drama/01.mp3");
         tagged.genre = "Hörspiel".into();
         assert!(is_book(&tagged));
+    }
+
+    #[test]
+    fn podcast_episodes_are_books_of_their_own_and_the_podcast_is_their_series() {
+        let tracks = [
+            file("/m/Podcasts/The Show/Pilot/01 Pilot.mp3"),
+            file("/m/Podcasts/The Show/Second/01 Second.mp3"),
+            file("/m/Podcasts/Other Show/Only/01 Only.mp3"),
+        ];
+        assert!(tracks.iter().all(|t| t.book), "episodes stay out of Music");
+        let books = books(&tracks);
+        assert_eq!(books.len(), 3);
+        assert_eq!(series_of(&books, "Pilot").as_deref(), Some("The Show"));
+        assert_eq!(series_of(&books, "Second").as_deref(), Some("The Show"));
+        assert_eq!(series_of(&books, "Only"), None);
     }
 
     #[test]

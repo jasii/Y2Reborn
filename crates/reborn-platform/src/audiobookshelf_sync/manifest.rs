@@ -12,6 +12,10 @@ use std::sync::Mutex;
 /// The folder books go to, under a storage root. The library takes any file below a folder of
 /// this name for a book.
 pub const BOOKS_DIR: &str = "Audiobooks";
+/// The folder podcast episodes go to, under a storage root: `Podcasts/<Podcast>/<Episode>/`. The
+/// library takes any file below it for a book (an episode a book of its own, the podcast their
+/// series), so episodes stay out of Music.
+pub const PODCASTS_DIR: &str = "Podcasts";
 /// The manifest, under the player's root.
 pub const MANIFEST: &str = "state/audiobookshelf-sync.json";
 /// The cover saved into a book's folder.
@@ -72,7 +76,9 @@ impl Book {
             matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
         };
         let mut folder = Path::new(&self.folder).components();
-        folder.next().is_some_and(|c| c.as_os_str() == BOOKS_DIR)
+        folder
+            .next()
+            .is_some_and(|c| c.as_os_str() == BOOKS_DIR || c.as_os_str() == PODCASTS_DIR)
             && folder.all(|c| matches!(c, std::path::Component::Normal(_)))
             && self.files.iter().all(|f| plain(&f.name))
     }
@@ -176,14 +182,20 @@ impl Manifest {
     }
 
     /// Where a new book goes: `Audiobooks/<Author>/<Title>`, with the item id added when
-    /// another book has the folder already.
+    /// another book has the folder already. An episode (`author` is the podcast) goes to
+    /// `Podcasts/<Podcast>/<Title>`.
     pub fn plan_folder(&self, root: &Path, item: &str, author: &str, title: &str) -> String {
+        let dir = if reborn_core::audiobookshelf_episode::is_episode(item) {
+            PODCASTS_DIR
+        } else {
+            BOOKS_DIR
+        };
         let who = if author.trim().is_empty() {
             "Unknown Author"
         } else {
             author
         };
-        let base = format!("{BOOKS_DIR}/{}/{}", sanitize(who), sanitize(title));
+        let base = format!("{dir}/{}/{}", sanitize(who), sanitize(title));
         if self.folder_taken(root, &base, item) {
             format!("{base} [{}]", sanitize(item))
         } else {
@@ -260,10 +272,14 @@ pub fn folder_of(item: &str) -> Option<PathBuf> {
         .and_then(|slot| slot.as_ref().and_then(|i| i.by_item.get(item).cloned()))
 }
 
-/// Remove the empty folders above a deleted file, up to (not including) the `Audiobooks`
-/// folder of `root`; a folder with only its cover left goes too.
+/// Remove the empty folders above a deleted file, up to (not including) the `Audiobooks` or
+/// `Podcasts` folder of `root`; a folder with only its cover left goes too.
 pub fn prune(root: &Path, from: &Path) {
-    let stop = root.join(BOOKS_DIR);
+    let stop = if from.starts_with(root.join(PODCASTS_DIR)) {
+        root.join(PODCASTS_DIR)
+    } else {
+        root.join(BOOKS_DIR)
+    };
     let mut at = from.to_path_buf();
     let climbs = from
         .components()

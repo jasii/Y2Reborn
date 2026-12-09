@@ -43,11 +43,12 @@ pub struct Saved {
 impl Saved {
     /// What `local-all` takes.
     pub fn to_session(&self, device: &DeviceInfo) -> LocalSession {
+        let (item, episode) = reborn_core::audiobookshelf_episode::split_item(&self.item);
         LocalSession {
             id: self.id.clone(),
-            library_item_id: self.item.clone(),
-            episode_id: None,
-            media_type: "book".into(),
+            library_item_id: item.to_owned(),
+            episode_id: episode.map(str::to_owned),
+            media_type: if episode.is_some() { "podcast" } else { "book" }.into(),
             duration: self.duration,
             start_time: self.start,
             current_time: self.current,
@@ -215,6 +216,24 @@ mod tests {
         assert_eq!(session.play_method, 3);
         local.sent(&["s1".to_owned()]);
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn listening_to_an_episode_is_a_podcast_session_of_the_show() {
+        let mut local = Local::default();
+        local.begin(
+            "s2".into(),
+            "li_1~ep_5",
+            ("Pilot", "The Show", 1800.),
+            0.,
+            1_000,
+        );
+        assert!(local.heard(60., 60., 61_000));
+        assert!(local.close());
+        let session = local.pending()[0].to_session(&device());
+        assert_eq!(session.library_item_id, "li_1");
+        assert_eq!(session.episode_id.as_deref(), Some("ep_5"));
+        assert_eq!(session.media_type, "podcast");
     }
 
     #[test]

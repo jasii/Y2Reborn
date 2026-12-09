@@ -2,7 +2,7 @@
 //! state while the answer is on the way. What Select does on these pages is in
 //! `audiobookshelf_select`.
 pub use reborn_core::AbsRead;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use crate::audiobookshelf_stats::{AbsStatBook, AbsStatDay, AbsStats};
 
@@ -240,6 +240,8 @@ pub struct AbsBrowse {
     pub bookmarks_by_added: bool,
     /// The books on the player and the downloads under way.
     pub downloads: AbsDownloads,
+    /// The podcasts (the server's ids) that download their new episodes by themselves.
+    pub followed: HashSet<String>,
 }
 
 impl AbsBrowse {
@@ -449,6 +451,38 @@ impl AbsBrowse {
                 }
             },
         );
+    }
+
+    /// Change every episode `is` picks, wherever the pages hold it.
+    pub(crate) fn each_episode(
+        &mut self,
+        is: impl Fn(&AbsEpisode) -> bool,
+        mut change: impl FnMut(&mut AbsEpisode),
+    ) {
+        let mut visit = |episode: &mut AbsEpisode| {
+            if is(episode) {
+                change(episode);
+            }
+        };
+        for entry in self.entries.values_mut() {
+            match entry.data.as_mut() {
+                Some(AbsData::Episodes(list)) => list.iter_mut().for_each(&mut visit),
+                Some(AbsData::Found(found)) => found.episodes.iter_mut().for_each(&mut visit),
+                _ => {}
+            }
+        }
+    }
+
+    /// The episode of a show from whichever page holds it.
+    pub(crate) fn find_episode(&self, show: &str, id: &str) -> Option<&AbsEpisode> {
+        self.entries.values().find_map(|e| {
+            match e.data.as_ref()? {
+                AbsData::Episodes(list) => list.iter(),
+                AbsData::Found(found) => found.episodes.iter(),
+                _ => [].iter(),
+            }
+            .find(|ep| ep.id == id && ep.show_id == show)
+        })
     }
 }
 
