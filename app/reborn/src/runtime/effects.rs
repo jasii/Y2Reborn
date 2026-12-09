@@ -469,6 +469,18 @@ impl Runtime {
                 self.model.settings.immich_cast_mode = mode;
                 self.checkpoint();
             }
+            Effect::SetImmichScreensaver { enabled, album } => {
+                self.model.settings.immich_charging_screensaver = enabled;
+                self.model.settings.immich_screensaver_album = album;
+                if !enabled {
+                    self.immich.clear_screensaver_pending();
+                }
+                self.checkpoint();
+            }
+            Effect::SetImmichScreensaverOrder(order) => {
+                self.model.settings.immich_screensaver_order = order;
+                self.checkpoint();
+            }
             Effect::SetTimeZone(zone) => {
                 // A zone chosen by hand ends Automatic (Beta 7.1).
                 self.model.settings.time_zone = zone;

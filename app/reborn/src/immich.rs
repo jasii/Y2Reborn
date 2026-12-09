@@ -3,7 +3,7 @@
 use crate::Runtime;
 use reborn_core::platform::ChargingState;
 use reborn_core::video_cast::{
-    ImmichAlbum, ImmichAsset, ImmichCastMode, ImmichRead, ImmichRequest,
+    ImmichAlbum, ImmichAsset, ImmichCastMode, ImmichRead, ImmichRequest, ImmichScreensaverOrder,
 };
 use reborn_core::Screen;
 use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
@@ -55,6 +55,7 @@ pub(crate) struct Immich {
     replies: Receiver<Reply>,
     last_slide: Instant,
     charging_active: bool,
+    screensaver_pending_album: Option<String>,
     thumbs_fetching: HashSet<u64>,
     photo_host: Option<PhotoHost>,
     /// Bumped for every slide request and on stop, so replies for older slides are dropped.
@@ -79,6 +80,7 @@ impl Immich {
             replies,
             last_slide: Instant::now(),
             charging_active: false,
+            screensaver_pending_album: None,
             thumbs_fetching: HashSet::new(),
             photo_host: None,
             slide_gen: 0,
@@ -147,6 +149,30 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
         if replies.send(reply).is_err() {
             break;
         }
+    }
+}
+
+impl Immich {
+    pub(crate) fn clear_screensaver_pending(&mut self) {
+        self.screensaver_pending_album = None;
+    }
+}
+
+fn shuffle_assets(assets: &mut [ImmichAsset]) {
+    use std::io::Read as _;
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            seed = u64::from_le_bytes(buf);
+        }
+    }
+    for i in (1..assets.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 33) as usize) % (i + 1);
+        assets.swap(i, j);
     }
 }
 
@@ -416,7 +442,20 @@ impl Runtime {
         while let Ok(reply) = self.immich.replies.try_recv() {
             match reply {
                 Reply::Albums(res) => self.ui.immich.apply_albums(res),
-                Reply::Assets(key, res) => self.ui.immich.apply_assets(&key, res),
+                Reply::Assets(key, res) => {
+                    let for_ss = self
+                        .immich
+                        .screensaver_pending_album
+                        .as_deref()
+                        .is_some_and(|id| key.strip_prefix("album:") == Some(id));
+                    if for_ss {
+                        self.immich.screensaver_pending_album = None;
+                        if let Ok(list) = &res {
+                            self.start_charging_screensaver(list);
+                        }
+                    }
+                    self.ui.immich.apply_assets(&key, res);
+                }
                 Reply::ThumbReady { thumb, ok } => {
                     self.immich.thumbs_fetching.remove(&thumb);
                     if ok {
@@ -497,21 +536,60 @@ impl Runtime {
                 }
             }
         }
-        // Charging screensaver: when plugged in and enabled, keep recent photos loaded.
+        // Charging screensaver: when plugged in and enabled with an album, load and play it.
         let charging = matches!(
             self.model.platform.battery.charging,
             ChargingState::Charging | ChargingState::Full
         );
-        if self.ui.immich.charging_screensaver && charging && !self.immich.charging_active {
-            self.immich.charging_active = true;
-            if let Some(client) = self.immich.client.clone() {
-                let _ = self.immich.jobs.send(Job::Browse {
-                    client,
-                    read: ImmichRead::Recent,
-                });
+        if self.model.settings.immich_charging_screensaver
+            && charging
+            && !self.immich.charging_active
+        {
+            if let Some(album) = self.model.settings.immich_screensaver_album.clone() {
+                self.immich.charging_active = true;
+                self.immich.screensaver_pending_album = Some(album.id.clone());
+                if let Some(client) = self.immich.client.clone() {
+                    let _ = self.immich.jobs.send(Job::Browse {
+                        client,
+                        read: ImmichRead::Album(album.id),
+                    });
+                }
             }
         } else if !charging {
             self.immich.charging_active = false;
+            self.immich.screensaver_pending_album = None;
         }
+    }
+
+    fn start_charging_screensaver(&mut self, list: &[ImmichAsset]) {
+        if !self.model.settings.immich_charging_screensaver || self.ui.immich.slideshow.active {
+            return;
+        }
+        let Some(target) = self.ui.immich.target.clone() else {
+            return;
+        };
+        let mut photos: Vec<ImmichAsset> = list.iter().filter(|a| !a.is_video).cloned().collect();
+        if photos.is_empty() {
+            return;
+        }
+        if self.model.settings.immich_screensaver_order == ImmichScreensaverOrder::Random {
+            shuffle_assets(&mut photos);
+        }
+        let interval_secs = if self.ui.immich.slideshow.interval_secs == 0 {
+            10
+        } else {
+            self.ui.immich.slideshow.interval_secs
+        };
+        self.ui.immich.slideshow = reborn_ui::immich::SlideshowState {
+            active: true,
+            paused: false,
+            assets: photos,
+            index: 0,
+            target_name: target.name,
+            target_id: target.id,
+            interval_secs,
+        };
+        self.immich.last_slide = Instant::now();
+        self.cast_current_slide();
     }
 }

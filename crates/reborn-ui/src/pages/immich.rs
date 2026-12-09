@@ -12,7 +12,7 @@ fn row(label: impl Into<String>, key: impl Into<String>, secondary: impl Into<St
 pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
         Screen::ImmichRoot => root(ui, m),
-        Screen::ImmichList => list(ui, &m.navigation.filter),
+        Screen::ImmichList => list(ui, m, &m.navigation.filter),
         Screen::ImmichViewer => viewer(ui),
         Screen::ImmichTargets => targets(ui),
         _ => Page::default(),
@@ -28,10 +28,13 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
         .target
         .as_ref()
         .map_or("Choose a device", |t| t.name.as_str());
-    let ss_on = if ui.immich.charging_screensaver {
-        "On"
+    let ss_on = if m.settings.immich_charging_screensaver {
+        match &m.settings.immich_screensaver_album {
+            Some(album) => format!("On · {}", album.name),
+            None => "On".into(),
+        }
     } else {
-        "Off"
+        "Off".into()
     };
     let mut rows = vec![
         row("Recent Photos", "im_recent", "").with_kind(RowKind::Chevron),
@@ -44,7 +47,12 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
             "im_cast_mode",
             m.settings.immich_cast_mode.label(),
         ),
-        row("Charging Screensaver", "im_screensaver", ss_on),
+        row("Charging Screensaver", "im_screensaver", ss_on).with_kind(RowKind::Chevron),
+        row(
+            "Screensaver Order",
+            "im_screensaver_order",
+            m.settings.immich_screensaver_order.label(),
+        ),
     ];
     if ui.immich.slideshow.active {
         rows.push(
@@ -60,9 +68,15 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
     Page::rows(rows)
 }
 
-fn list(ui: &Ui, filter: &str) -> Page {
+fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     let key = filter.split('\u{1f}').next().unwrap_or(filter);
-    if key == "albums" {
+    if key == "albums" || key == "ss_albums" {
+        let picking_ss = key == "ss_albums";
+        let chosen_id = m
+            .settings
+            .immich_screensaver_album
+            .as_ref()
+            .map(|a| a.id.as_str());
         return match &ui.immich.albums {
             Load::Loading => Page::busy("Loading…", "Asking Immich for albums."),
             Load::Failed(why) => pages::read_failed("Couldn't Reach Immich", why, "im_retry"),
@@ -73,12 +87,23 @@ fn list(ui: &Ui, filter: &str) -> Page {
                 albums
                     .iter()
                     .map(|a| {
-                        row(
-                            &a.name,
-                            format!("im_album:{}\u{1f}{}", a.id, a.name),
-                            crate::components::count(a.count as usize, "photo", "photos"),
-                        )
-                        .with_kind(RowKind::Chevron)
+                        let count = crate::components::count(a.count as usize, "photo", "photos");
+                        let detail = if picking_ss && chosen_id == Some(a.id.as_str()) {
+                            format!("{count} · Selected")
+                        } else {
+                            count
+                        };
+                        let item_key = if picking_ss {
+                            format!("im_ss_album:{}\u{1f}{}", a.id, a.name)
+                        } else {
+                            format!("im_album:{}\u{1f}{}", a.id, a.name)
+                        };
+                        let r = row(&a.name, item_key, detail);
+                        if picking_ss {
+                            r
+                        } else {
+                            r.with_kind(RowKind::Chevron)
+                        }
                     })
                     .collect(),
             ),

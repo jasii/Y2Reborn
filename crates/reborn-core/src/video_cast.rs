@@ -409,6 +409,38 @@ impl ImmichCastMode {
     }
 }
 
+/// Order photos are shown in the Immich charging screensaver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImmichScreensaverOrder {
+    #[default]
+    InOrder,
+    Random,
+}
+
+impl ImmichScreensaverOrder {
+    pub fn next(self) -> Self {
+        match self {
+            Self::InOrder => Self::Random,
+            Self::Random => Self::InOrder,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InOrder => "In Order",
+            Self::Random => "Random",
+        }
+    }
+}
+
+/// The Immich album chosen for the charging screensaver.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImmichScreensaverAlbum {
+    pub id: String,
+    pub name: String,
+}
+
 /// An Immich photo or video asset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImmichAsset {
