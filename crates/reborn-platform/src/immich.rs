@@ -825,7 +825,11 @@ esac"#,
 
     #[test]
     fn video_assets_and_cast_urls_use_active_base() {
-        let search_json = r#"{"assets":{"items":[{"id":"vid1","type":"VIDEO","originalFileName":"clip.mp4","fileCreatedAt":"2026-06-01T10:00:00Z","isFavorite":false}]}}"#;
+        let search_json = concat!(
+            r#"{"assets":{"items":[{"id":"vid1","type":"VIDEO","#,
+            r#""originalFileName":"clip.mp4","fileCreatedAt":"2026-06-01T10:00:00Z","#,
+            r#""isFavorite":false}]}}"#
+        );
         let wrap: SearchWrap = serde_json::from_str(search_json).expect("search");
         let asset = wrap.assets.items.into_iter().next().unwrap().into_asset();
         assert!(asset.is_video);
