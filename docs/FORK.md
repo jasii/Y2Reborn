@@ -7,13 +7,13 @@ client: browse, stream and sync albums and playlists from a Navidrome server. Th
 The version stays the upstream one: a `+navidrome` suffix changes `BUILD_LABEL`, which Y2Linux's
 recorded contract goldens compare (`reborn_reads_the_platform_as_recorded`), so it is not used.
 
-## Official updates are off
+## Software updates
 
-Official Wi-Fi updates would replace this build with upstream Reborn, so they are disabled.
-`reborn_core::OFFICIAL_UPDATES` is `false`: the update worker (`crates/reborn-platform/src/client.rs`)
-refuses the check and download tasks, the background update watch is skipped (guard in
-`app/reborn/src/main_loop.rs`), and the Software Update row in Settings shows "Updates are off in this
-build". Tapping Check for Updates on that page answers with the same text. To update the device, build a new image from this fork.
+Wi-Fi updates are on. The platform's update feed is the fork's own signed releases
+(jasii/Y2Linux, key `jasii-release-20261208`), so an update installs this fork, not upstream Reborn.
+`reborn_core::OFFICIAL_UPDATES` is the switch: set it to `false` to refuse the check and download tasks
+(`crates/reborn-platform/src/client.rs`), skip the background update watch (`app/reborn/src/main_loop.rs`)
+and show "Updates are off in this build" in Settings.
 
 ## Building into a Y2Linux image
 
