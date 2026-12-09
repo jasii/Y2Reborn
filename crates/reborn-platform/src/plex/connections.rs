@@ -115,11 +115,25 @@ pub(crate) fn first_uri(connections: &[Connection]) -> String {
 }
 
 /// The first address that answers `/identity` as this server, in [`candidates`] order.
+/// Every address is tried at once, so a server that lists many unreachable addresses
+/// (Docker bridges, old LANs) costs one timeout, not one per address.
 /// Blocking: run it on the Plex worker, never the UI thread.
 pub fn probe(creds: &Credentials, curl: &str) -> Option<(String, Reach)> {
-    let (base, reach) = candidates(creds)
+    let list = candidates(creds);
+    let answered: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = list
+            .iter()
+            .map(|(base, reach)| scope.spawn(move || answers(base, *reach, creds, curl)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or(false))
+            .collect()
+    });
+    let (base, reach) = list
         .into_iter()
-        .find(|(base, reach)| answers(base, *reach, creds, curl))?;
+        .zip(answered)
+        .find_map(|(candidate, ok)| ok.then_some(candidate))?;
     // A typed public address that answered reaches the server over the internet.
     let reach = if reach == Reach::Unknown {
         Reach::Remote

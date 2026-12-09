@@ -221,16 +221,9 @@ pub fn avatar(curl: &str, url: &str) -> Result<Vec<u8>, Error> {
     if !url.starts_with("https://") {
         return Err(Error::BadResponse("avatar address is not https".into()));
     }
-    let (http, body) = curl_exchange::request(
-        curl,
-        "GET",
-        url,
-        &[],
-        None,
-        AVATAR_MAX_BYTES,
-        TIMEOUT_SECONDS,
-    )
-    .map_err(map_error)?;
+    // plex.tv answers an avatar address with a redirect to the picture itself.
+    let (http, body) = curl_exchange::get_following(curl, url, AVATAR_MAX_BYTES, TIMEOUT_SECONDS)
+        .map_err(map_error)?;
     match http {
         200..=299 if !body.is_empty() => Ok(body),
         200..=299 => Err(Error::BadResponse("empty avatar".into())),
