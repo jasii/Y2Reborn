@@ -1,6 +1,15 @@
 //! Talks to a real Audiobookshelf server. Ignored by default.
 //!
-//! A local server for it (OrbStack or Docker), with a CC-licensed LibriVox book in one library
+//! Read-only tests (status, sign in, authorize/me, libraries, personalized shelves, items, series,
+//! authors, narrators, collections, playlists, search, recent episodes, item detail, listening
+//! stats, cover fetch) need only `ABS_URL`, `ABS_USER` and `ABS_PASS` and are safe against a
+//! personal server; signing in is the only thing they leave behind (a login on the server).
+//!
+//! Tests that write anything (play sessions, session sync and close, progress update, reset and
+//! hide, bookmarks) are skipped unless `ABS_WRITE=1` is also set. Set it only against a scratch
+//! server: the progress test resets the progress of the first book it finds.
+//!
+//! A local scratch server (OrbStack or Docker), with a CC-licensed LibriVox book in one library
 //! and a podcast in another, added in the web UI at http://127.0.0.1:13378:
 //!
 //! ```text
@@ -10,9 +19,10 @@
 //!   ghcr.io/advplyr/audiobookshelf:latest
 //! ```
 //!
-//! Then
+//! Read-only run:
 //! `ABS_URL=http://127.0.0.1:13378 ABS_USER=u ABS_PASS=p \
 //!  cargo test -p reborn-platform --test audiobookshelf_live -- --ignored --test-threads=1`.
+//! Add `ABS_WRITE=1` to run the writing tests too.
 
 use reborn_platform::audiobookshelf::{
     AuthorSort, Client, DeviceInfo, Error, ItemSort, ItemsQuery, MediaType, Paging, ProgressUpdate,
@@ -22,6 +32,24 @@ use std::sync::atomic::AtomicBool;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name} to run this test"))
+}
+
+/// True when the writing tests may run; otherwise says so and the test returns early.
+fn write_enabled() -> bool {
+    let on = std::env::var("ABS_WRITE").is_ok_and(|v| v == "1");
+    if !on {
+        eprintln!("skipped: this test writes to the server; set ABS_WRITE=1 to run it");
+    }
+    on
+}
+
+fn first_book_library(client: &Client) -> reborn_platform::audiobookshelf::Library {
+    client
+        .libraries()
+        .expect("libraries")
+        .into_iter()
+        .find(|l| l.media_type == MediaType::Book)
+        .expect("a book library")
 }
 
 fn device() -> DeviceInfo {
@@ -58,14 +86,10 @@ fn wrong_password_and_status() {
 
 #[test]
 #[ignore = "needs an Audiobookshelf server (ABS_URL, ABS_USER, ABS_PASS)"]
-fn browse_play_sync_and_bookmark_a_book() {
+fn browse_a_book_library() {
     let client = signed_in();
     client.authorize().expect("authorize");
-    let libraries = client.libraries().expect("libraries");
-    let books = libraries
-        .iter()
-        .find(|l| l.media_type == MediaType::Book)
-        .expect("a book library");
+    let books = first_book_library(&client);
 
     client.personalized(&books.id).expect("personalized");
     let page = client
@@ -108,6 +132,21 @@ fn browse_play_sync_and_bookmark_a_book() {
         .fetch_image(&Client::cover_path(&book.id, Some(240)))
         .expect("cover");
     assert!(cover.starts_with(&[0xff, 0xd8]), "a JPEG");
+}
+
+#[test]
+#[ignore = "writes to the server: needs ABS_WRITE=1 and a scratch Audiobookshelf server"]
+fn play_sync_and_bookmark_a_book() {
+    if !write_enabled() {
+        return;
+    }
+    let client = signed_in();
+    let books = first_book_library(&client);
+    let page = client
+        .items(&books.id, &ItemsQuery::default())
+        .expect("items");
+    let first = page.results.first().expect("a book");
+    let book = client.item(&first.id).expect("item");
 
     let session = client.play(&book.id, None, &device()).expect("play");
     assert!(!session.audio_tracks.is_empty());
@@ -173,10 +212,7 @@ fn browse_play_sync_and_bookmark_a_book() {
     client.reset_progress(&progress.id).expect("reset");
 }
 
-#[test]
-#[ignore = "needs an Audiobookshelf server with a podcast library"]
-fn podcasts_and_their_episodes() {
-    let client = signed_in();
+fn podcast_episode(client: &Client) -> (String, String) {
     let libraries = client.libraries().expect("libraries");
     let Some(podcasts) = libraries
         .iter()
@@ -205,9 +241,25 @@ fn podcasts_and_their_episodes() {
         .or_else(|| recent.episodes.first().map(|r| &r.episode));
     let episode = episode.expect("an episode");
     let item = episode.library_item_id.clone().unwrap_or(show.id.clone());
-    let session = client
-        .play(&item, Some(&episode.id), &device())
-        .expect("play");
+    (item, episode.id.clone())
+}
+
+#[test]
+#[ignore = "needs an Audiobookshelf server with a podcast library"]
+fn podcasts_and_their_episodes() {
+    let client = signed_in();
+    podcast_episode(&client);
+}
+
+#[test]
+#[ignore = "writes to the server: needs ABS_WRITE=1 and a scratch Audiobookshelf server"]
+fn play_a_podcast_episode() {
+    if !write_enabled() {
+        return;
+    }
+    let client = signed_in();
+    let (item, episode) = podcast_episode(&client);
+    let session = client.play(&item, Some(&episode), &device()).expect("play");
     assert!(!session.audio_tracks.is_empty());
     client.close_session(&session.id, None).expect("close");
 }

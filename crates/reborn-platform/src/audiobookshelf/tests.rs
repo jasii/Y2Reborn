@@ -621,7 +621,8 @@ fn the_item_list_asks_for_what_the_options_say() {
     assert_eq!(page.results.len(), 2);
     let config = stdin(&dir, 1);
     assert!(config.contains(
-        "url = \"https://abs.example/api/libraries/lib_books/items?minified=1&limit=50&page=2&desc=1\
+        "url = \"https://abs.example/api/libraries/lib_books/items?minified=1&limit=50\
+         &page=2&desc=1\
          &sort=addedAt&collapseseries=1&filter=series.c2VyXzE%3D\"\n"
     ));
     // The signed-in call is a GET with the bearer token.
@@ -764,9 +765,10 @@ fn mutating_calls_use_the_right_method_and_json_body() {
     let progress = shown(4);
     assert!(progress.contains("request = \"PATCH\"\n"));
     assert!(progress.contains("/api/me/progress/I\"\n"));
-    assert!(progress.contains(
-        "\\\"currentTime\\\":500.0,\\\"duration\\\":1000.0,\\\"progress\\\":0.5,\\\"isFinished\\\":false"
-    ));
+    assert!(progress.contains(concat!(
+        "\\\"currentTime\\\":500.0,\\\"duration\\\":1000.0,",
+        "\\\"progress\\\":0.5,\\\"isFinished\\\":false"
+    )));
     let finished = shown(5);
     assert!(finished.contains("/api/me/progress/I/E\"\n"));
     assert!(finished.contains("data-raw = \"{\\\"isFinished\\\":true}\""));
@@ -1458,7 +1460,10 @@ fn download_failures_map_to_our_errors() {
     ] {
         let c = client(&fake_curl(
             &dir,
-            &format!("cat >/dev/null; echo 'curl: (22) The requested URL returned error: {code}' >&2; exit 22"),
+            &format!(
+                "cat >/dev/null; echo 'curl: (22) The requested URL returned error: {code}' \
+                 >&2; exit 22"
+            ),
         ));
         let result = c.download_file(
             "/api/items/x/file/y/download",
