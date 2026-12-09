@@ -88,6 +88,8 @@ fn book_page() -> (Ui, AppModel) {
         AbsData::Book(Box::new(AbsBookPage {
             book: book_with("b1", false),
             subtitle: String::new(),
+            author_id: None,
+            series_id: None,
             chapters: Vec::new(),
         })),
     );

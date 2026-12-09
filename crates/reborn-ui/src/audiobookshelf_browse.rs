@@ -69,6 +69,8 @@ pub struct AbsChapter {
 pub struct AbsBookPage {
     pub book: AbsBook,
     pub subtitle: String,
+    pub author_id: Option<String>,
+    pub series_id: Option<String>,
     pub chapters: Vec<AbsChapter>,
 }
 

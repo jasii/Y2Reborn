@@ -446,6 +446,24 @@ fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
     }
     rows.extend(crate::audiobookshelf_bookmarks::page_row(ui, &page.book));
     rows.extend(crate::audiobookshelf_lists::page_rows(&page.book));
+    if let Some(id) = &page.series_id {
+        if !page.book.series.is_empty() {
+            rows.push(list_row(
+                "Series",
+                &AbsRead::Series(id.clone()),
+                &page.book.series,
+            ));
+        }
+    }
+    if let Some(id) = &page.author_id {
+        if !page.book.author.is_empty() {
+            rows.push(list_row(
+                "Author",
+                &AbsRead::Author(id.clone()),
+                &page.book.author,
+            ));
+        }
+    }
     let finished = page.book.progress.as_ref().is_some_and(|p| p.finished);
     rows.push(if finished {
         row("Mark Not Finished", "abs_unfinish", "")

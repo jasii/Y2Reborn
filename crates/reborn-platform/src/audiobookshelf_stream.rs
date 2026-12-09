@@ -190,6 +190,13 @@ impl Setup {
         }
         let lease = self.attach(file);
         if position_ms > 0 || file.needs_whole() {
+            if let Ok(Some(reader)) = RangeReader::open(self.client.clone(), file.address.clone()) {
+                return Ok(Opened::Seekable {
+                    hint: format!("book.{}", file.extension()),
+                    reader: Box::new(reader),
+                    keep,
+                });
+            }
             return stream::whole(self.cache_path(file), &lease, keep, cancelled);
         }
         let stream = stream::Stream::start(lease).map_err(|e| OpenError(e.to_string()))?;
@@ -203,6 +210,91 @@ impl Setup {
             return None;
         }
         Some(Prefetch::new(file.address.clone(), self.attach(file)))
+    }
+}
+
+const RANGE_CHUNK_BYTES: u64 = 256 * 1024;
+const RANGE_MAX_CHUNKS: usize = 16;
+
+struct RangeReader {
+    client: Client,
+    address: String,
+    total_len: u64,
+    pos: u64,
+    chunks: Vec<(u64, Vec<u8>)>,
+}
+
+impl RangeReader {
+    fn open(client: Client, address: String) -> Result<Option<Self>, OpenError> {
+        let first_end = RANGE_CHUNK_BYTES - 1;
+        let Some((bytes, total_len)) = client
+            .fetch_range(&address, 0, first_end)
+            .map_err(|e| OpenError(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            client,
+            address,
+            total_len,
+            pos: 0,
+            chunks: vec![(0, bytes)],
+        }))
+    }
+
+    fn chunk_at(&mut self, start: u64) -> std::io::Result<&[u8]> {
+        if let Some(idx) = self.chunks.iter().position(|(s, _)| *s == start) {
+            let entry = self.chunks.remove(idx);
+            self.chunks.push(entry);
+            return Ok(&self.chunks.last().expect("just pushed").1);
+        }
+        let end = (start + RANGE_CHUNK_BYTES - 1).min(self.total_len - 1);
+        let (bytes, _) = self
+            .client
+            .fetch_range(&self.address, start, end)
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .ok_or_else(|| std::io::Error::other("range request unsupported"))?;
+        if self.chunks.len() >= RANGE_MAX_CHUNKS {
+            self.chunks.remove(0);
+        }
+        self.chunks.push((start, bytes));
+        Ok(&self.chunks.last().expect("just pushed").1)
+    }
+}
+
+impl std::io::Read for RangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let chunk_start = (self.pos / RANGE_CHUNK_BYTES) * RANGE_CHUNK_BYTES;
+        let offset = (self.pos - chunk_start) as usize;
+        let chunk = self.chunk_at(chunk_start)?;
+        if offset >= chunk.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(chunk.len() - offset);
+        buf[..n].copy_from_slice(&chunk[offset..offset + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for RangeReader {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        let next = match from {
+            std::io::SeekFrom::Start(p) => i128::from(p),
+            std::io::SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            std::io::SeekFrom::End(d) => i128::from(self.total_len) + i128::from(d),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start",
+            ));
+        }
+        self.pos = u64::try_from(next).unwrap_or(self.total_len);
+        Ok(self.pos)
     }
 }
 

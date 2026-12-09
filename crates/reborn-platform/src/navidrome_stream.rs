@@ -697,6 +697,10 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
 
 // --------------------------------------------------------------------- opening
 
+/// A seekable byte source for range-backed streams.
+pub trait SeekRead: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> SeekRead for T {}
+
 /// A song ready to decode.
 pub enum Opened {
     /// A complete file: seekable, as any local song.
@@ -704,6 +708,13 @@ pub enum Opened {
     /// A song still arriving. `base_ms`: where in the song it starts (a transcoded stream
     /// restarted at a seek); the decoder's own positions count from there.
     Pipe { stream: Stream, base_ms: u64 },
+    /// A seekable HTTP range-backed stream (for large files / mid-file resume without
+    /// downloading the whole file first).
+    Seekable {
+        hint: String,
+        reader: Box<dyn SeekRead>,
+        keep: Protect,
+    },
 }
 
 /// Why a song would not open.

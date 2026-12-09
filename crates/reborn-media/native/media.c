@@ -199,6 +199,10 @@ typedef struct {
   uint32_t info_runs;
   /* A film: the file has a moving picture beside its sound (video.c reads it). */
   char *video_path;
+  /* A seekable custom IO callback (used for HTTP range-backed audiobooks). */
+  void *custom_opaque;
+  int (*custom_read)(void *opaque, uint8_t *buf, int size);
+  int64_t (*custom_seek)(void *opaque, int64_t offset, int whence);
 } RbMedia;
 
 static const char *tag(RbMedia *m, const char *key) {
@@ -1157,6 +1161,45 @@ static int open_stream(RbMedia *m, int fd) {
   if (ret < 0) return ret;
   return admit_streams(m, NULL);
 }
+static int custom_read_cb(void *opaque, uint8_t *buffer, int size) {
+  RbMedia *m = opaque;
+  if (interrupted(m->cancel)) return AVERROR_EXIT;
+  int n = m->custom_read(m->custom_opaque, buffer, size);
+  if (n > 0) deadline(m->cancel);
+  return n == 0 ? AVERROR_EOF : n;
+}
+static int64_t custom_seek_cb(void *opaque, int64_t offset, int whence) {
+  RbMedia *m = opaque;
+  if (interrupted(m->cancel)) return AVERROR_EXIT;
+  return m->custom_seek(m->custom_opaque, offset, whence);
+}
+static int open_custom(RbMedia *m, const char *hint, RbCancel *cancel) {
+  deadline(cancel);
+  m->cancel = cancel;
+  m->f = avformat_alloc_context();
+  if (!m->f) return AVERROR(ENOMEM);
+  m->f->interrupt_callback = (AVIOInterruptCB){interrupted, cancel};
+  uint8_t *buffer = av_malloc(32768);
+  if (!buffer) return AVERROR(ENOMEM);
+  m->io = avio_alloc_context(buffer, 32768, 0, m, custom_read_cb, NULL, custom_seek_cb);
+  if (!m->io) { av_free(buffer); return AVERROR(ENOMEM); }
+  m->io->seekable = AVIO_SEEKABLE_NORMAL;
+  m->f->pb = m->io;
+  m->f->flags |= AVFMT_FLAG_CUSTOM_IO;
+  m->f->probesize = 2 * 1024 * 1024;
+  m->f->max_analyze_duration = 3 * AV_TIME_BASE;
+  m->f->max_streams = 16;
+  AVDictionary *options = NULL;
+  av_dict_set(&options, "protocol_whitelist", "file", 0);
+  av_dict_set(&options, "format_whitelist", "flac,mp3,mov,ogg,wav,aac,aiff,ape,wv,matroska,avi", 0);
+  uint64_t start = micros();
+  int ret = avformat_open_input(&m->f, hint ? hint : "", NULL, &options);
+  m->open_us = micros() - start;
+  av_dict_free(&options);
+  if (m->io->error == AVERROR_EXIT) return m->io->error;
+  if (ret < 0) return ret;
+  return admit_streams(m, NULL);
+}
 static int open_input(RbMedia *m, const char *path, RbCancel *cancel) {
   deadline(cancel);
   m->cancel = cancel;
@@ -1420,75 +1463,48 @@ static int init_output_swr(RbMedia *m) {
   return r < 0 ? r : swr_init(m->output_swr);
 }
 
-int rb_media_open(const char *path, int rate, int output_format,
-                  const RbDspConfig *dsp, RbCancel *cancel, RbMedia **out,
-                  RbMetadata *meta) {
-  int ret = AVERROR(ENOMEM);
-  *out = NULL;
-  RbMedia *m = calloc(1, sizeof(*m));
-  if (!m)
+static int finish_open(RbMedia *m, int rate, int output_format, RbMetadata *meta) {
+  int ret = stream_info(m);
+  if (ret < 0)
     return ret;
-  m->cancel = cancel;
-  if (dsp)
-    m->dsp = *dsp;
-  if (m->dsp.volume > 100)
-    m->dsp.volume = 100;
-  m->output_rate = rate;
-  if (rate < 8000 || rate > 384000 ||
-      (output_format != 1 && output_format != 2 && output_format != 3)) {
-    ret = AVERROR(EINVAL);
-    goto fail;
-  }
-  m->output_format = output_format;
-  m->output_fmt = format_from_int(output_format);
-  m->output_bytes = av_get_bytes_per_sample(m->output_fmt) * 2;
-  ret = open_input(m, path, cancel);
-  if (ret < 0 || (ret = stream_info(m)) < 0)
-    goto fail;
   const AVCodec *codec = NULL;
   ret = av_find_best_stream(m->f, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
   if (ret < 0)
-    goto fail;
+    return ret;
   m->stream = ret;
   m->start_us = m->f->start_time == AV_NOPTS_VALUE ? 0 : m->f->start_time;
   m->c = avcodec_alloc_context3(codec);
-  if (!m->c) {
-    ret = AVERROR(ENOMEM);
-    goto fail;
-  }
+  if (!m->c)
+    return AVERROR(ENOMEM);
   if ((ret = avcodec_parameters_to_context(m->c,
                                            m->f->streams[m->stream]->codecpar)) < 0)
-    goto fail;
+    return ret;
   m->c->thread_count = 1;
   /* Preserve codec/container delay and padding as skip-sample side data. */
   m->c->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
   if ((ret = avcodec_open2(m->c, codec, NULL)) < 0)
-    goto fail;
+    return ret;
   if (m->c->sample_rate < 8000 || m->c->sample_rate > 384000 ||
-      m->c->ch_layout.nb_channels < 1 || m->c->ch_layout.nb_channels > 8) {
-    ret = AVERROR(EINVAL);
-    goto fail;
-  }
+      m->c->ch_layout.nb_channels < 1 || m->c->ch_layout.nb_channels > 8)
+    return AVERROR(EINVAL);
   AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
   ret = swr_alloc_set_opts2(&m->canonical_swr, &stereo, AV_SAMPLE_FMT_FLTP,
                             m->c->sample_rate, &m->c->ch_layout,
                             m->c->sample_fmt, m->c->sample_rate, 0, NULL);
   if (ret < 0 || (ret = swr_init(m->canonical_swr)) < 0)
-    goto fail;
+    return ret;
   ret = swr_alloc_set_opts2(&m->output_swr, &stereo, m->output_fmt,
                             m->output_rate, &stereo, AV_SAMPLE_FMT_FLTP,
                             m->c->sample_rate, 0, NULL);
   if (ret < 0)
-    goto fail;
+    return ret;
   /* The graph first: whether it changes the signal decides the dither. */
   if ((ret = make_filter_graph(m)) < 0 || (ret = init_output_swr(m)) < 0)
-    goto fail;
+    return ret;
   m->p = av_packet_alloc();
   m->frame = av_frame_alloc();
-  if (!m->p || !m->frame) {
-    ret = AVERROR(ENOMEM);
-    goto fail;
-  }
+  if (!m->p || !m->frame)
+    return AVERROR(ENOMEM);
   m->first_frame = 1;
   m->seek_pending = 0;
   m->seek_trim_remaining = 0;
@@ -1515,6 +1531,69 @@ int rb_media_open(const char *path, int rate, int output_format,
   meta->applied_gain_db = m->applied_gain_db;
   meta->headroom_db = m->headroom_db;
   m->io_limited = 0;
+  return 0;
+}
+
+static RbMedia *alloc_media(int rate, int output_format, const RbDspConfig *dsp,
+                            RbCancel *cancel, int *err) {
+  *err = AVERROR(ENOMEM);
+  RbMedia *m = calloc(1, sizeof(*m));
+  if (!m)
+    return NULL;
+  m->cancel = cancel;
+  if (dsp)
+    m->dsp = *dsp;
+  if (m->dsp.volume > 100)
+    m->dsp.volume = 100;
+  m->output_rate = rate;
+  if (rate < 8000 || rate > 384000 ||
+      (output_format != 1 && output_format != 2 && output_format != 3)) {
+    *err = AVERROR(EINVAL);
+    rb_media_close(m);
+    return NULL;
+  }
+  m->output_format = output_format;
+  m->output_fmt = format_from_int(output_format);
+  m->output_bytes = av_get_bytes_per_sample(m->output_fmt) * 2;
+  return m;
+}
+
+int rb_media_open(const char *path, int rate, int output_format,
+                  const RbDspConfig *dsp, RbCancel *cancel, RbMedia **out,
+                  RbMetadata *meta) {
+  int ret = AVERROR(ENOMEM);
+  *out = NULL;
+  RbMedia *m = alloc_media(rate, output_format, dsp, cancel, &ret);
+  if (!m)
+    return ret;
+  ret = open_input(m, path, cancel);
+  if (ret < 0 || (ret = finish_open(m, rate, output_format, meta)) < 0)
+    goto fail;
+  *out = m;
+  return 0;
+fail:
+  rb_media_close(m);
+  return ret;
+}
+
+int rb_media_open_seekable(
+    const char *hint, int (*read_fn)(void *opaque, uint8_t *buf, int size),
+    int64_t (*seek_fn)(void *opaque, int64_t offset, int whence), void *opaque,
+    int rate, int output_format, const RbDspConfig *dsp, RbCancel *cancel,
+    RbMedia **out, RbMetadata *meta) {
+  int ret = AVERROR(ENOMEM);
+  *out = NULL;
+  if (!read_fn || !seek_fn)
+    return AVERROR(EINVAL);
+  RbMedia *m = alloc_media(rate, output_format, dsp, cancel, &ret);
+  if (!m)
+    return ret;
+  m->custom_opaque = opaque;
+  m->custom_read = read_fn;
+  m->custom_seek = seek_fn;
+  ret = open_custom(m, hint, cancel);
+  if (ret < 0 || (ret = finish_open(m, rate, output_format, meta)) < 0)
+    goto fail;
   *out = m;
   return 0;
 fail:

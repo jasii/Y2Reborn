@@ -371,6 +371,8 @@ impl Runtime {
         let page = AbsBookPage {
             book: self.abs_book_of(d),
             subtitle: String::new(),
+            author_id: None,
+            series_id: None,
             chapters: d
                 .book
                 .chapters

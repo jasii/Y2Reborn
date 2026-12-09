@@ -36,12 +36,69 @@ pub enum SearchKind {
 
 /// Keys of the search page's own rows.
 pub const SEARCH_FIELD: &str = "search_edit";
+pub const SEARCH_FILTER: &str = "search_filter";
 pub const SEARCH_PLAY_ALL: &str = "search_play_all";
 /// "See All 24 Songs": `search_all:songs` opens that section alone (#44).
 pub const SEARCH_SEE_ALL: &str = "search_all:";
 const HEADING: &str = "heading:";
 /// Results each section shows on the whole search page; See All shows the rest.
 pub const SECTION_PREVIEW: usize = 4;
+
+/// Which libraries the built-in Search queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchFilter {
+    #[default]
+    All,
+    Local,
+    Navidrome,
+    Audiobookshelf,
+}
+
+impl SearchFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Local => "Local",
+            Self::Navidrome => "Navidrome",
+            Self::Audiobookshelf => "Audiobookshelf",
+        }
+    }
+
+    pub fn next(self, navidrome_online: bool, abs_online: bool) -> Self {
+        match self {
+            Self::All => Self::Local,
+            Self::Local => {
+                if navidrome_online {
+                    Self::Navidrome
+                } else if abs_online {
+                    Self::Audiobookshelf
+                } else {
+                    Self::All
+                }
+            }
+            Self::Navidrome => {
+                if abs_online {
+                    Self::Audiobookshelf
+                } else {
+                    Self::All
+                }
+            }
+            Self::Audiobookshelf => Self::All,
+        }
+    }
+
+    pub fn includes_local(self) -> bool {
+        matches!(self, Self::All | Self::Local)
+    }
+
+    pub fn includes_navidrome(self) -> bool {
+        matches!(self, Self::All | Self::Navidrome)
+    }
+
+    pub fn includes_abs(self) -> bool {
+        matches!(self, Self::All | Self::Audiobookshelf)
+    }
+}
 
 /// A kind of search result, in the order the page lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +186,7 @@ impl Row {
     pub fn search_kind(&self) -> SearchKind {
         match self {
             Self::Item(i) if i.key == SEARCH_FIELD => SearchKind::Field,
+            Self::Item(i) if i.key == SEARCH_FILTER => SearchKind::SeeAll,
             Self::Item(i) if i.key == SEARCH_PLAY_ALL => SearchKind::PlayAll,
             Self::Item(i) if i.key.starts_with(SEARCH_SEE_ALL) => SearchKind::SeeAll,
             Self::Item(i) if i.key.starts_with(HEADING) => SearchKind::Heading,
@@ -158,6 +216,10 @@ pub struct Catalog {
     /// playlists' generation they were made from.
     pub playlists: Vec<Item>,
     pub playlists_generation: Option<u64>,
+    /// Active source filter for built-in Search.
+    pub search_filter: SearchFilter,
+    /// Remote search sections (Navidrome / Audiobookshelf) for the current query.
+    pub remote_sections: Vec<(&'static str, Vec<Item>)>,
     /// Every folder's songs and folders, made once per library.
     pub(crate) folders: crate::folders::FolderIndex,
     /// The whole-library lists (Songs, Albums, Artists, Genres) as last
@@ -194,14 +256,19 @@ impl Catalog {
     /// first results of these rows.
     fn search_rows(&mut self, m: &AppModel, tracks: &[Track]) {
         let (query, only) = search_parts(&m.navigation.filter);
-        let results = self.index.search(tracks, query);
+        let include_local = self.search_filter.includes_local();
+        let results = if include_local {
+            self.index.search(tracks, query)
+        } else {
+            crate::search::Results::default()
+        };
         // Audiobooks and playlists by name, matched as music is: every typed
         // word begins a word (they are not among the songs).
         let folded = reborn_core::sort::fold(query);
         let named =
             |name: &str| crate::search::words_match(&folded, &reborn_core::sort::fold(name));
         let blank = folded.trim().is_empty();
-        let books: Vec<reborn_core::books::Book> = if blank {
+        let books: Vec<reborn_core::books::Book> = if blank || !include_local {
             vec![]
         } else {
             reborn_core::books::books(tracks)
@@ -209,7 +276,7 @@ impl Catalog {
                 .filter(|b| named(&format!("{} {}", b.title, b.author)))
                 .collect()
         };
-        let playlists: Vec<Item> = if blank {
+        let playlists: Vec<Item> = if blank || !include_local {
             vec![]
         } else {
             self.playlists
@@ -218,7 +285,15 @@ impl Catalog {
                 .cloned()
                 .collect()
         };
-        let parts: Vec<String> = [
+        let remote_count: usize = if only.is_none() {
+            self.remote_sections
+                .iter()
+                .map(|(_, items)| items.len())
+                .sum()
+        } else {
+            0
+        };
+        let mut parts: Vec<String> = [
             (results.artists.len(), "artist", "artists"),
             (results.albums.len(), "album", "albums"),
             (playlists.len(), "playlist", "playlists"),
@@ -229,11 +304,15 @@ impl Catalog {
         .filter(|(n, ..)| *n > 0)
         .map(|(n, one, many)| crate::components::count(n, one, many))
         .collect();
+        if remote_count > 0 {
+            parts.push(crate::components::count(remote_count, "online", "online"));
+        }
         self.found = results.artists.len()
             + results.albums.len()
             + playlists.len()
             + books.len()
-            + results.songs.len();
+            + results.songs.len()
+            + remote_count;
         self.summary = if parts.is_empty() {
             "No matches".into()
         } else {
@@ -246,6 +325,9 @@ impl Catalog {
             self.push(
                 Item::new("Edit Search", SEARCH_FIELD)
                     .with_secondary(format!("“{query}” · {}", self.summary)),
+            );
+            self.push(
+                Item::new("Filter", SEARCH_FILTER).with_secondary(self.search_filter.label()),
             );
         }
         let artists = results
@@ -290,6 +372,33 @@ impl Catalog {
         });
         let songs = results.songs.into_iter().map(Row::SearchSong).collect();
         self.section(only, Section::Songs, songs, play_all);
+        if only.is_none() {
+            let remote = std::mem::take(&mut self.remote_sections);
+            for (heading, items) in &remote {
+                if !items.is_empty() {
+                    let mut head = Item::new(*heading, format!("{HEADING}{heading}"));
+                    head.enabled = false;
+                    self.push(head);
+                    for item in items {
+                        self.push(item.clone());
+                    }
+                }
+            }
+            self.remote_sections = remote;
+        }
+    }
+
+    /// Update the active Search filter and remote sections; invalidates the cached rows if changed.
+    pub fn set_search_remote(
+        &mut self,
+        filter: SearchFilter,
+        sections: Vec<(&'static str, Vec<Item>)>,
+    ) {
+        if self.search_filter != filter || self.remote_sections != sections {
+            self.search_filter = filter;
+            self.remote_sections = sections;
+            self.stamp = None;
+        }
     }
 
     /// One kind of result under its heading: on the whole page its first

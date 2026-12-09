@@ -194,6 +194,8 @@ fn the_book_page_links_to_its_bookmarks_with_their_count() {
                 ..AbsBook::default()
             },
             subtitle: String::new(),
+            author_id: None,
+            series_id: None,
             chapters: Vec::new(),
         })),
         more: false,

@@ -796,6 +796,25 @@ impl Ui {
             m.navigation.focus = crate::customize::picker_focus(self, m, key);
             return Effect::None;
         }
+        if key == reborn_core::SUBWAVE_PLACE {
+            if self.radio.now.as_ref().is_some_and(|now| now.subwave) {
+                Self::go(m, Screen::SubWave, "");
+                return Effect::None;
+            }
+            let mut subwaves = self
+                .radio
+                .stations
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.subwave);
+            if let (Some((idx, _)), None) = (subwaves.next(), subwaves.next()) {
+                let effect = self.radio_select(m, &format!("radio_station:{idx}"));
+                Self::go(m, Screen::SubWave, "");
+                return effect;
+            }
+            Self::go(m, Screen::RadioStations, "");
+            return Effect::None;
+        }
         if let Some(screen) = route(key) {
             Self::go(m, screen, "");
             if screen == Screen::Balance {
@@ -828,6 +847,17 @@ impl Ui {
                 Self::go(m, Screen::Album, key)
             }
             // See All: that section alone, Back returns (#44).
+            Screen::Search if key == catalog::SEARCH_FILTER => {
+                let online = self.is_online();
+                let nd_on = online && self.navidrome.signed_in;
+                let abs_on = online && self.abs.library().is_some();
+                self.search_filter = self.search_filter.next(nd_on, abs_on);
+                let (query, _) = catalog::search_parts(&m.navigation.filter);
+                let query = query.to_owned();
+                return self.search_remote(&query, 1);
+            }
+            Screen::Search if key.starts_with("nd_") => return self.navidrome_select(m, key),
+            Screen::Search if key.starts_with("abs_") => return self.abs_select(m, key),
             Screen::Search if key.starts_with(catalog::SEARCH_SEE_ALL) => {
                 let (query, _) = catalog::search_parts(&m.navigation.filter);
                 let section = &key[catalog::SEARCH_SEE_ALL.len()..];

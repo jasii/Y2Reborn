@@ -2,6 +2,172 @@
 use crate::*;
 
 impl Ui {
+    pub(crate) fn is_online(&self) -> bool {
+        matches!(self.wifi.status, WifiStatus::Connected(_))
+    }
+
+    pub(crate) fn search_remote(&mut self, query: &str, min_len: usize) -> Effect {
+        let query = query.trim();
+        if query.len() < min_len || !self.is_online() {
+            return Effect::None;
+        }
+        let mut effects = Vec::new();
+        if self.search_filter.includes_navidrome()
+            && self.navidrome.signed_in
+            && self.nd.found(query).is_none()
+        {
+            effects.push(self.navidrome_ask(reborn_core::Browse::Search(query.to_owned())));
+        }
+        if self.search_filter.includes_abs()
+            && self.abs.library().is_some()
+            && self
+                .abs
+                .entry(&crate::audiobookshelf_browse::AbsRead::Search(query.to_owned()).key())
+                .is_none()
+        {
+            effects.push(self.abs_ask(crate::audiobookshelf_browse::AbsRead::Search(
+                query.to_owned(),
+            )));
+        }
+        match effects.len() {
+            0 => Effect::None,
+            1 => effects.pop().expect("one effect"),
+            _ => Effect::Batch(effects),
+        }
+    }
+
+    pub(crate) fn remote_search_sections(&self, query: &str) -> Vec<(&'static str, Vec<Item>)> {
+        let query = query.trim();
+        if query.is_empty() || !self.is_online() {
+            return Vec::new();
+        }
+        let mut sections = Vec::new();
+        if self.search_filter.includes_navidrome() && self.navidrome.signed_in {
+            if let Some(crate::navidrome_browse::Load::Ready(found)) = self.nd.found(query) {
+                if !found.artists.is_empty() {
+                    sections.push((
+                        "Navidrome Artists",
+                        found
+                            .artists
+                            .iter()
+                            .map(|a| {
+                                Item::new(&a.name, format!("nd_artist:{}", a.id)).with_secondary(
+                                    crate::components::count(a.albums as usize, "album", "albums"),
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                if !found.albums.is_empty() {
+                    sections.push((
+                        "Navidrome Albums",
+                        found
+                            .albums
+                            .iter()
+                            .map(|a| {
+                                Item::new(&a.title, format!("nd_album:{}", a.id))
+                                    .with_secondary(&a.artist)
+                            })
+                            .collect(),
+                    ));
+                }
+                if !found.songs.is_empty() {
+                    sections.push((
+                        "Navidrome Songs",
+                        found
+                            .songs
+                            .iter()
+                            .map(|s| {
+                                Item::new(&s.title, format!("nd_song:{}", s.id))
+                                    .with_secondary(&s.artist)
+                            })
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        if self.search_filter.includes_abs() && self.abs.library().is_some() {
+            let key = crate::audiobookshelf_browse::AbsRead::Search(query.to_owned()).key();
+            if let Some(crate::audiobookshelf_browse::AbsData::Found(found)) =
+                self.abs.entry(&key).and_then(|e| e.data.as_ref())
+            {
+                if !found.books.is_empty() {
+                    sections.push((
+                        "Audiobookshelf Books",
+                        found
+                            .books
+                            .iter()
+                            .map(|b| {
+                                Item::new(&b.title, crate::audiobookshelf_select::book_key(b))
+                                    .with_secondary(&b.author)
+                            })
+                            .collect(),
+                    ));
+                }
+                if !found.podcasts.is_empty() {
+                    sections.push((
+                        "Audiobookshelf Podcasts",
+                        found
+                            .podcasts
+                            .iter()
+                            .map(|b| {
+                                Item::new(&b.title, crate::audiobookshelf_select::book_key(b))
+                                    .with_secondary(&b.author)
+                            })
+                            .collect(),
+                    ));
+                }
+                if !found.authors.is_empty() {
+                    sections.push((
+                        "Audiobookshelf Authors",
+                        found
+                            .authors
+                            .iter()
+                            .map(|a| {
+                                let read =
+                                    crate::audiobookshelf_browse::AbsRead::Author(a.id.clone());
+                                Item::new(
+                                    &a.name,
+                                    format!(
+                                        "abs_list:{}",
+                                        crate::audiobookshelf_browse::named(&read.key(), &a.name)
+                                    ),
+                                )
+                                .with_secondary(
+                                    crate::components::count(a.books as usize, "book", "books"),
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                if !found.series.is_empty() {
+                    sections.push((
+                        "Audiobookshelf Series",
+                        found
+                            .series
+                            .iter()
+                            .map(|s| {
+                                let read =
+                                    crate::audiobookshelf_browse::AbsRead::Series(s.id.clone());
+                                Item::new(
+                                    &s.name,
+                                    format!(
+                                        "abs_list:{}",
+                                        crate::audiobookshelf_browse::named(&read.key(), &s.name)
+                                    ),
+                                )
+                                .with_secondary(
+                                    crate::components::count(s.books as usize, "book", "books"),
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        sections
+    }
+
     /// Open the search with its keys up: on the search page with its text,
     /// else a new, empty search (#44: a search
     /// left is not offered again). The search index is built here (once per
@@ -23,13 +189,14 @@ impl Ui {
 
     /// The search's text changed: the page under the keys searches it, and
     /// the field counts what it finds.
-    pub(crate) fn search_typed(&mut self, m: &mut AppModel, tracks: &[Track]) {
+    pub(crate) fn search_typed(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
         let Some(text) = self.keyboard.as_ref().map(|k| k.text.clone()) else {
-            return;
+            return Effect::None;
         };
         m.navigation.filter = text.clone();
         m.navigation.focus = 0;
         m.navigation.scroll = 0;
+        let effect = self.search_remote(&text, 2);
         let (found, summary) = {
             let mut catalog = self.catalog.borrow_mut();
             self.ensure_catalog(&mut catalog, m, tracks);
@@ -40,6 +207,7 @@ impl Ui {
             k.found = if blank { 0 } else { found };
             k.note = if blank { String::new() } else { summary };
         }
+        effect
     }
 
     /// Out of the search to the screen it was opened from, past its own
@@ -52,13 +220,14 @@ impl Ui {
 
     /// Fold the search's keys away: the page lists everything found with
     /// the focus on the first result (on the field when nothing was found).
-    pub(crate) fn fold_search(&mut self, m: &mut AppModel, tracks: &[Track]) {
+    pub(crate) fn fold_search(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
         let Some(k) = self.keyboard.take() else {
-            return;
+            return Effect::None;
         };
         let text = k.text.trim().to_owned();
-        m.navigation.filter = text;
+        m.navigation.filter = text.clone();
         m.navigation.scroll = 0;
+        let effect = self.search_remote(&text, 1);
         m.navigation.focus = {
             let mut catalog = self.catalog.borrow_mut();
             self.ensure_catalog(&mut catalog, m, tracks);
@@ -70,6 +239,7 @@ impl Ui {
         };
         self.scroll_search(m, tracks);
         self.start_fold(k);
+        effect
     }
 
     pub(crate) fn start_fold(&self, k: keyboard::Keyboard) {

@@ -101,11 +101,8 @@ fn said(error: &Error) -> String {
 /// The file to fetch ahead: the one after the file playing, unless that one is still arriving
 /// (two downloads would share the Wi-Fi) or is in the cache already.
 fn prefetch_wanted(setup: &Setup, current: Option<&Track>, upcoming: &[Track]) -> Option<File> {
-    let waiting = current
-        .and_then(File::of)
-        .is_some_and(|file| !setup.is_cached(&file));
-    if waiting {
-        return None;
+    if let Some(file) = current.and_then(File::of).filter(|f| !setup.is_cached(f)) {
+        return Some(file);
     }
     upcoming
         .first()

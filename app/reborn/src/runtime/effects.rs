@@ -139,6 +139,11 @@ impl Runtime {
             Effect::LastFm(request) => self.lastfm_request(request)?,
             Effect::Navidrome(request) => self.navidrome_request(request)?,
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
+            Effect::Batch(effects) => {
+                for effect in effects {
+                    self.effect(effect)?;
+                }
+            }
             Effect::SetScrobbleLog(on) => {
                 self.model.settings.scrobble_log = on;
                 self.checkpoint();

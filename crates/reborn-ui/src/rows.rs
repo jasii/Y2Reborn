@@ -115,21 +115,30 @@ impl Ui {
     /// through as Playlists lists them (refreshed when they change).
     pub(crate) fn ensure_catalog(&self, c: &mut catalog::Catalog, m: &AppModel, tracks: &[Track]) {
         let generation = self.playlists.generation();
-        if m.screen == Screen::Search && c.playlists_generation != Some(generation) {
-            let items = self
-                .playlists
-                .lists
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let facts = self.facts(tracks, p);
-                    let mut item = Item::new(&p.name, format!("playlist:{i}"))
-                        .with_secondary(playlists_ui::summary(p.entries.len(), facts.ms));
-                    item.art = facts.mosaic.first().copied();
-                    item
-                })
-                .collect();
-            c.set_playlists(generation, items);
+        if m.screen == Screen::Search {
+            if c.playlists_generation != Some(generation) {
+                let items = self
+                    .playlists
+                    .lists
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let facts = self.facts(tracks, p);
+                        let mut item = Item::new(&p.name, format!("playlist:{i}"))
+                            .with_secondary(playlists_ui::summary(p.entries.len(), facts.ms));
+                        item.art = facts.mosaic.first().copied();
+                        item
+                    })
+                    .collect();
+                c.set_playlists(generation, items);
+            }
+            let (query, only) = catalog::search_parts(&m.navigation.filter);
+            let sections = if only.is_none() {
+                self.remote_search_sections(query)
+            } else {
+                Vec::new()
+            };
+            c.set_search_remote(self.search_filter, sections);
         }
         c.ensure(m, tracks);
     }

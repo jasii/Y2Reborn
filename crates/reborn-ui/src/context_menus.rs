@@ -529,14 +529,11 @@ impl Ui {
             Outcome::Stay => Effect::None,
             Outcome::Edited => {
                 if k.purpose == Purpose::LibrarySearch {
-                    self.search_typed(m, tracks);
+                    return self.search_typed(m, tracks);
                 }
                 Effect::None
             }
-            Outcome::Browse => {
-                self.fold_search(m, tracks);
-                Effect::None
-            }
+            Outcome::Browse => self.fold_search(m, tracks),
             Outcome::Cancel => {
                 // Cancel or a held Back in the search leaves it, typed text
                 // or not, to the screen it was opened from (#51).
@@ -788,8 +785,7 @@ impl Ui {
                             self.flash("Type a name to search for");
                             return Effect::None;
                         }
-                        self.fold_search(m, tracks);
-                        Effect::None
+                        self.fold_search(m, tracks)
                     }
                 }
             }

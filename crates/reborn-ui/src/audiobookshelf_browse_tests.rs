@@ -97,8 +97,8 @@ fn home_lists_audiobookshelf_for_its_own_account_and_not_when_taken_off() {
             .collect()
     };
     let signed = Accounts {
-        navidrome: false,
         audiobookshelf: true,
+        ..Accounts::default()
     };
     assert!(!with(&settings, Accounts::default()).contains(&AUDIOBOOKSHELF_PLACE.to_owned()));
     assert!(with(&settings, signed).contains(&AUDIOBOOKSHELF_PLACE.to_owned()));
@@ -299,6 +299,8 @@ fn a_book_page_shows_the_progress_line_chapters_and_the_finished_mark() {
     let page = AbsBookPage {
         book: book("b1", "The Hobbit", 45),
         subtitle: String::new(),
+        author_id: None,
+        series_id: None,
         chapters: (0..12)
             .map(|n| AbsChapter {
                 title: format!("Chapter {}", n + 1),
@@ -363,6 +365,8 @@ fn the_chapter_list_marks_the_chapter_the_listener_is_in() {
     let page = AbsBookPage {
         book: book("b1", "The Hobbit", 45),
         subtitle: String::new(),
+        author_id: None,
+        series_id: None,
         chapters: (0..4)
             .map(|n| AbsChapter {
                 title: format!("Part {}", n + 1),
@@ -644,6 +648,8 @@ fn book_page_of(book: AbsBook) -> (Ui, AppModel) {
     let page = AbsBookPage {
         book,
         subtitle: String::new(),
+        author_id: None,
+        series_id: None,
         chapters,
     };
     deliver(&mut ui, read, AbsData::Book(Box::new(page)), false, 0);
