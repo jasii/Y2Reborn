@@ -223,6 +223,12 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::JellyfinTargets => keys!("jellyfin_targets"),
         Screen::JellyfinRemote => keys!("jellyfin_remote"),
         Screen::JellyfinSearch => keys!("jellyfin_search"),
+        Screen::PlexRoot => keys!("plex_library"),
+        Screen::PlexList => keys!("plex_list"),
+        Screen::PlexItem => keys!("plex_item"),
+        Screen::PlexTargets => keys!("plex_targets"),
+        Screen::PlexRemote => keys!("plex_remote"),
+        Screen::PlexSearch => keys!("plex_search"),
         Screen::SettingsPlayback => keys!("playback"),
         Screen::Crossfade => keys!("crossfade"),
         Screen::Balance => keys!("balance"),
@@ -912,6 +918,16 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::JellyfinTargets => "Cast Target".into(),
         Screen::JellyfinRemote => "Remote Control".into(),
         Screen::JellyfinSearch => format!("Search \u{201c}{filter}\u{201d}"),
+        Screen::PlexRoot => "Plex".into(),
+        Screen::PlexList | Screen::PlexItem => m
+            .navigation
+            .filter
+            .split_once('\u{1f}')
+            .map_or("Plex", |(_, t)| t)
+            .into(),
+        Screen::PlexTargets => "Cast Target".into(),
+        Screen::PlexRemote => "Remote Control".into(),
+        Screen::PlexSearch => format!("Search \u{201c}{filter}\u{201d}"),
         // Each output has its own (#222): the title says whose this is.
         Screen::Equalizer => m.settings.eq_output.as_ref().map_or_else(
             || "Equalizer".into(),

@@ -138,3 +138,33 @@ pub enum JellyfinRead {
     Search(String),
     Sessions,
 }
+
+/// What `reborn-ui` asks the Plex & Plezy background worker to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlexRequest {
+    Browse(PlexRead),
+    Cast {
+        item_id: String,
+        target_id: String,
+        start_ms: u64,
+    },
+    Command {
+        target_id: String,
+        command: TransportCommand,
+    },
+    PollClient(String),
+    Forget,
+}
+
+/// A read against the Plex server or LAN Companion clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlexRead {
+    Root,
+    ContinueWatching,
+    Libraries,
+    Library(String),
+    Children(String),
+    Item(String),
+    Search(String),
+    Clients,
+}

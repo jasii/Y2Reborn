@@ -447,7 +447,13 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::JellyfinItem
         | Screen::JellyfinTargets
         | Screen::JellyfinRemote
-        | Screen::JellyfinSearch => Mark::Icon(Icon::Broadcast),
+        | Screen::JellyfinSearch
+        | Screen::PlexRoot
+        | Screen::PlexList
+        | Screen::PlexItem
+        | Screen::PlexTargets
+        | Screen::PlexRemote
+        | Screen::PlexSearch => Mark::Icon(Icon::Broadcast),
         _ => Mark::Icon(Icon::Info),
     }
 }

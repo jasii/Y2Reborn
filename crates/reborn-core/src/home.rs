@@ -12,7 +12,7 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 9] = [
+pub const HOME_HIDEABLE: [(&str, &str); 10] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
@@ -21,11 +21,12 @@ pub const HOME_HIDEABLE: [(&str, &str); 9] = [
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     (SUBWAVE_PLACE, "SubWave"),
     (JELLYFIN_PLACE, "Jellyfin"),
+    (PLEX_PLACE, "Plex"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 15] = [
+pub const HOME_PLACES: [(&str, &str); 16] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -40,6 +41,7 @@ pub const HOME_PLACES: [(&str, &str); 15] = [
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     (SUBWAVE_PLACE, "SubWave"),
     (JELLYFIN_PLACE, "Jellyfin"),
+    (PLEX_PLACE, "Plex"),
     ("search", "Search"),
 ];
 
@@ -57,6 +59,9 @@ pub const SUBWAVE_PLACE: &str = "subwave_library";
 /// Home's place for Jellyfin remote/casting, kept like Navidrome and Audiobookshelf.
 pub const JELLYFIN_PLACE: &str = "jellyfin_library";
 
+/// Home's place for Plex & Plezy remote/casting, kept like Navidrome and Audiobookshelf.
+pub const PLEX_PLACE: &str = "plex_library";
+
 /// The online accounts on the player; each opens a place on Home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounts {
@@ -64,6 +69,7 @@ pub struct Accounts {
     pub audiobookshelf: bool,
     pub subwave: bool,
     pub jellyfin: bool,
+    pub plex: bool,
 }
 
 /// A bare flag is the Navidrome account (how Home was asked before there was a second one).
@@ -74,6 +80,7 @@ impl From<bool> for Accounts {
             audiobookshelf: false,
             subwave: false,
             jellyfin: false,
+            plex: false,
         }
     }
 }
@@ -139,6 +146,8 @@ impl Settings {
             accounts.subwave && self.home_shows(key)
         } else if key == JELLYFIN_PLACE {
             accounts.jellyfin && self.home_shows(key)
+        } else if key == PLEX_PLACE {
+            accounts.plex && self.home_shows(key)
         } else if key == "audiobooks" {
             self.audiobooks_on_home && has_books
         } else if key == "videos" {
@@ -183,6 +192,7 @@ mod tests {
                 AUDIOBOOKSHELF_PLACE,
                 SUBWAVE_PLACE,
                 JELLYFIN_PLACE,
+                PLEX_PLACE,
                 "search"
             ]
         );

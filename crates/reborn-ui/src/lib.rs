@@ -54,6 +54,7 @@ pub mod pages;
 mod play_options;
 pub mod playlist_index;
 mod playlists_ui;
+pub mod plex;
 pub mod qr;
 mod quick_menu;
 mod reorder;
@@ -707,6 +708,7 @@ pub struct Ui {
     radio_query: String,
     search_filter: catalog::SearchFilter,
     pub jf: jellyfin::JellyfinState,
+    pub plex: plex::PlexState,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
@@ -962,6 +964,7 @@ fn route(key: &str) -> Option<Screen> {
         reborn_core::AUDIOBOOKSHELF_PLACE => Screen::AudiobookshelfRoot,
         reborn_core::SUBWAVE_PLACE => Screen::SubWave,
         reborn_core::JELLYFIN_PLACE => Screen::JellyfinRoot,
+        reborn_core::PLEX_PLACE => Screen::PlexRoot,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

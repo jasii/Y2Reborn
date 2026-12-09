@@ -125,6 +125,18 @@ pub enum Screen {
     JellyfinRemote,
     /// Searching Jellyfin (`filter`: the query).
     JellyfinSearch,
+    /// Plex & Plezy remote/cast root.
+    PlexRoot,
+    /// A Plex list (Continue Watching, Libraries, Library items, Show/Season).
+    PlexList,
+    /// One Plex playable item: Resume, Play from Beginning, Target.
+    PlexItem,
+    /// Active Plex Companion & Plezy Companion targets.
+    PlexTargets,
+    /// Dedicated remote control screen while casting Plex.
+    PlexRemote,
+    /// Searching Plex (`filter`: the query).
+    PlexSearch,
     /// The Navidrome library: Artists, Albums, Playlists, Search.
     NavidromeRoot,
     /// Navidrome's artists, A to Z.

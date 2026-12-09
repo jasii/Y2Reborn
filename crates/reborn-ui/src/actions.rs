@@ -99,6 +99,11 @@ impl Ui {
                 return effect;
             }
         }
+        if m.screen == Screen::PlexRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.plex_remote_action(action) {
+                return effect;
+            }
+        }
         match action {
             Action::ScreenSleep => return Effect::ScreenSleep,
             Action::ScreenWake => return Effect::ScreenWake,
@@ -184,6 +189,11 @@ impl Ui {
         }
         if m.screen == Screen::JellyfinRemote && m.navigation.modal.is_none() {
             if let Some(effect) = self.jellyfin_remote_action(action) {
+                return effect;
+            }
+        }
+        if m.screen == Screen::PlexRemote && m.navigation.modal.is_none() {
+            if let Some(effect) = self.plex_remote_action(action) {
                 return effect;
             }
         }
@@ -611,6 +621,17 @@ impl Ui {
                 | Screen::JellyfinSearch
         ) {
             return self.jellyfin_select(m, key);
+        }
+        if matches!(
+            m.screen,
+            Screen::PlexRoot
+                | Screen::PlexList
+                | Screen::PlexItem
+                | Screen::PlexTargets
+                | Screen::PlexRemote
+                | Screen::PlexSearch
+        ) {
+            return self.plex_select(m, key);
         }
         if key.starts_with("value:") {
             self.more_about = None;
