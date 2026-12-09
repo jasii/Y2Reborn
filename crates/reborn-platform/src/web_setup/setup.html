@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#111111">
+<title>Y2Reborn Web Setup</title>
+<style>
+:root{color-scheme:dark;--bg:#111;--card:#1c1c1e;--line:#2c2c2e;--edge:#6b6b70;--txt:#eee;--mut:#a1a1a6;
+ --pri:#0a5ccf;--pri-h:#1068e6;--link:#5ea9ff;--ok:#30d158;--err:#ff6961;--warn:#ff9f0a;--ease:cubic-bezier(.16,1,.3,1)}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt);max-width:520px;margin:0 auto;padding:24px 16px 48px;line-height:1.45;caret-color:var(--link);accent-color:var(--pri);scrollbar-color:#48484a var(--bg)}
+::selection{background:var(--pri);color:#fff}
+:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+h1{font-size:1.4rem;margin:0 0 6px;text-wrap:balance}
+h2{font-size:1.05rem;margin:0}
+.sum{margin:0 0 20px;color:var(--mut)}
+.sum strong{color:var(--txt);font-variant-numeric:tabular-nums}
+.sum .ready{display:block;margin-top:4px;color:var(--ok)}
+.sum.err{color:var(--err)}
+.card{background:var(--card);border-radius:12px;margin:12px 0;border:1px solid var(--line)}
+.card>h2>button.head{display:flex;align-items:center;gap:10px;width:100%;min-height:56px;padding:12px 16px;background:none;border:none;border-radius:12px;color:var(--txt);font:inherit;font-weight:600;text-align:left;cursor:pointer}
+.card>h2>button.head:hover{background:#242427}
+.head .nm{flex:1}
+.head svg{width:18px;height:18px;flex:none;stroke:var(--mut);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s var(--ease)}
+.head[aria-expanded=true] svg{transform:rotate(180deg)}
+.note{padding:12px 16px 14px;display:flex;align-items:center;gap:10px}
+.note h2{flex:1}
+.note p{margin:4px 0 0;font-size:.9rem;color:var(--mut)}
+.badge{font-size:.8rem;font-weight:500;padding:2px 10px;border-radius:99px;background:var(--line);color:#aeaeb2;white-space:nowrap;max-width:45%;overflow:hidden;text-overflow:ellipsis}
+.badge.on{background:#1c4d2e;color:var(--ok)}
+.body{padding:2px 16px 16px}
+.body:not([hidden]){animation:rise .22s var(--ease)}
+@keyframes rise{from{opacity:.4;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.fld{margin:14px 0 0}
+label{display:block;font-size:.9rem;font-weight:600;margin:0 0 6px}
+label .opt{font-weight:400;color:var(--mut)}
+input,textarea{width:100%;min-height:48px;padding:12px;border-radius:10px;border:1px solid var(--edge);background:var(--bg);color:#fff;font:inherit;font-size:1rem}
+textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:1rem;min-height:104px;resize:vertical;line-height:1.35}
+input::placeholder,textarea::placeholder{color:#8e8e93}
+input:focus-visible,textarea:focus-visible{outline:2px solid var(--link);outline-offset:1px;border-color:var(--link)}
+.pw{position:relative}
+.pw input{padding-right:76px}
+.pw .tog{position:absolute;right:4px;top:4px;bottom:4px;min-height:0;width:68px;padding:0;border-radius:8px;background:none;border:none;color:var(--link);font-weight:600;font-size:.9rem;cursor:pointer}
+.help{font-size:.85rem;color:var(--mut);margin:6px 0 0}
+.row{display:flex;gap:8px;margin-top:14px}
+button{font:inherit}
+.btn{flex:1;min-height:48px;padding:10px 14px;border-radius:10px;border:none;background:var(--pri);color:#fff;font-weight:600;cursor:pointer}
+.btn:hover{background:var(--pri-h)}
+.btn.sec{background:#3a3a3c}
+.btn.sec:hover{background:#48484a}
+.btn:disabled{background:var(--line);color:#98989d;cursor:not-allowed}
+a.btn{display:flex;align-items:center;justify-content:center;text-decoration:none}
+.txt{background:none;border:none;color:var(--link);font-weight:600;min-height:44px;padding:8px 4px;cursor:pointer}
+.txt.danger{color:var(--err)}
+.txt:disabled{color:#98989d;cursor:not-allowed}
+.msg{font-size:.9rem;margin-top:10px;min-height:1.3em;color:var(--ok)}
+.msg.err{color:var(--err)}
+.msg.err::before{content:"Error: ";font-weight:700}
+.msg.info{color:var(--mut)}
+.warn{font-size:.85rem;color:var(--warn);margin:10px 0 0}
+.status-line{margin:12px 0 0;font-size:.9rem;color:var(--mut)}
+.dis{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin-top:8px}
+.dis .ask{flex:1 1 100%;font-size:.9rem}
+.dis .ask+.txt{flex:none}
+details{margin-top:14px;border-top:1px solid var(--line);padding-top:4px}
+summary{min-height:44px;display:flex;align-items:center;color:var(--link);font-weight:600;cursor:pointer}
+.list{margin:12px 0 0;border-top:1px solid var(--line)}
+.net{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:10px 4px;background:none;border:none;border-bottom:1px solid var(--line);color:var(--txt);text-align:left;cursor:pointer}
+.net:hover:not(:disabled){background:#242427}
+.net[aria-current=true]{background:#17263b}
+.net:disabled{cursor:default;color:#98989d}
+.net .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.net .tag{font-size:.8rem;color:var(--mut)}
+.net:disabled .tag{color:#98989d}
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:16px}
+.bars i{width:4px;border-radius:1px;background:#48484a}
+.bars i:nth-child(1){height:5px}.bars i:nth-child(2){height:8px}.bars i:nth-child(3){height:12px}.bars i:nth-child(4){height:16px}
+.bars i.f{background:var(--ok)}
+.lhead{display:flex;align-items:center;justify-content:space-between;margin-top:14px;font-size:.9rem;color:var(--mut)}
+.wait{display:flex;align-items:center;gap:10px;margin-top:14px;color:var(--txt)}
+.spin{width:18px;height:18px;border-radius:50%;border:2px solid #48484a;border-top-color:var(--link);animation:sp .9s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}.body:not([hidden]){animation:none}.head svg{transition:none}}
+.plexlink{margin-top:12px}
+#w_form{margin-top:14px}
+#w_form .ttl{font-weight:600;word-break:break-all}
+</style></head><body>
+<main>
+<h1>Y2Reborn Web Setup</h1>
+<p class="sum" id="sum" role="status" aria-live="polite">Checking your Y2…</p>
+<div id="cards"></div>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const NETERR='Lost connection. Check your Wi-Fi and try again.';
+const CHEV='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+function h(tag,props,...kids){
+  const e=document.createElement(tag);
+  for(const k in props||{}){const v=props[k];if(v===false||v==null)continue;
+    if(k==='class')e.className=v;
+    else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);
+    else e.setAttribute(k,v===true?'':v);}
+  for(const c of kids.flat())if(c!=null&&c!==false)e.append(c);
+  return e;
+}
+async function api(path,method,body){
+  const o={method:method||'GET',credentials:'same-origin'};
+  if(body!==undefined){o.headers={'Content-Type':'application/json'};o.body=JSON.stringify(body);}
+  let r;
+  try{r=await fetch(path,o);}catch(e){return{ok:false,net:true,d:{},status:0};}
+  if(r.status===401){location.reload();return{ok:false,auth:true,d:{},status:401};}
+  let d={};try{d=await r.json();}catch(e){}
+  return{ok:!!r.ok,d,status:r.status};
+}
+function errText(r,fallback){return r.net?NETERR:(r.d&&r.d.error)||fallback;}
+function say(el,text,kind){
+  el.className='msg'+(kind?' '+kind:'');
+  el.setAttribute('role',kind==='err'?'alert':'status');
+  el.textContent=text;
+}
+async function busy(btn,label,fn){
+  if(btn.disabled)return;
+  const orig=btn.textContent;btn.disabled=true;btn.textContent=label;
+  try{await fn();}finally{btn.textContent=orig;btn.disabled=false;}
+}
+function reveal(el){el.scrollIntoView({block:'center',behavior:RM?'auto':'smooth'});}
+function pwField(input){
+  const t=h('button',{type:'button',class:'tog','aria-label':'Show '+(input.dataset.what||'password'),onclick:()=>{
+    const show=input.type==='password';
+    input.type=show?'text':'password';
+    t.textContent=show?'Hide':'Show';
+    t.setAttribute('aria-label',(show?'Hide ':'Show ')+(input.dataset.what||'password'));
+  }},'Show');
+  input._reset=()=>{input.type='password';t.textContent='Show';};
+  return h('div',{class:'pw'},input,t);
+}
+
+/* ---- service definitions ---- */
+const URLF=(ph,l)=>({k:'url',label:l||'Server URL',req:true,url:true,ph});
+const ALT={k:'alt_url',label:'Backup URL, used when away from home',url:true,ph:'https://media.example.com',
+  help:'Optional. The Y2 tries this address when the main one does not answer.'};
+const USER={k:'user',label:'Username',req:true,ph:'Your username'};
+const PASS=(l)=>({k:'password',label:l||'Password',req:true,secret:true,ac:'new-password',what:'password'});
+const SVCS=[
+  {id:'plex',name:'Plex',fields:[URLF('http://192.168.1.10:32400'),ALT,
+    {k:'token',label:'X-Plex-Token',req:true,secret:true,ac:'off',what:'token',
+     help:'In Plex Web, open any item, then Get Info > View XML. The token is at the end of the address.'}]},
+  {id:'navidrome',name:'Navidrome',fields:[URLF('http://192.168.1.10:4533'),USER,PASS()]},
+  {id:'audiobookshelf',name:'Audiobookshelf',fields:[URLF('http://192.168.1.10:13378'),ALT,USER,PASS()]},
+  {id:'jellyfin',name:'Jellyfin',fields:[URLF('http://192.168.1.10:8096'),ALT,USER,PASS()]},
+  {id:'immich',name:'Immich',fields:[URLF('http://192.168.1.10:2283'),ALT,
+    {k:'api_key',label:'API key',req:true,secret:true,ac:'off',what:'API key',
+     help:'In Immich, open Account settings > API Keys and create one.'}]},
+  {id:'subwave',name:'SubWave',fields:[{k:'name',label:'Station name',ph:'My station'},
+    URLF('http://192.168.1.10:8000','Station URL'),PASS('Stream password')]},
+  {id:'ssh_key',name:'SSH access',ssh:true,fields:[
+    {k:'public_key',label:'Public key',req:true,area:true,ph:'ssh-ed25519 AAAA… you@laptop'}]}
+];
+const SSH_RE=/^(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)\S+\s+\S+/;
+const C={};
+
+function fieldEl(s,f,c){
+  const id=s.id+'_'+f.k;
+  const input=f.area
+    ?h('textarea',{id,name:f.k,rows:4,placeholder:f.ph,autocapitalize:'none',autocorrect:'off',spellcheck:'false',autocomplete:'off'})
+    :h('input',{id,name:f.k,type:f.secret?'password':(f.url?'url':'text'),placeholder:f.ph,
+      autocomplete:f.ac||'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false',
+      inputmode:f.url?'url':null});
+  if(f.what)input.dataset.what=f.what;
+  const hid=f.help?id+'_h':null;
+  if(hid)input.setAttribute('aria-describedby',hid);
+  input.addEventListener('input',()=>c.validate());
+  c.inp[f.k]=input;
+  return h('div',{class:'fld'},
+    h('label',{for:id},f.label,f.req?'':h('span',{class:'opt'},' (optional)')),
+    f.secret?pwField(input):input,
+    f.help?h('div',{class:'help',id:hid},f.help):null);
+}
+
+function buildCard(s){
+  const c=C[s.id]={inp:{},connected:false,pending:null,pmsg:null};
+  const hid='b_'+s.id;
+  c.badge=h('span',{class:'badge'},'Not set');
+  c.head=h('button',{type:'button',class:'head','aria-expanded':'false','aria-controls':hid,
+    onclick:()=>toggle(s.id)},h('span',{class:'nm'},s.name),c.badge);
+  c.head.insertAdjacentHTML('beforeend',CHEV);
+  c.msg=h('div',{class:'msg',role:'status','aria-live':'polite'});
+  c.saveBtn=h('button',{type:'button',class:'btn',onclick:()=>save(s),disabled:true},s.ssh?'Save key':'Save '+s.name);
+  c.validate=()=>{c.saveBtn.disabled=!s.fields.every(f=>{
+    const v=c.inp[f.k].value.trim();
+    if(s.ssh)return SSH_RE.test(v);
+    return !f.req||v;});};
+  c.saveBtn.setAttribute('aria-label',(s.ssh?'Save SSH key':'Save '+s.name));
+  const fields=s.fields.map(f=>fieldEl(s,f,c));
+  c.note=h('p',{class:'status-line',hidden:true},s.ssh
+    ?'A key is installed. Saving a new one replaces it.'
+    :'Connected. Saved details stay hidden. Fill the form to replace them.');
+  c.disBtn=h('button',{type:'button',class:'txt danger','aria-label':'Disconnect '+s.name,onclick:()=>askForget(s)},'Disconnect');
+  c.ask=h('span',{class:'ask',hidden:true},'Disconnect '+s.name+' from this Y2?');
+  c.yes=h('button',{type:'button',class:'txt danger',hidden:true,onclick:()=>forget(s)},'Yes, disconnect');
+  c.no=h('button',{type:'button',class:'txt',hidden:true,onclick:()=>cancelForget(s.id)},'Keep');
+  c.dis=h('div',{class:'dis',hidden:true},c.ask,c.disBtn,c.yes,c.no);
+  const form=[...fields,
+    s.ssh?h('p',{class:'warn'},'Anyone with the matching private key can log in to this Y2.'):null,
+    h('div',{class:'row'},c.saveBtn),c.msg];
+  let inner;
+  if(s.id==='plex'){
+    inner=[c.note,c.dis,plexUI(c),h('details',{},h('summary',{},'Enter server and token manually'),form)];
+  }else inner=[c.note,c.dis,...form];
+  c.body=h('div',{class:'body',id:hid,hidden:true},inner);
+  c.el=h('section',{class:'card','aria-label':s.name},h('h2',{},c.head),c.body);
+  return c.el;
+}
+
+function toggle(id){
+  const open=C[id].head.getAttribute('aria-expanded')!=='true';
+  for(const k in C){
+    const on=k===id&&open;
+    C[k].head.setAttribute('aria-expanded',on?'true':'false');
+    C[k].body.hidden=!on;
+  }
+  if(open&&C[id].el)C[id].el.scrollIntoView({block:'start',behavior:RM?'auto':'smooth'});
+}
+
+/* ---- save / disconnect ---- */
+async function save(s){
+  const c=C[s.id],body={};
+  for(const f of s.fields){const v=c.inp[f.k].value.trim();if(v)body[f.k]=v;}
+  say(c.msg,'','');
+  await busy(c.saveBtn,'Saving…',async()=>{
+    const r=await api('/save/'+s.id,'POST',body);
+    if(r.ok){
+      say(c.msg,s.ssh?'Key saved.':'Saved. The Y2 is importing it now.','ok');
+      c.pending='save';
+      for(const f of s.fields)if(f.secret){c.inp[f.k].value='';if(c.inp[f.k]._reset)c.inp[f.k]._reset();}
+      for(const ms of [800,2500,6000])setTimeout(refresh,ms);
+    }else say(c.msg,errText(r,'Could not save. Check the details and try again.'),'err');
+  });
+  c.validate();
+}
+let askTimer={};
+function askForget(s){
+  const c=C[s.id];
+  c.disBtn.hidden=true;c.ask.hidden=false;c.yes.hidden=false;c.no.hidden=false;c.yes.focus();
+  clearTimeout(askTimer[s.id]);askTimer[s.id]=setTimeout(()=>cancelForget(s.id),8000);
+}
+function cancelForget(id){
+  const c=C[id];clearTimeout(askTimer[id]);
+  c.disBtn.hidden=false;c.ask.hidden=true;c.yes.hidden=true;c.no.hidden=true;
+}
+async function forget(s){
+  const c=C[s.id];
+  await busy(c.yes,'Disconnecting…',async()=>{
+    const r=await api('/forget/'+s.id,'POST');
+    cancelForget(s.id);
+    if(r.ok){say(c.msg,'Disconnected. The Y2 is removing it now.','ok');c.pending='forget';
+      for(const ms of [800,2500,6000])setTimeout(refresh,ms);}
+    else say(c.msg,errText(r,'Could not disconnect. Try again.'),'err');
+  });
+}
+
+/* ---- status (updates badges in place, never rebuilds inputs) ---- */
+async function refresh(){
+  const r=await api('/status');
+  const sum=$('sum');
+  if(!r.ok){
+    if(r.auth)return;
+    sum.className='sum err';sum.textContent=r.net?'Cannot reach the Y2. Check your Wi-Fi.':'Could not read the Y2 status.';return;
+  }
+  const st=r.d;let n=0;
+  for(const s of SVCS){
+    const c=C[s.id],on=!!st[s.id];if(on)n++;
+    c.connected=on;
+    c.badge.textContent=on?'Connected':'Not set';c.badge.className='badge'+(on?' on':'');
+    c.note.hidden=!on;c.dis.hidden=!on;
+    c.saveBtn.textContent=s.ssh?'Save key':(on?'Update '+s.name:'Save '+s.name);
+    if(c.users)c.users.hidden=!on;
+    if(c.pending==='save'&&on){c.pending=null;say(c.msg,s.ssh?'Key installed.':'Connected.','ok');}
+    if(c.pending==='forget'&&!on){c.pending=null;say(c.msg,'Disconnected.','ok');}
+  }
+  const lf=$('lastfm_badge');lf.textContent=st.lastfm?'Connected':'Not set';lf.className='badge'+(st.lastfm?' on':'');
+  sum.className='sum';sum.textContent='';
+  sum.append(h('strong',{},n+' of '+SVCS.length),' set up');
+  if(n>0)sum.append(h('span',{class:'ready'},'Y2 is ready. You can close this page, or set up more below.'));
+}
+
+/* ---- Plex sign-in ---- */
+const P={timer:null,uuid:'',servers:null,view:null};
+function pMsg(t,kind){say(C.plex.pmsg,t,kind||'info');}
+function plexUI(c){
+  const root=h('div',{});
+  c.pmsg=h('div',{class:'msg info',role:'status','aria-live':'polite'});
+  P.start=h('button',{type:'button',class:'btn',onclick:plexStart},'Sign in with Plex');
+  c.users=h('button',{type:'button',class:'btn sec',hidden:true,onclick:plexUsers},'Switch user');
+  P.wait=h('div',{class:'wait',role:'status',hidden:true},h('span',{class:'spin','aria-hidden':'true'}),'Waiting for approval…');
+  P.link=h('div',{class:'plexlink'});
+  P.stopWait=h('button',{type:'button',class:'txt',hidden:true,onclick:()=>{plexReset();pMsg('');}},'Cancel sign-in');
+  P.cancel=h('button',{type:'button',class:'txt',onclick:plexBack},'Cancel');
+  P.title=h('span',{});
+  P.listWrap=h('div',{hidden:true},h('div',{class:'lhead'},P.title,P.cancel),h('div',{class:'list',role:'list'}));
+  P.list=P.listWrap.lastChild;
+  P.pinv=h('input',{id:'p_pinv',name:'plex_pin',type:'password',inputmode:'numeric',maxlength:'4',
+    autocomplete:'off',placeholder:'4 digits'});
+  P.pin=h('div',{class:'fld',hidden:true},h('label',{for:'p_pinv'},'Plex PIN for this user'),P.pinv,
+    h('div',{class:'row'},h('button',{type:'button',class:'btn',onclick:plexPinGo},'Switch'),
+      h('button',{type:'button',class:'btn sec',onclick:plexBack},'Back')));
+  root.append(h('div',{class:'row'},P.start,c.users),P.wait,P.link,P.stopWait,P.listWrap,P.pin,c.pmsg);
+  return root;
+}
+function plexReset(){
+  clearInterval(P.timer);P.timer=null;P.wait.hidden=true;P.stopWait.hidden=true;P.link.textContent='';
+  P.listWrap.hidden=true;P.list.textContent='';P.pin.hidden=true;P.pinv.value='';P.view=null;
+}
+function plexBack(){
+  if(!P.pin.hidden){P.pin.hidden=true;P.pinv.value='';pMsg('Choose who is watching.');return;}
+  if(P.view==='users'&&P.servers&&P.servers.length){showServers();return;}
+  plexReset();pMsg('');
+}
+function showServers(){
+  plexReset();P.view='servers';
+  pList('Choose a server',P.servers.map(s=>({label:s.name,tag:s.owned?'':'Shared',go:()=>plexServer(s.id)})));
+  pMsg(P.servers.length?'Choose a server.':'This Plex account has no servers.',P.servers.length?'info':'err');
+}
+function pList(title,items,backLabel){
+  P.list.textContent='';P.title.textContent=title;P.cancel.textContent=backLabel||'Cancel';
+  for(const it of items){
+    P.list.append(h('button',{type:'button',class:'net',role:'listitem',
+      'aria-label':it.label+(it.tag?', '+it.tag:''),onclick:it.go},
+      h('span',{class:'nm'},it.label),h('span',{class:'tag'},it.tag||'')));
+  }
+  P.listWrap.hidden=false;
+}
+async function plexStart(){
+  plexReset();
+  await busy(P.start,'Asking Plex…',async()=>{
+    pMsg('');
+    const r=await api('/plex/pin','POST',{});
+    if(!r.ok){pMsg(errText(r,'Could not reach Plex. Try again.'),'err');return;}
+    P.link.append(h('a',{class:'btn',href:r.d.auth_url,target:'_blank',rel:'noopener noreferrer'},'Open Plex to approve this Y2'));
+    P.wait.hidden=false;P.stopWait.hidden=false;
+    pMsg('Approve it on plex.tv. This page continues by itself.');
+    P.timer=setInterval(plexPoll,3000);
+  });
+}
+async function plexPoll(){
+  if(!P.timer)return;
+  const r=await api('/plex/pin');
+  if(!P.timer)return;
+  if(r.net){pMsg(NETERR+' Still trying.','err');return;}
+  if(!r.ok){plexReset();pMsg(r.d.error||'Plex sign-in failed. Try again.','err');return;}
+  const d=r.d;
+  if(d.state==='expired'||d.state==='idle'){
+    plexReset();pMsg(d.state==='expired'?'Sign-in timed out. Start again.':'','err');return;
+  }
+  if(d.state!=='done')return;
+  P.servers=d.servers;showServers();
+}
+async function plexServer(id){
+  pMsg('Reading Plex Home…');
+  const r=await api('/plex/server','POST',{machine_id:id});
+  if(!r.ok){pMsg(errText(r,'Could not read that server.'),'err');return;}
+  if(!r.d.users.length){P.uuid='';plexChoose('');return;}
+  showUsers(r.d.users);
+}
+function showUsers(users){
+  P.view='users';
+  pList('Who is watching?',users.map(u=>({label:u.title,
+    tag:[u.admin?'Owner':'',u.protected?'PIN':'',u.active?'Active':''].filter(Boolean).join(', '),
+    go:()=>plexUser(u.uuid,u.protected)})),P.servers&&P.servers.length?'Back':'Cancel');
+  pMsg('Choose who is watching.');
+}
+async function plexUsers(){
+  plexReset();pMsg('Loading users…');
+  const r=await api('/plex/users');
+  if(!r.ok){pMsg(errText(r,'Could not load Plex users.'),'err');return;}
+  P.servers=null;showUsers(r.d.users);
+}
+function plexUser(uuid,prot){
+  P.uuid=uuid;
+  if(prot){P.pin.hidden=false;P.pinv.focus();pMsg('This user needs a PIN.');reveal(P.pinv);return;}
+  plexChoose('');
+}
+function plexPinGo(){const v=P.pinv.value;P.pinv.value='';plexChoose(v);}
+async function plexChoose(pin){
+  pMsg('Signing in…');
+  const r=await api('/plex/user','POST',{uuid:P.uuid,pin});
+  if(!r.ok){pMsg(errText(r,'Plex sign-in failed.'),'err');return;}
+  plexReset();
+  pMsg('Signed in to '+(r.d.server||'Plex')+' as '+r.d.user+'.','ok');
+  for(const ms of [800,2500,6000])setTimeout(refresh,ms);
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)return;
+  if(P.timer)plexPoll();
+  refresh();wifiPoll();
+});
+
+/* ---- Wi-Fi ---- */
+const W={sel:null,hidden:false,last:'',fails:0,joined:false,shown:null,lost:false,tick:0,cur:''};
+const JOIN_TXT={checking:'Checking…',joined:'Joined',wrong_password:'Wrong password',
+  not_found:'Network not found',failed:'Failed'};
+const JOIN_KIND={checking:'info',joined:'ok'};
+function bucket(sig){return sig>=-55?4:sig>=-65?3:sig>=-75?2:1;}
+const STRENGTH=['','weak','fair','good','strong'];
+function barsEl(n){const b=h('span',{class:'bars','aria-hidden':'true'});
+  for(let i=1;i<=4;i++)b.append(h('i',{class:i<=n?'f':null}));return b;}
+function buildWifi(){
+  const c=C.wifi={inp:{},connected:false};
+  c.badge=h('span',{class:'badge'},'…');
+  c.head=h('button',{type:'button',class:'head','aria-expanded':'false','aria-controls':'b_wifi',
+    onclick:()=>toggle('wifi')},h('span',{class:'nm'},'Wi-Fi'),c.badge);
+  c.head.insertAdjacentHTML('beforeend',CHEV);
+  W.scan=h('button',{type:'button',class:'btn sec',onclick:wifiScan},'Scan');
+  W.list=h('div',{class:'list',role:'list'});
+  W.title=h('div',{class:'ttl'});
+  W.ssid=h('input',{id:'w_ssid',name:'ssid',maxlength:'32',autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  W.pw=h('input',{id:'w_pw',name:'wifi_password',type:'password',autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  W.pw.dataset.what='Wi-Fi password';
+  W.ssidF=h('div',{class:'fld',hidden:true},h('label',{for:'w_ssid'},'Network name'),W.ssid);
+  W.pwF=h('div',{class:'fld'},h('label',{for:'w_pw'},'Wi-Fi password'),pwField(W.pw));
+  W.join=h('button',{type:'button',class:'btn',onclick:wifiJoin},'Join');
+  W.warn=h('p',{class:'warn'},'Joining another network may disconnect this page. Reconnect your phone to it, then reopen Web Setup.');
+  W.form=h('div',{id:'w_form',hidden:true},W.title,W.ssidF,W.pwF,W.warn,
+    h('div',{class:'row'},W.join,h('button',{type:'button',class:'btn sec',onclick:wifiCancel},'Cancel')));
+  W.msg=h('div',{class:'msg',role:'status','aria-live':'polite'});
+  W.ssid.addEventListener('input',wifiValid);W.pw.addEventListener('input',wifiValid);
+  c.body=h('div',{class:'body',id:'b_wifi',hidden:true},
+    h('div',{class:'row'},W.scan,h('button',{type:'button',class:'btn sec',onclick:()=>wifiForm('',true)},'Hidden network')),
+    W.list,W.form,W.msg);
+  c.el=h('section',{class:'card','aria-label':'Wi-Fi'},h('h2',{},c.head),c.body);
+  return c.el;
+}
+function wifiValid(){
+  const pwShown=!W.pwF.hidden,p=W.pw.value;
+  let ok=true;
+  if(W.hidden&&!W.ssid.value.trim())ok=false;
+  if(pwShown&&!(W.hidden&&!p)&&p.length<8)ok=false;
+  W.join.disabled=!ok;
+}
+function wifiRender(w){
+  W.cur=w.connected_ssid||'';
+  C.wifi.badge.textContent=W.cur||'Not connected';C.wifi.badge.className='badge'+(W.cur?' on':'');
+  W.scan.disabled=!!w.scanning;W.scan.textContent=w.scanning?'Scanning…':'Scan';
+  const seen=new Map();
+  for(const n of w.networks||[]){if(!n.ssid)continue;const o=seen.get(n.ssid);
+    if(!o||n.signal>o.signal)seen.set(n.ssid,n);}
+  const nets=[...seen.values()].sort((a,b)=>bucket(b.signal)-bucket(a.signal)||a.ssid.localeCompare(b.ssid));
+  const key=nets.map(n=>[n.ssid,n.supported,n.saved,n.needs_password,bucket(n.signal),n.ssid===W.cur,n.ssid===W.sel].join('|')).join('\n');
+  if(key!==W.last){
+    W.last=key;W.list.textContent='';
+    for(const n of nets){
+      const b=bucket(n.signal),here=n.ssid===W.cur;
+      const sec=n.needs_password?'secured':'open';
+      const tag=!n.supported?'Unsupported':here?'Connected':n.saved?'Saved':n.needs_password?'Secured':'Open';
+      const label=n.ssid+', '+STRENGTH[b]+' signal, '+sec+(n.saved?', saved':'')+(here?', connected':'')+(n.supported?'':', not supported');
+      const row=h('button',{type:'button',class:'net',role:'listitem','aria-label':label,
+        'aria-current':(!W.hidden&&W.sel===n.ssid&&!W.form.hidden)?'true':null,disabled:n.supported?null:true},
+        h('span',{class:'nm'},n.ssid),h('span',{class:'tag'},tag),barsEl(b));
+      if(n.supported)row.addEventListener('click',()=>wifiForm(n.ssid,false,n));
+      W.list.append(row);
+    }
+  }
+  if(w.join){
+    const k=w.join.ssid+'|'+w.join.outcome;
+    if(k!==W.shown&&(W.joined||w.join.outcome==='checking')){
+      W.shown=k;
+      const bad=!['checking','joined'].includes(w.join.outcome);
+      say(W.msg,w.join.ssid+': '+(JOIN_TXT[w.join.outcome]||w.join.outcome),bad?'err':(JOIN_KIND[w.join.outcome]||''));
+    }
+  }
+}
+async function wifiPoll(){
+  if(document.hidden)return;
+  const r=await api('/wifi');
+  if(r.net){
+    W.fails++;
+    if(W.joined&&W.fails>=3&&!W.lost){W.lost=true;
+      say(W.msg,'Connection lost. Reconnect your phone to the new Wi-Fi, then reopen Web Setup.','err');}
+    return;
+  }
+  if(r.ok){
+    W.fails=0;
+    if(W.lost){W.lost=false;say(W.msg,'Back online.','ok');}
+    wifiRender(r.d);
+  }
+}
+function wifiForm(ssid,hidden,n){
+  W.sel=ssid;W.hidden=hidden;W.last='';
+  W.form.hidden=false;
+  W.title.textContent=hidden?'Hidden network':ssid;
+  W.ssidF.hidden=!hidden;W.ssid.value='';
+  W.pw.value='';if(W.pw._reset)W.pw._reset();
+  W.pwF.hidden=!(hidden||(n&&n.needs_password&&!n.saved));
+  say(W.msg,'','');
+  wifiValid();wifiPoll();
+  reveal(W.form);
+  (hidden?W.ssid:W.pwF.hidden?W.join:W.pw).focus({preventScroll:true});
+}
+function wifiCancel(){W.form.hidden=true;W.pw.value='';W.sel=null;W.last='';wifiPoll();}
+async function wifiScan(){
+  W.scan.disabled=true;W.scan.textContent='Scanning…';
+  const r=await api('/wifi/scan','POST');
+  if(!r.ok){say(W.msg,errText(r,'Could not scan.'),'err');W.scan.disabled=false;W.scan.textContent='Scan';}
+  await wifiPoll();
+}
+async function wifiJoin(){
+  const ssid=W.hidden?W.ssid.value.trim():W.sel,password=W.pw.value;
+  await busy(W.join,'Joining…',async()=>{
+    const r=await api('/wifi/join','POST',{ssid,password,hidden:W.hidden});
+    if(r.ok){W.joined=true;W.shown=null;W.fails=0;W.lost=false;wifiCancel();say(W.msg,'Joining '+ssid+'…','info');}
+    else say(W.msg,errText(r,'Could not join.'),'err');
+  });
+  wifiValid();
+}
+
+/* ---- boot ---- */
+const cards=$('cards');
+for(const s of SVCS)cards.append(buildCard(s));
+cards.append(h('section',{class:'card note','aria-label':'Last.fm'},
+  h('div',{style:'flex:1'},h('h2',{},'Last.fm'),h('p',{},'Set up on the Y2: Settings, then Last.fm.')),
+  h('span',{class:'badge',id:'lastfm_badge'},'Not set')));
+cards.append(buildWifi());
+refresh();setInterval(()=>{if(!document.hidden)refresh();},6000);
+wifiPoll();setInterval(()=>{W.tick++;if(C.wifi.head.getAttribute('aria-expanded')==='true'||W.tick%4===0)wifiPoll();},2000);
+</script></body></html>
