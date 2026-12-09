@@ -12,18 +12,19 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 7] = [
+pub const HOME_HIDEABLE: [(&str, &str); 8] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
     (NAVIDROME_PLACE, "Navidrome"),
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
+    (SUBWAVE_PLACE, "SubWave"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 13] = [
+pub const HOME_PLACES: [(&str, &str); 14] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -36,6 +37,7 @@ pub const HOME_PLACES: [(&str, &str); 13] = [
     ("radio", "Radio"),
     (NAVIDROME_PLACE, "Navidrome"),
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
+    (SUBWAVE_PLACE, "SubWave"),
     ("search", "Search"),
 ];
 
@@ -47,11 +49,15 @@ pub const NAVIDROME_PLACE: &str = "navidrome_library";
 /// an account exists, unless hidden, and a saved Home order that does not know it gets it last.
 pub const AUDIOBOOKSHELF_PLACE: &str = "audiobookshelf_library";
 
+/// Home's place for SubWave stations, kept like Navidrome and Audiobookshelf.
+pub const SUBWAVE_PLACE: &str = "subwave_library";
+
 /// The online accounts on the player; each opens a place on Home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounts {
     pub navidrome: bool,
     pub audiobookshelf: bool,
+    pub subwave: bool,
 }
 
 /// A bare flag is the Navidrome account (how Home was asked before there was a second one).
@@ -60,6 +66,7 @@ impl From<bool> for Accounts {
         Accounts {
             navidrome,
             audiobookshelf: false,
+            subwave: false,
         }
     }
 }
@@ -121,6 +128,8 @@ impl Settings {
             accounts.navidrome && self.home_shows(key)
         } else if key == AUDIOBOOKSHELF_PLACE {
             accounts.audiobookshelf && self.home_shows(key)
+        } else if key == SUBWAVE_PLACE {
+            accounts.subwave && self.home_shows(key)
         } else if key == "audiobooks" {
             self.audiobooks_on_home && has_books
         } else if key == "videos" {
@@ -163,6 +172,7 @@ mod tests {
                 "playlists",
                 NAVIDROME_PLACE,
                 AUDIOBOOKSHELF_PLACE,
+                SUBWAVE_PLACE,
                 "search"
             ]
         );
@@ -220,8 +230,8 @@ mod tests {
     fn audiobookshelf_stands_on_home_for_its_own_account_only() {
         let mut s = Settings::default();
         let abs = Accounts {
-            navidrome: false,
             audiobookshelf: true,
+            ..Accounts::default()
         };
         assert!(!s.home_place_shown(AUDIOBOOKSHELF_PLACE, false, false, false));
         assert!(

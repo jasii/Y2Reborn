@@ -196,11 +196,20 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
                 c.text_mid(
                     20.,
                     mid,
-                    360.,
+                    240.,
                     &row.label,
                     if selected { Face::S15 } else { Face::R15 },
                     accent,
                 );
+                if !row.secondary.is_empty() {
+                    c.text_mid_right(
+                        WIDTH - 52.,
+                        mid,
+                        &row.secondary,
+                        Face::R13,
+                        if selected { color::TEXT } else { color::MUTED },
+                    );
+                }
                 c.icon(Icon::Chevron, WIDTH - 44., mid, 16., color::DIM);
             }
             SearchKind::Result => {
@@ -301,6 +310,7 @@ fn row_kind(key: &str, enabled: bool) -> SearchKind {
     match key {
         crate::catalog::SEARCH_FIELD => SearchKind::Field,
         crate::catalog::SEARCH_PLAY_ALL => SearchKind::PlayAll,
+        crate::catalog::SEARCH_FILTER => SearchKind::SeeAll,
         k if k.starts_with(crate::catalog::SEARCH_SEE_ALL) => SearchKind::SeeAll,
         _ if !enabled => SearchKind::Heading,
         _ => SearchKind::Result,

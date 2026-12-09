@@ -224,6 +224,29 @@ impl BoundDecoder {
                     base_ms,
                 })
             }
+            navidrome_stream::Opened::Seekable { hint, reader, keep } => {
+                struct BoxedSeekRead(Box<dyn navidrome_stream::SeekRead>);
+                impl std::io::Read for BoxedSeekRead {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        self.0.read(buf)
+                    }
+                }
+                impl std::io::Seek for BoxedSeekRead {
+                    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                        self.0.seek(pos)
+                    }
+                }
+                let decoder =
+                    Decoder::open_seekable(&hint, BoxedSeekRead(reader), spec, dsp, cancel)?;
+                Ok(Self {
+                    decoder,
+                    _source: Source::Navidrome {
+                        piped: false,
+                        _hold: Box::new(keep),
+                    },
+                    base_ms: 0,
+                })
+            }
         }
     }
     /// A song in a pipe cannot be sought in; a file can.

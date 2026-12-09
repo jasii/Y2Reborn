@@ -471,6 +471,7 @@ struct Request {
     max_bytes: usize,
     /// The call is the sign-in: a `401` means wrong credentials, not an expired token.
     login: bool,
+    include_headers: bool,
 }
 
 impl Request {
@@ -484,6 +485,7 @@ impl Request {
             timeout: TIMEOUT_SECONDS,
             max_bytes: subsonic::JSON_MAX_BYTES,
             login: false,
+            include_headers: false,
         }
     }
 
@@ -499,6 +501,30 @@ impl Request {
 struct Reply {
     status: u16,
     body: Vec<u8>,
+    content_range: Option<String>,
+}
+
+fn split_headers(raw: &[u8]) -> (Vec<u8>, Option<String>) {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return (raw.to_vec(), None);
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let content_range = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-range")
+            .then(|| value.trim().to_owned())
+    });
+    (raw[sep + 4..].to_vec(), content_range)
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.split_once('/')?;
+    let total = total.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -700,6 +726,9 @@ impl Client {
     fn exchange(&self, base: &str, request: &Request, access: &str) -> Result<Reply, Error> {
         let config = Client::config(base, request, access);
         let mut command = subsonic::curl_command_no_redirects(&self.inner.curl);
+        if request.include_headers {
+            command.arg("--include");
+        }
         command
             .args(["--max-time", &request.timeout.to_string()])
             .args(["--write-out", "\n%{http_code}"])
@@ -732,14 +761,20 @@ impl Client {
             ));
         }
         let split = out.iter().rposition(|b| *b == b'\n');
-        let (body, code) = split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
+        let (raw_body, code) = split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
         let status = String::from_utf8_lossy(code)
             .trim()
             .parse::<u16>()
             .map_err(|_| Error::BadResponse("no HTTP status".into()))?;
+        let (body, content_range) = if request.include_headers {
+            split_headers(raw_body)
+        } else {
+            (raw_body.to_vec(), None)
+        };
         Ok(Reply {
             status,
-            body: body.to_vec(),
+            body,
+            content_range,
         })
     }
 
@@ -1312,6 +1347,38 @@ impl Client {
         let mut request = Request::new("GET", path.to_owned());
         request.max_bytes = IMAGE_MAX_BYTES;
         Ok(self.send(&request)?.body)
+    }
+
+    /// Fetch a byte range (`bytes=start-end_inclusive`). Returns `Ok(Some((bytes, total_len)))`
+    /// when the server answers `206 Partial Content` with a `Content-Range` total length, or
+    /// `Ok(None)` when the server does not support range requests.
+    pub fn fetch_range(
+        &self,
+        path: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        let mut request = Request::new("GET", path.to_owned());
+        request
+            .headers
+            .push(("Range", format!("bytes={start}-{end_inclusive}")));
+        request.include_headers = true;
+        let span = end_inclusive.saturating_sub(start).saturating_add(1);
+        request.max_bytes = usize::try_from(span)
+            .unwrap_or(1024 * 1024)
+            .saturating_add(32 * 1024);
+        let reply = self.send(&request)?;
+        if reply.status != 206 {
+            return Ok(None);
+        }
+        let Some(total) = reply
+            .content_range
+            .as_deref()
+            .and_then(parse_content_range_total)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((reply.body, total)))
     }
 
     /// The curl config for a streamed or downloaded file at server-relative `path`.

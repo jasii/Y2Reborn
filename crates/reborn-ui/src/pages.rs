@@ -108,6 +108,9 @@ fn home_menu(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
                 reborn_core::AUDIOBOOKSHELF_PLACE if !ui.audiobookshelf.signed_in => {
                     "Not signed in"
                 }
+                reborn_core::SUBWAVE_PLACE if !ui.radio.stations.iter().any(|s| s.subwave) => {
+                    "No station yet"
+                }
                 "audiobooks" if !has_books => "No books yet",
                 "videos" if !has_videos => "No videos yet",
                 _ => "",

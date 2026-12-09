@@ -704,6 +704,7 @@ pub struct Ui {
     /// The last station search, offered again when reopened (a library
     /// search starts empty, #44).
     radio_query: String,
+    search_filter: catalog::SearchFilter,
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).
     pub accent: u32,
@@ -957,6 +958,7 @@ fn route(key: &str) -> Option<Screen> {
         "audiobookshelf" => Screen::Audiobookshelf,
         reborn_core::NAVIDROME_PLACE => Screen::NavidromeRoot,
         reborn_core::AUDIOBOOKSHELF_PLACE => Screen::AudiobookshelfRoot,
+        reborn_core::SUBWAVE_PLACE => Screen::SubWave,
         "error_reports" => Screen::ErrorReports,
         _ => return None,
     })

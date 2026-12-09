@@ -61,7 +61,7 @@ impl Ui {
     }
 
     /// Ask for a read and note that the page waits for it.
-    fn abs_ask(&mut self, read: AbsRead) -> Effect {
+    pub(crate) fn abs_ask(&mut self, read: AbsRead) -> Effect {
         let Some(library) = self.abs.library().map(|l| l.id.clone()) else {
             return Effect::None;
         };

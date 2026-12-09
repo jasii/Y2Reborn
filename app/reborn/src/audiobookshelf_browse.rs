@@ -571,6 +571,8 @@ fn book_page(client: &Client, id: &str) -> Result<AbsData, Error> {
     Ok(AbsData::Book(Box::new(AbsBookPage {
         book: book_record(&item, &progress, None),
         subtitle: item.media.metadata.subtitle.clone().unwrap_or_default(),
+        author_id: item.media.metadata.authors.first().map(|a| a.id.clone()),
+        series_id: item.media.metadata.series.first().map(|s| s.id.clone()),
         chapters,
     })))
 }

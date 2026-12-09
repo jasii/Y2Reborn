@@ -18,7 +18,9 @@ pub mod eq;
 pub mod fast_scroll;
 pub use fast_scroll::FastScroll;
 pub mod home;
-pub use home::{Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE};
+pub use home::{
+    Accounts, AUDIOBOOKSHELF_PLACE, HOME_HIDEABLE, HOME_PINNABLE, NAVIDROME_PLACE, SUBWAVE_PLACE,
+};
 pub mod lyrics;
 mod names;
 pub mod output_eq;
@@ -1991,6 +1993,7 @@ pub enum BookStart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
+    Batch(Vec<Effect>),
     Platform(PlatformTask),
     WifiDisconnect,
     StopPlayback,

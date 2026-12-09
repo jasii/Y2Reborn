@@ -115,6 +115,20 @@ type MediaOpen = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut RawMetadata,
 ) -> c_int;
+type CustomReadFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
+type CustomSeekFn = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
+type MediaOpenSeekable = unsafe extern "C" fn(
+    *const c_char,
+    CustomReadFn,
+    CustomSeekFn,
+    *mut c_void,
+    c_int,
+    c_int,
+    *const RawDspConfig,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut RawMetadata,
+) -> c_int;
 type MediaInspect =
     unsafe extern "C" fn(*const c_char, *mut c_void, *mut *mut c_void, *mut RawMetadata) -> c_int;
 type MediaLimits = unsafe extern "C" fn();
@@ -151,6 +165,7 @@ struct MediaApi {
     components: MediaComponents,
     error: MediaError,
     open: MediaOpen,
+    open_seekable: MediaOpenSeekable,
     inspect: MediaInspect,
     limits: MediaLimits,
     close: MediaClose,
@@ -212,6 +227,7 @@ impl MediaApi {
                     components: symbol(handle, b"rb_media_components\0")?,
                     error: symbol(handle, b"rb_media_error\0")?,
                     open: symbol(handle, b"rb_media_open\0")?,
+                    open_seekable: symbol(handle, b"rb_media_open_seekable\0")?,
                     inspect: symbol(handle, b"rb_media_inspect\0")?,
                     limits: symbol(handle, b"rb_media_limits\0")?,
                     close: symbol(handle, b"rb_media_close\0")?,
@@ -765,6 +781,7 @@ pub struct Decoder {
     raw: NonNull<c_void>,
     api: &'static MediaApi,
     _cancel: Cancel,
+    _custom: Option<Box<dyn std::any::Any + Send>>,
     pub metadata: Metadata,
     spec: OutputSpec,
 }
@@ -815,6 +832,108 @@ impl Decoder {
         let name = CString::new(format!("rbpipe:{}", pipe.as_raw_fd())).map_err(|_| "NUL")?;
         Self::open_named(name, spec, dsp, cancel)
     }
+    /// Seekable custom IO (used for HTTP range-backed audiobooks): FFmpeg itself never opens a
+    /// network connection.
+    pub fn open_seekable<R: std::io::Read + std::io::Seek + Send + 'static>(
+        hint: &str,
+        reader: R,
+        spec: OutputSpec,
+        dsp: DspConfig,
+        cancel: Cancel,
+    ) -> Result<Self, String> {
+        if !(8000..=384_000).contains(&spec.rate) {
+            return Err("unsupported sink rate".into());
+        }
+        unsafe extern "C" fn read_trampoline<R: std::io::Read + std::io::Seek>(
+            opaque: *mut c_void,
+            buf: *mut u8,
+            size: c_int,
+        ) -> c_int {
+            if opaque.is_null() || buf.is_null() || size <= 0 {
+                return -libc::EINVAL;
+            }
+            let r = unsafe { &mut *(opaque as *mut R) };
+            let slice = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
+            match r.read(slice) {
+                Ok(n) => n as c_int,
+                Err(e) => -e.raw_os_error().unwrap_or(libc::EIO),
+            }
+        }
+        unsafe extern "C" fn seek_trampoline<R: std::io::Read + std::io::Seek>(
+            opaque: *mut c_void,
+            offset: i64,
+            whence: c_int,
+        ) -> i64 {
+            if opaque.is_null() {
+                return -i64::from(libc::EINVAL);
+            }
+            let r = unsafe { &mut *(opaque as *mut R) };
+            // AVSEEK_SIZE = 0x10000 in FFmpeg
+            if whence & 0x10000 != 0 {
+                let cur = match r.stream_position() {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                };
+                let end = match r.seek(std::io::SeekFrom::End(0)) {
+                    Ok(e) => e,
+                    Err(_) => return -1,
+                };
+                let _ = r.seek(std::io::SeekFrom::Start(cur));
+                return i64::try_from(end).unwrap_or(-1);
+            }
+            let pos = match whence & !0x20000 {
+                0 => match u64::try_from(offset) {
+                    Ok(o) => std::io::SeekFrom::Start(o),
+                    Err(_) => return -i64::from(libc::EINVAL),
+                },
+                1 => std::io::SeekFrom::Current(offset),
+                2 => std::io::SeekFrom::End(offset),
+                _ => return -i64::from(libc::EINVAL),
+            };
+            match r.seek(pos) {
+                Ok(p) => i64::try_from(p).unwrap_or(-1),
+                Err(e) => -i64::from(e.raw_os_error().unwrap_or(libc::EIO)),
+            }
+        }
+        let hint_c = CString::new(hint).map_err(|_| "NUL in hint")?;
+        let mut boxed = Box::new(reader);
+        let opaque = (&mut *boxed as *mut R).cast::<c_void>();
+        let api = cancel.0.api;
+        let raw_dsp = dsp.raw();
+        let mut ptr = std::ptr::null_mut();
+        let mut meta: RawMetadata = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            (api.open_seekable)(
+                hint_c.as_ptr(),
+                read_trampoline::<R>,
+                seek_trampoline::<R>,
+                opaque,
+                spec.rate as c_int,
+                match spec.format {
+                    PcmFormat::S16LE => 1,
+                    PcmFormat::S24LE => 3,
+                    PcmFormat::S32LE => 2,
+                },
+                &raw_dsp,
+                cancel.0.raw.as_ptr(),
+                &mut ptr,
+                &mut meta,
+            )
+        };
+        if r < 0 {
+            return Err(error(api, r));
+        }
+        let raw = NonNull::new(ptr).ok_or_else(|| "missing decoder".to_string())?;
+        Ok(Self {
+            raw,
+            api,
+            _cancel: cancel,
+            _custom: Some(boxed),
+            spec,
+            metadata: Metadata::from_raw(&meta),
+        })
+    }
+
     fn open_named(
         name: CString,
         spec: OutputSpec,
@@ -852,6 +971,7 @@ impl Decoder {
             raw,
             api,
             _cancel: cancel,
+            _custom: None,
             spec,
             metadata: Metadata::from_raw(&meta),
         })
@@ -1079,8 +1199,9 @@ pub fn folder_artwork(media: &Path, side: u32) -> Result<Vec<u8>, String> {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        // SAFETY: unique context is closed exactly once.
+        // SAFETY: unique context is closed exactly once before dropping any custom IO state.
         unsafe { (self.api.close)(self.raw.as_ptr()) }
+        drop(self._custom.take());
     }
 }
 

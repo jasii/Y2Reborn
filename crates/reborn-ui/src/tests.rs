@@ -393,6 +393,7 @@ fn home_menu_switches_pin_and_unpin_from_library() {
             "home_show:radio",
             "home_show:navidrome_library",
             "home_show:audiobookshelf_library",
+            "home_show:subwave_library",
             "home_show:search"
         ]
     );
@@ -2980,11 +2981,12 @@ fn library_search_counts_while_typing_and_lists_artists_albums_songs() {
     assert_eq!(m.navigation.filter, "bea");
     let rows = ui.rows(&m, &m.library.tracks.clone());
     assert_eq!(rows[0].key, "search_edit");
-    assert_eq!(rows[1].key, "heading:songs");
-    assert_eq!(rows[2].key, "track:4");
-    assert!(rows[2].secondary.starts_with("Michael Jackson · "));
+    assert_eq!(rows[1].key, "search_filter");
+    assert_eq!(rows[2].key, "heading:songs");
+    assert_eq!(rows[3].key, "track:4");
+    assert!(rows[3].secondary.starts_with("Michael Jackson · "));
     // The focus is on it; Select plays the song.
-    assert_eq!(m.navigation.focus, 2);
+    assert_eq!(m.navigation.focus, 3);
     assert!(matches!(
         ui.model_action(&mut m, Action::Select),
         Effect::PlayCollection { selected: 4, .. } | Effect::Play(4)
@@ -6147,10 +6149,12 @@ fn the_search_page_previews_while_typing_and_folds_the_keys_into_its_results() {
     assert_eq!(m.screen, Screen::Search);
     assert_eq!(m.navigation.filter, "Élo");
     assert_eq!(m.navigation.focus, focus);
-    // Up to the field (over the heading) and Select: the keys come back with
+    // Up to the filter, then the field (over the heading) and Select: the keys come back with
     // the text.
     ui.model_action(&mut m, Action::WheelCounterClockwise(1));
-    assert_eq!(m.navigation.focus, 0, "headings are not stops");
+    assert_eq!(m.navigation.focus, 1, "headings are not stops");
+    ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+    assert_eq!(m.navigation.focus, 0);
     ui.model_action(&mut m, Action::Select);
     assert_eq!(ui.keyboard.as_ref().unwrap().text, "Élo");
     {
@@ -6208,8 +6212,9 @@ fn the_search_page_lists_each_kind_under_a_heading_with_play_all() {
     let rows = ui.rows(&m, &tracks);
     let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
     assert_eq!(keys[0], "search_edit");
-    assert_eq!(keys[1], "heading:albums");
-    assert!(!rows[1].enabled);
+    assert_eq!(keys[1], "search_filter");
+    assert_eq!(keys[2], "heading:albums");
+    assert!(!rows[2].enabled);
     let songs = keys.iter().position(|k| *k == "heading:songs").unwrap();
     assert_eq!(keys[songs + 1], "search_play_all");
     // Nine songs: the first four, then See All for the rest (#44).
@@ -6263,9 +6268,9 @@ fn the_search_page_lists_each_kind_under_a_heading_with_play_all() {
     }
     assert_eq!(m.navigation.focus, count - 1);
     assert!(m.navigation.scroll > 0);
-    // Nothing found: the field, and the page says so.
+    // Nothing found: the field and filter, and the page says so.
     m.navigation.filter = "zzq".into();
-    assert_eq!(ui.row_count(&m, &tracks), 1);
+    assert_eq!(ui.row_count(&m, &tracks), 2);
     assert_eq!(ui.search_summary(&m, &tracks), ("No matches".into(), 0));
 }
 
@@ -9151,7 +9156,8 @@ fn playlists_are_found_by_name_and_open_or_play_from_the_results() {
     m.navigation.filter = "road".into();
     let rows = ui.rows(&m, &tracks);
     let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
-    assert_eq!(keys[1], "heading:playlists");
+    assert_eq!(keys[1], "search_filter");
+    assert_eq!(keys[2], "heading:playlists");
     let at = keys
         .iter()
         .position(|k| k.starts_with("playlist:"))
@@ -10246,15 +10252,15 @@ fn home_menu_moves_a_place_and_home_follows_its_order() {
         m.navigation.modal.is_none(),
         "no menu: the place is carried"
     );
-    for _ in 0..12 {
+    for _ in 0..13 {
         ui.model_action(&mut m, Action::WheelClockwise(1));
     }
     assert_eq!(
-        keys(&ui, &m)[12],
+        keys(&ui, &m)[13],
         "home_show:music",
         "drawn at its new place"
     );
-    assert_eq!(m.navigation.focus, 12);
+    assert_eq!(m.navigation.focus, 13);
     let Effect::SetHomeOrder(order) = ui.model_action(&mut m, Action::Select) else {
         panic!("Select places it");
     };

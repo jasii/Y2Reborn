@@ -407,7 +407,7 @@ impl Ui {
     }
 
     /// Ask for a read and note that the page waits for it.
-    fn navidrome_ask(&mut self, browse: Browse) -> Effect {
+    pub(crate) fn navidrome_ask(&mut self, browse: Browse) -> Effect {
         self.nd.asking(&browse);
         Effect::Navidrome(NavidromeRequest::Browse(browse))
     }
@@ -503,8 +503,9 @@ impl Ui {
         let page = match m.screen {
             Screen::NavidromeAlbum => self.nd.album(id),
             Screen::NavidromePlaylist => self.nd.playlist(id),
-            Screen::NavidromeSearch => {
-                return match self.nd.found(&m.navigation.filter) {
+            Screen::NavidromeSearch | Screen::Search => {
+                let query = crate::catalog::search_parts(&m.navigation.filter).0;
+                return match self.nd.found(query) {
                     Some(Load::Ready(found)) => found.songs.clone(),
                     _ => Vec::new(),
                 };
@@ -524,7 +525,12 @@ impl Ui {
             Screen::NavidromeAlbum | Screen::NavidromePlaylist if !name.is_empty() => {
                 name.to_owned()
             }
-            Screen::NavidromeSearch => format!("Search: {}", m.navigation.filter),
+            Screen::NavidromeSearch | Screen::Search => {
+                format!(
+                    "Search: {}",
+                    crate::catalog::search_parts(&m.navigation.filter).0
+                )
+            }
             _ => "Navidrome".to_owned(),
         }
     }

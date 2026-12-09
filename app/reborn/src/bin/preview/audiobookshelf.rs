@@ -193,6 +193,8 @@ pub fn library() -> AbsBrowse {
         AbsData::Book(Box::new(AbsBookPage {
             book: page,
             subtitle: "There and Back Again".into(),
+            author_id: None,
+            series_id: None,
             chapters: (0..12)
                 .map(|n| AbsChapter {
                     title: format!("Chapter {}: {}", n + 1, CHAPTERS[n as usize]),
