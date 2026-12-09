@@ -145,9 +145,20 @@ pub(crate) fn io_error(error: io::Error) -> Error {
     Error::Io(error.to_string())
 }
 
-/// Hide the values of the `t`, `s` and `p` query parameters (token, salt, password).
+/// Hide the values of the `t`, `s` and `p` query parameters (token, salt, password) and of the
+/// Plex, Jellyfin/Emby and Immich credential parameters. The one-letter keys match exactly;
+/// the longer ones in any letter case.
 pub fn redact(text: &str) -> String {
-    const SECRET_KEYS: [&str; 3] = ["t=", "s=", "p="];
+    const SECRET_KEYS: [&str; 8] = [
+        "t=",
+        "s=",
+        "p=",
+        "X-Plex-Token=",
+        "X-Emby-Token=",
+        "api_key=",
+        "apiKey=",
+        "Token=",
+    ];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(position) = rest.find(['?', '&']) {
@@ -155,7 +166,16 @@ pub fn redact(text: &str) -> String {
         out.push_str(before);
         let (mark, after) = from_mark.split_at(1);
         out.push_str(mark);
-        match SECRET_KEYS.iter().find(|key| after.starts_with(**key)) {
+        let hit = SECRET_KEYS.iter().find(|key| {
+            after.get(..key.len()).is_some_and(|head| {
+                if key.len() == 2 {
+                    head == **key
+                } else {
+                    head.eq_ignore_ascii_case(key)
+                }
+            })
+        });
+        match hit {
             Some(key) => {
                 out.push_str(key);
                 out.push_str("<redacted>");

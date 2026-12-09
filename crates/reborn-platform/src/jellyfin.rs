@@ -3,20 +3,22 @@
 //! Uses `curl` (matching `audiobookshelf.rs` and `subsonic.rs`) so all TLS and
 //! network timeouts stay out of the render thread.
 
+use crate::curl_exchange;
 use crate::subsonic;
 use reborn_core::video_cast::{
     CastTarget, CastTargetKind, MediaItem, MediaKind, RemoteState, TransportCommand,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 pub const IMPORT_FILE: &str = "Jellyfin.json";
 pub const STATE_FILE: &str = "state/jellyfin.json";
 const TIMEOUT_SECONDS: u32 = 15;
 const DEVICE_ID: &str = "y2reborn-jellyfin-remote";
+const PAGE_SIZE: usize = 100;
+/// Most items a library listing returns, however large the library.
+const MAX_LIST_ITEMS: usize = 5000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -168,67 +170,39 @@ impl Client {
 
     fn send_raw(&self, method: &str, path: &str, body: Option<&str>) -> Result<Vec<u8>, Error> {
         let mut last_err = Error::Network("no server URL".into());
+        let headers = [format!("Authorization: {}", self.auth_header())];
         for base in &self.bases {
             let url = format!("{base}{path}");
-            let mut config = subsonic::config_line("url", &url);
-            config.push_str(&subsonic::config_line(
-                "header",
-                &format!("Authorization: {}", self.auth_header()),
-            ));
-            if body.is_some() {
-                config.push_str(&subsonic::config_line(
-                    "header",
-                    "Content-Type: application/json",
-                ));
-            }
-            let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
-            cmd.args(["-X", method])
-                .args(["--max-time", &TIMEOUT_SECONDS.to_string()])
-                .args(["--write-out", "\n%{http_code}"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(json) = body {
-                cmd.args(["--data-raw", json]);
-            }
-            let mut child = match subsonic::spawn_with_config(&mut cmd, &config) {
-                Ok(c) => c,
+            let reply = curl_exchange::request(
+                &self.curl,
+                method,
+                &url,
+                &headers,
+                body,
+                subsonic::JSON_MAX_BYTES,
+                TIMEOUT_SECONDS,
+            );
+            let (http, bytes) = match reply {
+                Ok(reply) => reply,
+                Err(subsonic::Error::TooLarge) => {
+                    return Err(Error::BadResponse("reply too large".into()));
+                }
+                Err(subsonic::Error::Io(s) | subsonic::Error::Tool(s)) => {
+                    last_err = Error::Io(s);
+                    continue;
+                }
                 Err(e) => {
-                    last_err = Error::Io(e.to_string());
+                    last_err = Error::Network(e.to_string());
                     continue;
                 }
             };
-            let mut out = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                let _ = stdout
-                    .take(subsonic::JSON_MAX_BYTES as u64 + 16)
-                    .read_to_end(&mut out);
-            }
-            let stderr = subsonic::read_stderr(&mut child);
-            let status = match child.wait() {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Error::Io(e.to_string());
-                    continue;
-                }
-            };
-            if !status.success() {
-                last_err = Error::Network(subsonic::curl_error(status.code(), &stderr).to_string());
-                continue;
-            }
-            let split = out.iter().rposition(|b| *b == b'\n');
-            let (raw_body, code) =
-                split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
-            let http = String::from_utf8_lossy(code)
-                .trim()
-                .parse::<u16>()
-                .unwrap_or(0);
             if http == 401 {
                 return Err(Error::SignInRequired);
             }
             if !(200..300).contains(&http) {
                 return Err(Error::Http(http));
             }
-            return Ok(raw_body.to_vec());
+            return Ok(bytes);
         }
         Err(last_err)
     }
@@ -247,12 +221,24 @@ impl Client {
     }
 
     pub fn library_items(&self, parent_id: &str) -> Result<Vec<MediaItem>, Error> {
-        let path = format!(
-            "/Users/{}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending&Limit=100",
-            self.user_id,
-            encode_component(parent_id)
-        );
-        self.fetch_items(&path)
+        let mut items = Vec::new();
+        while items.len() < MAX_LIST_ITEMS {
+            let path = format!(
+                "/Users/{}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending\
+&Limit={PAGE_SIZE}&StartIndex={}",
+                self.user_id,
+                encode_component(parent_id),
+                items.len()
+            );
+            let (page, total) = self.fetch_items_page(&path)?;
+            let got = page.len();
+            items.extend(page);
+            if got == 0 || total.is_none_or(|t| items.len() >= t) {
+                break;
+            }
+        }
+        items.truncate(MAX_LIST_ITEMS);
+        Ok(items)
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<MediaItem>, Error> {
@@ -411,14 +397,20 @@ impl Client {
     }
 
     fn fetch_items(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
+        self.fetch_items_page(path).map(|(items, _)| items)
+    }
+
+    /// One page of items and the server's `TotalRecordCount`, when it gives one.
+    fn fetch_items_page(&self, path: &str) -> Result<(Vec<MediaItem>, Option<usize>), Error> {
         let raw = self.send_raw("GET", path, None)?;
         let page: ItemsPage =
             serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(page
+        let items = page
             .items
             .into_iter()
             .map(ItemRecord::into_media_item)
-            .collect())
+            .collect();
+        Ok((items, page.total_record_count))
     }
 }
 
@@ -434,6 +426,8 @@ pub struct SessionInfo {
 struct ItemsPage {
     #[serde(default)]
     items: Vec<ItemRecord>,
+    #[serde(default)]
+    total_record_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -588,16 +582,8 @@ pub fn save_credentials(root: &Path, creds: &Credentials) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
     }
-    let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec_pretty(creds).map_err(|e| Error::Io(e.to_string()))?;
-    fs::write(&tmp, data).map_err(|e| Error::Io(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| Error::Io(e.to_string()))?;
-    Ok(())
+    curl_exchange::write_private(&path, &data).map_err(|e| Error::Io(e.to_string()))
 }
 
 pub fn delete_credentials(root: &Path) {
@@ -756,5 +742,63 @@ mod tests {
         assert_eq!(info.remote.title, "Dune");
         assert_eq!(info.remote.volume, 75);
         assert!(info.remote.active);
+    }
+
+    fn client_with(curl: String) -> Client {
+        Client {
+            bases: vec!["http://jf:8096".into()],
+            user_id: "u1".into(),
+            token: "tok".into(),
+            curl,
+        }
+    }
+
+    #[test]
+    fn library_items_page_with_start_index() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("jf-pages");
+        let page = |from: usize, count: usize| {
+            let items: Vec<String> = (from..from + count)
+                .map(|n| format!(r#"{{"Id":"{n}","Name":"T{n}","Type":"Movie"}}"#))
+                .collect();
+            format!(
+                r#"{{"TotalRecordCount":230,"Items":[{}]}}"#,
+                items.join(",")
+            )
+        };
+        for (start, count) in [(0, 100), (100, 100), (200, 30)] {
+            fs::write(dir.join(format!("p{start}")), page(start, count)).expect("page");
+        }
+        let script = fake_curl(
+            &dir,
+            &format!(
+                "start=$(sed -n 's/.*StartIndex=\\([0-9]*\\).*/\\1/p')\n\
+                 cat '{}/p'\"$start\"; printf '\\n200'",
+                dir.display()
+            ),
+        );
+        let items = client_with(script).library_items("lib").expect("items");
+        assert_eq!(items.len(), 230);
+    }
+
+    #[test]
+    fn sign_in_password_stays_off_the_command_line() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("jf-signin");
+        let args = dir.join("args");
+        let reply = r#"{"AccessToken":"at","User":{"Id":"u9","Name":"joe"}}"#;
+        let script = fake_curl(
+            &dir,
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat >/dev/null\nprintf '%s\\n200' '{reply}'",
+                args.display()
+            ),
+        );
+        let creds =
+            Client::sign_in("http://jf:8096", None, "joe", "hunter2", &script).expect("sign in");
+        assert_eq!(creds.access_token, "at");
+        let seen = fs::read_to_string(&args).expect("args");
+        assert!(!seen.contains("hunter2"), "{seen}");
+        assert!(!seen.contains("data-raw"), "{seen}");
     }
 }

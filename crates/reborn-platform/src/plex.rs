@@ -1,16 +1,15 @@
 //! Plex HTTP client, LAN GDM discovery (UDP 32412), Plex/Plezy Companion remote,
 //! and `Plex.json` account import.
 
+use crate::curl_exchange;
 use crate::subsonic;
 use reborn_core::video_cast::{
     CastTarget, CastTargetKind, MediaItem, MediaKind, RemoteState, TransportCommand,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -21,6 +20,9 @@ const GDM_ADDR: &str = "255.255.255.255:32412";
 const GDM_MCAST: &str = "239.0.0.250:32412";
 const CLIENT_ID: &str = "y2reborn-plex-companion";
 const TICKS_PER_MS: u64 = 10_000;
+const PAGE_SIZE: usize = 100;
+/// Most items a library listing returns, however large the library.
+const MAX_LIST_ITEMS: usize = 5000;
 
 static COMMAND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -72,6 +74,9 @@ pub struct CompanionClient {
     pub host: String,
     pub port: u16,
     pub machine_id: String,
+    /// Listed by the signed-in server's `/clients` (its `machineIdentifier`), so the account
+    /// token may be sent. A client that only answered GDM on the LAN is unauthenticated.
+    pub confirmed: bool,
 }
 
 #[derive(Clone)]
@@ -135,7 +140,7 @@ impl Client {
         let mut last_err = Error::Network("no server URL".into());
         for base in &self.bases {
             let url = format!("{base}{path}");
-            match self.send_url(method, &url) {
+            match self.send_url(method, &url, Some(&self.token)) {
                 Ok(bytes) => return Ok(bytes),
                 Err(e @ Error::SignInRequired) | Err(e @ Error::Http(_)) => return Err(e),
                 Err(e) => last_err = e,
@@ -144,51 +149,32 @@ impl Client {
         Err(last_err)
     }
 
-    fn send_url(&self, method: &str, url: &str) -> Result<Vec<u8>, Error> {
-        let mut config = subsonic::config_line("url", url);
-        config.push_str(&subsonic::config_line(
-            "header",
-            &format!("X-Plex-Token: {}", self.token),
-        ));
-        config.push_str(&subsonic::config_line("header", "Accept: application/json"));
-        config.push_str(&subsonic::config_line(
-            "header",
-            &format!("X-Plex-Client-Identifier: {CLIENT_ID}"),
-        ));
-        let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
-        cmd.args(["-X", method])
-            .args(["--max-time", &TIMEOUT_SECONDS.to_string()])
-            .args(["--write-out", "\n%{http_code}"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child =
-            subsonic::spawn_with_config(&mut cmd, &config).map_err(|e| Error::Io(e.to_string()))?;
-        let mut out = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let _ = stdout
-                .take(subsonic::JSON_MAX_BYTES as u64 + 16)
-                .read_to_end(&mut out);
+    /// One request. `token` is the account token for the server; a companion client gets
+    /// `None`: it is a LAN device, not the account's server.
+    fn send_url(&self, method: &str, url: &str, token: Option<&str>) -> Result<Vec<u8>, Error> {
+        let mut headers = Vec::new();
+        if let Some(token) = token {
+            headers.push(format!("X-Plex-Token: {token}"));
         }
-        let stderr = subsonic::read_stderr(&mut child);
-        let status = child.wait().map_err(|e| Error::Io(e.to_string()))?;
-        if !status.success() {
-            return Err(Error::Network(
-                subsonic::curl_error(status.code(), &stderr).to_string(),
-            ));
-        }
-        let split = out.iter().rposition(|b| *b == b'\n');
-        let (raw_body, code) = split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
-        let http = String::from_utf8_lossy(code)
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(0);
+        headers.push("Accept: application/json".to_owned());
+        headers.push(format!("X-Plex-Client-Identifier: {CLIENT_ID}"));
+        let (http, body) = curl_exchange::request(
+            &self.curl,
+            method,
+            url,
+            &headers,
+            None,
+            subsonic::JSON_MAX_BYTES,
+            TIMEOUT_SECONDS,
+        )
+        .map_err(map_error)?;
         if http == 401 {
             return Err(Error::SignInRequired);
         }
         if !(200..300).contains(&http) {
             return Err(Error::Http(http));
         }
-        Ok(raw_body.to_vec())
+        Ok(body)
     }
 
     pub fn continue_watching(&self) -> Result<Vec<MediaItem>, Error> {
@@ -261,11 +247,23 @@ impl Client {
     }
 
     pub fn library_items(&self, section_id: &str) -> Result<Vec<MediaItem>, Error> {
-        let path = format!(
-            "/library/sections/{}/all?X-Plex-Container-Start=0&X-Plex-Container-Size=100",
-            encode_component(section_id)
-        );
-        self.fetch_metadata(&path)
+        let mut items = Vec::new();
+        while items.len() < MAX_LIST_ITEMS {
+            let path = format!(
+                "/library/sections/{}/all?X-Plex-Container-Start={}\
+&X-Plex-Container-Size={PAGE_SIZE}",
+                encode_component(section_id),
+                items.len()
+            );
+            let (page, total) = self.fetch_metadata_page(&path)?;
+            let got = page.len();
+            items.extend(page);
+            if got == 0 || total.is_none_or(|t| items.len() >= t) {
+                break;
+            }
+        }
+        items.truncate(MAX_LIST_ITEMS);
+        Ok(items)
     }
 
     pub fn children(&self, rating_key: &str) -> Result<Vec<MediaItem>, Error> {
@@ -315,6 +313,11 @@ impl Client {
     }
 
     fn fetch_metadata(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
+        self.fetch_metadata_page(path).map(|(items, _)| items)
+    }
+
+    /// One page of metadata and the container's `totalSize`, when the server says it.
+    fn fetch_metadata_page(&self, path: &str) -> Result<(Vec<MediaItem>, Option<usize>), Error> {
         let raw = self.send_server("GET", path)?;
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
@@ -326,15 +329,19 @@ impl Client {
         struct MetaContainer {
             #[serde(default)]
             metadata: Vec<MetadataRecord>,
+            #[serde(default, rename = "totalSize")]
+            total_size: Option<usize>,
         }
         let parsed: MetaWrap =
             serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed
+        let total = parsed.media_container.total_size;
+        let items = parsed
             .media_container
             .metadata
             .into_iter()
             .map(MetadataRecord::into_media_item)
-            .collect())
+            .collect();
+        Ok((items, total))
     }
 
     /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
@@ -377,69 +384,18 @@ impl Client {
         Ok(())
     }
 
-    /// Discover Plex Companion & Plezy Companion players from both the server `/clients`
+    /// Discover Plex Companion & Plezy Companion players from the server `/clients`
     /// endpoint and LAN GDM UDP broadcast (`32412`).
+    ///
+    /// Only clients the server lists are `confirmed` (and get the account token). A GDM reply
+    /// is unauthenticated: anyone on the LAN can send one, so it never overrides the server's
+    /// address for the same machine and a GDM-only client stays unconfirmed.
     pub fn discover_clients(&self) -> Result<Vec<CompanionClient>, Error> {
-        let mut out = discover_gdm();
+        let mut out = Vec::new();
         if let Ok(raw) = self.send_server("GET", "/clients") {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "PascalCase")]
-            struct ClientsWrap {
-                media_container: ClientsContainer,
-            }
-            #[derive(Deserialize)]
-            #[serde(rename_all = "PascalCase")]
-            struct ClientsContainer {
-                #[serde(default)]
-                server: Vec<ServerClientRecord>,
-            }
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct ServerClientRecord {
-                #[serde(default)]
-                name: String,
-                #[serde(default)]
-                host: String,
-                #[serde(default)]
-                port: u16,
-                #[serde(default)]
-                machine_identifier: String,
-                #[serde(default)]
-                product: String,
-            }
-            if let Ok(parsed) = serde_json::from_slice::<ClientsWrap>(&raw) {
-                for c in parsed.media_container.server {
-                    if c.host.is_empty() || c.port == 0 {
-                        continue;
-                    }
-                    if out.iter().any(|e| e.machine_id == c.machine_identifier) {
-                        continue;
-                    }
-                    let is_plezy = c.product.to_ascii_lowercase().contains("plezy")
-                        || c.name.to_ascii_lowercase().contains("plezy");
-                    out.push(CompanionClient {
-                        target: CastTarget {
-                            id: c.machine_identifier.clone(),
-                            name: c.name,
-                            client: if c.product.is_empty() {
-                                "Plex Companion".into()
-                            } else {
-                                c.product
-                            },
-                            kind: if is_plezy {
-                                CastTargetKind::Plezy
-                            } else {
-                                CastTargetKind::PlexClient
-                            },
-                            supports_volume: true,
-                        },
-                        host: c.host,
-                        port: c.port,
-                        machine_id: c.machine_identifier,
-                    });
-                }
-            }
+            out = parse_server_clients(&raw);
         }
+        merge_gdm(&mut out, discover_gdm());
         Ok(out)
     }
 
@@ -450,11 +406,23 @@ impl Client {
         rating_key: &str,
         start_ms: u64,
     ) -> Result<(), Error> {
+        if !client.confirmed {
+            return Err(Error::Network(
+                "This player isn't listed by your Plex server, so the sign-in token isn't sent \
+                 to it."
+                    .into(),
+            ));
+        }
         let machine_id = if self.machine_id.is_empty() {
-            Self::fetch_machine_id(&self.bases[0], &self.token, &self.curl).unwrap_or_default()
+            Self::fetch_machine_id(&self.bases[0], &self.token, &self.curl)?
         } else {
             self.machine_id.clone()
         };
+        if machine_id.is_empty() {
+            return Err(Error::BadResponse(
+                "server has no machine identifier".into(),
+            ));
+        }
         let uri = format!(
             "server://{machine_id}/com.plexapp.plugins.library/library/metadata/{rating_key}"
         );
@@ -487,7 +455,7 @@ impl Client {
             pq.media_container.play_queue_id,
             encode_component(&self.token),
         );
-        self.send_url("GET", &url)?;
+        self.send_url("GET", &url, Some(&self.token))?;
         Ok(())
     }
 
@@ -525,7 +493,7 @@ impl Client {
                 format!("{base}/player/playback/setParameters?volume={vol}&commandID={cmd_id}")
             }
         };
-        self.send_url("GET", &url)?;
+        self.send_url("GET", &url, None)?;
         Ok(())
     }
 
@@ -535,29 +503,29 @@ impl Client {
             "http://{}:{}/player/timeline/poll?wait=0&commandID={cmd_id}",
             client.host, client.port
         );
-        let raw = self.send_url("GET", &url)?;
+        let raw = self.send_url("GET", &url, None)?;
         let text = String::from_utf8_lossy(&raw);
-        let state_str = xml_attr(&text, "state").unwrap_or("stopped");
-        let time_ms = xml_attr(&text, "time")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let dur_ms = xml_attr(&text, "duration")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let volume = xml_attr(&text, "volume")
+        Ok(remote_state_from_poll(client, &text))
+    }
+}
+
+/// The video timeline of a poll reply as a [`RemoteState`]; no video timeline is "stopped".
+fn remote_state_from_poll(client: &CompanionClient, text: &str) -> RemoteState {
+    let tag = video_timeline(text).unwrap_or("");
+    let state_str = xml_attr(tag, "state").unwrap_or("stopped");
+    let number = |name: &str| xml_attr(tag, name).and_then(|s| s.parse::<u64>().ok());
+    RemoteState {
+        target_name: client.target.name.clone(),
+        target_id: client.target.id.clone(),
+        title: String::new(),
+        subtitle: String::new(),
+        position_ticks: number("time").unwrap_or(0).saturating_mul(TICKS_PER_MS),
+        duration_ticks: number("duration").unwrap_or(0).saturating_mul(TICKS_PER_MS),
+        paused: state_str == "paused",
+        volume: xml_attr(tag, "volume")
             .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(100);
-        Ok(RemoteState {
-            target_name: client.target.name.clone(),
-            target_id: client.target.id.clone(),
-            title: String::new(),
-            subtitle: String::new(),
-            position_ticks: time_ms * TICKS_PER_MS,
-            duration_ticks: dur_ms * TICKS_PER_MS,
-            paused: state_str == "paused",
-            volume,
-            active: state_str != "stopped",
-        })
+            .unwrap_or(100),
+        active: state_str != "stopped",
     }
 }
 
@@ -610,8 +578,8 @@ impl MetadataRecord {
             title: self.title,
             subtitle,
             kind: Some(kind),
-            resume_ticks: self.view_offset.unwrap_or(0) * TICKS_PER_MS,
-            duration_ticks: self.duration.unwrap_or(0) * TICKS_PER_MS,
+            resume_ticks: self.view_offset.unwrap_or(0).saturating_mul(TICKS_PER_MS),
+            duration_ticks: self.duration.unwrap_or(0).saturating_mul(TICKS_PER_MS),
             series_id: None,
         }
     }
@@ -690,7 +658,108 @@ fn parse_gdm_reply(text: &str, ip: &str) -> Option<CompanionClient> {
         host: ip.to_owned(),
         port,
         machine_id,
+        confirmed: false,
     })
+}
+
+/// The clients in the server's `/clients` reply, all confirmed.
+fn parse_server_clients(raw: &[u8]) -> Vec<CompanionClient> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ClientsWrap {
+        media_container: ClientsContainer,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct ClientsContainer {
+        #[serde(default)]
+        server: Vec<ServerClientRecord>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ServerClientRecord {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        host: String,
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        machine_identifier: String,
+        #[serde(default)]
+        product: String,
+    }
+    let Ok(parsed) = serde_json::from_slice::<ClientsWrap>(raw) else {
+        return Vec::new();
+    };
+    let mut out: Vec<CompanionClient> = Vec::new();
+    for c in parsed.media_container.server {
+        if c.host.is_empty()
+            || c.port == 0
+            || c.machine_identifier.is_empty()
+            || out.iter().any(|e| e.machine_id == c.machine_identifier)
+        {
+            continue;
+        }
+        let is_plezy = c.product.to_ascii_lowercase().contains("plezy")
+            || c.name.to_ascii_lowercase().contains("plezy");
+        out.push(CompanionClient {
+            target: CastTarget {
+                id: c.machine_identifier.clone(),
+                name: c.name,
+                client: if c.product.is_empty() {
+                    "Plex Companion".into()
+                } else {
+                    c.product
+                },
+                kind: if is_plezy {
+                    CastTargetKind::Plezy
+                } else {
+                    CastTargetKind::PlexClient
+                },
+                supports_volume: true,
+            },
+            host: c.host,
+            port: c.port,
+            machine_id: c.machine_identifier,
+            confirmed: true,
+        });
+    }
+    out
+}
+
+/// Add GDM-only clients (unconfirmed) after the server's; a GDM reply for a machine the
+/// server already lists is dropped.
+fn merge_gdm(out: &mut Vec<CompanionClient>, gdm: Vec<CompanionClient>) {
+    for c in gdm {
+        if !out.iter().any(|e| e.machine_id == c.machine_id) {
+            out.push(c);
+        }
+    }
+}
+
+fn map_error(e: subsonic::Error) -> Error {
+    match e {
+        subsonic::Error::TooLarge => Error::BadResponse("reply too large".into()),
+        subsonic::Error::Io(s) | subsonic::Error::Tool(s) => Error::Io(s),
+        other => Error::Network(other.to_string()),
+    }
+}
+
+/// The `<Timeline type="video">` start tag of a poll reply: a player also reports music and
+/// photo timelines, which must not set the video state.
+fn video_timeline(xml: &str) -> Option<&str> {
+    let mut rest = xml;
+    while let Some(at) = rest.find("<Timeline") {
+        let tag_start = &rest[at..];
+        let end = tag_start.find('>').unwrap_or(tag_start.len());
+        let tag = &tag_start[..end];
+        if xml_attr(tag, "type") == Some("video") {
+            return Some(tag);
+        }
+        rest = &tag_start[end..];
+    }
+    None
 }
 
 fn parse_base(base: &str) -> (&str, &str, &str) {
@@ -707,7 +776,7 @@ fn parse_base(base: &str) -> (&str, &str, &str) {
 }
 
 fn xml_attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=\"");
+    let needle = format!(" {name}=\"");
     let start = xml.find(&needle)? + needle.len();
     let end = xml[start..].find('"')?;
     Some(&xml[start..start + end])
@@ -723,16 +792,8 @@ pub fn save_credentials(root: &Path, creds: &Credentials) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
     }
-    let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec_pretty(creds).map_err(|e| Error::Io(e.to_string()))?;
-    fs::write(&tmp, data).map_err(|e| Error::Io(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| Error::Io(e.to_string()))?;
-    Ok(())
+    curl_exchange::write_private(&path, &data).map_err(|e| Error::Io(e.to_string()))
 }
 
 pub fn delete_credentials(root: &Path) {
@@ -810,6 +871,7 @@ fn encode_component(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curl_exchange::test_support::{fake_curl, sandbox};
 
     #[test]
     fn cast_urls_carry_chromecast_identity() {
@@ -845,6 +907,143 @@ mod tests {
         assert_eq!(c.target.name, "Living Room Plezy");
         assert_eq!(c.target.kind, CastTargetKind::Plezy);
         assert_eq!(c.port, 32500);
+    }
+
+    fn companion(confirmed: bool) -> CompanionClient {
+        CompanionClient {
+            target: CastTarget {
+                id: "m1".into(),
+                name: "TV".into(),
+                client: "Plex".into(),
+                kind: CastTargetKind::PlexClient,
+                supports_volume: true,
+            },
+            host: "10.0.0.9".into(),
+            port: 32500,
+            machine_id: "m1".into(),
+            confirmed,
+        }
+    }
+
+    #[test]
+    fn poll_reads_the_video_timeline_only() {
+        let xml = r#"<MediaContainer commandID="3">
+<Timeline type="music" state="playing" time="1000" duration="2000" volume="10"/>
+<Timeline type="photo" state="stopped" time="5" duration="6" volume="20"/>
+<Timeline type="video" state="paused" time="125000" duration="3600000" volume="80"/>
+</MediaContainer>"#;
+        let state = remote_state_from_poll(&companion(true), xml);
+        assert!(state.paused);
+        assert!(state.active);
+        assert_eq!(state.position_ticks, 125_000 * TICKS_PER_MS);
+        assert_eq!(state.duration_ticks, 3_600_000 * TICKS_PER_MS);
+        assert_eq!(state.volume, 80);
+    }
+
+    #[test]
+    fn poll_without_a_video_timeline_is_stopped() {
+        let xml =
+            r#"<MediaContainer><Timeline type="music" state="playing" time="1"/></MediaContainer>"#;
+        let state = remote_state_from_poll(&companion(true), xml);
+        assert!(!state.active);
+        assert_eq!(state.position_ticks, 0);
+    }
+
+    #[test]
+    fn huge_poll_time_saturates() {
+        let xml = format!(
+            r#"<Timeline type="video" state="playing" time="{}"/>"#,
+            u64::MAX
+        );
+        let state = remote_state_from_poll(&companion(true), &xml);
+        assert_eq!(state.position_ticks, u64::MAX);
+    }
+
+    #[test]
+    fn only_server_listed_clients_are_confirmed() {
+        let raw = br#"{"MediaContainer":{"Server":[
+            {"name":"Den","host":"10.0.0.5","port":32500,
+             "machineIdentifier":"abc","product":"Plex"}]}}"#;
+        let mut out = parse_server_clients(raw);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].confirmed);
+        let spoof = parse_gdm_reply(
+            "Name: Evil\r\nPort: 1\r\nResource-Identifier: abc\r\n",
+            "10.0.0.66",
+        )
+        .expect("gdm");
+        let other = parse_gdm_reply(
+            "Name: Lan\r\nPort: 2\r\nResource-Identifier: zzz\r\n",
+            "10.0.0.67",
+        )
+        .expect("gdm");
+        merge_gdm(&mut out, vec![spoof, other]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].host, "10.0.0.5",
+            "GDM never overrides the server entry"
+        );
+        assert!(out[0].confirmed);
+        assert!(!out[1].confirmed);
+    }
+
+    #[test]
+    fn unconfirmed_client_never_gets_the_token() {
+        let dir = sandbox("plex-unconf");
+        let log = dir.join("ran");
+        let script = fake_curl(&dir, &format!("cat > '{}'\nprintf '\\n200'", log.display()));
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            token: "SECRET".into(),
+            machine_id: "srv".into(),
+            curl: script,
+        };
+        let err = client.play_on_client(&companion(false), "42", 0);
+        assert!(matches!(err, Err(Error::Network(_))), "{err:?}");
+        assert!(
+            !log.exists(),
+            "no request may be made for an unconfirmed client"
+        );
+        client
+            .send_command(&companion(false), &TransportCommand::Pause, false)
+            .expect("pause");
+        let sent = fs::read_to_string(&log).expect("config");
+        assert!(!sent.contains("SECRET"), "{sent}");
+        assert!(!sent.contains("X-Plex-Token"), "{sent}");
+    }
+
+    #[test]
+    fn library_items_page_until_the_total() {
+        let dir = sandbox("plex-pages");
+        let page = |from: usize, count: usize| {
+            let items: Vec<String> = (from..from + count)
+                .map(|n| format!(r#"{{"ratingKey":"{n}","title":"T{n}","type":"movie"}}"#))
+                .collect();
+            format!(
+                r#"{{"MediaContainer":{{"totalSize":250,"Metadata":[{}]}}}}"#,
+                items.join(",")
+            )
+        };
+        for (start, count) in [(0, 100), (100, 100), (200, 50)] {
+            fs::write(dir.join(format!("p{start}")), page(start, count)).expect("page");
+        }
+        let script = fake_curl(
+            &dir,
+            &format!(
+                "start=$(sed -n 's/.*Container-Start=\\([0-9]*\\).*/\\1/p')\n\
+                 cat '{}/p'\"$start\"; printf '\\n200'",
+                dir.display()
+            ),
+        );
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            token: "t".into(),
+            machine_id: String::new(),
+            curl: script,
+        };
+        let items = client.library_items("1").expect("items");
+        assert_eq!(items.len(), 250);
+        assert_eq!(items[249].id, "249");
     }
 
     #[test]

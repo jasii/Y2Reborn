@@ -160,6 +160,17 @@ fn redact_hides_token_salt_and_password_values_only() {
 }
 
 #[test]
+fn redact_hides_media_server_credentials() {
+    let text = "GET http://h/x?size=1&X-Plex-Token=plexsecret&api_key=jfsecret&apiKey=imsecret\
+                &Token=tt&x-emby-token=em&ok=1 failed";
+    let shown = redact(text);
+    for secret in ["plexsecret", "jfsecret", "imsecret", "=tt&", "=em&"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    assert!(shown.contains("&ok=1"), "{shown}");
+}
+
+#[test]
 fn error_text_from_the_server_and_curl_is_redacted() {
     let dir = sandbox("redact");
     let leak = serving(&dir, FAILED_LEAK).ping().expect_err("failed");
