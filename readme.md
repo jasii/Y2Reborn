@@ -1,3 +1,7 @@
+> **USE AT YOUR OWN RISK.** I vibecoded the whole thing, so please be aware of that. This is a mostly personal fork of [SchulzCode/Y2Reborn](https://github.com/SchulzCode/Y2Reborn).
+>
+> I have no interest in local music playing and wanted a streaming device for myself from my self-hosted services. Please do not create any issues, feature requests, or contribute here. I will ignore them. Direct those to the original project. Thank you SchulzCode for Linux on the Y2!
+
 # Y2Reborn
 
 **The music player for the Innioasis Y2 running [Y2Linux](https://github.com/SchulzCode/Y2Linux).** Made for the
