@@ -31,6 +31,12 @@ enum Job {
         asset_id: String,
         dest: PathBuf,
     },
+    FetchVideo {
+        client: Client,
+        asset_id: String,
+        title: String,
+        dest: PathBuf,
+    },
 }
 
 enum Reply {
@@ -45,6 +51,11 @@ enum Reply {
     ThumbReady {
         thumb: u64,
         ok: bool,
+    },
+    VideoReady {
+        asset_id: String,
+        title: String,
+        path: Result<PathBuf, String>,
     },
 }
 
@@ -144,6 +155,26 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok()
                 });
                 Reply::ThumbReady { thumb, ok }
+            }
+            Job::FetchVideo {
+                client,
+                asset_id,
+                title,
+                dest,
+            } => {
+                let path = if dest.is_file() {
+                    Ok(dest)
+                } else {
+                    client
+                        .download_video(&asset_id, &dest)
+                        .map(|_| dest)
+                        .map_err(|e| redact(&e.to_string()))
+                };
+                Reply::VideoReady {
+                    asset_id,
+                    title,
+                    path,
+                }
             }
         };
         if replies.send(reply).is_err() {
@@ -287,6 +318,22 @@ impl Runtime {
             } => {
                 self.cast_immich_video(&asset_id, &title, &target_id);
             }
+            ImmichRequest::PlayLocalVideo { asset_id, title } => {
+                let Some(client) = self.immich.client.clone() else {
+                    self.ui.flash("Sign in to Immich first");
+                    return Ok(());
+                };
+                let dest = self
+                    .root
+                    .join("cache/immich")
+                    .join(format!("{asset_id}.mp4"));
+                let _ = self.immich.jobs.send(Job::FetchVideo {
+                    client,
+                    asset_id,
+                    title,
+                    dest,
+                });
+            }
             ImmichRequest::StartSlideshow { .. } => {
                 self.immich.last_slide = Instant::now();
                 self.cast_current_slide();
@@ -318,7 +365,7 @@ impl Runtime {
                 self.immich.slide_gen += 1;
                 self.immich.photo_host = None;
                 let target_id = self.ui.immich.slideshow.target_id.clone();
-                if self.video_cast_is_active(&target_id) {
+                if !target_id.is_empty() && self.video_cast_is_active(&target_id) {
                     self.video_cast_command(
                         &target_id,
                         &reborn_core::video_cast::TransportCommand::Stop,
@@ -352,6 +399,9 @@ impl Runtime {
     }
 
     fn cast_immich_asset(&mut self, asset_id: &str, target_id: &str, generation: Option<u64>) {
+        if target_id.is_empty() {
+            return;
+        }
         let Some(client) = self.immich.client.clone() else {
             return;
         };
@@ -463,6 +513,44 @@ impl Runtime {
                     }
                     continue;
                 }
+                Reply::VideoReady {
+                    asset_id,
+                    title,
+                    path,
+                } => match path {
+                    Ok(dest) => {
+                        let size = std::fs::metadata(&dest).map_or(1, |m| m.len().max(1));
+                        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                        for b in asset_id.bytes() {
+                            hash ^= u64::from(b);
+                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                        let track = reborn_core::Track {
+                            id: -(((hash >> 1) | 2) as i64),
+                            source_id: "immich".into(),
+                            path: dest,
+                            filename: format!("{asset_id}.mp4"),
+                            size,
+                            title,
+                            codec: "h264/aac".into(),
+                            online: true,
+                            ..Default::default()
+                        };
+                        self.save_book();
+                        if let Err(why) = self.model.replace_queue(vec![track], 0) {
+                            self.ui.flash(why);
+                        } else {
+                            self.model.set_source("Immich", None);
+                            self.model.queue_origin = None;
+                            if let Err(why) = self.load() {
+                                self.ui.flash(why);
+                            } else {
+                                reborn_ui::Ui::go(&mut self.model, Screen::NowPlaying, "");
+                            }
+                        }
+                    }
+                    Err(why) => self.ui.flash(why),
+                },
                 Reply::PhotoReady {
                     target_id,
                     asset_id,
@@ -565,8 +653,9 @@ impl Runtime {
         if !self.model.settings.immich_charging_screensaver || self.ui.immich.slideshow.active {
             return;
         }
-        let Some(target) = self.ui.immich.target.clone() else {
-            return;
+        let (target_name, target_id) = match &self.ui.immich.target {
+            Some(t) => (t.name.clone(), t.id.clone()),
+            None => ("This Y2".to_owned(), String::new()),
         };
         let mut photos: Vec<ImmichAsset> = list.iter().filter(|a| !a.is_video).cloned().collect();
         if photos.is_empty() {
@@ -580,16 +669,21 @@ impl Runtime {
         } else {
             self.ui.immich.slideshow.interval_secs
         };
+        let local = target_id.is_empty();
         self.ui.immich.slideshow = reborn_ui::immich::SlideshowState {
             active: true,
             paused: false,
             assets: photos,
             index: 0,
-            target_name: target.name,
-            target_id: target.id,
+            target_name,
+            target_id,
             interval_secs,
         };
         self.immich.last_slide = Instant::now();
-        self.cast_current_slide();
+        if local {
+            reborn_ui::Ui::go(&mut self.model, Screen::ImmichViewer, "");
+        } else {
+            self.cast_current_slide();
+        }
     }
 }

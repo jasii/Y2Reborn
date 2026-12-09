@@ -27,7 +27,7 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
         .immich
         .target
         .as_ref()
-        .map_or("Choose a device", |t| t.name.as_str());
+        .map_or("This Y2", |t| t.name.as_str());
     let ss_on = if m.settings.immich_charging_screensaver {
         match &m.settings.immich_screensaver_album {
             Some(album) => format!("On · {}", album.name),
@@ -167,22 +167,21 @@ fn shows_photos(target: &CastTarget) -> bool {
 
 fn targets(ui: &Ui) -> Page {
     let wifi = || row("Connect to Wi-Fi", "svc_wifi", "").with_kind(RowKind::Chevron);
+    let device_row = row(
+        "This Y2 (On Device)",
+        "im_target_clear",
+        if ui.immich.target.is_none() {
+            "Selected"
+        } else {
+            "View photos & videos here"
+        },
+    );
     match &ui.immich.targets {
-        Load::Loading => Page::busy("Searching…", "Looking for Chromecast and AirPlay screens."),
-        Load::Failed(why) => {
-            Page::failed("Couldn't List Screens", why.clone()).with_rows(vec![wifi()])
-        }
-        Load::Ready(list) if !list.iter().any(shows_photos) => Page::hero(
-            "No Screens Found",
-            "Make sure your Chromecast or AirPlay TV is on the same Wi-Fi.",
-        )
-        .with_rows(vec![wifi()]),
+        Load::Loading => Page::rows(vec![device_row]),
+        Load::Failed(_) => Page::rows(vec![device_row, wifi()]),
         Load::Ready(list) => {
             let current = ui.immich.target.as_ref().map(|t| t.id.as_str());
-            let mut rows = Vec::new();
-            if let Some(t) = &ui.immich.target {
-                rows.push(row("Clear Selection", "im_target_clear", &t.name));
-            }
+            let mut rows = vec![device_row];
             rows.extend(list.iter().filter(|t| shows_photos(t)).map(|t| {
                 let mark = if current == Some(t.id.as_str()) {
                     format!("{} \u{b7} Selected", t.client)
@@ -191,6 +190,9 @@ fn targets(ui: &Ui) -> Page {
                 };
                 row(&t.name, format!("im_target:{}", t.id), mark)
             }));
+            if rows.len() == 1 {
+                rows.push(wifi());
+            }
             Page::rows(rows)
         }
     }

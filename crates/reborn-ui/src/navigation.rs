@@ -2,7 +2,7 @@
 use crate::*;
 
 impl Ui {
-    pub(crate) fn go(m: &mut AppModel, screen: Screen, filter: impl Into<String>) {
+    pub fn go(m: &mut AppModel, screen: Screen, filter: impl Into<String>) {
         let filter = filter.into();
         if m.screen != screen || m.navigation.filter != filter {
             if m.navigation.history.len() >= 64 {
