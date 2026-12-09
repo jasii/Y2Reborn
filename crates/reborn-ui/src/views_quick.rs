@@ -1,5 +1,5 @@
 //! The Quick Menu's panel (Y2Linux #85): centred tiles that grow in over a dimmed screen, a focus
-//! frame that glides between them, Wi-Fi and Bluetooth tiles that fill with the accent while on,
+//! frame that glides between them, Wi-Fi and Bluetooth icons that fill with the accent while on,
 //! a brightness slider and, while Power is still held, the turn-off ring on the Power Off tile.
 //! Skins get the same panel in their palette (`skin::remap`). What the rows do: `quick_menu.rs`.
 use crate::{
@@ -217,7 +217,7 @@ fn focus_frame(c: &mut Canvas, ui: &Ui, row: Option<&Item>, four: bool) {
     );
 }
 
-/// Wi-Fi or Bluetooth: the tile fills with the accent while the radio is on.
+/// Wi-Fi or Bluetooth: the icon's disc fills with the accent while the radio is on.
 fn radio_tile(c: &mut Canvas, ui: &Ui, row: &Item) {
     let (x, y, w, h) = tile(&row.key, false);
     let powered = if row.key == "quick:wifi" {
@@ -234,14 +234,8 @@ fn radio_tile(c: &mut Canvas, ui: &Ui, row: &Item) {
         motion::QUICK,
         0.004,
     );
-    c.rrect(
-        x,
-        y,
-        w,
-        h,
-        TILE_RADIUS,
-        mix_rgba(TILE_FILL, fade(ui.accent(), 0.92), on),
-    );
+    // Only the icon takes the accent: a filled tile read as the focused one (Y2Reborn #218).
+    c.rrect(x, y, w, h, TILE_RADIUS, TILE_FILL);
     let icon = if row.key == "quick:wifi" {
         Icon::Wifi
     } else {
@@ -255,17 +249,12 @@ fn radio_tile(c: &mut Canvas, ui: &Ui, row: &Item) {
         color::ON_ACCENT
     };
     let (ix, iy) = (x + 32., y + 30.);
-    c.disc(ix, iy, 18., mix_rgba(color::GLASS, lit_ink, on));
-    let ink = if row.enabled {
-        mix_rgba(color::TEXT, lit_ink, on)
-    } else {
-        color::DIM
-    };
-    let icon_ink = if row.enabled { color::TEXT } else { color::DIM };
-    c.icon(icon, ix, iy, 20., mix_rgba(icon_ink, ui.accent(), on));
+    c.disc(ix, iy, 18., mix_rgba(color::GLASS, ui.accent(), on));
+    let ink = if row.enabled { color::TEXT } else { color::DIM };
+    c.icon(icon, ix, iy, 20., mix_rgba(ink, lit_ink, on));
     c.text_mid(x + 16., y + 60., w - 32., &row.label, Face::S15, ink);
     let detail = if row.enabled {
-        fade(ink, 0.6 + 0.3 * on)
+        mix_rgba(fade(ink, 0.6), ui.accent(), on)
     } else {
         color::DIM
     };

@@ -1229,6 +1229,10 @@ fn the_guides_example_skins_together_use_every_part_of_the_engine() {
         "bar.value=volume",
         "bar.value=battery",
         "bar.value=brightness",
+        "bar.value=level",
+        "bar.value=level_bass",
+        "bar.value=level_mid",
+        "bar.value=level_high",
         "art.source=current",
         "art.source=row",
         "list.source=rows",
@@ -1679,4 +1683,231 @@ fn cyrillic_goes_to_the_list_fonts_first_when_room_is_short() {
         "the row and small fonts have Cyrillic"
     );
     assert!(!cyrillic(0), "a large font is the one left without");
+}
+
+/// Y2Reborn #267 and #268: where the sound goes and an attached computer, as conditions.
+#[test]
+fn skins_know_the_output_and_an_attached_computer() {
+    use reborn_core::{platform::UsbTransfer, AudioOutput};
+    let skin = compile_test(
+        r##"{"now_playing": [
+          {"type": "rect", "if": "output_headphones", "x": 0, "y": 0, "w": 1, "h": 1, "color": "#FF0000"},
+          {"type": "rect", "if": "output_speaker", "x": 0, "y": 0, "w": 1, "h": 1, "color": "#00FF00"},
+          {"type": "rect", "if": "output_bluetooth", "x": 0, "y": 0, "w": 1, "h": 1, "color": "#0000FF"},
+          {"type": "rect", "if": "usb", "x": 0, "y": 0, "w": 1, "h": 1, "color": "#FFFF00"},
+          {"type": "rect", "if": "usb_copying", "x": 0, "y": 0, "w": 1, "h": 1, "color": "#00FFFF"}
+        ]}"##,
+    )
+    .unwrap();
+    let ui = skinned(skin);
+    let shown = |m: &AppModel| {
+        let quads = ui.draw(m, &[], false);
+        [
+            0xFF00_00FF,
+            0x00FF_00FF,
+            0x0000_FFFF,
+            0xFFFF_00FF,
+            0x00FF_FFFF,
+        ]
+        .map(|c| !coloured(&quads, c).is_empty())
+    };
+    let mut m = model(Screen::NowPlaying);
+    m.platform.snapshot.usb = UsbTransfer::Disconnected;
+    assert_eq!(shown(&m), [true, false, false, false, false]);
+    m.speaker_active = true;
+    assert_eq!(shown(&m), [false, true, false, false, false]);
+    m.output = AudioOutput::Bluetooth("00:11:22:33:44:55".into());
+    m.platform.snapshot.usb = UsbTransfer::Ready;
+    assert_eq!(shown(&m), [false, false, true, true, false]);
+    m.platform.snapshot.usb = UsbTransfer::Copying;
+    assert_eq!(shown(&m), [false, false, true, true, true]);
+    // Attached but the files are not open to it yet: as the status icons, no computer.
+    m.platform.snapshot.usb = UsbTransfer::Starting;
+    assert_eq!(shown(&m), [false, false, true, false, false]);
+    // Only inside list rows: the rows' own conditions.
+    let error = compile_test(
+        r##"{"now_playing": [{"type": "rect", "if": "play_all", "w": 1, "h": 1, "color": "text"}]}"##,
+    )
+    .unwrap_err();
+    assert!(error.contains("only known inside list rows"), "{error}");
+}
+
+/// Y2Reborn #253: Play All and Shuffle All rows show the skin's own pictures and can be told
+/// apart; without the pictures they stay as before.
+#[test]
+fn play_all_and_shuffle_all_rows_take_the_skins_pictures() {
+    let screens = r##"{"list": [
+      {"type": "list", "x": 0, "y": 0, "w": 480, "rows": 4, "row_height": 50,
+       "row": [{"type": "art", "source": "row", "x": 0, "y": 0, "size": 40},
+               {"type": "rect", "if": "play_all", "x": 50, "y": 0, "w": 1, "h": 1, "color": "#FF0000"},
+               {"type": "rect", "if": "shuffle_all", "x": 50, "y": 0, "w": 1, "h": 1, "color": "#00FF00"},
+               {"type": "rect", "if": "row_art", "x": 60, "y": 0, "w": 1, "h": 1, "color": "#0000FF"}],
+       "focused": [{"type": "art", "source": "row", "x": 0, "y": 0, "size": 40},
+               {"type": "rect", "if": "play_all", "x": 50, "y": 0, "w": 1, "h": 1, "color": "#FF0000"},
+               {"type": "rect", "if": "shuffle_all", "x": 50, "y": 0, "w": 1, "h": 1, "color": "#00FF00"},
+               {"type": "rect", "if": "row_art", "x": 60, "y": 0, "w": 1, "h": 1, "color": "#0000FF"}]}
+    ]}"##;
+    let with_pictures = manifest(screens).replace(
+        r#""images": {"bar": "images/bar.png"}"#,
+        r#""images": {"bar": "images/bar.png", "play_all": "images/play.png", "shuffle_all": "images/shuffle.png"}"#,
+    );
+    let files = files()
+        .with("images/play.png", b"40x40")
+        .with("images/shuffle.png", b"40x40");
+    let skin = compile("test", &with_pictures, &files).unwrap();
+    let (play, shuffle) = (skin.play_all.unwrap(), skin.shuffle_all.unwrap());
+    let mut tracks = library(3);
+    for t in &mut tracks {
+        t.album_artist = "Artist".into();
+    }
+    let mut m = model(Screen::Album);
+    m.navigation.filter = "album:Artist\u{1f}Album".into();
+    let quads = skinned(skin).draw(&m, &tracks, false);
+    let at = |src: [u16; 4]| -> Vec<f32> {
+        quads
+            .iter()
+            .filter(|q| q.tex == reborn_graphics::Tex::Skin && q.src == src)
+            .map(|q| q.y)
+            .collect()
+    };
+    assert_eq!(at(play), vec![0.], "Play All is the first row");
+    assert_eq!(at(shuffle), vec![50.], "Shuffle All the second");
+    let ys = |c: u32| coloured(&quads, c).iter().map(|q| q.y).collect::<Vec<_>>();
+    assert_eq!(ys(0xFF00_00FF), vec![0.]);
+    assert_eq!(ys(0x00FF_00FF), vec![50.]);
+    // With a picture, the header rows have art; the songs have theirs as before.
+    assert!(
+        ys(0x0000_FFFF).starts_with(&[0., 50.]),
+        "{:?}",
+        ys(0x0000_FFFF)
+    );
+    // Without the pictures nothing changes: no skin picture in the rows, no art for the headers.
+    let quads = skinned(compile_test(screens).unwrap()).draw(&m, &tracks, false);
+    assert!(!quads
+        .iter()
+        .any(|q| q.tex == reborn_graphics::Tex::Skin && q.y < 100.));
+    assert!(!coloured(&quads, 0x0000_FFFF).iter().any(|q| q.y < 100.));
+}
+
+/// Y2Linux #170: a spinning cover turns by the song's position (back when rewound, still when
+/// paused) and keeps the screen drawing only while the song plays.
+#[test]
+fn a_spinning_cover_turns_by_the_songs_position() {
+    let skin = compile_test(
+        r##"{"now_playing": [
+          {"type": "art", "x": 100, "y": 100, "size": 100, "radius": 50, "spin": 60}
+        ]}"##,
+    )
+    .unwrap();
+    let ui = skinned(skin);
+    let tracks = library(1);
+    let mut m = model(Screen::NowPlaying);
+    m.queue = tracks.clone();
+    m.playback = PlaybackState::Paused;
+    let art = |ui: &Ui, m: &AppModel| {
+        ui.draw(m, &tracks, true)
+            .into_iter()
+            .find(|q| q.tex == reborn_graphics::Tex::Art)
+            .unwrap()
+    };
+    // 60 turns a minute: a quarter turn after 250 ms, about the cover's middle (150, 150).
+    m.position_ms = 250;
+    let w = art(&ui, &m).warp.expect("turned").corners;
+    let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.5 && (a[1] - b[1]).abs() < 0.5;
+    assert!(close(w[0], [200., 100.]), "{w:?}");
+    assert!(!ui.animating(), "a paused cover rests");
+    // A round cover's corner masks turn with it, exactly as drawn still (kept still they let its
+    // corners out; read a texel in they made it an octagon), and eight background strips turned
+    // with it cover its square edges, where the GPU blended the masks' edge texels and the border
+    // showed through. Same cover without `spin`:
+    let still = skinned(
+        compile_test(
+            r##"{"now_playing": [{"type": "art", "x": 100, "y": 100, "size": 100, "radius": 50}]}"##,
+        )
+        .unwrap(),
+    );
+    let of = |quads: &[reborn_graphics::Quad],
+              tex: reborn_graphics::Tex|
+     -> Vec<reborn_graphics::Quad> {
+        quads
+            .iter()
+            .filter(|q| q.tex == tex && q.color == 0xFFFF_FFFF)
+            .cloned()
+            .collect()
+    };
+    let (turned, plain) = (ui.draw(&m, &tracks, true), still.draw(&m, &tracks, true));
+    let masks = of(&turned, reborn_graphics::Tex::Mask);
+    assert!(!masks.is_empty() && masks.iter().all(|q| q.warp.is_some()));
+    assert_eq!(
+        masks.iter().map(|q| q.src).collect::<Vec<_>>(),
+        of(&plain, reborn_graphics::Tex::Mask)
+            .iter()
+            .map(|q| q.src)
+            .collect::<Vec<_>>()
+    );
+    // The screen's own background is solid white too, but never turned.
+    let turned_solid = |quads: &[reborn_graphics::Quad]| {
+        of(quads, reborn_graphics::Tex::Solid)
+            .into_iter()
+            .filter(|q| q.warp.is_some())
+            .count()
+    };
+    assert_eq!(turned_solid(&turned), 8);
+    assert_eq!(turned_solid(&plain), 0);
+    // A whole turn later it stands as at 250 ms; rewound, it turns back.
+    m.position_ms = 1_250;
+    assert!(close(art(&ui, &m).warp.unwrap().corners[0], [200., 100.]));
+    m.position_ms = 750;
+    let w = art(&ui, &m).warp.unwrap().corners;
+    assert!(close(w[0], [100., 200.]), "{w:?}");
+    m.playback = PlaybackState::Playing;
+    art(&ui, &m);
+    assert!(ui.animating(), "a playing cover turns on");
+    // Out of range, and only on covers.
+    for (screens, problem) in [
+        (
+            r##"{"now_playing": [{"type": "art", "size": 10, "spin": 500}]}"##,
+            "-120 to 120",
+        ),
+        (
+            r##"{"now_playing": [{"type": "rect", "w": 1, "h": 1, "color": "text", "spin": 3}]}"##,
+            "has no field \"spin\"",
+        ),
+    ] {
+        let error = compile_test(screens).unwrap_err();
+        assert!(error.contains(problem), "{error}");
+    }
+}
+
+/// Y2Linux #170: bars can show the music as heard (a VU meter), the loudest band or one band.
+#[test]
+fn bars_show_the_music_as_heard() {
+    let skin = compile_test(
+        r##"{"now_playing": [
+          {"type": "bar", "value": "level", "x": 0, "y": 0, "w": 100, "h": 4, "fill": "#FF0000"},
+          {"type": "bar", "value": "level_bass", "x": 0, "y": 10, "w": 100, "h": 4, "fill": "#00FF00"},
+          {"type": "bar", "value": "level_mid", "x": 0, "y": 20, "w": 100, "h": 4, "fill": "#0000FF"},
+          {"type": "bar", "value": "level_high", "x": 0, "y": 30, "w": 100, "h": 4, "fill": "#FFFF00"}
+        ]}"##,
+    )
+    .unwrap();
+    let mut ui = skinned(skin);
+    let m = model(Screen::NowPlaying);
+    let widths = |ui: &Ui| {
+        let quads = ui.draw(&m, &[], false);
+        [0xFF00_00FF, 0x00FF_00FF, 0x0000_FFFF, 0xFFFF_00FF].map(|c| {
+            coloured(&quads, c)
+                .first()
+                .map_or(0., |q| (q.w * 10.).round() / 10.)
+        })
+    };
+    assert_eq!(widths(&ui), [0.; 4], "nothing heard: empty meters");
+    assert!(!ui.animating());
+    ui.set_heard(Some(crate::Levels {
+        bass: 0.25,
+        mid: 0.5,
+        high: 0.75,
+    }));
+    assert_eq!(widths(&ui), [75., 25., 50., 75.]);
+    assert!(ui.animating(), "a meter moves while music is heard");
 }

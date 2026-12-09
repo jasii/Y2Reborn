@@ -64,7 +64,8 @@
       { "type": "text", "if": "numbered & !focused", "x": 22, "y": 0, "w": 30, "h": 30, "text": "{track_number}", "font": "small", "color": "dim" },
       { "type": "text", "if": "numbered & focused", "x": 22, "y": 0, "w": 30, "h": 30, "text": "{track_number}", "font": "small", "color": "dark" },
       { "type": "art", "if": "row_art & !numbered", "x": 22, "y": 3, "size": 24, "source": "row" },
-      { "type": "text", "if": "!focused & !disabled", "x": 56, "y": 0, "w": 270, "h": 30, "text": "{label}", "font": "pixel" },
+      { "type": "text", "if": "!focused & !disabled & !play_all & !shuffle_all", "x": 56, "y": 0, "w": 270, "h": 30, "text": "{label}", "font": "pixel" },
+      { "type": "text", "if": "play_all & !focused | shuffle_all & !focused", "x": 56, "y": 0, "w": 270, "h": 30, "text": "{label}", "font": "pixel", "color": "accent" },
       { "type": "text", "if": "disabled", "x": 56, "y": 0, "w": 270, "h": 30, "text": "{label}", "font": "pixel", "color": "dim" },
       { "type": "text", "if": "focused", "x": 56, "y": 0, "w": 270, "h": 30, "text": "{label}", "font": "pixel", "color": "dark" },
       { "type": "text", "if": "has_detail & !focused & !toggle", "x": 326, "y": 0, "w": 106, "h": 30, "text": "{detail}", "font": "small", "color": "muted", "align": "right" },
@@ -93,6 +94,7 @@
       { "type": "text", "if": "playing", "x": 254, "y": 176, "w": 120, "h": 24, "text": "PLAY", "font": "pixel" },
       { "type": "text", "if": "paused", "x": 254, "y": 176, "w": 120, "h": 24, "text": "PAUSE", "font": "pixel", "color": "muted" },
       { "type": "text", "if": "repeat_one", "x": 380, "y": 176, "w": 80, "h": 24, "text": "1x LOOP", "font": "small", "color": "accent", "align": "right" },
+      { "type": "bar", "if": "playing", "x": 380, "y": 210, "w": 86, "h": 12, "value": "level", "track_image": "track", "fill_image": "stripes", "fill_mode": "tile", "slice": [3, 3, 3, 3] },
       { "type": "bar", "x": 14, "y": 236, "w": 452, "h": 16, "value": "progress", "track_image": "track", "fill_image": "stripes", "fill_mode": "tile", "slice": [3, 3, 3, 3] },
       { "type": "text", "x": 14, "y": 256, "w": 100, "h": 20, "text": "{elapsed}", "font": "small", "align": "left" },
       { "type": "text", "x": 366, "y": 256, "w": 100, "h": 20, "text": "{remaining}", "font": "small", "align": "right" },
@@ -102,8 +104,10 @@
       { "type": "icon", "if": "wifi & !wifi_connected", "x": 34, "y": 334, "size": 16, "icon": "wifi", "color": "dim" },
       { "type": "icon", "if": "wifi_connected", "x": 34, "y": 334, "size": 16, "icon": "wifi", "color": "accent" },
       { "type": "icon", "if": "charging", "x": 56, "y": 334, "size": 16, "icon": "bolt", "color": "warning" },
-      { "type": "text", "if": "!sleep", "x": 80, "y": 324, "w": 388, "h": 36, "text": "{output}", "font": "small", "color": "muted", "align": "right" },
-      { "type": "text", "if": "sleep", "x": 80, "y": 324, "w": 388, "h": 36, "text": "{output} · {sleep}", "font": "small", "color": "muted", "align": "right" }
+      { "type": "icon", "if": "usb & !usb_copying", "x": 78, "y": 334, "size": 16, "icon": "usb", "color": "muted" },
+      { "type": "icon", "if": "usb_copying", "x": 78, "y": 334, "size": 16, "icon": "usb", "color": "accent" },
+      { "type": "text", "if": "!sleep", "x": 100, "y": 324, "w": 368, "h": 36, "text": "{output}", "font": "small", "color": "muted", "align": "right" },
+      { "type": "text", "if": "sleep", "x": 100, "y": 324, "w": 368, "h": 36, "text": "{output} · {sleep}", "font": "small", "color": "muted", "align": "right" }
     ],
     "list": [
       { "type": "image", "x": 0, "y": 0, "w": 480, "h": 360, "image": "screen" },

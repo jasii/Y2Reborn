@@ -367,6 +367,15 @@ pub(crate) enum Flag {
     Screen(u8),
     VolumeWheel,
     VolumeButtons,
+    // Where the sound goes (Y2Reborn #267) and the computer (Y2Reborn #268).
+    OutputHeadphones,
+    OutputSpeaker,
+    OutputBluetooth,
+    Usb,
+    UsbCopying,
+    // A list's Play All and Shuffle All rows (Y2Reborn #253).
+    PlayAll,
+    ShuffleAll,
 }
 
 const FLAGS: &[(&str, Flag, bool)] = &[
@@ -419,6 +428,13 @@ const FLAGS: &[(&str, Flag, bool)] = &[
     ("scrollbar", Flag::Scrollbar, true),
     ("volume_wheel", Flag::VolumeWheel, false),
     ("volume_buttons", Flag::VolumeButtons, false),
+    ("output_headphones", Flag::OutputHeadphones, false),
+    ("output_speaker", Flag::OutputSpeaker, false),
+    ("output_bluetooth", Flag::OutputBluetooth, false),
+    ("usb", Flag::Usb, false),
+    ("usb_copying", Flag::UsbCopying, false),
+    ("play_all", Flag::PlayAll, true),
+    ("shuffle_all", Flag::ShuffleAll, true),
 ];
 
 /// `screen_<name>`: a screen condition for one of the screens a skin can describe (not an overlay).
@@ -440,6 +456,17 @@ pub(crate) enum Level {
     Volume,
     Battery,
     Brightness,
+    /// The music's loudness as heard now, like a VU meter: the loudest band, or one band
+    /// (`level`, `level_bass`, `level_mid`, `level_high`; Y2Linux #170). 0 while nothing plays.
+    Heard(Option<Band>),
+}
+
+/// A band of the heard levels (the playing wave's, `Ui::wave_levels`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Band {
+    Bass,
+    Mid,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +586,9 @@ pub(crate) enum El {
         b: Bx,
         source: ArtSource,
         radius: f32,
+        /// Turns a minute while the song plays, by its position: back when rewound, still when
+        /// paused (`spin`, Y2Linux #170); 0 keeps it still.
+        spin: f32,
     },
     List {
         b: Bx,
@@ -700,6 +730,10 @@ pub struct Skin {
     pub(crate) icons: Vec<(Icon, Sliced)>,
     /// The picture shown where a song has no cover (`images.no_cover`, Y2Reborn #164).
     pub(crate) no_cover: Option<[u16; 4]>,
+    /// The pictures of a list's Play All and Shuffle All rows (`images.play_all`,
+    /// `images.shuffle_all`, Y2Reborn #253).
+    pub(crate) play_all: Option<[u16; 4]>,
+    pub(crate) shuffle_all: Option<[u16; 4]>,
 
     pub atlas: Vec<u8>,
     pub atlas_width: usize,
