@@ -32,6 +32,9 @@ mod audiobookshelf_downloads_tests;
 mod audiobookshelf_episodes;
 #[cfg(test)]
 mod audiobookshelf_episodes_tests;
+mod audiobookshelf_lists;
+#[cfg(test)]
+mod audiobookshelf_lists_tests;
 mod audiobookshelf_select;
 pub mod audiobookshelf_stats;
 #[cfg(test)]
@@ -399,6 +402,8 @@ pub struct AudiobookshelfView {
     pub location: String,
     pub keep_next: u8,
     pub auto_podcasts: bool,
+    /// When a book ends, the next one plays.
+    pub smart_continue: bool,
     /// The outcome of the last Test Connection or sign-in, or why it could not run.
     pub status: Option<String>,
     /// A sign-in or connection test is running.

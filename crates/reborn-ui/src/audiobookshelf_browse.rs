@@ -130,6 +130,8 @@ pub struct AbsGroup {
     pub name: String,
     pub books: u32,
     pub seconds: u32,
+    /// The ids of the books it holds (a playlist's episodes are not listed).
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -304,6 +306,19 @@ impl AbsBrowse {
             AbsData::Bookmarks(list) => Some(list),
             _ => None,
         }
+    }
+
+    /// The collections or playlists of a page that was read.
+    pub(crate) fn groups_mut(&mut self, key: &str) -> Option<&mut Vec<AbsGroup>> {
+        match self.entries.get_mut(key)?.data.as_mut()? {
+            AbsData::Groups(groups) => Some(groups),
+            _ => None,
+        }
+    }
+
+    /// A page is forgotten: it is read again the next time it opens.
+    pub(crate) fn forget_page(&mut self, key: &str) {
+        self.entries.remove(key);
     }
 
     pub fn book_page(&self, id: &str) -> Option<&AbsBookPage> {

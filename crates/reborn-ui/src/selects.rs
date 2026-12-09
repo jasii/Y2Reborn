@@ -435,6 +435,9 @@ impl Ui {
             "audiobookshelf_keep_next" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::NextKeepNext)
             }
+            "audiobookshelf_smart_continue" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleSmartContinue)
+            }
             "audiobookshelf_auto_podcasts" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleAutoPodcasts)
             }

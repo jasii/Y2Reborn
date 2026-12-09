@@ -52,7 +52,9 @@ impl Ui {
         match m.screen {
             Screen::AudiobookshelfList
             | Screen::AudiobookshelfBook
-            | Screen::AudiobookshelfChapters => AbsRead::from_filter(filter),
+            | Screen::AudiobookshelfChapters => {
+                Self::abs_picker_read(filter).or_else(|| AbsRead::from_filter(filter))
+            }
             Screen::AudiobookshelfSearch => Some(AbsRead::Search(filter.to_owned())),
             _ => None,
         }
@@ -122,6 +124,9 @@ impl Ui {
                     return effect;
                 }
                 if let Some(effect) = self.abs_episode_select(m, key) {
+                    return effect;
+                }
+                if let Some(effect) = self.abs_list_select(m, key) {
                     return effect;
                 }
                 let chapter = key
@@ -467,6 +472,7 @@ pub(crate) fn title(m: &AppModel) -> String {
         return name.to_owned();
     }
     match AbsRead::from_filter(filter) {
+        _ if crate::audiobookshelf_lists::addto(filter).is_some() => "Add to List".into(),
         _ if filter == "libraries" => "Library".into(),
         _ if filter == "sorts" => "Books".into(),
         Some(AbsRead::Books { sort, .. }) => format!("Books by {}", sort.label()),

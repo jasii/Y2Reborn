@@ -7,6 +7,7 @@
 use crate::audiobookshelf_bookmarks::{BookmarkCall, Bookmarks};
 use crate::audiobookshelf_browse::{Browser, Call as BrowseCall};
 use crate::audiobookshelf_downloads::Downloads;
+use crate::audiobookshelf_lists::ListCall;
 use crate::audiobookshelf_podcasts::AutoPodcasts;
 use crate::*;
 use reborn_core::AudiobookshelfRequest;
@@ -215,6 +216,7 @@ impl Runtime {
             location: settings.download_location.label().to_owned(),
             keep_next: settings.keep_next,
             auto_podcasts: settings.auto_podcasts,
+            smart_continue: settings.smart_continue,
             status: match &a.check {
                 Check::Said(text) => Some(text.clone()),
                 Check::Untested | Check::Running => None,
@@ -402,6 +404,7 @@ impl Runtime {
                 self.abs_signing_out();
                 self.abs_local_forget();
                 self.abs_podcasts_forget();
+                self.abs_continue.forget();
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
@@ -442,6 +445,11 @@ impl Runtime {
                 title,
                 follow,
             } => self.abs_follow_podcast(&show, &title, follow)?,
+            AudiobookshelfRequest::ToggleSmartContinue => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.smart_continue = !settings.smart_continue;
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
             AudiobookshelfRequest::ClearCache => self.audiobookshelf_clear_cache(),
             AudiobookshelfRequest::Browse { library, read } => {
                 self.audiobookshelf_browse(library, read);
@@ -461,6 +469,27 @@ impl Runtime {
             AudiobookshelfRequest::DeleteBookmark { item, time } => {
                 self.abs_bookmark_request(BookmarkCall::Delete { item, time })?;
             }
+            AudiobookshelfRequest::AddToList { list, item } => {
+                self.abs_list_request(ListCall::Add { list, item })?;
+            }
+            AudiobookshelfRequest::RemoveFromList { list, item } => {
+                self.abs_list_request(ListCall::Remove { list, item })?;
+            }
+            AudiobookshelfRequest::NewList {
+                kind,
+                library,
+                name,
+                item,
+            } => {
+                let call = ListCall::New {
+                    kind,
+                    library,
+                    name,
+                    item,
+                };
+                self.abs_list_request(call)?;
+            }
+            AudiobookshelfRequest::PlayFrom { list, item } => self.abs_play_from(list, item)?,
             AudiobookshelfRequest::Download { item, title } => self.abs_download(item, title)?,
             AudiobookshelfRequest::RemoveDownload { item } => self.abs_remove_download(item)?,
             AudiobookshelfRequest::CancelDownloads => self.abs_cancel_downloads()?,

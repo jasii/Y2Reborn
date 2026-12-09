@@ -7,6 +7,7 @@
 //! is dropped. Every answer carries the account's tokens as the call left them (a refresh
 //! changes them) and the tick saves any change.
 use crate::audiobookshelf_bookmarks::BookmarkCall;
+use crate::audiobookshelf_lists::ListCall;
 use crate::*;
 use reborn_core::audiobookshelf_episode::split_item;
 use reborn_core::{AbsRead, AbsSort, ABS_BATCH};
@@ -49,6 +50,7 @@ pub(crate) enum Call {
         progress: String,
     },
     Bookmark(BookmarkCall),
+    List(ListCall),
     /// Save a cover to `dest`; `key` is the thumbnail it becomes.
     Cover {
         key: u64,
@@ -66,6 +68,8 @@ pub(crate) enum Key {
     /// A bookmark of the queue on its way to the server.
     BookmarkAdd(String, u32),
     Bookmark(String, u32),
+    /// A change of a playlist or a collection.
+    List(String),
     Cover(u64),
 }
 
@@ -81,6 +85,7 @@ impl Call {
             Call::Bookmark(
                 BookmarkCall::Rename { item, time, .. } | BookmarkCall::Delete { item, time },
             ) => Key::Bookmark(item.clone(), *time),
+            Call::List(call) => Key::List(call.key()),
             Call::Cover { key, .. } => Key::Cover(*key),
         }
     }
@@ -279,6 +284,7 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
             .hide_from_continue_listening(&progress)
             .map(|()| Answer::Done),
         Call::Bookmark(call) => call.carry_out(client).map(|()| Answer::Done),
+        Call::List(call) => call.carry_out(client).map(|()| Answer::Done),
         Call::Cover { path, dest, .. } => {
             let saved = client
                 .fetch_image(&path)
@@ -648,6 +654,7 @@ fn group_record(id: &str, name: &str, items: &[LibraryItem]) -> AbsGroup {
         name: name.to_owned(),
         books: items.len() as u32,
         seconds: whole(items.iter().map(LibraryItem::duration).sum()),
+        members: items.iter().map(|b| b.id.clone()).collect(),
     }
 }
 
@@ -958,7 +965,10 @@ impl Runtime {
                 (Key::BookmarkAdd(item, time), result) => {
                     self.abs_bookmark_added(&item, time, result.map(|_| ()));
                 }
-                (Key::Finish(_) | Key::Hide(_) | Key::Bookmark(_, _), Err(error)) => {
+                (
+                    Key::Finish(_) | Key::Hide(_) | Key::Bookmark(_, _) | Key::List(_),
+                    Err(error),
+                ) => {
                     self.ui.flash(error.to_string());
                 }
                 _ => {}

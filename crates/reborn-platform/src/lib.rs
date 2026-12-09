@@ -2,6 +2,7 @@ pub mod allocation_counts;
 pub mod audiobookshelf;
 pub mod audiobookshelf_account;
 pub mod audiobookshelf_bookmarks;
+pub mod audiobookshelf_continue;
 pub mod audiobookshelf_local;
 pub mod audiobookshelf_podcasts;
 pub mod audiobookshelf_progress;

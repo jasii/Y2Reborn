@@ -18,7 +18,7 @@ fn parsed<T: for<'de> Deserialize<'de>>(text: &str) -> T {
     serde_json::from_str(text).expect("fixture parses")
 }
 
-fn sandbox(name: &str) -> PathBuf {
+pub(super) fn sandbox(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("audiobookshelf-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
@@ -79,7 +79,7 @@ fn runs(dir: &Path) -> u32 {
         .unwrap_or(0)
 }
 
-fn stdin(dir: &Path, n: u32) -> String {
+pub(super) fn stdin(dir: &Path, n: u32) -> String {
     fs::read_to_string(dir.join(format!("stdin.{n}"))).expect("stdin")
 }
 
@@ -101,7 +101,7 @@ fn client(program: &str) -> Client {
 }
 
 /// A client that gets `body` with `status` on every call.
-fn serving(dir: &Path, status: u16, body: &str) -> Client {
+pub(super) fn serving(dir: &Path, status: u16, body: &str) -> Client {
     put(dir, "last", status, body);
     client(&recorder(dir))
 }

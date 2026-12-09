@@ -773,6 +773,9 @@ impl Ui {
                     | Purpose::AudiobookshelfBookmarkRename { .. }) => {
                         self.abs_bookmark_typed(&purpose, text)
                     }
+                    purpose @ Purpose::AudiobookshelfNewList { .. } => {
+                        self.abs_new_list_typed(m, &purpose, text)
+                    }
                     Purpose::AudiobookshelfSearch => {
                         if text.is_empty() {
                             self.flash("Type a title to search for");

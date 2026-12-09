@@ -288,10 +288,12 @@ impl Runtime {
             if let Some(item) = self.abs_local_item() {
                 self.abs_local_ended();
                 self.abs_keep_next(&item);
+                self.abs_continue_ended(&item, key);
             }
             return;
         };
         self.abs_keep_next(&item);
+        self.abs_continue_ended(&item, key);
         if self.abs_play.session.is_some() {
             self.abs_end_session(true);
             return;

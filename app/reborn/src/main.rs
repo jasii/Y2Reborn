@@ -5,7 +5,9 @@ mod artwork;
 mod audiobookshelf;
 mod audiobookshelf_bookmarks;
 mod audiobookshelf_browse;
+mod audiobookshelf_continue;
 mod audiobookshelf_downloads;
+mod audiobookshelf_lists;
 mod audiobookshelf_local;
 mod audiobookshelf_play;
 mod audiobookshelf_podcasts;
@@ -373,6 +375,8 @@ struct Runtime {
     abs_play: audiobookshelf_play::AbsPlay,
     /// What is heard of the downloaded books, waiting to go to the server.
     abs_local: audiobookshelf_local::AbsLocal,
+    /// What plays after the Audiobookshelf book that ends.
+    abs_continue: audiobookshelf_continue::AbsContinue,
     /// Quick Menu > Cast: the scan for receivers and the last one used.
     cast: cast::Cast,
     /// The Chromecast the music goes to, while one is the target.

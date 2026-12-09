@@ -126,7 +126,7 @@ impl Remote for ClientRemote {
     }
 }
 
-fn next_of(book: &LibraryItem) -> Next {
+pub(crate) fn next_of(book: &LibraryItem) -> Next {
     Next {
         item: book.id.clone(),
         title: book.title().to_owned(),
@@ -134,7 +134,7 @@ fn next_of(book: &LibraryItem) -> Next {
 }
 
 /// A book's place in the series `series`: "2", "2.5" or empty.
-fn sequence_in(book: &LibraryItem, series: &str) -> String {
+pub(crate) fn sequence_in(book: &LibraryItem, series: &str) -> String {
     book.media
         .metadata
         .series
@@ -146,7 +146,7 @@ fn sequence_in(book: &LibraryItem, series: &str) -> String {
 }
 
 /// Numbers in order, then text, then by title.
-fn order(a: &str, a_title: &str, b: &str, b_title: &str) -> std::cmp::Ordering {
+pub(crate) fn order(a: &str, a_title: &str, b: &str, b_title: &str) -> std::cmp::Ordering {
     let key = |s: &str| match s.trim().parse::<f64>() {
         Ok(n) if n.is_finite() => (false, n),
         _ => (true, 0.),

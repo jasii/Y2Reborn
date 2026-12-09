@@ -50,6 +50,11 @@ pub enum Purpose {
         item: String,
         time: u32,
     },
+    /// The name of a new Audiobookshelf playlist or collection that starts with the book `item`.
+    AudiobookshelfNewList {
+        kind: reborn_core::AbsListKind,
+        item: String,
+    },
     /// A new playlist's name, or a playlist's new name.
     PlaylistNew,
     PlaylistRename,
@@ -112,6 +117,7 @@ impl Purpose {
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => 40,
             Self::PlaylistNew | Self::PlaylistRename => 60,
+            Self::AudiobookshelfNewList { .. } => crate::audiobookshelf_lists::NAME_MAX,
             Self::AudiobookshelfBookmark { .. } | Self::AudiobookshelfBookmarkRename { .. } => {
                 crate::audiobookshelf_bookmarks::TITLE_MAX
             }
@@ -153,7 +159,7 @@ impl Purpose {
             | Self::LibrarySearch
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => "Search",
-            Self::PlaylistNew => "Create",
+            Self::PlaylistNew | Self::AudiobookshelfNewList { .. } => "Create",
             Self::PlaylistRename | Self::AudiobookshelfBookmarkRename { .. } => "Rename",
             Self::AudiobookshelfBookmark { .. } => "Save",
             Self::LastFmUser => "Next",
@@ -183,6 +189,7 @@ impl Purpose {
             Self::NavidromeSearch => "Navidrome Search".into(),
             Self::AudiobookshelfSearch => "Audiobookshelf Search".into(),
             Self::PlaylistNew => "New Playlist".into(),
+            Self::AudiobookshelfNewList { kind, .. } => format!("New {}", kind.word()),
             Self::PlaylistRename => "Rename Playlist".into(),
             Self::AudiobookshelfBookmark { .. } => "Add Bookmark".into(),
             Self::AudiobookshelfBookmarkRename { .. } => "Rename Bookmark".into(),
@@ -215,6 +222,9 @@ impl Purpose {
             Self::LibrarySearch | Self::NavidromeSearch => "Artist, album or song".into(),
             Self::AudiobookshelfSearch => "Title, author or series".into(),
             Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
+            Self::AudiobookshelfNewList { kind, .. } => {
+                format!("{} name", kind.word())
+            }
             Self::AudiobookshelfBookmark { .. } | Self::AudiobookshelfBookmarkRename { .. } => {
                 "Bookmark name".into()
             }

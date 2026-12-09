@@ -3,6 +3,8 @@ pub mod albums;
 pub mod audiobookshelf;
 pub use audiobookshelf::{AbsRead, AbsSort, ABS_BATCH};
 pub mod audiobookshelf_episode;
+pub mod audiobookshelf_lists;
+pub use audiobookshelf_lists::{AbsListKind, AbsListRef};
 pub mod audiobookshelf_play;
 pub use audiobookshelf_play::{AbsChapter, AbsPart, Stamped, ABS_SOURCE};
 pub use buttons::{NowPlayingWheel, ScreenOffButtons};
@@ -711,6 +713,8 @@ pub enum AudiobookshelfRequest {
         title: String,
         follow: bool,
     },
+    /// Continue to the next book when one ends: on or off.
+    ToggleSmartContinue,
     ClearCache,
     /// A browse page asks for a read of one library.
     Browse {
@@ -741,6 +745,28 @@ pub enum AudiobookshelfRequest {
         item: String,
         time: u32,
     },
+    /// Add a book to a playlist or a collection that exists.
+    AddToList {
+        list: AbsListRef,
+        item: String,
+    },
+    /// Take a book out of a playlist or a collection.
+    RemoveFromList {
+        list: AbsListRef,
+        item: String,
+    },
+    /// A new playlist or collection of the library, holding the book.
+    NewList {
+        kind: AbsListKind,
+        library: String,
+        name: String,
+        item: String,
+    },
+    /// Play a book of a playlist or a collection; when it ends the next of that list follows.
+    PlayFrom {
+        list: AbsListRef,
+        item: String,
+    },
     /// Download a book to the player (`title`: what the status line says).
     Download {
         item: String,
@@ -768,6 +794,7 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::NextKeepNext => f.write_str("NextKeepNext"),
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
             Self::FollowPodcast { follow, .. } => write!(f, "FollowPodcast({follow})"),
+            Self::ToggleSmartContinue => f.write_str("ToggleSmartContinue"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
             Self::SetFinished { finished, .. } => write!(f, "SetFinished({finished})"),
@@ -775,6 +802,10 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::AddBookmark { time, .. } => write!(f, "AddBookmark({time})"),
             Self::RenameBookmark { time, .. } => write!(f, "RenameBookmark({time})"),
             Self::DeleteBookmark { time, .. } => write!(f, "DeleteBookmark({time})"),
+            Self::AddToList { list, .. } => write!(f, "AddToList({:?})", list.kind),
+            Self::RemoveFromList { list, .. } => write!(f, "RemoveFromList({:?})", list.kind),
+            Self::NewList { kind, .. } => write!(f, "NewList({kind:?})"),
+            Self::PlayFrom { list, .. } => write!(f, "PlayFrom({:?})", list.kind),
             Self::Download { .. } => f.write_str("Download"),
             Self::RemoveDownload { .. } => f.write_str("RemoveDownload"),
             Self::CancelDownloads => f.write_str("CancelDownloads"),

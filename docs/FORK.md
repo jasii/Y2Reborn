@@ -881,3 +881,34 @@ Episodes of a podcast play, download and sync like books. Code:
   does not parse is kept as `.bad` and the player says so); signing out removes it.
 - Known limits: Keep Next Books Offline does not apply to episodes; the number kept (3) is not a
   setting; a podcast is followed on the player, not by the server's own auto-download flag.
+
+## Audiobookshelf playlists, collections and smart continue
+
+Settings > Audiobookshelf > Continue to Next Book (on by default) and the book page's Add to rows.
+
+- Book page: Add to Playlist and Add to Collection open a list of the library's playlists
+  (collections). A check marks those that hold the book; Select adds it (`POST
+  /api/playlists/{id}/batch/add`, `/api/collections/{id}/batch/add`) or takes it out
+  (`batch/remove`).
+  The first row, New Playlist (New Collection), asks for a name on the keyboard (60 characters) and
+  makes the list with the book in it (`POST /api/playlists`, `/api/collections`). The pages change
+  at once; a change the server refuses is said and the list reads again the next time it opens. A
+  playlist whose last book is taken out is deleted by the server. Needs Wi-Fi.
+- A playlist or collection page has a Play row first: it plays the first book not finished (else the
+  first) and the books after it follow in the list's order.
+- Smart continue: when the last file of a book ends, the next book starts at its saved place (or
+  its start). The order is the playlist or collection the book was played from with Play, then
+  the next book of its series (by sequence number, then title), then the first playlist, then the
+  first collection that holds it. Streamed and downloaded books both continue; for a downloaded
+  book the server decides when Wi-Fi is on, and without the server the next downloaded book of
+  the same series follows. A book that needs Wi-Fi and has none says so. Nothing starts when the
+  listener began another book (or pressed Play) after the book ended, or when the setting is off.
+  Episodes of a playlist are left to the podcast pages.
+- Files: `crates/reborn-platform/src/audiobookshelf/lists.rs` (client calls),
+  `audiobookshelf_continue.rs` (the choice, with a fake server in its tests),
+  `crates/reborn-ui/src/audiobookshelf_lists.rs` (rows and Select), `app/reborn/src/
+  audiobookshelf_lists.rs` (calls on the browse worker) and `audiobookshelf_continue.rs` (the tick
+  that starts the next book).
+- Known limits: the list a book was played from is remembered until the player restarts or signs
+  out; a book removed from a list on another device shows the old check until the picker reads
+  again.

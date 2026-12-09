@@ -337,6 +337,7 @@ pub(crate) fn run() -> Result<(), String> {
         audiobookshelf: audiobookshelf::Audiobookshelf::load(&root),
         abs_play: audiobookshelf_play::AbsPlay::load(&root),
         abs_local: audiobookshelf_local::AbsLocal::load(&root),
+        abs_continue: audiobookshelf_continue::AbsContinue::default(),
         cast: cast::Cast::load(&root),
         remote: None,
         airplay: airplay.clone(),
@@ -1680,6 +1681,7 @@ impl MainLoop {
         rt.audiobookshelf_tick();
         rt.abs_play_tick();
         rt.abs_local_tick();
+        rt.abs_continue_tick();
         rt.cast_tick();
         rt.cast_play_tick();
         rt.airplay_tick();
