@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod net;
 mod plex_flow;
 
 pub const DEFAULT_PORT: u16 = 8443;
@@ -88,6 +89,8 @@ pub enum WebSetupEvent {
     WifiScan,
     /// A Plex sign-in or user switch was saved to `state/plex.json`.
     PlexSignedIn,
+    /// The addresses or headers of a connected service were saved to its state file.
+    NetSaved(Service),
     WifiJoin {
         ssid: String,
         password: String,
@@ -103,6 +106,7 @@ impl std::fmt::Debug for WebSetupEvent {
             Self::Forget(svc) => f.debug_tuple("Forget").field(svc).finish(),
             Self::WifiScan => f.write_str("WifiScan"),
             Self::PlexSignedIn => f.write_str("PlexSignedIn"),
+            Self::NetSaved(svc) => f.debug_tuple("NetSaved").field(svc).finish(),
             Self::WifiJoin { ssid, hidden, .. } => f
                 .debug_struct("WifiJoin")
                 .field("ssid", ssid)
@@ -119,6 +123,8 @@ struct Shared {
     status: Mutex<ServiceStatus>,
     wifi: Mutex<WifiSnapshot>,
     last_join: Mutex<Option<Instant>>,
+    /// When the last connection test ran.
+    last_test: Mutex<Option<Instant>>,
     /// The "Sign in with Plex" flow in progress.
     plex: Mutex<plex_flow::PlexFlow>,
     /// Where the Plex sign-in is saved.
@@ -359,6 +365,11 @@ fn handle_client(
         return;
     }
 
+    if let Some((code, json)) = net::route(&req, shared, tx, Instant::now()) {
+        write_json(stream, code, &json, None);
+        return;
+    }
+
     if method == "GET" && path == "/status" {
         let st = shared.status.lock().map(|g| g.clone()).unwrap_or_default();
         let json = serde_json::json!({
@@ -370,6 +381,7 @@ fn handle_client(
             "immich": st.immich,
             "lastfm": st.lastfm,
             "ssh_key": st.ssh_key,
+            "net": net::status(shared),
         })
         .to_string();
         write_json(stream, 200, &json, None);
@@ -849,6 +861,8 @@ mod tests {
             "/status",
             "/save/",
             "/forget/",
+            "/net/",
+            "/test/",
             "/wifi/join",
             "/plex/pin",
             "/plex/user",

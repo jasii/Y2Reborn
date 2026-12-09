@@ -85,6 +85,24 @@ summary{min-height:44px;display:flex;align-items:center;color:var(--link);font-w
 .plexlink{margin-top:12px}
 #w_form{margin-top:14px}
 #w_form .ttl{font-weight:600;word-break:break-all}
+.sec{margin:22px 0 0;font-size:.8rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
+.statusbox{margin:12px 0 0;padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--line);border-left:4px solid var(--edge)}
+.statusbox.on{border-left-color:var(--ok)}
+.statusbox.local{border-left-color:var(--link)}
+.statusbox strong{display:block}
+.statusbox span{display:block;font-size:.9rem;color:var(--mut);word-break:break-all}
+.items{margin-top:8px}
+.line{display:flex;gap:6px;align-items:center;margin-top:8px}
+.line input{flex:1;min-width:0}
+.line .nm2{flex:0 0 38%}
+.line .small{flex:none;min-height:48px;min-width:48px;padding:0 10px;border-radius:10px;border:1px solid var(--edge);background:none;color:var(--link);font-weight:600;cursor:pointer}
+.line .small.danger{color:var(--err)}
+.line .small:disabled{color:#98989d;cursor:not-allowed}
+.switch{display:flex;align-items:center;gap:12px;min-height:48px;margin:12px 0 0;font-weight:600;cursor:pointer}
+.switch input{width:22px;height:22px;min-height:0;flex:none;margin:0}
+.ssid{display:flex;gap:8px}
+.ssid input{flex:1;min-width:0}
+.ssid .btn{flex:none;padding:0 12px}
 </style></head><body>
 <main>
 <h1>Y2Reborn Web Setup</h1>
@@ -140,20 +158,18 @@ function pwField(input){
 
 /* ---- service definitions ---- */
 const URLF=(ph,l)=>({k:'url',label:l||'Server URL',req:true,url:true,ph});
-const ALT={k:'alt_url',label:'Backup URL, used when away from home',url:true,ph:'https://media.example.com',
-  help:'Optional. The Y2 tries this address when the main one does not answer.'};
 const USER={k:'user',label:'Username',req:true,ph:'Your username'};
 const PASS=(l)=>({k:'password',label:l||'Password',req:true,secret:true,ac:'new-password',what:'password'});
 const SVCS=[
-  {id:'plex',name:'Plex',fields:[URLF('http://192.168.1.10:32400'),ALT,
+  {id:'plex',name:'Plex',net:true,netAfter:true,ph:'http://192.168.1.10:32400',fields:[URLF('http://192.168.1.10:32400'),
     {k:'token',label:'X-Plex-Token',req:true,secret:true,ac:'off',what:'token',
-     help:'In Plex Web, open any item, then Get Info > View XML. The token is at the end of the address.'}]},
-  {id:'navidrome',name:'Navidrome',fields:[URLF('http://192.168.1.10:4533'),USER,PASS()]},
-  {id:'audiobookshelf',name:'Audiobookshelf',fields:[URLF('http://192.168.1.10:13378'),ALT,USER,PASS()]},
-  {id:'jellyfin',name:'Jellyfin',fields:[URLF('http://192.168.1.10:8096'),ALT,USER,PASS()]},
-  {id:'immich',name:'Immich',fields:[URLF('http://192.168.1.10:2283'),ALT,
+      help:'In Plex Web, open any item, then Get Info > View XML. The token is at the end of the address.'}]},
+  {id:'navidrome',name:'Navidrome',net:true,ph:'http://192.168.1.10:4533',fields:[USER,PASS()]},
+  {id:'audiobookshelf',name:'Audiobookshelf',net:true,ph:'http://192.168.1.10:13378',fields:[USER,PASS()]},
+  {id:'jellyfin',name:'Jellyfin',net:true,ph:'http://192.168.1.10:8096',fields:[USER,PASS()]},
+  {id:'immich',name:'Immich',net:true,ph:'http://192.168.1.10:2283',fields:[
     {k:'api_key',label:'API key',req:true,secret:true,ac:'off',what:'API key',
-     help:'In Immich, open Account settings > API Keys and create one.'}]},
+      help:'In Immich, open Account settings > API Keys and create one.'}]},
   {id:'subwave',name:'SubWave',fields:[{k:'name',label:'Station name',ph:'My station'},
     URLF('http://192.168.1.10:8000','Station URL'),PASS('Stream password')]},
   {id:'ssh_key',name:'SSH access',ssh:true,fields:[
@@ -180,8 +196,136 @@ function fieldEl(s,f,c){
     f.help?h('div',{class:'help',id:hid},f.help):null);
 }
 
+function addBakRow(c,val){
+  const inp=h('input',{type:'url',inputmode:'url',placeholder:'https://backup.example.com',
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  inp.value=val||'';
+  inp.addEventListener('input',()=>{c.dirtyNet=true;c.validate();});
+  const row=h('div',{class:'line'},inp,
+    h('button',{type:'button',class:'small',title:'Move up','aria-label':'Move backup address up',onclick:()=>{
+      const p=row.previousElementSibling;if(p){c.bakList.insertBefore(row,p);c.dirtyNet=true;}}},'↑'),
+    h('button',{type:'button',class:'small',title:'Move down','aria-label':'Move backup address down',onclick:()=>{
+      const n=row.nextElementSibling;if(n){c.bakList.insertBefore(n,row);c.dirtyNet=true;}}},'↓'),
+    h('button',{type:'button',class:'small danger','aria-label':'Remove backup address',onclick:()=>{
+      row.remove();c.dirtyNet=true;c.validate();}},'×'));
+  c.bakList.append(row);
+}
+function addHdrRow(c,name,saved){
+  const nm=h('input',{class:'nm2',type:'text',placeholder:'Header name',
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  nm.value=name||'';
+  const val=h('input',{type:'password',placeholder:saved?'Saved (leave blank to keep)':'Header value',
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  nm.addEventListener('input',()=>{c.dirtyNet=true;});
+  val.addEventListener('input',()=>{c.dirtyNet=true;});
+  const row=h('div',{class:'line'},nm,val,
+    h('button',{type:'button',class:'small danger','aria-label':'Remove header',onclick:()=>{
+      row.remove();c.dirtyNet=true;}},'×'));
+  row._saved=!!saved;
+  c.hdrList.append(row);
+}
+function netPayload(c){
+  const ext=[c.primary.value.trim()];
+  for(const row of c.bakList.children){const v=row.firstChild.value.trim();if(v)ext.push(v);}
+  const ssid=c.locSsid.value.trim(),lurl=c.locUrl.value.trim();
+  const headers=[];
+  for(const row of c.hdrList.children){
+    const name=row.children[0].value.trim(),value=row.children[1].value;
+    if(!name)continue;
+    headers.push(value?{name,value}:{name});
+  }
+  return{
+    auto_switch:c.autoSw.checked,
+    local:(ssid||lurl)?{ssid,url:lurl}:null,
+    external:ext.filter(Boolean),
+    headers
+  };
+}
+function setStatusBox(c,kind,url,ver,err){
+  c.statusBox.className='statusbox'+(kind==='local'?' local':(kind?' on':''));
+  let title='Not connected';
+  if(kind==='local')title='Connected to local address';
+  else if(kind==='primary')title='Connected to primary address';
+  else if(kind==='backup')title='Connected to backup address';
+  else if(c.connected&&!err)title='Connected';
+  c.statusTitle.textContent=title+(ver?' (v'+ver+')':'');
+  c.statusDetail.textContent=err||(url||(c.connected?'No requests sent yet. Tap Test connection to check.':''));
+}
+function applyNet(s,c,net){
+  if(!net||c.dirtyNet)return;
+  c.netLoaded=true;
+  c.primary.value=(net.external&&net.external[0])||'';
+  c.bakList.textContent='';
+  for(const u of (net.external||[]).slice(1))addBakRow(c,u);
+  c.hdrList.textContent='';
+  for(const nm of (net.headers||[]))addHdrRow(c,nm,true);
+  c.autoSw.checked=net.auto_switch!==false;
+  c.locUrl.value=(net.local&&net.local.url)||'';
+  c.locSsid.value=(net.local&&net.local.ssid)||'';
+  if(!c.lastTest){
+    const cur=net.current;
+    setStatusBox(c,cur&&cur.kind,cur&&cur.url,null,null);
+  }
+}
+function buildNetUI(s,c,credFields){
+  const pid=s.id+'_pri',lid=s.id+'_lurl',sid=s.id+'_lssid',swid=s.id+'_sw';
+  c.primary=h('input',{id:pid,type:'url',inputmode:'url',placeholder:s.ph,
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  c.primary.addEventListener('input',()=>{c.dirtyNet=true;c.validate();});
+  c.hdrList=h('div',{class:'items'});
+  const addHdr=h('button',{type:'button',class:'txt',onclick:()=>{addHdrRow(c,'',false);c.dirtyNet=true;}},'+ Add header');
+  c.bakList=h('div',{class:'items'});
+  const addBak=h('button',{type:'button',class:'txt',onclick:()=>{addBakRow(c,'');c.dirtyNet=true;}},'+ Add backup address');
+
+  c.statusTitle=h('strong',{},'Not connected');
+  c.statusDetail=h('span',{},'');
+  c.statusBox=h('div',{class:'statusbox',hidden:true},c.statusTitle,c.statusDetail);
+  c.testBtn=h('button',{type:'button',class:'btn sec',hidden:true,onclick:()=>testNet(s)},'Test connection');
+
+  c.autoSw=h('input',{id:swid,type:'checkbox',checked:true});
+  c.autoSw.addEventListener('change',()=>{c.dirtyNet=true;});
+  c.locUrl=h('input',{id:lid,type:'url',inputmode:'url',placeholder:s.ph,
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  c.locUrl.addEventListener('input',()=>{c.dirtyNet=true;});
+  c.locSsid=h('input',{id:sid,type:'text',maxlength:'32',placeholder:'Home Wi-Fi name',
+    autocomplete:'off',autocapitalize:'none',autocorrect:'off',spellcheck:'false'});
+  c.locSsid.addEventListener('input',()=>{c.dirtyNet=true;});
+  const useWifi=h('button',{type:'button',class:'btn sec',onclick:()=>{
+    if(!W.cur){say(c.netMsg,'Not connected to Wi-Fi right now.','err');return;}
+    c.locSsid.value=W.cur;c.dirtyNet=true;say(c.netMsg,'','');
+  }},'Use current Wi-Fi');
+
+  c.netMsg=h('div',{class:'msg',role:'status','aria-live':'polite'});
+  c.netSaveBtn=h('button',{type:'button',class:'btn',hidden:true,onclick:()=>saveNet(s)},'Save connection');
+
+  return{
+    conn:[
+      h('p',{class:'sec'},'Connection'),
+      h('div',{class:'fld'},h('label',{for:pid},'Primary address'),c.primary),
+      ...(credFields||[]),
+      h('div',{class:'fld'},h('label',{},'Custom headers',h('span',{class:'opt'},' (optional)')),
+        c.hdrList,addHdr,
+        h('div',{class:'help'},'Sent on every request to this service. Values stay hidden once saved.')),
+      h('div',{class:'fld'},h('label',{},'Backup addresses',h('span',{class:'opt'},' (optional)')),
+        c.bakList,addBak),
+      c.statusBox,
+      h('div',{class:'row'},c.testBtn)
+    ],
+    local:[
+      h('p',{class:'sec'},'Local network'),
+      h('label',{class:'switch',for:swid},c.autoSw,'Local connection switching'),
+      h('div',{class:'help'},'Use the local address while this Y2 is on your home Wi-Fi.'),
+      h('div',{class:'fld'},h('label',{for:lid},'Local connection address',h('span',{class:'opt'},' (optional)')),c.locUrl),
+      h('div',{class:'fld'},h('label',{for:sid},'Local network SSID',h('span',{class:'opt'},' (optional)')),
+        h('div',{class:'ssid'},c.locSsid,useWifi)),
+      h('div',{class:'row'},c.netSaveBtn),
+      c.netMsg
+    ]
+  };
+}
+
 function buildCard(s){
-  const c=C[s.id]={inp:{},connected:false,pending:null,pmsg:null};
+  const c=C[s.id]={inp:{},connected:false,pending:null,pmsg:null,dirtyNet:false,netLoaded:false,lastTest:false};
   const hid='b_'+s.id;
   c.badge=h('span',{class:'badge'},'Not set');
   c.head=h('button',{type:'button',class:'head','aria-expanded':'false','aria-controls':hid,
@@ -189,27 +333,39 @@ function buildCard(s){
   c.head.insertAdjacentHTML('beforeend',CHEV);
   c.msg=h('div',{class:'msg',role:'status','aria-live':'polite'});
   c.saveBtn=h('button',{type:'button',class:'btn',onclick:()=>save(s),disabled:true},s.ssh?'Save key':'Save '+s.name);
-  c.validate=()=>{c.saveBtn.disabled=!s.fields.every(f=>{
-    const v=c.inp[f.k].value.trim();
-    if(s.ssh)return SSH_RE.test(v);
-    return !f.req||v;});};
+  c.validate=()=>{
+    const credsOk=s.fields.every(f=>{
+      const v=c.inp[f.k].value.trim();
+      if(s.ssh)return SSH_RE.test(v);
+      return !f.req||v;});
+    const priOk=!s.net||s.netAfter||!!c.primary.value.trim();
+    c.saveBtn.disabled=!(credsOk&&priOk);
+  };
   c.saveBtn.setAttribute('aria-label',(s.ssh?'Save SSH key':'Save '+s.name));
   const fields=s.fields.map(f=>fieldEl(s,f,c));
   c.note=h('p',{class:'status-line',hidden:true},s.ssh
     ?'A key is installed. Saving a new one replaces it.'
-    :'Connected. Saved details stay hidden. Fill the form to replace them.');
+    :'Connected. Saved secrets stay hidden. Fill credentials below to replace them.');
   c.disBtn=h('button',{type:'button',class:'txt danger','aria-label':'Disconnect '+s.name,onclick:()=>askForget(s)},'Disconnect');
   c.ask=h('span',{class:'ask',hidden:true},'Disconnect '+s.name+' from this Y2?');
   c.yes=h('button',{type:'button',class:'txt danger',hidden:true,onclick:()=>forget(s)},'Yes, disconnect');
   c.no=h('button',{type:'button',class:'txt',hidden:true,onclick:()=>cancelForget(s.id)},'Keep');
   c.dis=h('div',{class:'dis',hidden:true},c.ask,c.disBtn,c.yes,c.no);
-  const form=[...fields,
-    s.ssh?h('p',{class:'warn'},'Anyone with the matching private key can log in to this Y2.'):null,
-    h('div',{class:'row'},c.saveBtn),c.msg];
   let inner;
-  if(s.id==='plex'){
-    inner=[c.note,c.dis,plexUI(c),h('details',{},h('summary',{},'Enter server and token manually'),form)];
-  }else inner=[c.note,c.dis,...form];
+  if(s.net&&s.netAfter){
+    const ui=buildNetUI(s,c,[]);
+    c.netWrap=h('div',{hidden:true},...ui.conn,...ui.local);
+    const form=[...fields,h('div',{class:'row'},c.saveBtn),c.msg];
+    inner=[c.note,c.dis,plexUI(c),c.netWrap,h('details',{},h('summary',{},'Enter server and token manually'),form)];
+  }else if(s.net){
+    const ui=buildNetUI(s,c,fields);
+    inner=[c.note,c.dis,...ui.conn,...ui.local,h('div',{class:'row'},c.saveBtn),c.msg];
+  }else{
+    const form=[...fields,
+      s.ssh?h('p',{class:'warn'},'Anyone with the matching private key can log in to this Y2.'):null,
+      h('div',{class:'row'},c.saveBtn),c.msg];
+    inner=[c.note,c.dis,...form];
+  }
   c.body=h('div',{class:'body',id:hid,hidden:true},inner);
   c.el=h('section',{class:'card','aria-label':s.name},h('h2',{},c.head),c.body);
   return c.el;
@@ -225,21 +381,61 @@ function toggle(id){
   if(open&&C[id].el)C[id].el.scrollIntoView({block:'start',behavior:RM?'auto':'smooth'});
 }
 
-/* ---- save / disconnect ---- */
+/* ---- save / test / disconnect ---- */
 async function save(s){
   const c=C[s.id],body={};
   for(const f of s.fields){const v=c.inp[f.k].value.trim();if(v)body[f.k]=v;}
+  if(s.net&&!s.netAfter){
+    const np=netPayload(c);
+    body.url=np.external[0]||'';
+    if(np.external.length>1)body.external=np.external;
+    if(np.local&&np.local.url)body.local=np.local;
+    body.auto_switch=np.auto_switch;
+    if(np.headers.length){
+      const hm={};
+      for(const hd of np.headers)if(hd.value)hm[hd.name]=hd.value;
+      if(Object.keys(hm).length)body.headers=hm;
+    }
+  }
   say(c.msg,'','');
   await busy(c.saveBtn,'Saving…',async()=>{
     const r=await api('/save/'+s.id,'POST',body);
     if(r.ok){
       say(c.msg,s.ssh?'Key saved.':'Saved. The Y2 is importing it now.','ok');
-      c.pending='save';
+      c.pending='save';c.dirtyNet=false;c.lastTest=false;
       for(const f of s.fields)if(f.secret){c.inp[f.k].value='';if(c.inp[f.k]._reset)c.inp[f.k]._reset();}
       for(const ms of [800,2500,6000])setTimeout(refresh,ms);
     }else say(c.msg,errText(r,'Could not save. Check the details and try again.'),'err');
   });
   c.validate();
+}
+async function saveNet(s){
+  const c=C[s.id];
+  say(c.netMsg,'','');
+  await busy(c.netSaveBtn,'Saving…',async()=>{
+    const r=await api('/net/'+s.id,'POST',netPayload(c));
+    if(r.ok){
+      c.dirtyNet=false;c.lastTest=false;
+      if(r.d&&r.d.net)applyNet(s,c,r.d.net);
+      say(c.netMsg,'Connection settings saved.','ok');
+    }else say(c.netMsg,errText(r,'Could not save connection settings.'),'err');
+  });
+}
+async function testNet(s){
+  const c=C[s.id];
+  say(c.netMsg,'','');
+  await busy(c.testBtn,'Testing…',async()=>{
+    const r=await api('/test/'+s.id,'POST',netPayload(c));
+    if(!r.ok){say(c.netMsg,errText(r,'Could not test connection.'),'err');return;}
+    c.lastTest=true;
+    if(r.d.ok){
+      setStatusBox(c,r.d.kind,r.d.address,r.d.version,null);
+      say(c.netMsg,'Connection succeeded.','ok');
+    }else{
+      setStatusBox(c,null,null,null,r.d.error||'Could not connect');
+      say(c.netMsg,r.d.error||'Could not connect.','err');
+    }
+  });
 }
 let askTimer={};
 function askForget(s){
@@ -256,7 +452,7 @@ async function forget(s){
   await busy(c.yes,'Disconnecting…',async()=>{
     const r=await api('/forget/'+s.id,'POST');
     cancelForget(s.id);
-    if(r.ok){say(c.msg,'Disconnected. The Y2 is removing it now.','ok');c.pending='forget';
+    if(r.ok){say(c.msg,'Disconnected. The Y2 is removing it now.','ok');c.pending='forget';c.dirtyNet=false;c.lastTest=false;
       for(const ms of [800,2500,6000])setTimeout(refresh,ms);}
     else say(c.msg,errText(r,'Could not disconnect. Try again.'),'err');
   });
@@ -270,13 +466,22 @@ async function refresh(){
     if(r.auth)return;
     sum.className='sum err';sum.textContent=r.net?'Cannot reach the Y2. Check your Wi-Fi.':'Could not read the Y2 status.';return;
   }
-  const st=r.d;let n=0;
+  const st=r.d,netAll=st.net||{};let n=0;
   for(const s of SVCS){
     const c=C[s.id],on=!!st[s.id];if(on)n++;
     c.connected=on;
     c.badge.textContent=on?'Connected':'Not set';c.badge.className='badge'+(on?' on':'');
     c.note.hidden=!on;c.dis.hidden=!on;
-    c.saveBtn.textContent=s.ssh?'Save key':(on?'Update '+s.name:'Save '+s.name);
+    if(s.net){
+      c.statusBox.hidden=!on;c.testBtn.hidden=!on;c.netSaveBtn.hidden=!on;
+      if(c.netWrap)c.netWrap.hidden=!on;
+      if(on&&netAll[s.id])applyNet(s,c,netAll[s.id]);
+      if(!on){c.netLoaded=false;c.lastTest=false;}
+      c.saveBtn.textContent=on?(s.netAfter?'Save '+s.name:'Update credentials'):'Save '+s.name;
+    }else{
+      c.saveBtn.textContent=s.ssh?'Save key':(on?'Update '+s.name:'Save '+s.name);
+    }
+    c.validate();
     if(c.users)c.users.hidden=!on;
     if(c.pending==='save'&&on){c.pending=null;say(c.msg,s.ssh?'Key installed.':'Connected.','ok');}
     if(c.pending==='forget'&&!on){c.pending=null;say(c.msg,'Disconnected.','ok');}

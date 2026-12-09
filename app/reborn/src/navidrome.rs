@@ -530,7 +530,10 @@ impl Runtime {
                 .state
                 .credentials
                 .as_ref()
-                .map(|c| c.url.clone())
+                .map(|c| {
+                    reborn_platform::endpoints::current_address(reborn_platform::subsonic::SERVICE)
+                        .unwrap_or_else(|| c.url.clone())
+                })
                 .unwrap_or_default(),
             user: n
                 .state
@@ -1038,6 +1041,7 @@ impl Runtime {
                     self.navidrome.state = State::load(&self.navidrome.path);
                     return Err(e.to_string());
                 }
+                reborn_platform::endpoints::forget_address(reborn_platform::subsonic::SERVICE);
                 self.navidrome_saved("Couldn't save the server")?;
                 self.navidrome_test();
             }
@@ -1158,6 +1162,16 @@ impl Runtime {
                 let _ = client::sd_write_window(false);
             }
             removed
+        }
+    }
+
+    /// Web Setup changed the addresses or headers: take them from the saved file, keep the
+    /// signed-in account and settings as they are.
+    pub(crate) fn navidrome_reload_net(&mut self) {
+        let saved = State::load(&self.navidrome.path).credentials;
+        if let (Some(now), Some(saved)) = (self.navidrome.state.credentials.as_mut(), saved) {
+            now.url = saved.url;
+            now.net = saved.net;
         }
     }
 

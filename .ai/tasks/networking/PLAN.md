@@ -69,5 +69,5 @@ If `external` is present it wins over `url`/`alt_url`.
 1. [x] platform: endpoints.rs + wifi::current_ssid + tests
 2. [x] wire Plex, Jellyfin, Immich, Audiobookshelf clients + credentials migration + import files
 3. [x] Navidrome + SubWave endpoints and fallback
-4. [ ] Web Setup: /status, routes, setup.html cards, contract test
-5. [ ] preview fixture / device Info page shows the current address where it shows the server today (check)
+4. [x] Web Setup: /status, routes, setup.html cards, contract test
+5. [x] preview fixture / device Info page shows the current address where it shows the server today (check)

@@ -259,6 +259,16 @@ impl Runtime {
         }
     }
 
+    /// Web Setup changed the addresses or headers: read them back, keep everything else.
+    pub(crate) fn jellyfin_reload_net(&mut self) {
+        let creds = jellyfin::load_credentials(&self.root);
+        self.jellyfin.client = creds
+            .as_ref()
+            .and_then(|c| Client::from_credentials(c).ok());
+        self.jellyfin.creds = creds;
+        self.ui.jf.signed_in = self.jellyfin.client.is_some();
+    }
+
     pub(crate) fn jellyfin_request(&mut self, req: JellyfinRequest) -> Result<(), String> {
         match req {
             JellyfinRequest::Forget => {

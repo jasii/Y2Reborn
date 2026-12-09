@@ -401,6 +401,11 @@ impl Runtime {
         self.dirty.mark_both();
     }
 
+    /// Web Setup changed the addresses or headers: a fresh client, the connection probed again.
+    pub(crate) fn plex_reload_net(&mut self) {
+        self.plex_use_credentials(plex::load_credentials(&self.root));
+    }
+
     /// Web Setup saved a Plex sign-in or user switch.
     pub(crate) fn plex_signed_in_from_web(&mut self) {
         self.plex_use_credentials(plex::load_credentials(&self.root));

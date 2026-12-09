@@ -202,7 +202,12 @@ impl Runtime {
         let credentials = a.state.credentials.as_ref();
         let view = reborn_ui::AudiobookshelfView {
             signed_in: credentials.is_some(),
-            server: credentials.map(|c| c.url.clone()).unwrap_or_default(),
+            server: credentials
+                .map(|c| {
+                    reborn_platform::endpoints::current_address("audiobookshelf")
+                        .unwrap_or_else(|| c.url.clone())
+                })
+                .unwrap_or_default(),
             alt_server: credentials
                 .and_then(|c| c.alt_url.clone())
                 .unwrap_or_default(),
@@ -255,6 +260,19 @@ impl Runtime {
         if self.audiobookshelf.import_waiting && self.abs_online() {
             self.audiobookshelf_import();
         }
+    }
+
+    /// Web Setup changed the addresses or headers: take them from the saved file, keep the
+    /// signed-in account and the libraries as they are.
+    pub(crate) fn audiobookshelf_reload_net(&mut self) {
+        let a = &mut self.audiobookshelf;
+        let saved = State::load(&a.path).credentials;
+        if let (Some(now), Some(saved)) = (a.state.credentials.as_mut(), saved) {
+            now.url = saved.url;
+            now.alt_url = saved.alt_url;
+            now.net = saved.net;
+        }
+        a.forget();
     }
 
     /// A sign-in or test succeeded: keep the (maybe new) tokens and libraries.

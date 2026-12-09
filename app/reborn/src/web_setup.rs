@@ -144,6 +144,19 @@ impl Runtime {
         }
     }
 
+    /// A connected service's addresses or headers were saved: use them now.
+    fn web_setup_net_saved(&mut self, svc: Service) {
+        match svc {
+            Service::Jellyfin => self.jellyfin_reload_net(),
+            Service::Immich => self.immich_reload_net(),
+            Service::Plex => self.plex_reload_net(),
+            Service::Audiobookshelf => self.audiobookshelf_reload_net(),
+            Service::Navidrome => self.navidrome_reload_net(),
+            Service::SubWave | Service::SshKey => return,
+        }
+        self.ui.flash("Connection settings saved");
+    }
+
     pub(crate) fn web_setup_tick(&mut self) {
         self.web_setup_push_wifi();
         let mut events = Vec::new();
@@ -175,6 +188,10 @@ impl Runtime {
                 WebSetupEvent::PlexSignedIn => {
                     self.ui.web_setup.saved += 1;
                     self.plex_signed_in_from_web();
+                }
+                WebSetupEvent::NetSaved(svc) => {
+                    self.ui.web_setup.saved += 1;
+                    self.web_setup_net_saved(svc);
                 }
                 WebSetupEvent::Saved(svc) => {
                     self.ui.web_setup.saved += 1;
