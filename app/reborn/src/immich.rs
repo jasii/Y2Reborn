@@ -198,6 +198,16 @@ impl Runtime {
         self.ui.immich.signed_in = self.immich.client.is_some();
     }
 
+    /// Web Setup changed the addresses or headers: read them back, keep everything else.
+    pub(crate) fn immich_reload_net(&mut self) {
+        let creds = immich::load_credentials(&self.root);
+        self.immich.client = creds
+            .as_ref()
+            .and_then(|c| Client::from_credentials(c).ok());
+        self.immich.creds = creds;
+        self.ui.immich.signed_in = self.immich.client.is_some();
+    }
+
     pub(crate) fn immich_import(&mut self, root: &Path) {
         match immich::import_if_present(root, &self.root) {
             Ok(Some(creds)) => {

@@ -34,6 +34,7 @@ pub mod navidrome;
 pub mod navidrome_scrobble;
 pub mod navidrome_stream;
 pub mod navidrome_sync;
+pub mod net_state;
 pub mod playlists;
 pub mod plex;
 pub mod plezy_remote;
