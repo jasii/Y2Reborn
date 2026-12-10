@@ -1213,4 +1213,48 @@ mod unified_cast_tests {
             ))
         ));
     }
+
+    #[test]
+    fn immich_on_device_viewer_draws_full_screen_video_texture_and_uses_wheel_for_slides() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::ImmichViewer,
+            ..Default::default()
+        };
+        ui.immich.slideshow = crate::immich::SlideshowState {
+            active: true,
+            paused: false,
+            assets: vec![reborn_core::video_cast::ImmichAsset {
+                id: "asset-1".into(),
+                title: "Mountain".into(),
+                date: String::new(),
+                is_video: false,
+                is_favorite: false,
+            }],
+            index: 0,
+            target_name: "This Y2".into(),
+            target_id: String::new(),
+            interval_secs: 10,
+            seq: 1,
+        };
+        ui.video = crate::views_videos::VideoPicture {
+            width: 480,
+            height: 360,
+            subtitle: String::new(),
+        };
+
+        let quads = ui.draw(&m, &[], false);
+        assert!(quads
+            .iter()
+            .any(|q| { q.tex == reborn_graphics::Tex::Video && q.w == 480. && q.h == 360. }));
+
+        assert_eq!(
+            ui.action(&mut m, &[], Action::WheelClockwise(1)),
+            Effect::Immich(reborn_core::video_cast::ImmichRequest::SlideshowNext)
+        );
+        assert_eq!(
+            ui.action(&mut m, &[], Action::Select),
+            Effect::Immich(reborn_core::video_cast::ImmichRequest::SlideshowTogglePause)
+        );
+    }
 }
