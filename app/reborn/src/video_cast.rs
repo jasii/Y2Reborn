@@ -483,7 +483,25 @@ impl Runtime {
         self.video_cast.active_target.as_deref() == Some(target_id)
     }
 
+    pub(crate) fn video_cast_active_target(&self) -> Option<String> {
+        self.video_cast.active_target.clone()
+    }
+
     pub(crate) fn video_cast_command(&mut self, target_id: &str, command: &TransportCommand) {
+        if matches!(command, TransportCommand::Stop) {
+            self.video_cast.epoch += 1;
+            self.video_cast.active_target = None;
+            self.video_cast_set_source(None, 0);
+            if target_id.starts_with("ap:") {
+                let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
+            } else if target_id.starts_with("cc:") {
+                let _ = self
+                    .video_cast
+                    .requests
+                    .send(Request::Close { stop_app: true });
+            }
+            return;
+        }
         if !self.video_cast_is_active(target_id) {
             self.ui.flash("Nothing playing on that device");
             return;

@@ -301,4 +301,25 @@ mod tests {
         ui.cast_video.active = false;
         assert!(!ui.video_takeover(&m));
     }
+
+    #[test]
+    fn stop_casting_from_options_or_cast_menu_emits_video_stop() {
+        let mut ui = Ui::default();
+        let mut m = AppModel::default();
+        ui.cast_video.active = true;
+        ui.cast_video.target_id = "cc:tv".into();
+
+        assert_eq!(
+            ui.video_select(&mut m, "vp_stop"),
+            Effect::Video(VideoCommand::Stop)
+        );
+        assert!(!ui.cast_video.active);
+
+        ui.cast_video.active = true;
+        assert_eq!(
+            ui.setting(&mut m, "cast_stop_video"),
+            Some(Effect::Video(VideoCommand::Stop))
+        );
+        assert!(!ui.cast_video.active);
+    }
 }
