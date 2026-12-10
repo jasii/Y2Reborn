@@ -25,6 +25,8 @@ pub struct SlideshowState {
     pub target_name: String,
     pub target_id: String,
     pub interval_secs: u64,
+    /// When this slideshow last took Now Playing (`immich_began`).
+    pub seq: u64,
 }
 
 pub struct ImmichState {
@@ -300,6 +302,8 @@ impl Ui {
         } else {
             self.immich.slideshow.interval_secs
         };
+        self.immich_began();
+        let seq = self.immich.slideshow.seq;
         self.immich.slideshow = SlideshowState {
             active: true,
             paused: false,
@@ -308,6 +312,7 @@ impl Ui {
             target_name,
             target_id: target_id.clone(),
             interval_secs,
+            seq,
         };
         Self::go(m, Screen::ImmichViewer, "");
         Effect::Immich(ImmichRequest::StartSlideshow {

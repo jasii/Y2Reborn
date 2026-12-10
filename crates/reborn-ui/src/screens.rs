@@ -78,6 +78,10 @@ fn native_screen(
         Screen::NowPlaying if ui.video_takeover(m) => {
             crate::views_video_cast::player(c, ui, m, interactive)
         }
+        Screen::NowPlaying if ui.immich_takeover(m) => {
+            let page = crate::pages::immich::viewer(ui);
+            crate::views_immich::viewer(c, ui, m, &page.rows, interactive)
+        }
         Screen::PlexList if crate::views_plex::is_users(m) => {
             crate::views_plex::users(c, ui, m, tracks, interactive)
         }
@@ -354,7 +358,7 @@ pub(crate) fn skin_layout<'s>(
     if (m.screen == Screen::SettingsLibrary && !ui.share.address.is_empty())
         || crate::buttons_page::face(m).is_some()
         || film_playing(m)
-        || (m.screen == Screen::NowPlaying && ui.video_takeover(m))
+        || (m.screen == Screen::NowPlaying && (ui.video_takeover(m) || ui.immich_takeover(m)))
         || m.screen == Screen::MediaInfo
     {
         return None;

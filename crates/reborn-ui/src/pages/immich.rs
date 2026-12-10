@@ -198,7 +198,7 @@ fn targets(ui: &Ui) -> Page {
     }
 }
 
-fn viewer(ui: &Ui) -> Page {
+pub(crate) fn viewer(ui: &Ui) -> Page {
     let ss = &ui.immich.slideshow;
     let cur = ss.assets.get(ss.index);
     let title = cur.map_or("Slideshow", |a| a.title.as_str());

@@ -1017,6 +1017,7 @@ fn slideshow(ui: &mut Ui, paused: bool) {
         target_name: "Bedroom Chromecast".into(),
         target_id: "cc:bedroom".into(),
         interval_secs: 10,
+        ..Default::default()
     };
 }
 

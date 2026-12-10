@@ -115,7 +115,10 @@ impl Ui {
                 return effect;
             }
         }
-        if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
+        if (m.screen == Screen::ImmichViewer
+            || (m.screen == Screen::NowPlaying && self.immich_takeover(m)))
+            && m.navigation.modal.is_none()
+        {
             if let Some(effect) = self.immich_viewer_action(action) {
                 return effect;
             }
@@ -224,7 +227,10 @@ impl Ui {
                 return effect;
             }
         }
-        if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
+        if (m.screen == Screen::ImmichViewer
+            || (m.screen == Screen::NowPlaying && self.immich_takeover(m)))
+            && m.navigation.modal.is_none()
+        {
             if let Some(effect) = self.immich_viewer_action(action) {
                 return effect;
             }
