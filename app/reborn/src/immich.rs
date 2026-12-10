@@ -309,6 +309,9 @@ impl Runtime {
                 asset_id,
                 target_id,
             } => {
+                if !target_id.is_empty() {
+                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                }
                 self.cast_immich_asset(&asset_id, &target_id, None);
             }
             ImmichRequest::CastVideo {
@@ -316,6 +319,9 @@ impl Runtime {
                 title,
                 target_id,
             } => {
+                if !target_id.is_empty() {
+                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                }
                 self.cast_immich_video(&asset_id, &title, &target_id);
             }
             ImmichRequest::PlayLocalVideo { asset_id, title } => {
@@ -334,7 +340,10 @@ impl Runtime {
                     dest,
                 });
             }
-            ImmichRequest::StartSlideshow { .. } => {
+            ImmichRequest::StartSlideshow { target_id, .. } => {
+                if !target_id.is_empty() {
+                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                }
                 self.immich.last_slide = Instant::now();
                 self.cast_current_slide();
             }
@@ -361,19 +370,20 @@ impl Runtime {
                 self.dirty.mark_both();
             }
             ImmichRequest::SlideshowStop => {
-                self.ui.immich.slideshow.active = false;
-                self.immich.slide_gen += 1;
-                self.immich.photo_host = None;
-                let target_id = self.ui.immich.slideshow.target_id.clone();
-                if !target_id.is_empty() && self.video_cast_is_active(&target_id) {
-                    self.video_cast_command(
-                        &target_id,
-                        &reborn_core::video_cast::TransportCommand::Stop,
-                    );
-                }
+                self.immich_stop_slideshow();
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn immich_stop_slideshow(&mut self) {
+        self.ui.immich.slideshow.active = false;
+        self.immich.slide_gen += 1;
+        self.immich.photo_host = None;
+        let target_id = self.ui.immich.slideshow.target_id.clone();
+        if !target_id.is_empty() && self.video_cast_is_active(&target_id) {
+            self.video_cast_command(&target_id, &reborn_core::video_cast::TransportCommand::Stop);
+        }
     }
 
     fn cast_current_slide(&mut self) {

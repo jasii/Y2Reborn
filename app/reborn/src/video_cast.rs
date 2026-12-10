@@ -297,6 +297,15 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
     }
 }
 
+/// Which app is claiming the single active cast slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CastOwner {
+    Music,
+    Jellyfin,
+    Plex,
+    Immich,
+}
+
 impl Runtime {
     /// Discovered Chromecast devices formatted as `CastTarget`s (`cc:<id>`).
     pub(crate) fn chromecast_cast_targets(&self) -> Vec<CastTarget> {
@@ -329,6 +338,69 @@ impl Runtime {
                 supports_volume: false,
             })
             .collect()
+    }
+
+    /// Enforce single-active-cast across apps: stop any cast owned by a different app
+    /// before starting a new cast (or when returning Music to This Player).
+    pub(crate) fn stop_other_casts(&mut self, owner: CastOwner) {
+        if owner != CastOwner::Music
+            && !matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer)
+        {
+            let resume = self.cast_stop();
+            if let Err(error) = self.airplay_leave() {
+                self.fail("cast", error);
+            }
+            self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
+            if let Some(resume) = resume {
+                self.cast_resume_local(crate::cast_play::Resume {
+                    position_ms: resume.position_ms,
+                    playing: false,
+                });
+            }
+        }
+        if owner != CastOwner::Immich && self.ui.immich.slideshow.active {
+            self.immich_stop_slideshow();
+        }
+        if owner != CastOwner::Jellyfin && self.ui.jf.remote.active {
+            let tid = self.ui.jf.remote.target_id.clone();
+            self.ui.jf.remote.active = false;
+            if tid.starts_with("cc:") || tid.starts_with("ap:") {
+                self.video_cast_command(&tid, &TransportCommand::Stop);
+            } else {
+                self.jellyfin_stop_remote(&tid);
+            }
+        }
+        if owner != CastOwner::Plex && self.ui.plex.remote.active {
+            let tid = self.ui.plex.remote.target_id.clone();
+            self.ui.plex.remote.active = false;
+            if tid.starts_with("cc:") || tid.starts_with("ap:") {
+                self.video_cast_command(&tid, &TransportCommand::Stop);
+            } else {
+                self.plex_stop_remote(&tid);
+            }
+        }
+        if self.ui.cast_video.active {
+            let same_video = matches!(
+                (owner, self.ui.cast_video.service),
+                (
+                    CastOwner::Jellyfin,
+                    reborn_core::video_player::VideoService::Jellyfin
+                ) | (
+                    CastOwner::Plex,
+                    reborn_core::video_player::VideoService::Plex
+                )
+            );
+            if !same_video {
+                let tid = self.ui.cast_video.target_id.clone();
+                self.ui.cast_video.active = false;
+                self.video_cast_command(&tid, &TransportCommand::Stop);
+            }
+        }
+        if owner == CastOwner::Music {
+            if let Some(tid) = self.video_cast.active_target.clone() {
+                self.video_cast_command(&tid, &TransportCommand::Stop);
+            }
+        }
     }
 
     /// Start casting a Jellyfin or Plex video URL to a discovered Chromecast (`cc:<id>`).

@@ -127,9 +127,9 @@ fn a_saved_home_order_keeps_its_order_when_navidrome_arrives() {
         .collect();
     assert_eq!(without, before, "every other place stays where it was");
     assert_eq!(
-        after[after.len() - 2],
+        after[after.len() - 3],
         NAVIDROME_PLACE,
-        "before Settings, last of the places"
+        "after saved places, in HOME_PLACES order before Settings"
     );
     assert!(settings.home_hidden.is_empty(), "nothing is hidden by it");
 }

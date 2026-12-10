@@ -368,15 +368,21 @@ impl Ui {
                 }
                 Effect::None
             }
-            "cast_set:this" => Effect::SetCastTarget(reborn_core::CastTarget::ThisPlayer),
+            "cast_set:this" => {
+                self.sync_cast_target(None);
+                Effect::SetCastTarget(reborn_core::CastTarget::ThisPlayer)
+            }
             k if k.starts_with("cast_set:") => {
                 let id = &k["cast_set:".len()..];
-                let entry = self
+                let device = self
                     .cast
                     .devices
                     .iter()
-                    .find(|e| e.found && e.device.id == id)?;
-                Effect::SetCastTarget(reborn_core::CastTarget::of(entry.device.clone()))
+                    .find(|e| e.found && e.device.id == id)?
+                    .device
+                    .clone();
+                self.sync_cast_target(Some(&device));
+                Effect::SetCastTarget(reborn_core::CastTarget::of(device))
             }
             "output_set:wired" => Effect::Output(AudioOutput::Wired),
             k if k.starts_with("output_set:") => Effect::BluetoothDevice {
@@ -925,6 +931,36 @@ impl Ui {
             _ => Effect::None,
         }
     }
+
+    /// Keep the per-app cast target selectors (Jellyfin, Plex, Immich) aligned with the
+    /// unified Cast screen selection (`None` for "This Player").
+    pub fn sync_cast_target(&mut self, device: Option<&reborn_core::CastDevice>) {
+        let target = device.map(|dev| {
+            let (prefix, kind, supports_volume) = match dev.kind {
+                reborn_core::CastKind::Chromecast => (
+                    "cc:",
+                    reborn_core::video_cast::CastTargetKind::Chromecast,
+                    true,
+                ),
+                reborn_core::CastKind::AirPlay1 | reborn_core::CastKind::AirPlay2 => (
+                    "ap:",
+                    reborn_core::video_cast::CastTargetKind::AirPlay,
+                    false,
+                ),
+            };
+            reborn_core::video_cast::CastTarget {
+                id: format!("{prefix}{}", dev.id),
+                name: dev.name.clone(),
+                client: dev.kind.label().to_owned(),
+                kind,
+                supports_volume,
+            }
+        });
+        self.jf.target = target.clone();
+        self.plex.target = target.clone();
+        self.immich.target = target;
+        self.immich.target_chosen = true;
+    }
 }
 
 #[cfg(test)]
@@ -1021,5 +1057,67 @@ mod service_setup_tests {
             .iter()
             .any(|r| r.key == "svc_hdr_del:immich\u{1f}CF-Access"));
         assert!(hdr_page.rows.iter().any(|r| r.key == "svc_hdr_add:immich"));
+    }
+}
+
+#[cfg(test)]
+mod unified_cast_tests {
+    use super::*;
+    use reborn_core::{CastDevice, CastKind, CastTarget};
+
+    #[test]
+    fn home_cast_row_opens_cast_screen_and_cast_set_syncs_app_targets() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::Home,
+            ..Default::default()
+        };
+
+        let home = crate::pages::page(&ui, &m, &[]);
+        assert!(home.rows.iter().any(|r| r.key == "cast"));
+        assert_eq!(crate::route("cast"), Some(Screen::Cast));
+
+        let dev = CastDevice {
+            id: "living-room".into(),
+            name: "Living Room TV".into(),
+            kind: CastKind::Chromecast,
+        };
+        ui.cast.devices = vec![CastEntry {
+            device: dev.clone(),
+            found: true,
+        }];
+        m.screen = Screen::Cast;
+        let eff = ui.setting(&mut m, "cast_set:living-room");
+        assert_eq!(eff, Some(Effect::SetCastTarget(CastTarget::of(dev))));
+        assert_eq!(
+            ui.jf.target.as_ref().map(|t| t.id.as_str()),
+            Some("cc:living-room")
+        );
+        assert_eq!(
+            ui.plex.target.as_ref().map(|t| t.id.as_str()),
+            Some("cc:living-room")
+        );
+        assert_eq!(
+            ui.immich.target.as_ref().map(|t| t.id.as_str()),
+            Some("cc:living-room")
+        );
+        assert!(ui.immich.target_chosen);
+
+        ui.cast_video.active = true;
+        ui.cast_video.service = reborn_core::video_player::VideoService::Plex;
+        ui.cast_video.target_name = "Living Room TV".into();
+        let cast_page = crate::pages::page(&ui, &m, &[]);
+        let stop_row = cast_page
+            .rows
+            .iter()
+            .find(|r| r.key == "cast_stop_video")
+            .expect("Stop Casting row should appear when cast_video is active");
+        assert_eq!(stop_row.secondary, "Plex · Living Room TV");
+
+        let eff = ui.setting(&mut m, "cast_set:this");
+        assert_eq!(eff, Some(Effect::SetCastTarget(CastTarget::ThisPlayer)));
+        assert!(ui.jf.target.is_none());
+        assert!(ui.plex.target.is_none());
+        assert!(ui.immich.target.is_none());
     }
 }

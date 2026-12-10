@@ -408,6 +408,8 @@ impl Runtime {
             }
         }
         // Whatever played on a receiver before ends there; the music moves with the target.
+        self.ui.sync_cast_target(target.device());
+        self.stop_other_casts(crate::video_cast::CastOwner::Music);
         let chromecast = match &target {
             CastTarget::Chromecast(device) => Some(device.clone()),
             CastTarget::ThisPlayer | CastTarget::AirPlay1(_) | CastTarget::AirPlay2(_) => None,
