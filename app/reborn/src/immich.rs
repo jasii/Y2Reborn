@@ -215,7 +215,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                                 .map_err(|e| e.to_string())
                         })
                 };
-                let decoded = path.and_then(|p| reborn_media::decode_image(&p, 480, 360));
+                let decoded = path.and_then(|p| reborn_media::decode_photo(&p, 480, 360));
                 Reply::LocalPhotoReady { asset_id, decoded }
             }
             Job::FetchVideo {
@@ -269,6 +269,9 @@ fn shuffle_assets(assets: &mut [ImmichAsset]) {
     }
 }
 
+/// Grid thumbnails fetched at once.
+const MAX_THUMBS_IN_FLIGHT: usize = 4;
+
 /// The file holds a WebP picture (whatever its name says).
 fn is_webp(path: &Path) -> bool {
     use std::io::Read as _;
@@ -303,7 +306,12 @@ impl Immich {
             // Saved as .jpg by an earlier build: give it its real name.
             return std::fs::rename(&dest, &webp).is_ok().then_some(webp);
         }
-        if !online || self.thumbs_fetching.contains(&thumb) {
+        // The grid asks while scrolling: keep few in flight so tiles scrolled past are not
+        // fetched and the ones on screen are never stuck behind a queue of them.
+        if !online
+            || self.thumbs_fetching.contains(&thumb)
+            || self.thumbs_fetching.len() >= MAX_THUMBS_IN_FLIGHT
+        {
             return None;
         }
         let client = self.client.clone()?;

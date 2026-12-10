@@ -96,6 +96,8 @@ struct State {
     silent: bool,
     finished: bool,
     hold_launch: bool,
+    /// Launches that restarted a running app: each one starts a new session.
+    relaunches: u32,
 }
 
 impl Fake {
@@ -177,7 +179,8 @@ fn media_status(state: &State, player: &str, with_media: bool, request: u64) -> 
 
 fn receiver_status(state: &State, request: u64) -> Value {
     let apps = if state.app {
-        json!([{"appId": "CC1AD845", "transportId": "web-1", "sessionId": "sess-1"}])
+        let session = format!("sess-{}", state.relaunches + 1);
+        json!([{"appId": "CC1AD845", "transportId": "web-1", "sessionId": session}])
     } else {
         json!([])
     };
@@ -313,6 +316,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
         }
         (msg::NS_RECEIVER, "LAUNCH") if state.hold_launch => true,
         (msg::NS_RECEIVER, "LAUNCH") => {
+            // Like a real receiver, launching the running app restarts it.
+            if state.app {
+                state.relaunches += 1;
+            }
             state.app = true;
             reply(stream, msg::RECEIVER, ns, receiver_status(state, request))
         }
@@ -708,6 +715,18 @@ fn a_running_media_receiver_is_joined_without_a_launch() {
     }
     h.send(load(item(1, "one"), None, 0));
     h.until(is_playing(1));
+    assert!(h.fake.got("LAUNCH").is_empty());
+}
+
+#[test]
+fn a_load_sent_right_after_connecting_joins_the_running_receiver() {
+    let h = Harness::start_with(Timing::default(), true);
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    assert!(
+        h.none_within(Duration::from_millis(300), |e| matches!(e, Event::Lost(_))),
+        "the load relaunched the receiver and lost the session it joined"
+    );
     assert!(h.fake.got("LAUNCH").is_empty());
 }
 
