@@ -2124,9 +2124,11 @@ impl MainLoop {
         if self.workload_tick.elapsed() >= Duration::from_secs(1) {
             self.workload_tick = Instant::now();
             // Not inside the `||`: the guard has to see every count.
-            let xrun_heavy = self
-                .xrun_guard
-                .heavy(self.log.metric("audio_xruns"), Instant::now());
+            let xrun_heavy = self.xrun_guard.heavy(
+                self.log.metric("audio_xruns"),
+                self.log.metric("playback_tracks_started"),
+                Instant::now(),
+            );
             rt.playback_hints
                 .publish(reborn_platform::workload::playback_class(
                     matches!(
