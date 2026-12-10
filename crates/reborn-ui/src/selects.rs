@@ -112,6 +112,53 @@ impl Ui {
         }
     }
 
+    /// The Immich Slide Duration slider (`Modal::SlideDuration`): the wheel moves a draft in 1 s
+    /// steps, Select applies it to the slideshow, Back discards it.
+    pub(crate) fn slide_duration_input(
+        &mut self,
+        m: &mut AppModel,
+        action: Action,
+    ) -> Option<Effect> {
+        if m.navigation.modal != Some(Modal::SlideDuration) {
+            self.slide_draft = None;
+            return None;
+        }
+        let current = self.slide_draft.unwrap_or_else(|| {
+            self.immich_slide_secs().clamp(
+                u64::from(crate::immich::SLIDE_MIN_SECS),
+                u64::from(crate::immich::SLIDE_MAX_SECS),
+            ) as u16
+        });
+        match range_slider_input(
+            action,
+            current,
+            crate::immich::SLIDE_MIN_SECS,
+            crate::immich::SLIDE_MAX_SECS,
+            1,
+        ) {
+            RangeAction::Value(secs) => {
+                self.slide_draft = Some(secs);
+                Some(Effect::None)
+            }
+            RangeAction::Commit => {
+                let secs = self.slide_draft.take().unwrap_or(current);
+                self.immich.slideshow.interval_secs = u64::from(secs);
+                Self::close_modal(m);
+                Some(Effect::None)
+            }
+            RangeAction::Cancel => {
+                self.slide_draft = None;
+                Self::close_modal(m);
+                Some(Effect::None)
+            }
+            RangeAction::Other => {
+                self.slide_draft = None;
+                Self::close_modal(m);
+                None
+            }
+        }
+    }
+
     pub(crate) fn radio_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         let list = |m: &mut AppModel, ui: &mut Self, title: &str, request: RadioRequest| {
             ui.radio.title = title.into();

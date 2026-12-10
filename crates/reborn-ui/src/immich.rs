@@ -10,6 +10,10 @@ use std::collections::HashMap;
 
 pub const COVER_PREFIX: &str = "immich:";
 
+/// The Slide Duration slider's range, in seconds (1 s steps).
+pub const SLIDE_MIN_SECS: u16 = 2;
+pub const SLIDE_MAX_SECS: u16 = 60;
+
 /// The thumbnail key and address for an Immich asset (`immich:<asset_id>`).
 pub fn cover_address(asset_id: &str) -> (u64, String) {
     let address = format!("{COVER_PREFIX}{asset_id}");
@@ -281,15 +285,11 @@ impl Ui {
                 return Effect::Immich(ImmichRequest::SlideshowStop);
             }
             "im_ss_interval" => {
-                const DURATIONS: [u64; 7] = [2, 3, 5, 10, 15, 20, 30];
-                let cur = self.immich_slide_secs();
-                let next = DURATIONS
-                    .iter()
-                    .copied()
-                    .find(|&s| s > cur)
-                    .unwrap_or(DURATIONS[0]);
-                self.immich.slideshow.interval_secs = next;
-                self.flash(format!("Slide duration: {next}s"));
+                let secs = self
+                    .immich_slide_secs()
+                    .clamp(u64::from(SLIDE_MIN_SECS), u64::from(SLIDE_MAX_SECS));
+                self.slide_draft = Some(secs as u16);
+                Self::open_modal(m, reborn_core::Modal::SlideDuration);
                 return Effect::None;
             }
             "im_target_clear" => {
@@ -684,12 +684,27 @@ mod tests {
             .expect("Slide Duration on ImmichRoot");
         assert_eq!(dur.secondary, "10s");
 
+        // Select opens the slider; the wheel moves a draft; Select applies, Back discards.
         ui.immich_select(&mut m, "im_ss_interval");
-        assert_eq!(ui.immich_slide_secs(), 15);
-        for expected in [20, 30, 2, 3, 5, 10] {
+        assert_eq!(m.navigation.modal, Some(reborn_core::Modal::SlideDuration));
+        ui.action(&mut m, &[], Action::WheelClockwise(1));
+        ui.action(&mut m, &[], Action::WheelClockwise(1));
+        assert_eq!(ui.immich_slide_secs(), 10, "draft only until Select");
+        ui.action(&mut m, &[], Action::Select);
+        assert!(m.navigation.modal.is_none());
+        assert_eq!(ui.immich_slide_secs(), 12);
+        ui.immich_select(&mut m, "im_ss_interval");
+        ui.action(&mut m, &[], Action::WheelCounterClockwise(1));
+        ui.action(&mut m, &[], Action::Back);
+        assert!(m.navigation.modal.is_none());
+        assert_eq!(ui.immich_slide_secs(), 12, "Back discards");
+        for _ in 0..100 {
             ui.immich_select(&mut m, "im_ss_interval");
-            assert_eq!(ui.immich_slide_secs(), expected);
+            ui.action(&mut m, &[], Action::WheelCounterClockwise(1));
+            ui.action(&mut m, &[], Action::Select);
         }
+        assert_eq!(ui.immich_slide_secs(), u64::from(SLIDE_MIN_SECS));
+        ui.immich.slideshow.interval_secs = 10;
 
         // Long press during slideshow opens context menu with Pause, Slide Duration, Stop.
         m.screen = Screen::ImmichViewer;
@@ -704,12 +719,17 @@ mod tests {
             .collect();
         assert_eq!(keys, ["im_ss_pause", "im_ss_interval", "im_ss_stop"]);
 
-        // Adjusting Slide Duration keeps the menu open; Stop Casting closes and stops.
+        // Slide Duration opens the slider over the slideshow; Select applies and closes it.
         m.navigation.modal_focus = 1;
         ui.action(&mut m, &[], Action::Select);
-        assert_eq!(ui.immich_slide_secs(), 15);
-        assert_eq!(m.navigation.modal, Some(reborn_core::Modal::ContextMenu));
+        assert_eq!(m.navigation.modal, Some(reborn_core::Modal::SlideDuration));
+        ui.action(&mut m, &[], Action::WheelClockwise(1));
+        ui.action(&mut m, &[], Action::Select);
+        assert_eq!(ui.immich_slide_secs(), 11);
+        assert!(m.navigation.modal.is_none());
 
+        // Stop Casting closes the menu and stops.
+        ui.action(&mut m, &[], Action::ContextMenu);
         m.navigation.modal_focus = 2;
         assert_eq!(
             ui.action(&mut m, &[], Action::Select),

@@ -2054,6 +2054,67 @@ int rb_media_image_file(const char *path, uint8_t *out, int max_w, int max_h,
   return r;
 }
 
+/* Photos (Immich previews): the whole picture, aspect kept, scaled down to fit
+ * max_w x max_h with Lanczos (never up). JPEG decodes at a reduced resolution
+ * that still covers the target, so a 1440 px preview stays cheap. `out` holds
+ * max_w * max_h * 4 bytes of straight-alpha RGBA; *w and *h receive the size. */
+int rb_media_photo_file(const char *path, uint8_t *out, int max_w, int max_h,
+                        int *w, int *h) {
+  if (!path || !out || !w || !h || max_w < 1 || max_h < 1 || max_w > 2048 || max_h > 2048)
+    return AVERROR(EINVAL);
+  AVPacket *packet = NULL;
+  enum AVCodecID id;
+  int r = read_image_file(path, &packet, &id);
+  if (r < 0)
+    return r;
+  const AVCodec *codec = avcodec_find_decoder(id);
+  AVCodecContext *ctx = avcodec_alloc_context3(codec);
+  AVFrame *frame = av_frame_alloc();
+  if (!ctx || !frame) r = AVERROR(ENOMEM);
+  if (r >= 0) {
+    /* Same bounds as covers: JPEG up to 16 MP (decoded reduced), others 4 MP. */
+    ctx->max_pixels = id == AV_CODEC_ID_MJPEG ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
+    ctx->thread_count = 1;
+    if (id == AV_CODEC_ID_MJPEG)
+      ctx->lowres = artwork_lowres(codec, packet, max_w > max_h ? max_w : max_h);
+    r = avcodec_open2(ctx, codec, NULL);
+  }
+  if (r >= 0) r = avcodec_send_packet(ctx, packet);
+  if (r >= 0) r = avcodec_receive_frame(ctx, frame);
+  if (r >= 0 && (frame->width < 1 || frame->height < 1)) r = AVERROR_INVALIDDATA;
+  if (r >= 0) {
+    int dw = frame->width, dh = frame->height;
+    if (dw > max_w || dh > max_h) {
+      if ((int64_t)dw * max_h >= (int64_t)dh * max_w) {
+        dh = (int)(((int64_t)dh * max_w + dw / 2) / dw);
+        dw = max_w;
+      } else {
+        dw = (int)(((int64_t)dw * max_h + dh / 2) / dh);
+        dh = max_h;
+      }
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    struct SwsContext *scale = art_scaler(frame, dw, dh);
+    if (!scale) r = AVERROR(ENOMEM);
+    else {
+      uint8_t *dest[] = {out}; int stride[] = {dw * 4};
+      r = sws_scale(scale, (const uint8_t *const *)frame->data, frame->linesize,
+          0, frame->height, dest, stride);
+      sws_freeContext(scale);
+    }
+    if (r >= 0) {
+      *w = dw;
+      *h = dh;
+      r = 0;
+    }
+  }
+  avcodec_free_context(&ctx);
+  av_frame_free(&frame);
+  av_packet_free(&packet);
+  return r;
+}
+
 static int json_append(char *out, int size, int *used, const char *fmt, ...) {
   if (*used >= size)
     return AVERROR(ENOSPC);

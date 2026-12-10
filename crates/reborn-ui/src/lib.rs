@@ -739,6 +739,8 @@ pub struct Ui {
     pub(crate) adjusting_fast: Option<fast_scrolling::Slider>,
     /// Draft audiobook playback speed (in percent, 50..=200) while `Modal::BookSpeed` is open.
     pub(crate) speed_draft: Option<u16>,
+    /// Draft Immich slide duration (seconds) while `Modal::SlideDuration` is open.
+    pub(crate) slide_draft: Option<u16>,
     /// A Home place carried in Customize > Home Menu (Y2Reborn #53).
     pub(crate) home_moving: Option<reorder::Carry>,
     /// The full-screen keyboard, while it is open.

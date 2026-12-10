@@ -754,7 +754,7 @@ fn modal(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
             components::action_sheet(c, &title, &subtitle, &sheet, focus);
         }
         // Their own overlays (`views_quick`), drawn with the other overlays.
-        Some(Modal::QuickMenu | Modal::BookSpeed) => {}
+        Some(Modal::QuickMenu | Modal::BookSpeed | Modal::SlideDuration) => {}
         _ => components::action_sheet(c, &title, &body, &sheet, focus),
     }
 }

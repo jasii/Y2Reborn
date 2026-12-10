@@ -17,6 +17,8 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// A song that finished with another one queued must have started the next by now.
 const ADVANCE_TIMEOUT: Duration = Duration::from_secs(8);
+/// A load waits this long for the receiver's first status before launching blind.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
 
 /// The heartbeat and the polling, shortened by the tests.
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +102,10 @@ pub struct Session {
     app: Option<App>,
     /// A LAUNCH is out.
     launching: Option<Launch>,
+    /// When the connection opened, until the receiver's first status says which apps run:
+    /// a LAUNCH before then restarts a Default Media Receiver that is already running and
+    /// closes the session just joined.
+    status_pending: Option<Instant>,
     load_waiting: Option<Load>,
     media_session: Option<i64>,
     /// What the receiver plays, the current song first.
@@ -140,6 +146,7 @@ impl Session {
             missed: 0,
             app: None,
             launching: None,
+            status_pending: Some(Instant::now()),
             load_waiting: None,
             media_session: None,
             queue: VecDeque::new(),
@@ -218,15 +225,24 @@ impl Session {
             return self.send_load(&load);
         }
         self.load_waiting = Some(load);
-        if self.launching.is_none() {
-            let request = self.next_request();
-            let launch = msg::launch(request, msg::DEFAULT_MEDIA_RECEIVER);
-            self.send(msg::NS_RECEIVER, msg::RECEIVER, launch)?;
-            self.launching = Some(Launch {
-                since: Instant::now(),
-                request,
-            });
+        if self.status_pending.is_none() {
+            self.launch()?;
         }
+        Ok(())
+    }
+
+    /// Start the Default Media Receiver for the load that waits, unless a launch is out.
+    fn launch(&mut self) -> Result<(), Loss> {
+        if self.launching.is_some() || self.load_waiting.is_none() {
+            return Ok(());
+        }
+        let request = self.next_request();
+        let launch = msg::launch(request, msg::DEFAULT_MEDIA_RECEIVER);
+        self.send(msg::NS_RECEIVER, msg::RECEIVER, launch)?;
+        self.launching = Some(Launch {
+            since: Instant::now(),
+            request,
+        });
         Ok(())
     }
 
@@ -518,6 +534,13 @@ impl Session {
                 self.send_app(msg::NS_MEDIA, msg::get_status(request))?;
             }
         }
+        if self
+            .status_pending
+            .is_some_and(|since| now.saturating_duration_since(since) >= STATUS_WAIT)
+        {
+            self.status_pending = None;
+            self.launch()?;
+        }
         if self.launching.is_some_and(|launch| {
             now.saturating_duration_since(launch.since) >= self.timing.launch_timeout
         }) {
@@ -602,6 +625,7 @@ impl Session {
                     .applications
                     .iter()
                     .find(|a| a.app_id == msg::DEFAULT_MEDIA_RECEIVER);
+                let first = self.status_pending.take().is_some();
                 match (&self.app, ours) {
                     // Our launch answered, or the Default Media Receiver was already running
                     // (a launch of ours raced with it, or someone started it): join it.
@@ -623,6 +647,8 @@ impl Session {
                     }
                     (Some(app), Some(found)) if app.session == found.session_id => Ok(()),
                     (Some(_), _) => Err(Loss::AppClosed),
+                    // Nothing to join: a load that waited for this status launches now.
+                    (None, None) if first => self.launch(),
                     (None, _) => Ok(()),
                 }
             }

@@ -1170,6 +1170,8 @@ pub enum Modal {
     SleepTimer,
     /// Playback speed slider for the playing audiobook (0.5×–2× in 0.05× steps).
     BookSpeed,
+    /// Seconds per slide for an Immich slideshow (2–60 s in 1 s steps).
+    SlideDuration,
     Confirm(ConfirmAction),
     /// "Add to Playlist": the playlists, the last used first, and New.
     PlaylistPicker,

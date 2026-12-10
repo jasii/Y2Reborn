@@ -59,7 +59,7 @@ pub(crate) fn sheet_modal(m: &AppModel) -> bool {
     m.navigation.modal.is_some()
         && !matches!(
             m.navigation.modal,
-            Some(Modal::QuickMenu | Modal::BookSpeed)
+            Some(Modal::QuickMenu | Modal::BookSpeed | Modal::SlideDuration)
         )
 }
 
@@ -71,46 +71,37 @@ pub(crate) fn overlay(c: &mut Canvas, ui: &Ui, m: &AppModel) {
     }
 }
 
-/// The audiobook playback speed slider sheet (`0.5×–2×`, reusing `components::slider`).
-fn draw_book_speed(c: &mut Canvas, ui: &Ui, m: &AppModel) {
-    let pct = ui
-        .speed_draft
-        .or_else(|| {
-            m.book_part()
-                .map(|(b, _)| reborn_core::books::speed_percent(b.speed))
-        })
-        .unwrap_or(100);
+/// A wheel slider sheet at the foot of the screen: title, value, track, three tick labels
+/// (fraction along the track, text) and the hint.
+struct SliderSheet<'a> {
+    title: &'a str,
+    label: &'a str,
+    value: f32,
+    ticks: [(f32, &'a str); 3],
+}
+
+fn draw_slider_sheet(c: &mut Canvas, ui: &Ui, sheet: &SliderSheet) {
     crate::components::scrim(c, false);
     let (x, w, h) = (8., WIDTH - 16., 128.);
     let y = HEIGHT - h - 8.;
     c.rrect(x, y, w, h, 18., color::SHEET);
     c.rrect_outline(x, y, w, h, 18., 1., color::GLASS);
-    c.text_mid(
-        x + 20.,
-        y + 24.,
-        240.,
-        "Playback Speed",
-        Face::S15,
-        color::TEXT,
-    );
-    let label = format!("{}×", crate::speed_label(f32::from(pct) / 100.));
-    c.text_mid_right(x + w - 20., y + 24., &label, Face::S15, ui.accent());
-    let min = f32::from(reborn_core::books::MIN_SPEED_PERCENT);
-    let max = f32::from(reborn_core::books::MAX_SPEED_PERCENT);
-    let value = ((f32::from(pct) - min) / (max - min)).clamp(0., 1.);
+    c.text_mid(x + 20., y + 24., 240., sheet.title, Face::S15, color::TEXT);
+    c.text_mid_right(x + w - 20., y + 24., sheet.label, Face::S15, ui.accent());
     let (track_x, track_w, track_cy) = (x + 20., w - 40., y + 62.);
+    let value = sheet.value.clamp(0., 1.);
     crate::components::slider(c, track_x, track_cy, track_w, value, ui.accent(), true);
     let ticks_y = y + 84.;
-    c.text_mid(track_x, ticks_y, 40., "0.5×", Face::R11, color::MUTED);
-    let one_x = track_x + track_w * ((100. - min) / (max - min));
+    let [(_, first), (mid_at, mid), (_, last)] = sheet.ticks;
+    c.text_mid(track_x, ticks_y, 40., first, Face::R11, color::MUTED);
     c.text_center(
-        one_x,
+        track_x + track_w * mid_at,
         ticks_y + Face::R11.mid_offset(),
-        "1×",
+        mid,
         Face::R11,
         color::MUTED,
     );
-    c.text_mid_right(track_x + track_w, ticks_y, "2×", Face::R11, color::MUTED);
+    c.text_mid_right(track_x + track_w, ticks_y, last, Face::R11, color::MUTED);
     c.text_mid(
         x + 20.,
         y + 108.,
@@ -121,11 +112,60 @@ fn draw_book_speed(c: &mut Canvas, ui: &Ui, m: &AppModel) {
     );
 }
 
+/// The audiobook playback speed slider sheet (`0.5×–2×`, reusing `components::slider`).
+fn draw_book_speed(c: &mut Canvas, ui: &Ui, m: &AppModel) {
+    let pct = ui
+        .speed_draft
+        .or_else(|| {
+            m.book_part()
+                .map(|(b, _)| reborn_core::books::speed_percent(b.speed))
+        })
+        .unwrap_or(100);
+    let label = format!("{}×", crate::speed_label(f32::from(pct) / 100.));
+    let min = f32::from(reborn_core::books::MIN_SPEED_PERCENT);
+    let max = f32::from(reborn_core::books::MAX_SPEED_PERCENT);
+    let sheet = SliderSheet {
+        title: "Playback Speed",
+        label: &label,
+        value: (f32::from(pct) - min) / (max - min),
+        ticks: [(0., "0.5×"), ((100. - min) / (max - min), "1×"), (1., "2×")],
+    };
+    draw_slider_sheet(c, ui, &sheet);
+}
+
+/// The Immich Slide Duration slider sheet (2–60 s).
+fn draw_slide_duration(c: &mut Canvas, ui: &Ui) {
+    use crate::immich::{SLIDE_MAX_SECS, SLIDE_MIN_SECS};
+    let secs = ui
+        .slide_draft
+        .unwrap_or_else(|| ui.immich_slide_secs() as u16);
+    let label = format!("{secs}s");
+    let (min, max) = (f32::from(SLIDE_MIN_SECS), f32::from(SLIDE_MAX_SECS));
+    let min_tick = format!("{SLIDE_MIN_SECS}s");
+    let max_tick = format!("{SLIDE_MAX_SECS}s");
+    let sheet = SliderSheet {
+        title: "Slide Duration",
+        label: &label,
+        value: (f32::from(secs) - min) / (max - min),
+        ticks: [
+            (0., &min_tick),
+            ((30. - min) / (max - min), "30s"),
+            (1., &max_tick),
+        ],
+    };
+    draw_slider_sheet(c, ui, &sheet);
+}
+
 /// The panel while the Quick Menu is open, and as it fades out after closing.
 pub(crate) fn draw(c: &mut Canvas, ui: &Ui, m: &AppModel) {
     if m.navigation.modal == Some(Modal::BookSpeed) {
         ui.motion.reset("quick.open", 0.);
         draw_book_speed(c, ui, m);
+        return;
+    }
+    if m.navigation.modal == Some(Modal::SlideDuration) {
+        ui.motion.reset("quick.open", 0.);
+        draw_slide_duration(c, ui);
         return;
     }
     let open = m.navigation.modal == Some(Modal::QuickMenu);

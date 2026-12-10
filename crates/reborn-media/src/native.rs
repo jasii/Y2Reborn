@@ -177,6 +177,8 @@ struct MediaApi {
     logo_file: MediaArtworkFile,
     lyrics_file: MediaArtworkFile,
     image_file: MediaImageFile,
+    /// Absent from an older membrane: photos then fall back to `image_file`.
+    photo_file: Option<MediaImageFile>,
     convert: MediaConvert,
     crossfade: MediaCrossfade,
 }
@@ -239,6 +241,7 @@ impl MediaApi {
                     logo_file: symbol(handle, b"rb_media_logo_file\0")?,
                     lyrics_file: symbol(handle, b"rb_media_lyrics_file\0")?,
                     image_file: symbol(handle, b"rb_media_image_file\0")?,
+                    photo_file: symbol(handle, b"rb_media_photo_file\0").ok(),
                     convert: symbol(handle, b"rb_media_convert\0")?,
                     crossfade: symbol(handle, b"rb_media_crossfade\0")?,
                 })
@@ -1097,17 +1100,36 @@ pub fn logo_image(path: &Path, side: u32) -> Result<Vec<u8>, String> {
 /// A skin picture (JPEG, PNG or WebP) at its own size as straight-alpha RGBA:
 /// `(width, height, pixels)`. Pictures larger than `max_w` x `max_h` are refused.
 pub fn decode_image(path: &Path, max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_with(path, max_w, max_h, |api| api.image_file)
+}
+
+/// A photo scaled down (aspect kept, never up) to fit `max_w` x `max_h`, as straight RGBA.
+/// Unlike [`decode_image`], a larger picture is resized, not refused (an older membrane without
+/// `rb_media_photo_file` falls back to `decode_image`).
+pub fn decode_photo(path: &Path, max_w: u32, max_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_with(path, max_w, max_h, |api| {
+        api.photo_file.unwrap_or(api.image_file)
+    })
+}
+
+fn decode_with(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    pick: fn(&MediaApi) -> MediaImageFile,
+) -> Result<(u32, u32, Vec<u8>), String> {
     use std::os::unix::ffi::OsStrExt;
     if max_w == 0 || max_h == 0 || max_w > 2048 || max_h > 2048 {
         return Err("image bounds".into());
     }
     let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| "NUL in path")?;
     let api = api()?;
+    let decode = pick(api);
     let mut b = vec![0; max_w as usize * max_h as usize * 4];
     let (mut w, mut h) = (0, 0);
     // SAFETY: C receives a valid local path, max_w*max_h*4 writable bytes and two out-ints.
     let r = unsafe {
-        (api.image_file)(
+        decode(
             name.as_ptr(),
             b.as_mut_ptr(),
             max_w as c_int,

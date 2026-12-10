@@ -52,7 +52,7 @@ impl Ui {
                     None => Effect::None,
                 }
             }
-            Some(Modal::BookSpeed) => Effect::None,
+            Some(Modal::BookSpeed | Modal::SlideDuration) => Effect::None,
             Some(Modal::DateField(field)) => {
                 Self::close_modal(m);
                 if let Some(n) = key.strip_prefix("date_value:").and_then(|s| s.parse().ok()) {

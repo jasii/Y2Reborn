@@ -44,7 +44,12 @@ impl Ui {
             );
         }
         // The speed slider has no rows: it is a value the wheel moves (PR #198).
-        if m.navigation.modal.is_some() && m.navigation.modal != Some(Modal::BookSpeed) {
+        if m.navigation.modal.is_some()
+            && !matches!(
+                m.navigation.modal,
+                Some(Modal::BookSpeed | Modal::SlideDuration)
+            )
+        {
             let rows = self.modal_rows(m, tracks);
             if rows.is_empty() {
                 m.navigation.modal = None;

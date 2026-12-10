@@ -578,7 +578,7 @@ impl Ui {
             Some(Modal::EqBand(_)) => (-12..=12)
                 .map(|gain| Item::new(format!("{gain:+} dB"), format!("eq_gain:{gain}")))
                 .collect(),
-            Some(Modal::BookSpeed) => vec![],
+            Some(Modal::BookSpeed | Modal::SlideDuration) => vec![],
             Some(Modal::DateField(field)) => date_time::picker(self, m, field).0,
             Some(Modal::SleepTimer) => {
                 use reborn_core::SleepChoice;
@@ -691,6 +691,10 @@ impl Ui {
             ),
             Some(Modal::BookSpeed) => (
                 "Playback Speed",
+                "Turn the wheel, then Select · Back cancels.",
+            ),
+            Some(Modal::SlideDuration) => (
+                "Slide Duration",
                 "Turn the wheel, then Select · Back cancels.",
             ),
             Some(Modal::Confirm(action)) => confirm_copy(action),
