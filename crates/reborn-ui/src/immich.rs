@@ -324,14 +324,29 @@ impl Ui {
     }
 
     pub(crate) fn immich_viewer_action(&mut self, action: Action) -> Option<Effect> {
+        let on_device = self.immich.slideshow.target_id.is_empty();
         match action {
-            // The wheel moves the focus over Pause, Next, Previous and Stop Casting;
-            // only the skip buttons change the photo.
+            // When casting, the wheel moves focus over Pause/Next/Previous/Stop Casting.
+            // When viewing full-screen on the device itself, wheel/select/d-pad control slides.
             Action::NextTrack => Some(Effect::Immich(ImmichRequest::SlideshowNext)),
             Action::PreviousTrack => Some(Effect::Immich(ImmichRequest::SlideshowPrev)),
             Action::PlayPause => {
                 self.immich.slideshow.paused = !self.immich.slideshow.paused;
                 Some(Effect::Immich(ImmichRequest::SlideshowTogglePause))
+            }
+            Action::Select if on_device => {
+                self.immich.slideshow.paused = !self.immich.slideshow.paused;
+                Some(Effect::Immich(ImmichRequest::SlideshowTogglePause))
+            }
+            Action::WheelClockwise(_) | Action::NavigateRight | Action::NavigateDown
+                if on_device =>
+            {
+                Some(Effect::Immich(ImmichRequest::SlideshowNext))
+            }
+            Action::WheelCounterClockwise(_) | Action::NavigateLeft | Action::NavigateUp
+                if on_device =>
+            {
+                Some(Effect::Immich(ImmichRequest::SlideshowPrev))
             }
             _ => None,
         }

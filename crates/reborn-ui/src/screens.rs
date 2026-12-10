@@ -359,6 +359,7 @@ pub(crate) fn skin_layout<'s>(
         || crate::buttons_page::face(m).is_some()
         || film_playing(m)
         || (m.screen == Screen::NowPlaying && (ui.video_takeover(m) || ui.immich_takeover(m)))
+        || (m.screen == Screen::ImmichViewer && ui.immich.slideshow.target_id.is_empty())
         || m.screen == Screen::MediaInfo
     {
         return None;

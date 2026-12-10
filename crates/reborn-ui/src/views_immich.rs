@@ -7,7 +7,7 @@ use crate::{
     pages,
     screens::screen_title,
     text::{self, Face},
-    theme::{color, WIDTH},
+    theme::{color, HEIGHT, WIDTH},
     views_system, Item, Ui,
 };
 use reborn_core::{AppModel, Screen, Track};
@@ -326,10 +326,54 @@ pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, cx: f32, width: f32) {
 }
 
 pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
-    components::status_bar(c, ui, m, &screen_title(m), true);
     let ss = &ui.immich.slideshow;
     let cur = ss.assets.get(ss.index);
     let title = cur.map_or("Slideshow", |a| a.title.as_str());
+    if ss.target_id.is_empty() {
+        c.rect(0., 0., WIDTH, HEIGHT, 0x000000FF);
+        if ui.video.width > 0 {
+            let (x, y, w, h) = crate::views_videos::frame(ui.video.width, ui.video.height);
+            c.draw.push(reborn_graphics::Quad {
+                tex: reborn_graphics::Tex::Video,
+                ..reborn_graphics::Quad::rect(x, y, w, h, color::TEXT)
+            });
+        } else {
+            cover(
+                c,
+                ui,
+                cur.map(|a| a.id.as_str()),
+                title,
+                (WIDTH - HEIGHT) / 2.,
+                0.,
+                HEIGHT,
+            );
+        }
+        if ss.paused {
+            c.rect(0., HEIGHT - 44., WIDTH, 44., 0x000000B8);
+            c.text_mid(
+                16.,
+                HEIGHT - 22.,
+                WIDTH - 180.,
+                title,
+                Face::S13,
+                color::TEXT,
+            );
+            let pos = if ss.assets.is_empty() {
+                "Paused".to_owned()
+            } else {
+                format!("{} / {} · Paused", ss.index + 1, ss.assets.len())
+            };
+            c.text_right(
+                WIDTH - 16.,
+                HEIGHT - 22. + Face::R13.mid_offset(),
+                &pos,
+                Face::R13,
+                color::MUTED,
+            );
+        }
+        return;
+    }
+    components::status_bar(c, ui, m, &screen_title(m), true);
     let size = 240.;
     components::cover_shadow(c, 12., 46., size);
     cover(c, ui, cur.map(|a| a.id.as_str()), title, 12., 46., size);

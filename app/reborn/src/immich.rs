@@ -31,6 +31,11 @@ enum Job {
         asset_id: String,
         dest: PathBuf,
     },
+    FetchLocalPhoto {
+        client: Client,
+        asset_id: String,
+        dest: PathBuf,
+    },
     FetchVideo {
         client: Client,
         asset_id: String,
@@ -52,6 +57,10 @@ enum Reply {
         thumb: u64,
         ok: bool,
     },
+    LocalPhotoReady {
+        asset_id: String,
+        decoded: Result<(u32, u32, Vec<u8>), String>,
+    },
     VideoReady {
         asset_id: String,
         title: String,
@@ -68,6 +77,8 @@ pub(crate) struct Immich {
     charging_active: bool,
     screensaver_pending_album: Option<String>,
     thumbs_fetching: HashSet<u64>,
+    full_photo_id: Option<String>,
+    full_photo_fetching: Option<String>,
     photo_host: Option<PhotoHost>,
     /// Bumped for every slide request and on stop, so replies for older slides are dropped.
     slide_gen: u64,
@@ -93,6 +104,8 @@ impl Immich {
             charging_active: false,
             screensaver_pending_album: None,
             thumbs_fetching: HashSet::new(),
+            full_photo_id: None,
+            full_photo_fetching: None,
             photo_host: None,
             slide_gen: 0,
         }
@@ -155,6 +168,41 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok()
                 });
                 Reply::ThumbReady { thumb, ok }
+            }
+            Job::FetchLocalPhoto {
+                client,
+                asset_id,
+                dest,
+            } => {
+                let webp = dest.with_extension("webp");
+                let path = if webp.is_file() {
+                    Ok(webp)
+                } else if dest.is_file() {
+                    Ok(dest)
+                } else {
+                    client
+                        .fetch_preview(&asset_id)
+                        .map_err(|e| redact(&e.to_string()))
+                        .and_then(|bytes| {
+                            let actual = if bytes.starts_with(b"RIFF")
+                                && bytes.get(8..12) == Some(b"WEBP")
+                            {
+                                webp
+                            } else {
+                                dest
+                            };
+                            if let Some(parent) = actual.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let tmp = actual.with_extension("tmp");
+                            std::fs::write(&tmp, &bytes)
+                                .and_then(|()| std::fs::rename(&tmp, &actual))
+                                .map(|()| actual)
+                                .map_err(|e| e.to_string())
+                        })
+                };
+                let decoded = path.and_then(|p| reborn_media::decode_image(&p, 480, 360));
+                Reply::LocalPhotoReady { asset_id, decoded }
             }
             Job::FetchVideo {
                 client,
@@ -393,10 +441,49 @@ impl Runtime {
         self.ui.immich.slideshow.active = false;
         self.immich.slide_gen += 1;
         self.immich.photo_host = None;
+        self.immich.full_photo_id = None;
+        self.immich.full_photo_fetching = None;
+        if !self
+            .model
+            .current()
+            .is_some_and(reborn_core::Track::is_video)
+        {
+            self.ui.video = Default::default();
+        }
         let target_id = self.ui.immich.slideshow.target_id.clone();
         if !target_id.is_empty() && self.video_cast_is_active(&target_id) {
             self.video_cast_command(&target_id, &reborn_core::video_cast::TransportCommand::Stop);
         }
+    }
+
+    fn load_local_full_photo(&mut self, asset_id: &str) {
+        if self.immich.full_photo_id.as_deref() == Some(asset_id) && self.ui.video.width > 0 {
+            return;
+        }
+        self.immich.full_photo_id = None;
+        if !self
+            .model
+            .current()
+            .is_some_and(reborn_core::Track::is_video)
+        {
+            self.ui.video = Default::default();
+        }
+        if self.immich.full_photo_fetching.as_deref() == Some(asset_id) {
+            return;
+        }
+        let Some(client) = self.immich.client.clone() else {
+            return;
+        };
+        self.immich.full_photo_fetching = Some(asset_id.to_owned());
+        let dest = self
+            .root
+            .join("cache/immich")
+            .join(format!("full_{asset_id}.jpg"));
+        let _ = self.immich.jobs.send(Job::FetchLocalPhoto {
+            client,
+            asset_id: asset_id.to_owned(),
+            dest,
+        });
     }
 
     fn cast_current_slide(&mut self) {
@@ -405,7 +492,11 @@ impl Runtime {
         let ss = &self.ui.immich.slideshow;
         if let Some(asset) = ss.assets.get(ss.index).cloned() {
             let target_id = ss.target_id.clone();
-            self.cast_immich_asset(&asset.id, &target_id, Some(generation));
+            if target_id.is_empty() {
+                self.load_local_full_photo(&asset.id);
+            } else {
+                self.cast_immich_asset(&asset.id, &target_id, Some(generation));
+            }
         }
     }
 
@@ -533,6 +624,31 @@ impl Runtime {
                     self.immich.thumbs_fetching.remove(&thumb);
                     if ok {
                         self.dirty.mark_render();
+                    }
+                    continue;
+                }
+                Reply::LocalPhotoReady { asset_id, decoded } => {
+                    if self.immich.full_photo_fetching.as_deref() == Some(asset_id.as_str()) {
+                        self.immich.full_photo_fetching = None;
+                    }
+                    let ss = &self.ui.immich.slideshow;
+                    let wanted = ss.active
+                        && ss.target_id.is_empty()
+                        && ss.assets.get(ss.index).is_some_and(|a| a.id == asset_id);
+                    if wanted {
+                        if let Ok((w, h, rgba)) = decoded {
+                            if let Some(renderer) = self.graphics.as_mut() {
+                                if renderer.video(&rgba, w, h).is_ok() {
+                                    self.ui.video = reborn_ui::views_videos::VideoPicture {
+                                        width: w,
+                                        height: h,
+                                        subtitle: String::new(),
+                                    };
+                                    self.immich.full_photo_id = Some(asset_id);
+                                    self.dirty.mark_render();
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -712,8 +828,7 @@ impl Runtime {
         self.immich.last_slide = Instant::now();
         if local {
             reborn_ui::Ui::go(&mut self.model, Screen::ImmichViewer, "");
-        } else {
-            self.cast_current_slide();
         }
+        self.cast_current_slide();
     }
 }
