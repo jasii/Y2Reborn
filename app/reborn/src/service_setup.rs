@@ -33,8 +33,8 @@ enum Job {
 }
 
 enum Reply {
-    SignedIn(NetService, Result<(), String>),
-    Tested(NetService, ProbeOutcome),
+    SignedIn(NetService, Result<(), String>, Option<immich::ApiKeyAccess>),
+    Tested(NetService, ProbeOutcome, Option<immich::ApiKeyAccess>),
 }
 
 pub(crate) struct ServiceSetup {
@@ -69,19 +69,26 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     .and_then(|creds| jellyfin::save_credentials(&root, &creds))
                     .map(|_| ())
                     .map_err(|e| subsonic::redact(&e.to_string()));
-                Reply::SignedIn(NetService::Jellyfin, res)
+                Reply::SignedIn(NetService::Jellyfin, res, None)
             }
             Job::SignInPlex { root, url, token } => {
                 let res = plex::sign_in_manual(&root, &url, &token, "curl")
                     .map(|_| ())
                     .map_err(|e| subsonic::redact(&e.to_string()));
-                Reply::SignedIn(NetService::Plex, res)
+                Reply::SignedIn(NetService::Plex, res, None)
             }
             Job::SignInImmich { root, url, api_key } => {
                 let res = immich::sign_in(&root, &url, &api_key, "curl")
                     .map(|_| ())
                     .map_err(|e| subsonic::redact(&e.to_string()));
-                Reply::SignedIn(NetService::Immich, res)
+                let access = if res.is_ok() {
+                    immich::load_credentials(&root)
+                        .and_then(|c| immich::Client::from_credentials(&c).ok())
+                        .map(|client| client.check_api_key_access())
+                } else {
+                    None
+                };
+                Reply::SignedIn(NetService::Immich, res, access)
             }
             Job::Test {
                 root,
@@ -106,7 +113,14 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                         )
                     },
                 );
-                Reply::Tested(service, outcome)
+                let access = if service == NetService::Immich && outcome.ok {
+                    immich::load_credentials(&root)
+                        .and_then(|c| immich::Client::from_credentials(&c).ok())
+                        .map(|client| client.check_api_key_access())
+                } else {
+                    None
+                };
+                Reply::Tested(service, outcome, access)
             }
         };
         if replies.send(reply).is_err() {
@@ -302,23 +316,40 @@ impl Runtime {
     pub(crate) fn service_setup_tick(&mut self) {
         while let Ok(reply) = self.service_setup.replies.try_recv() {
             match reply {
-                Reply::SignedIn(service, Ok(())) => {
+                Reply::SignedIn(service, Ok(()), access) => {
                     self.reload_net_service(service);
                     self.refresh_net_views();
-                    self.ui.flash(format!("Signed in to {}", service.label()));
+                    if access == Some(immich::ApiKeyAccess::ReadWrite) {
+                        self.ui
+                            .flash("Signed in — API key has write access; use a read-only key");
+                    } else {
+                        self.ui.flash(format!("Signed in to {}", service.label()));
+                    }
                     self.dirty.mark_both();
                 }
-                Reply::SignedIn(service, Err(why)) => {
+                Reply::SignedIn(service, Err(why), _) => {
                     self.ui
                         .flash(format!("{} sign-in failed: {why}", service.label()));
                     self.dirty.mark_render();
                 }
-                Reply::Tested(service, outcome) => {
+                Reply::Tested(service, outcome, access) => {
                     let status = if outcome.ok {
                         let kind = outcome.kind.map_or("ok", endpoints::Kind::as_str);
-                        match outcome.version {
+                        let base = match outcome.version {
                             Some(v) => format!("OK · {kind} (v{v})"),
                             None => format!("OK · {kind}"),
+                        };
+                        match access {
+                            Some(immich::ApiKeyAccess::ReadOnly) => {
+                                format!("{base} · Read-only key")
+                            }
+                            Some(immich::ApiKeyAccess::ReadWrite) => {
+                                self.ui.flash(
+                                    "Immich key has write access — create a read-only API key",
+                                );
+                                format!("{base} · Read/Write (use read-only key)")
+                            }
+                            _ => base,
                         }
                     } else {
                         outcome.error.unwrap_or_else(|| "Failed".into())

@@ -146,7 +146,7 @@ fn active_cast_summary(ui: &Ui, m: &AppModel) -> Option<String> {
             &ui.plex.remote.target_name,
         ));
     }
-    if ui.immich.slideshow.active {
+    if ui.immich.slideshow.active && !ui.immich.slideshow.target_id.is_empty() {
         let what = ui
             .immich
             .slideshow

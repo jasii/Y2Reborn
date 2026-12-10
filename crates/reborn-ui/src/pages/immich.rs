@@ -53,6 +53,11 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
             "im_screensaver_order",
             m.settings.immich_screensaver_order.label(),
         ),
+        row(
+            "Slide Duration",
+            "im_ss_interval",
+            format!("{}s", ui.immich_slide_secs()),
+        ),
     ];
     if ui.immich.slideshow.active {
         rows.push(

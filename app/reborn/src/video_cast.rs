@@ -413,7 +413,10 @@ impl Runtime {
     /// app is casting, stop that app's cast and take over its Chromecast/AirPlay receiver
     /// so playback continues on the active cast stream.
     pub(crate) fn takeover_cast_for_audio(&mut self) {
-        let other_active = self.ui.immich.slideshow.active
+        let immich_owning = self.ui.immich.slideshow.active
+            && (self.ui.immich.slideshow.auto_advance
+                || !self.ui.immich.slideshow.target_id.is_empty());
+        let other_active = immich_owning
             || self.ui.cast_video.active
             || self.ui.jf.remote.active
             || self.ui.plex.remote.active

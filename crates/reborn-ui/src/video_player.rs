@@ -81,13 +81,14 @@ impl Ui {
 
     /// Whether Now Playing shows the Immich slideshow rather than music or cast video.
     pub fn immich_takeover(&self, m: &AppModel) -> bool {
-        if !self.immich.slideshow.active {
+        let ss = &self.immich.slideshow;
+        if !ss.active || (!ss.auto_advance && ss.target_id.is_empty()) {
             return false;
         }
-        if self.video_takeover(m) && self.cast_video.seq >= self.immich.slideshow.seq {
+        if self.video_takeover(m) && self.cast_video.seq >= ss.seq {
             return false;
         }
-        m.current().is_none() || self.immich.slideshow.seq >= self.music_seq
+        m.current().is_none() || ss.seq >= self.music_seq
     }
 
     /// Immich slideshow takes Now Playing.

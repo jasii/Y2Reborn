@@ -349,6 +349,30 @@ impl Ui {
     }
 
     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
+        if m.screen == Screen::ImmichViewer
+            || (m.screen == Screen::NowPlaying && self.immich_takeover(m))
+        {
+            return vec![
+                Item::new(
+                    if self.immich.slideshow.paused {
+                        "Play"
+                    } else {
+                        "Pause"
+                    },
+                    "im_ss_pause",
+                ),
+                Item::new("Slide Duration", "im_ss_interval")
+                    .with_secondary(format!("{}s", self.immich_slide_secs())),
+                Item::new(
+                    if self.immich.slideshow.target_id.is_empty() {
+                        "Stop Slideshow"
+                    } else {
+                        "Stop Casting"
+                    },
+                    "im_ss_stop",
+                ),
+            ];
+        }
         if m.screen == Screen::NowPlaying {
             let mut rows = self.playing_rows(m, tracks);
             if self.cast_video.active {

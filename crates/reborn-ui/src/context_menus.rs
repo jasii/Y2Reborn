@@ -246,6 +246,13 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if menu_key == "im_ss_interval" {
+            return self.immich_select(m, menu_key);
+        }
+        if matches!(menu_key, "im_ss_pause" | "im_ss_stop") {
+            Self::close_modal(m);
+            return self.immich_select(m, menu_key);
+        }
         if menu_key == "abs_add_bookmark" {
             return self.abs_bookmark_now(m);
         }
