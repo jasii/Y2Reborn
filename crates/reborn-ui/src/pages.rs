@@ -111,6 +111,84 @@ pub(crate) fn home_rows(
     rows
 }
 
+fn format_cast_summary(app: &str, what: &str, target: &str) -> String {
+    match (what.is_empty(), target.is_empty()) {
+        (false, false) => format!("{app}: {what} · {target}"),
+        (false, true) => format!("{app}: {what}"),
+        (true, false) => format!("{app} · {target}"),
+        (true, true) => app.to_owned(),
+    }
+}
+
+fn active_cast_summary(ui: &Ui, m: &AppModel) -> Option<String> {
+    if ui.cast_video.active {
+        let app = match ui.cast_video.service {
+            reborn_core::video_player::VideoService::Jellyfin => "Jellyfin",
+            reborn_core::video_player::VideoService::Plex => "Plex",
+        };
+        return Some(format_cast_summary(
+            app,
+            &ui.cast_video.title,
+            &ui.cast_video.target_name,
+        ));
+    }
+    if ui.jf.remote.active {
+        return Some(format_cast_summary(
+            "Jellyfin",
+            &ui.jf.remote.title,
+            &ui.jf.remote.target_name,
+        ));
+    }
+    if ui.plex.remote.active {
+        return Some(format_cast_summary(
+            "Plex",
+            &ui.plex.remote.title,
+            &ui.plex.remote.target_name,
+        ));
+    }
+    if ui.immich.slideshow.active {
+        let what = ui
+            .immich
+            .slideshow
+            .assets
+            .get(ui.immich.slideshow.index)
+            .map_or("Slideshow", |a| {
+                if a.title.is_empty() {
+                    "Photo"
+                } else {
+                    a.title.as_str()
+                }
+            });
+        return Some(format_cast_summary(
+            "Immich",
+            what,
+            &ui.immich.slideshow.target_name,
+        ));
+    }
+    if let Some(dev) = m.cast_target.device() {
+        let what = m.current().map_or("", |t| t.title.as_str());
+        return Some(if what.is_empty() {
+            dev.name.clone()
+        } else {
+            format_cast_summary("Music", what, &dev.name)
+        });
+    }
+    None
+}
+
+fn home(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
+    let mut rows = home_rows(&m.settings, ui.home_shelves(tracks), ui.accounts());
+    if let Some(summary) = active_cast_summary(ui, m) {
+        if let Some(cast_row) = rows.iter_mut().find(|r| r.key == "cast") {
+            cast_row.secondary = summary;
+        } else {
+            let pos = usize::from(!rows.is_empty());
+            rows.insert(pos, row("Cast", "cast", summary));
+        }
+    }
+    Page::rows(rows)
+}
+
 /// Customize > Home Menu: every place Home can show, in Home's order, each switched on or off; hold
 /// Select to move one (Y2Reborn #53). Audiobooks and Videos say when Home leaves them out for an
 /// empty shelf, so a switch that is on does not look broken (Y2Reborn #195).
@@ -246,11 +324,7 @@ pub fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
 
 fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
     match m.screen {
-        Screen::Home => Page::rows(home_rows(
-            &m.settings,
-            ui.home_shelves(tracks),
-            ui.accounts(),
-        )),
+        Screen::Home => home(ui, m, tracks),
         Screen::Music => Page::rows(music(ui, m, tracks)),
         Screen::HomeMenu => home_menu(ui, m, tracks),
         Screen::NowPlaying if ui.video_takeover(m) => Page::default(),

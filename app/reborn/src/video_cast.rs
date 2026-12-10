@@ -403,6 +403,66 @@ impl Runtime {
         }
     }
 
+    /// When audio playback (Music, Audiobookshelf, Navidrome, Radio) starts while another
+    /// app is casting, stop that app's cast and take over its Chromecast/AirPlay receiver
+    /// so playback continues on the active cast stream.
+    pub(crate) fn takeover_cast_for_audio(&mut self) {
+        let other_active = self.ui.immich.slideshow.active
+            || self.ui.cast_video.active
+            || self.ui.jf.remote.active
+            || self.ui.plex.remote.active
+            || self.video_cast.active_target.is_some();
+        if !other_active {
+            return;
+        }
+        let active_tid = self
+            .video_cast
+            .active_target
+            .as_deref()
+            .or_else(|| {
+                (self.ui.immich.slideshow.active && !self.ui.immich.slideshow.target_id.is_empty())
+                    .then_some(self.ui.immich.slideshow.target_id.as_str())
+            })
+            .or_else(|| {
+                self.ui
+                    .cast_video
+                    .active
+                    .then_some(self.ui.cast_video.target_id.as_str())
+            })
+            .or_else(|| {
+                self.ui
+                    .jf
+                    .remote
+                    .active
+                    .then_some(self.ui.jf.remote.target_id.as_str())
+            })
+            .or_else(|| {
+                self.ui
+                    .plex
+                    .remote
+                    .active
+                    .then_some(self.ui.plex.remote.target_id.as_str())
+            })
+            .map(str::to_owned);
+        let device = active_tid.and_then(|tid| {
+            let raw = tid
+                .strip_prefix("cc:")
+                .or_else(|| tid.strip_prefix("ap:"))?;
+            self.ui
+                .cast
+                .devices
+                .iter()
+                .find(|e| e.found && e.device.id == raw)
+                .map(|e| e.device.clone())
+        });
+        self.stop_other_casts(CastOwner::Music);
+        if matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer) {
+            if let Some(dev) = device {
+                self.set_cast_target(reborn_core::CastTarget::of(dev));
+            }
+        }
+    }
+
     /// Start casting a Jellyfin or Plex video URL to a discovered Chromecast (`cc:<id>`).
     pub(crate) fn video_cast_chromecast(&mut self, target_id: &str, video: VideoLoad) {
         let raw_id = target_id.strip_prefix("cc:").unwrap_or(target_id);

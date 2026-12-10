@@ -1105,6 +1105,7 @@ mod unified_cast_tests {
 
         ui.cast_video.active = true;
         ui.cast_video.service = reborn_core::video_player::VideoService::Plex;
+        ui.cast_video.title = "Inception".into();
         ui.cast_video.target_name = "Living Room TV".into();
         let cast_page = crate::pages::page(&ui, &m, &[]);
         let stop_row = cast_page
@@ -1113,6 +1114,29 @@ mod unified_cast_tests {
             .find(|r| r.key == "cast_stop_video")
             .expect("Stop Casting row should appear when cast_video is active");
         assert_eq!(stop_row.secondary, "Plex · Living Room TV");
+
+        m.screen = Screen::Home;
+        let home_active = crate::pages::page(&ui, &m, &[]);
+        let home_cast = home_active
+            .rows
+            .iter()
+            .find(|r| r.key == "cast")
+            .expect("Cast row on Home");
+        assert_eq!(home_cast.secondary, "Plex: Inception · Living Room TV");
+
+        // Even if the user hid Cast from Home, active casting still surfaces on Home.
+        m.settings.show_on_home("cast", false);
+        let home_hidden_active = crate::pages::page(&ui, &m, &[]);
+        assert_eq!(
+            home_hidden_active
+                .rows
+                .iter()
+                .find(|r| r.key == "cast")
+                .map(|r| r.secondary.as_str()),
+            Some("Plex: Inception · Living Room TV")
+        );
+        m.settings.show_on_home("cast", true);
+        m.screen = Screen::Cast;
 
         let eff = ui.setting(&mut m, "cast_set:this");
         assert_eq!(eff, Some(Effect::SetCastTarget(CastTarget::ThisPlayer)));
