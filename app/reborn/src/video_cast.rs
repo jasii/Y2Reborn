@@ -343,19 +343,25 @@ impl Runtime {
     /// Enforce single-active-cast across apps: stop any cast owned by a different app
     /// before starting a new cast (or when returning Music to This Player).
     pub(crate) fn stop_other_casts(&mut self, owner: CastOwner) {
-        if owner != CastOwner::Music
-            && !matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer)
-        {
-            let resume = self.cast_stop();
-            if let Err(error) = self.airplay_leave() {
-                self.fail("cast", error);
+        if owner != CastOwner::Music {
+            if matches!(
+                self.model.playback,
+                reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering
+            ) {
+                self.pause();
             }
-            self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
-            if let Some(resume) = resume {
-                self.cast_resume_local(crate::cast_play::Resume {
-                    position_ms: resume.position_ms,
-                    playing: false,
-                });
+            if !matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer) {
+                let resume = self.cast_stop();
+                if let Err(error) = self.airplay_leave() {
+                    self.fail("cast", error);
+                }
+                self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
+                if let Some(resume) = resume {
+                    self.cast_resume_local(crate::cast_play::Resume {
+                        position_ms: resume.position_ms,
+                        playing: false,
+                    });
+                }
             }
         }
         if owner != CastOwner::Immich && self.ui.immich.slideshow.active {

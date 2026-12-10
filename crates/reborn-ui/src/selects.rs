@@ -1187,4 +1187,30 @@ mod unified_cast_tests {
         ui.music_started();
         assert!(!ui.immich_takeover(&m));
     }
+
+    #[test]
+    fn active_cast_movie_takes_global_transport_controls() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::Home,
+            ..Default::default()
+        };
+        m.replace_queue(vec![reborn_core::Track::default()], 0)
+            .unwrap();
+        ui.music_started();
+
+        ui.cast_video.active = true;
+        ui.cast_video.service = reborn_core::video_player::VideoService::Plex;
+        ui.cast_video.target_id = "cc:office-tv".into();
+        ui.cast_video.target_name = "Office TV".into();
+        ui.video_began();
+
+        assert!(ui.video_takeover(&m));
+        assert!(matches!(
+            ui.action(&mut m, &[], Action::PlayPause),
+            Effect::Video(reborn_core::video_player::VideoCommand::Transport(
+                reborn_core::video_cast::TransportCommand::PlayPause
+            ))
+        ));
+    }
 }

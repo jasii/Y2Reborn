@@ -11,6 +11,22 @@ const LETTER_SCROLL_STEPS: i32 = 3;
 const LETTER_PACE: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Ui {
+    fn active_media_transport(&mut self, m: &AppModel, action: Action) -> Option<Effect> {
+        if self.video_takeover(m) {
+            return self.video_player_action(m, action);
+        }
+        if self.immich_takeover(m) {
+            return self.immich_viewer_action(action);
+        }
+        if self.plex.remote.active {
+            return self.plex_remote_action(action);
+        }
+        if self.jf.remote.active {
+            return self.jellyfin_remote_action(action);
+        }
+        None
+    }
+
     pub fn action(&mut self, m: &mut AppModel, tracks: &[Track], action: Action) -> Effect {
         if let Action::Command(command) = action {
             let effect = self.run_command(m, tracks, command);
@@ -146,6 +162,27 @@ impl Ui {
             Action::PowerHoldCancel => {
                 self.power_hold = None;
                 return Effect::None;
+            }
+            Action::PlayPause
+            | Action::PreviousTrack
+            | Action::NextTrack
+            | Action::SeekBackward
+            | Action::SeekForward
+                if m.navigation.modal.is_none()
+                    && self.keyboard.is_none()
+                    && self.pairing.is_none() =>
+            {
+                if let Some(effect) = self.active_media_transport(m, action) {
+                    return effect;
+                }
+                return match action {
+                    Action::PlayPause => Effect::TogglePlayback,
+                    Action::PreviousTrack => Effect::PreviousTrack,
+                    Action::NextTrack => Effect::NextTrack,
+                    Action::SeekBackward => Effect::Seek(-1),
+                    Action::SeekForward => Effect::Seek(1),
+                    _ => Effect::None,
+                };
             }
             Action::PlayPause => return Effect::TogglePlayback,
             Action::ShowNowPlaying
