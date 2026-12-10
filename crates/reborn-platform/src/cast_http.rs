@@ -133,12 +133,19 @@ impl Served {
     }
 
     /// Whether the song can be started part of the way in with `?t=`: a Navidrome stream the
-    /// server transcodes (`timeOffset` is for transcoded streams only; the original file has
-    /// no ranges here either).
+    /// server transcodes (`timeOffset` is for transcoded streams only).
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
             Source::File(_) | Source::AbsStream { .. } => false,
             Source::Stream { url, .. } => transcoded(url),
+        }
+    }
+
+    /// Whether the stream supports HTTP `Range` seeking by the Chromecast receiver.
+    pub fn range_seekable(&self) -> bool {
+        match &self.source {
+            Source::File(_) | Source::AbsStream { .. } => true,
+            Source::Stream { url, .. } => !transcoded(url),
         }
     }
 }
@@ -232,6 +239,15 @@ impl Server {
             .lock()
             .ok()
             .and_then(|files| files.get(&entry).map(Served::offset_seekable))
+            .unwrap_or(false)
+    }
+
+    /// Whether `entry` supports HTTP `Range` seeking by the Chromecast receiver.
+    pub fn range_seekable(&self, entry: u64) -> bool {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(&entry).map(Served::range_seekable))
             .unwrap_or(false)
     }
 
@@ -491,8 +507,17 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     match &song.source {
         Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
         Source::Stream { client, url } => {
+            if !transcoded(url) {
+                return serve_range_stream(
+                    stream,
+                    &request,
+                    song.playable.content_type,
+                    |start, end| client.fetch_range(url, start, end).ok().flatten(),
+                    || client.open_stream(url).ok(),
+                );
+            }
             let url = match request.offset {
-                Some(seconds) if seconds > 0 && transcoded(url) => with_time_offset(url, seconds),
+                Some(seconds) if seconds > 0 => with_time_offset(url, seconds),
                 _ => url.clone(),
             };
             serve_stream(
@@ -502,30 +527,25 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 song.playable.content_type,
             )
         }
-        Source::AbsStream { client, address } => serve_abs_stream(
+        Source::AbsStream { client, address } => serve_range_stream(
             stream,
             &request,
-            client,
-            address,
             song.playable.content_type,
+            |start, end| client.fetch_range(address, start, end).ok().flatten(),
+            || client.open_stream(address).ok(),
         ),
     }
 }
 
-fn serve_abs_stream(
+fn serve_range_stream(
     mut stream: TcpStream,
     request: &Request,
-    client: &crate::audiobookshelf::Client,
-    address: &str,
     content_type: &str,
+    fetch_range: impl Fn(u64, u64) -> Option<(Vec<u8>, u64)>,
+    open_fallback: impl FnOnce() -> Option<std::process::Child>,
 ) -> io::Result<()> {
-    let Ok(Some((_, len))) = client.fetch_range(address, 0, 0) else {
-        return serve_stream(
-            stream,
-            request,
-            || client.open_stream(address).ok(),
-            content_type,
-        );
+    let Some((_, len)) = fetch_range(0, 0) else {
+        return serve_stream(stream, request, open_fallback, content_type);
     };
     let (status, start, count, range) = match span(request.range.as_deref(), len) {
         Span::Whole => ("200 OK", 0, len, None),
@@ -561,7 +581,7 @@ fn serve_abs_stream(
     let end = start + count - 1;
     while pos <= end {
         let chunk_end = (pos + 512 * 1024 - 1).min(end);
-        let Ok(Some((bytes, _))) = client.fetch_range(address, pos, chunk_end) else {
+        let Some((bytes, _)) = fetch_range(pos, chunk_end) else {
             break;
         };
         if bytes.is_empty() {

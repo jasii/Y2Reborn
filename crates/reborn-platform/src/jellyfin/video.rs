@@ -11,16 +11,12 @@ const ORIGINAL_BITRATE: u32 = 20_000_000;
 
 /// The quality, audio and subtitle parameters of a `master.m3u8` address.
 fn stream_params(options: &CastOptions) -> String {
-    let mut out = match options.quality.max_kbps() {
-        None => format!("&MaxStreamingBitrate={ORIGINAL_BITRATE}"),
-        Some(kbps) => {
-            let (w, h) = options.quality.max_size();
-            format!(
-                "&MaxStreamingBitrate={}&MaxWidth={w}&MaxHeight={h}",
-                kbps * 1000
-            )
-        }
-    };
+    let (w, h) = options.quality.max_size();
+    let bitrate = options
+        .quality
+        .max_kbps()
+        .map_or(ORIGINAL_BITRATE, |kbps| kbps * 1000);
+    let mut out = format!("&MaxStreamingBitrate={bitrate}&MaxWidth={w}&MaxHeight={h}");
     if let Some(audio) = &options.audio {
         out.push_str(&format!("&AudioStreamIndex={}", encode_component(audio)));
     }
@@ -67,7 +63,7 @@ impl Client {
         let stream = format!(
             "{base}/Videos/{id}/master.m3u8?MediaSourceId={id}&DeviceId=y2-cast\
 &VideoCodec=h264&AudioCodec=aac,mp3&TranscodingMaxAudioChannels=2&SegmentContainer=ts\
-{params}&api_key={tok}"
+&BreakOnNonKeyFrames=true{params}&api_key={tok}"
         );
         let thumb = format!("{base}/Items/{id}/Images/Primary?maxWidth=480&quality=80");
         (stream, "application/x-mpegURL".to_owned(), thumb)
@@ -282,10 +278,10 @@ mod tests {
     fn original_quality_is_the_stream_as_before() {
         let (url, _, _) = client().cast_urls_with("abc", &CastOptions::default());
         assert!(
-            url.contains("&MaxStreamingBitrate=20000000&api_key=tok"),
+            url.contains("&MaxStreamingBitrate=20000000&MaxWidth=1920&MaxHeight=1080&api_key=tok"),
             "{url}"
         );
-        assert!(!url.contains("MaxHeight"));
+        assert!(url.contains("&BreakOnNonKeyFrames=true"));
         assert!(!url.contains("SubtitleMethod"));
     }
 

@@ -30,3 +30,7 @@ Y2 behavior; each physical report identifies its tested image and artifact.
 Follow the shared [knowledge rules](https://github.com/SchulzCode/Y2Linux/blob/main/docs/KNOWLEDGE_BASE.md).
 Raw private Y2 captures remain in ignored `out/`; sanitized performance summaries
 are retained beside their report.
+
+## Branching workflow (fork)
+
+Both `jasii/Y2Reborn` and `jasii/Y2Linux` use a single-branch workflow on `main`: all changes, upstream merges, and OTA releases are committed directly to `main` rather than kept on separate feature branches.

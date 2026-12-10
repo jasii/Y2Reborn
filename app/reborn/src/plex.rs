@@ -528,7 +528,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
-                    self.stop_other_casts(crate::video_cast::CastOwner::Plex);
+                    self.stop_other_casts_for(crate::video_cast::CastOwner::Plex, Some(&target_id));
                     let service = reborn_core::video_player::VideoService::Plex;
                     self.video_cast_start(service, &target_id, &item_id, start_ms);
                     return Ok(());
@@ -537,7 +537,7 @@ impl Runtime {
                     self.ui.flash("Plex target is no longer available");
                     return Ok(());
                 };
-                self.stop_other_casts(crate::video_cast::CastOwner::Plex);
+                self.stop_other_casts_for(crate::video_cast::CastOwner::Plex, Some(&target_id));
                 let _ = self.plex.jobs.send(Job::Cast {
                     client,
                     target,

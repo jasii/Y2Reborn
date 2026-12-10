@@ -209,6 +209,12 @@ impl Runtime {
     /// Leave the receiver: its player ends, the player's volume is back. Says where the music
     /// was.
     pub(crate) fn cast_stop(&mut self) -> Option<Resume> {
+        self.cast_stop_with(true)
+    }
+
+    /// Leave the receiver, stopping the receiver app unless another app on the player is taking
+    /// over the same Chromecast.
+    pub(crate) fn cast_stop_with(&mut self, stop_app: bool) -> Option<Resume> {
         let remote = self.remote.take()?;
         let position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
         let playing = matches!(
@@ -216,7 +222,7 @@ impl Runtime {
             PlaybackState::Playing | PlaybackState::Buffering
         );
         // The worker closes its session on this and ends when `requests` is dropped.
-        let _ = remote.requests.send(Request::Close { stop_app: true });
+        let _ = remote.requests.send(Request::Close { stop_app });
         self.model.settings.volume = remote.local_volume;
         self.dirty.mark_persistence();
         Some(Resume {
@@ -475,12 +481,12 @@ impl Runtime {
         let entries: Vec<u64> = std::iter::once(load.current.entry)
             .chain(load.next.as_ref().map(|item| item.entry))
             .collect();
+        self.cast_seek_modes(&entries);
         let sent = self.cast_send(Request::Load {
             epoch,
             load: Box::new(load),
         });
         if sent {
-            self.cast_seek_modes(&entries);
             self.model.playback = if autoplay {
                 PlaybackState::Buffering
             } else {
@@ -530,6 +536,8 @@ impl Runtime {
                 .map(|entry| {
                     let mode = if server.offset_seekable(*entry) {
                         Seek::Offset
+                    } else if server.range_seekable(*entry) {
+                        Seek::Receiver
                     } else {
                         Seek::Unavailable
                     };
