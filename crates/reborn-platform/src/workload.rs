@@ -130,17 +130,33 @@ pub fn playback_class(playing: bool, heavy: bool, scanning: bool) -> Class {
 /// the screen is dark and only ordinary playback is live; a heavy lease keeps all four online.
 pub const XRUN_HEAVY: Duration = Duration::from_secs(300);
 
+/// An underrun right after a stream starts (a skip, a seek, the next song) is the new stream's
+/// buffer filling, not too few cores: a user skipping once a second set the class for hours while
+/// all four cores were already online (report 6ac2f379, 47 of 50 underruns within 2 s of a start).
+pub const STREAM_START_GRACE: Duration = Duration::from_secs(2);
+
 /// An underrun is the sign that the cores the platform left online were too few for this music.
-/// Playback then asks for the heavy class for `XRUN_HEAVY` after the latest one.
+/// Playback then asks for the heavy class for `XRUN_HEAVY` after the latest one, except for one
+/// within `STREAM_START_GRACE` of a stream start.
 #[derive(Default)]
 pub struct XrunGuard {
     seen: f64,
+    starts: f64,
+    started: Option<Instant>,
     until: Option<Instant>,
 }
 impl XrunGuard {
-    /// Whether to publish the heavy class now, given the running underrun count.
-    pub fn heavy(&mut self, xruns: f64, now: Instant) -> bool {
-        if xruns > self.seen {
+    /// Whether to publish the heavy class now, given the running underrun and stream-start
+    /// counts (sampled about once a second).
+    pub fn heavy(&mut self, xruns: f64, starts: f64, now: Instant) -> bool {
+        if starts > self.starts {
+            self.started = Some(now);
+        }
+        self.starts = starts;
+        let starting = self
+            .started
+            .is_some_and(|at| now.saturating_duration_since(at) <= STREAM_START_GRACE);
+        if xruns > self.seen && !starting {
             self.until = Some(now + XRUN_HEAVY);
         }
         self.seen = xruns;
@@ -156,17 +172,37 @@ mod tests {
         let start = Instant::now();
         let mut guard = XrunGuard::default();
         // No underrun: never heavy.
-        assert!(!guard.heavy(0., start));
-        assert!(!guard.heavy(0., start + Duration::from_secs(60)));
+        assert!(!guard.heavy(0., 1., start));
+        assert!(!guard.heavy(0., 1., start + Duration::from_secs(60)));
         let at = start + Duration::from_secs(61);
-        assert!(guard.heavy(1., at));
-        assert!(guard.heavy(1., at + XRUN_HEAVY - Duration::from_secs(1)));
-        assert!(!guard.heavy(1., at + XRUN_HEAVY));
+        assert!(guard.heavy(1., 1., at));
+        assert!(guard.heavy(1., 1., at + XRUN_HEAVY - Duration::from_secs(1)));
+        assert!(!guard.heavy(1., 1., at + XRUN_HEAVY));
         // A new one starts the window again; the count not moving never does.
         let later = at + XRUN_HEAVY + Duration::from_secs(10);
-        assert!(guard.heavy(3., later));
-        assert!(guard.heavy(3., later + Duration::from_secs(299)));
-        assert!(!guard.heavy(3., later + Duration::from_secs(300)));
+        assert!(guard.heavy(3., 1., later));
+        assert!(guard.heavy(3., 1., later + Duration::from_secs(299)));
+        assert!(!guard.heavy(3., 1., later + Duration::from_secs(300)));
+    }
+    #[test]
+    fn underruns_while_skipping_are_no_shortage_of_cores() {
+        let start = Instant::now();
+        let mut guard = XrunGuard::default();
+        assert!(!guard.heavy(0., 1., start));
+        // One skip a second for a minute, an underrun half of them (6ac2f379).
+        let mut xruns = 0.;
+        for s in 1..=60u64 {
+            xruns += (s % 2) as f64;
+            let now = start + Duration::from_secs(s);
+            assert!(!guard.heavy(xruns, 1. + s as f64, now), "second {s}");
+        }
+        // An underrun one tick after the start (it came within the grace) still is not one.
+        let end = start + Duration::from_secs(62);
+        assert!(!guard.heavy(xruns + 1., 61., end));
+        // In the middle of a song it is.
+        let mid = end + Duration::from_secs(30);
+        assert!(guard.heavy(xruns + 2., 61., mid));
+        assert!(guard.heavy(xruns + 2., 61., mid + XRUN_HEAVY - Duration::from_secs(1)));
     }
     #[test]
     fn every_class_is_one_complete_device_transaction() {
