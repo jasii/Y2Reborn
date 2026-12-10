@@ -49,7 +49,7 @@ impl Client {
         start_ms: u64,
         play_session: &str,
     ) -> (String, String, String) {
-        let base = &self.net.first();
+        let base = self.net.current().unwrap_or_else(|| self.net.first());
         let id = encode_component(item_id);
         let tok = encode_component(&self.token);
         let mut params = stream_params(options);

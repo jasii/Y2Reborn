@@ -419,7 +419,9 @@ impl Runtime {
                 let session = jellyfin::new_play_session();
                 let stream = client.cast_stream(&item_id, &options, start_ms, &session);
                 self.video_player.jf_session = session;
-                self.video_send(&item_id, start_ms, stream);
+                // `master.m3u8` already begins at `start_ms` via `StartTimeTicks`; pass `0` to
+                // Chromecast Load so the receiver does not seek a second time inside the offset HLS.
+                self.video_send(&item_id, 0, stream);
             }
         }
     }

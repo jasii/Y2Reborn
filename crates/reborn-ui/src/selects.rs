@@ -348,6 +348,8 @@ impl Ui {
             "cast_stop_video" => {
                 if self.cast_video.active {
                     self.cast_video.active = false;
+                    self.jf.remote.active = false;
+                    self.plex.remote.active = false;
                     return Some(Effect::Video(reborn_core::video_player::VideoCommand::Stop));
                 }
                 if self.jf.remote.active {
