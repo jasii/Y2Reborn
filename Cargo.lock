@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "reborn"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "reborn-audio",
  "reborn-control",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-audio"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "cc",
  "libc",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-control"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "reborn-core",
  "reborn-observability",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-core"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-graphics"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "cc",
  "libc",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-library"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "reborn-core",
  "reborn-media",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-media"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "cc",
  "libc",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-observability"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "flate2",
  "reborn-core",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-platform"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "dbus",
  "libc",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-ui"
-version = "1.0.0-jasii.18"
+version = "1.0.0-jasii.19"
 dependencies = [
  "ab_glyph_rasterizer",
  "reborn-core",
