@@ -39,6 +39,7 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
+        self.takeover_cast_for_audio();
         if self.casting() {
             return self.cast_load(true);
         }

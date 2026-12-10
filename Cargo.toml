@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "app/reborn"]
 
 [workspace.package]
-version = "1.0.0-jasii.14"
+version = "1.0.0-jasii.15"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
