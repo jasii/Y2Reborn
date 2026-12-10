@@ -988,6 +988,7 @@ fn route(key: &str) -> Option<Screen> {
         "music" => Screen::Music,
         "now_playing" => Screen::NowPlaying,
         "queue" => Screen::Queue,
+        "cast" => Screen::Cast,
         "settings" => Screen::Settings,
         "albums" => Screen::Albums,
         "artists" => Screen::Artists,

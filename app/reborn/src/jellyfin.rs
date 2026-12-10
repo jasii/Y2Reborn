@@ -291,6 +291,7 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
+                self.stop_other_casts(crate::video_cast::CastOwner::Jellyfin);
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     let service = reborn_core::video_player::VideoService::Jellyfin;
                     let start_ms = start_ticks / 10_000;
@@ -416,6 +417,16 @@ impl Runtime {
                     let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
                 }
             }
+        }
+    }
+
+    pub(crate) fn jellyfin_stop_remote(&self, target_id: &str) {
+        if let Some(client) = self.jellyfin.client.clone() {
+            let _ = self.jellyfin.jobs.send(Job::Command {
+                client,
+                target_id: target_id.to_owned(),
+                command: reborn_core::video_cast::TransportCommand::Stop,
+            });
         }
     }
 }

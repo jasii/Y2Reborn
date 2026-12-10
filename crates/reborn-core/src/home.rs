@@ -12,7 +12,7 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 11] = [
+pub const HOME_HIDEABLE: [(&str, &str); 12] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
@@ -23,11 +23,12 @@ pub const HOME_HIDEABLE: [(&str, &str); 11] = [
     (JELLYFIN_PLACE, "Jellyfin"),
     (PLEX_PLACE, "Plex"),
     (IMMICH_PLACE, "Immich"),
+    ("cast", "Cast"),
     ("search", "Search"),
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 17] = [
+pub const HOME_PLACES: [(&str, &str); 18] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -44,6 +45,7 @@ pub const HOME_PLACES: [(&str, &str); 17] = [
     (JELLYFIN_PLACE, "Jellyfin"),
     (PLEX_PLACE, "Plex"),
     (IMMICH_PLACE, "Immich"),
+    ("cast", "Cast"),
     ("search", "Search"),
 ];
 
@@ -203,6 +205,7 @@ mod tests {
                 JELLYFIN_PLACE,
                 PLEX_PLACE,
                 IMMICH_PLACE,
+                "cast",
                 "search"
             ]
         );

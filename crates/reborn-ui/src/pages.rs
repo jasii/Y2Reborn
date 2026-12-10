@@ -1150,17 +1150,28 @@ fn playback_summary(m: &AppModel) -> String {
 fn cast(ui: &Ui, m: &AppModel) -> Page {
     let chosen = m.cast_target.device();
     let mut rows = Vec::new();
-    let video_target = if ui.jf.remote.active {
-        Some(ui.jf.remote.target_name.as_str())
+    let active_cast: Option<(&str, &str)> = if ui.cast_video.active {
+        let app = match ui.cast_video.service {
+            reborn_core::video_player::VideoService::Jellyfin => "Jellyfin",
+            reborn_core::video_player::VideoService::Plex => "Plex",
+        };
+        Some((app, ui.cast_video.target_name.as_str()))
+    } else if ui.jf.remote.active {
+        Some(("Jellyfin", ui.jf.remote.target_name.as_str()))
     } else if ui.plex.remote.active {
-        Some(ui.plex.remote.target_name.as_str())
+        Some(("Plex", ui.plex.remote.target_name.as_str()))
     } else if ui.immich.slideshow.active {
-        Some(ui.immich.slideshow.target_name.as_str())
+        Some(("Immich", ui.immich.slideshow.target_name.as_str()))
     } else {
         None
     };
-    if let Some(target_name) = video_target {
-        rows.push(row("Stop Casting", "cast_stop_video", target_name));
+    if let Some((app, target_name)) = active_cast {
+        let note = if target_name.is_empty() {
+            app.to_owned()
+        } else {
+            format!("{app} · {target_name}")
+        };
+        rows.push(row("Stop Casting", "cast_stop_video", &note));
     }
     let this_note = if chosen.is_some() { "Disconnect" } else { "" };
     rows.push(

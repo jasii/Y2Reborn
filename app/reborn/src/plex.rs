@@ -528,6 +528,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
+                    self.stop_other_casts(crate::video_cast::CastOwner::Plex);
                     let service = reborn_core::video_player::VideoService::Plex;
                     self.video_cast_start(service, &target_id, &item_id, start_ms);
                     return Ok(());
@@ -536,6 +537,7 @@ impl Runtime {
                     self.ui.flash("Plex target is no longer available");
                     return Ok(());
                 };
+                self.stop_other_casts(crate::video_cast::CastOwner::Plex);
                 let _ = self.plex.jobs.send(Job::Cast {
                     client,
                     target,
@@ -785,6 +787,19 @@ impl Runtime {
                     let _ = self.plex.jobs.send(Job::Poll { client, target });
                 }
             }
+        }
+    }
+
+    pub(crate) fn plex_stop_remote(&self, target_id: &str) {
+        if let (Some(client), Some(target)) =
+            (self.plex.client.clone(), self.plex.companion(target_id))
+        {
+            let _ = self.plex.jobs.send(Job::Command {
+                client,
+                target,
+                command: reborn_core::video_cast::TransportCommand::Stop,
+                paused: self.ui.plex.remote.paused,
+            });
         }
     }
 }
