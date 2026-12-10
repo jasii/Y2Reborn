@@ -466,10 +466,14 @@ impl Runtime {
 
     /// `Effect::Video`: a button or option on the video player.
     pub(crate) fn video_request(&mut self, command: VideoCommand) {
-        if !self.ui.cast_video.active {
+        if !matches!(command, VideoCommand::Stop) && !self.ui.cast_video.active {
             return;
         }
-        let target_id = self.ui.cast_video.target_id.clone();
+        let target_id = if self.ui.cast_video.target_id.is_empty() {
+            self.video_cast_active_target().unwrap_or_default()
+        } else {
+            self.ui.cast_video.target_id.clone()
+        };
         match command {
             VideoCommand::Transport(command) => self.video_cast_command(&target_id, &command),
             VideoCommand::SeekMs(ms) => {
@@ -495,7 +499,10 @@ impl Runtime {
             }
             VideoCommand::Episode(next) => self.video_episode(next),
             VideoCommand::Stop => {
-                self.video_cast_command(&target_id, &TransportCommand::Stop);
+                self.video_player.load_seq += 1;
+                if !target_id.is_empty() {
+                    self.video_cast_command(&target_id, &TransportCommand::Stop);
+                }
                 self.video_cast_stopped();
             }
         }

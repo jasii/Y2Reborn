@@ -346,6 +346,10 @@ impl Ui {
                 Effect::SetHomeShown(key.into(), !m.settings.home_shows(key))
             }
             "cast_stop_video" => {
+                if self.cast_video.active {
+                    self.cast_video.active = false;
+                    return Some(Effect::Video(reborn_core::video_player::VideoCommand::Stop));
+                }
                 if self.jf.remote.active {
                     let eff = self.jf_cmd(reborn_core::video_cast::TransportCommand::Stop);
                     self.jf.remote.active = false;
