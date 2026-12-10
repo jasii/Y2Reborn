@@ -224,6 +224,8 @@ impl Ui {
             "vp_sub_off" => VideoCommand::Subtitle(None),
             "vp_stop" => {
                 self.cast_video.active = false;
+                self.jf.remote.active = false;
+                self.plex.remote.active = false;
                 Self::go(m, Screen::NowPlaying, "");
                 return Effect::Video(VideoCommand::Stop);
             }
@@ -326,18 +328,22 @@ mod tests {
         let mut m = AppModel::default();
         ui.cast_video.active = true;
         ui.cast_video.target_id = "cc:tv".into();
+        ui.jf.remote.active = true;
 
         assert_eq!(
             ui.video_select(&mut m, "vp_stop"),
             Effect::Video(VideoCommand::Stop)
         );
         assert!(!ui.cast_video.active);
+        assert!(!ui.jf.remote.active);
 
         ui.cast_video.active = true;
+        ui.plex.remote.active = true;
         assert_eq!(
             ui.setting(&mut m, "cast_stop_video"),
             Some(Effect::Video(VideoCommand::Stop))
         );
         assert!(!ui.cast_video.active);
+        assert!(!ui.plex.remote.active);
     }
 }

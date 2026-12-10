@@ -69,13 +69,18 @@ pub enum Source {
     File(PathBuf),
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
     Stream { client: Box<Client>, url: String },
+    /// An Audiobookshelf stream path, fetched here with the server's bearer token.
+    AbsStream {
+        client: Box<crate::audiobookshelf::Client>,
+        address: String,
+    },
 }
 
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Source::File(path) => f.debug_tuple("File").field(path).finish(),
-            Source::Stream { .. } => f.write_str("Stream(<redacted>)"),
+            Source::Stream { .. } | Source::AbsStream { .. } => f.write_str("Stream(<redacted>)"),
         }
     }
 }
@@ -105,9 +110,26 @@ impl Served {
         }
     }
 
+    pub fn abs_stream(
+        client: crate::audiobookshelf::Client,
+        address: String,
+        playable: Playable,
+    ) -> Served {
+        Served {
+            source: Source::AbsStream {
+                client: Box::new(client),
+                address,
+            },
+            playable,
+        }
+    }
+
     /// Whether the song is a server stream (a file has byte ranges of its own).
     pub fn is_stream(&self) -> bool {
-        matches!(self.source, Source::Stream { .. })
+        matches!(
+            self.source,
+            Source::Stream { .. } | Source::AbsStream { .. }
+        )
     }
 
     /// Whether the song can be started part of the way in with `?t=`: a Navidrome stream the
@@ -115,7 +137,7 @@ impl Served {
     /// no ranges here either).
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) => false,
+            Source::File(_) | Source::AbsStream { .. } => false,
             Source::Stream { url, .. } => transcoded(url),
         }
     }
@@ -473,9 +495,82 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 Some(seconds) if seconds > 0 && transcoded(url) => with_time_offset(url, seconds),
                 _ => url.clone(),
             };
-            serve_stream(stream, &request, client, &url, song.playable.content_type)
+            serve_stream(
+                stream,
+                &request,
+                || client.open_stream(&url).ok(),
+                song.playable.content_type,
+            )
         }
+        Source::AbsStream { client, address } => serve_abs_stream(
+            stream,
+            &request,
+            client,
+            address,
+            song.playable.content_type,
+        ),
     }
+}
+
+fn serve_abs_stream(
+    mut stream: TcpStream,
+    request: &Request,
+    client: &crate::audiobookshelf::Client,
+    address: &str,
+    content_type: &str,
+) -> io::Result<()> {
+    let Ok(Some((_, len))) = client.fetch_range(address, 0, 0) else {
+        return serve_stream(
+            stream,
+            request,
+            || client.open_stream(address).ok(),
+            content_type,
+        );
+    };
+    let (status, start, count, range) = match span(request.range.as_deref(), len) {
+        Span::Whole => ("200 OK", 0, len, None),
+        Span::Part { start, end } => (
+            "206 Partial Content",
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{len}")),
+        ),
+        Span::Unsatisfiable => {
+            let value = format!("bytes */{len}");
+            return write_head(
+                &mut stream,
+                "416 Range Not Satisfiable",
+                &[("Content-Range", &value)],
+            );
+        }
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {count}\r\n\
+         Accept-Ranges: bytes\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\
+         Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n"
+    );
+    if let Some(range) = range {
+        head.push_str(&format!("Content-Range: {range}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if request.head_only || count == 0 {
+        return Ok(());
+    }
+    let mut pos = start;
+    let end = start + count - 1;
+    while pos <= end {
+        let chunk_end = (pos + 512 * 1024 - 1).min(end);
+        let Ok(Some((bytes, _))) = client.fetch_range(address, pos, chunk_end) else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        stream.write_all(&bytes)?;
+        pos += bytes.len() as u64;
+    }
+    Ok(())
 }
 
 /// A file of the player, with ranges.
@@ -553,8 +648,7 @@ impl Drop for Fetch {
 fn serve_stream(
     mut stream: TcpStream,
     request: &Request,
-    client: &Client,
-    url: &str,
+    open: impl FnOnce() -> Option<std::process::Child>,
     content_type: &str,
 ) -> io::Result<()> {
     let head = format!(
@@ -564,7 +658,7 @@ fn serve_stream(
     if request.head_only {
         return stream.write_all(head.as_bytes());
     }
-    let Ok(child) = client.open_stream(url) else {
+    let Some(child) = open() else {
         return write_head(&mut stream, "502 Bad Gateway", &[]);
     };
     let mut fetch = Fetch(child);

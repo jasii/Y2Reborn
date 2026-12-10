@@ -298,6 +298,8 @@ impl Runtime {
             self.cast_station(track, &mut media)?;
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
+        } else if let Some(abs_file) = reborn_platform::audiobookshelf_stream::File::of(track) {
+            self.cast_audiobookshelf(&abs_file, entry, &mut media)?;
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
@@ -347,6 +349,32 @@ impl Runtime {
             entry,
             media,
         );
+        Ok(())
+    }
+
+    fn cast_audiobookshelf(
+        &self,
+        file: &reborn_platform::audiobookshelf_stream::File,
+        entry: u64,
+        media: &mut Media,
+    ) -> Result<(), String> {
+        let setup = reborn_platform::audiobookshelf_stream::setup()
+            .ok_or("Sign in to Audiobookshelf to play this book")?;
+        let server = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.server.as_ref())
+            .ok_or("Connect to Wi-Fi to cast this book")?;
+        let playable =
+            cast_formats::audiobookshelf(&file.ext).map_err(|refused| refused.message())?;
+        let served = if setup.is_cached(file) {
+            Served::file(setup.cache_path(file), playable)
+        } else {
+            Served::abs_stream(setup.client, file.address.clone(), playable)
+        };
+        server.add(entry, served);
+        media.url = server.url(entry, &playable);
+        media.content_type = playable.content_type.into();
         Ok(())
     }
 
@@ -413,6 +441,12 @@ impl Runtime {
                     self.ui.flash(message);
                     self.model.position_ms = 0;
                     if tries == 0 || !self.model.step(1) {
+                        if let Some(remote) = self.remote.as_mut() {
+                            remote.current = None;
+                            remote.next = None;
+                            remote.loaded = false;
+                            let _ = remote.requests.send(Request::Close { stop_app: true });
+                        }
                         self.model.playback = PlaybackState::Paused;
                         self.dirty.mark_both();
                         return Ok(());

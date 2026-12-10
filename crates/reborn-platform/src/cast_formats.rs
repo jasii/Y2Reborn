@@ -118,6 +118,20 @@ pub fn local(codec: &str, path: &Path) -> Result<Playable, Refused> {
     }
 }
 
+/// Whether a streamed Audiobookshelf file can be cast, from its extension or codec.
+pub fn audiobookshelf(ext_or_codec: &str) -> Result<Playable, Refused> {
+    let raw = ext_or_codec.trim_start_matches('.').to_ascii_lowercase();
+    let ext = match raw.as_str() {
+        "mp4" => "m4a",
+        "vorbis" => "ogg",
+        "mpeg" => "mp3",
+        other => other,
+    };
+    by_extension(ext).ok_or_else(|| Refused {
+        label: label_of(&raw, &raw),
+    })
+}
+
 /// What the server is asked for when a Navidrome song goes to a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamPlan {
@@ -316,5 +330,27 @@ mod tests {
             "application/x-mpegurl"
         );
         assert_eq!(station("", "http://s/stream"), "audio/mpeg");
+    }
+
+    #[test]
+    fn audiobookshelf_formats_and_aliases() {
+        assert_eq!(
+            audiobookshelf("mp3").unwrap(),
+            playable("audio/mpeg", "mp3")
+        );
+        assert_eq!(
+            audiobookshelf(".m4b").unwrap(),
+            playable("audio/mp4", "m4b")
+        );
+        assert_eq!(audiobookshelf("mp4").unwrap(), playable("audio/mp4", "m4a"));
+        assert_eq!(
+            audiobookshelf("vorbis").unwrap(),
+            playable("audio/ogg", "ogg")
+        );
+        assert_eq!(
+            audiobookshelf("mpeg").unwrap(),
+            playable("audio/mpeg", "mp3")
+        );
+        assert!(audiobookshelf("alac").is_err());
     }
 }
