@@ -4,7 +4,7 @@
 //! a few static facts, and the interactive rows the wheel moves through.
 //! Engineering detail is never placed here; it belongs to `diagnostics`.
 mod abs_browse;
-mod immich;
+pub(crate) mod immich;
 pub(crate) mod jellyfin;
 mod library;
 mod navidrome;
@@ -178,6 +178,25 @@ fn active_cast_summary(ui: &Ui, m: &AppModel) -> Option<String> {
 
 fn home(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
     let mut rows = home_rows(&m.settings, ui.home_shelves(tracks), ui.accounts());
+    if ui.immich_takeover(m) {
+        let ss = &ui.immich.slideshow;
+        let title = ss
+            .assets
+            .get(ss.index)
+            .map_or("Slideshow", |a| a.title.as_str());
+        if let Some(np) = rows.iter_mut().find(|r| r.key == "now_playing") {
+            np.secondary = format_cast_summary("Immich", title, &ss.target_name);
+        }
+    } else if ui.video_takeover(m) {
+        let v = &ui.cast_video;
+        let app = match v.service {
+            reborn_core::video_player::VideoService::Jellyfin => "Jellyfin",
+            reborn_core::video_player::VideoService::Plex => "Plex",
+        };
+        if let Some(np) = rows.iter_mut().find(|r| r.key == "now_playing") {
+            np.secondary = format_cast_summary(app, &v.title, &v.target_name);
+        }
+    }
     if let Some(summary) = active_cast_summary(ui, m) {
         if let Some(cast_row) = rows.iter_mut().find(|r| r.key == "cast") {
             cast_row.secondary = summary;
@@ -328,6 +347,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::Music => Page::rows(music(ui, m, tracks)),
         Screen::HomeMenu => home_menu(ui, m, tracks),
         Screen::NowPlaying if ui.video_takeover(m) => Page::default(),
+        Screen::NowPlaying if ui.immich_takeover(m) => immich::viewer(ui),
         Screen::NowPlaying if m.current().is_none() => Page::hero(
             "Nothing Playing",
             "Choose an album, artist or song to start listening.",

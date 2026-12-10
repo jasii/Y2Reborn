@@ -273,7 +273,59 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
     }
 }
 
-fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
+pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, cx: f32, width: f32) {
+    let ss = &ui.immich.slideshow;
+    let cur = ss.assets.get(ss.index);
+    let title = cur.map_or("Slideshow", |a| a.title.as_str());
+    c.glow(cx, 150., 150., 160., 0xFFFFFF14);
+    cover(
+        c,
+        ui,
+        cur.map(|a| a.id.as_str()),
+        title,
+        cx - 90.,
+        58.,
+        180.,
+    );
+    let tag = if ss.target_id.is_empty() {
+        "Immich Slideshow".to_owned()
+    } else {
+        format!("Casting to {}", ss.target_name)
+    };
+    c.text_center(
+        cx,
+        244. + Face::R11.mid_offset(),
+        &text::fit(Face::R11, &tag, width),
+        Face::R11,
+        ui.accent(),
+    );
+    c.text_center(
+        cx,
+        263. + Face::S15.mid_offset(),
+        &text::fit(Face::S15, title, width),
+        Face::S15,
+        color::TEXT,
+    );
+    let status = if ss.paused { "Paused" } else { "Playing" };
+    let line = if ss.assets.is_empty() {
+        status.to_owned()
+    } else {
+        format!(
+            "Photo {} of {} \u{b7} {status}",
+            ss.index + 1,
+            ss.assets.len()
+        )
+    };
+    c.text_center(
+        cx,
+        282. + Face::R11.mid_offset(),
+        &text::fit(Face::R11, &line, width),
+        Face::R11,
+        color::MUTED,
+    );
+}
+
+pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
     components::status_bar(c, ui, m, &screen_title(m), true);
     let ss = &ui.immich.slideshow;
     let cur = ss.assets.get(ss.index);

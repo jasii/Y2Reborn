@@ -79,6 +79,23 @@ impl Ui {
         self.music_seq = self.np_seq;
     }
 
+    /// Whether Now Playing shows the Immich slideshow rather than music or cast video.
+    pub fn immich_takeover(&self, m: &AppModel) -> bool {
+        if !self.immich.slideshow.active {
+            return false;
+        }
+        if self.video_takeover(m) && self.cast_video.seq >= self.immich.slideshow.seq {
+            return false;
+        }
+        m.current().is_none() || self.immich.slideshow.seq >= self.music_seq
+    }
+
+    /// Immich slideshow takes Now Playing.
+    pub fn immich_began(&mut self) {
+        self.np_seq += 1;
+        self.immich.slideshow.seq = self.np_seq;
+    }
+
     /// The cast video takes Now Playing.
     pub fn video_began(&mut self) {
         self.np_seq += 1;

@@ -1144,4 +1144,47 @@ mod unified_cast_tests {
         assert!(ui.plex.target.is_none());
         assert!(ui.immich.target.is_none());
     }
+
+    #[test]
+    fn immich_slideshow_takes_over_now_playing_and_home_even_without_casting() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::Home,
+            ..Default::default()
+        };
+
+        ui.music_started();
+        ui.immich_began();
+        ui.immich.slideshow = crate::immich::SlideshowState {
+            active: true,
+            paused: false,
+            assets: vec![reborn_core::video_cast::ImmichAsset {
+                id: "asset-1".into(),
+                title: "Sunset".into(),
+                date: String::new(),
+                is_video: false,
+                is_favorite: false,
+            }],
+            index: 0,
+            target_name: "This Y2".into(),
+            target_id: String::new(),
+            interval_secs: 10,
+            seq: ui.immich.slideshow.seq,
+        };
+
+        assert!(ui.immich_takeover(&m));
+        let home = crate::pages::page(&ui, &m, &[]);
+        let np_row = home.rows.iter().find(|r| r.key == "now_playing").unwrap();
+        assert_eq!(np_row.secondary, "Immich: Sunset · This Y2");
+
+        m.screen = Screen::NowPlaying;
+        let np_page = crate::pages::page(&ui, &m, &[]);
+        assert!(np_page.rows.iter().any(|r| r.key == "im_ss_pause"));
+        assert!(np_page.rows.iter().any(|r| r.key == "im_ss_stop"));
+
+        m.replace_queue(vec![reborn_core::Track::default()], 0)
+            .unwrap();
+        ui.music_started();
+        assert!(!ui.immich_takeover(&m));
+    }
 }

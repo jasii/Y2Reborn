@@ -310,6 +310,7 @@ impl Runtime {
                 target_id,
             } => {
                 if !target_id.is_empty() {
+                    self.pause_audio_if_playing();
                     self.stop_other_casts(crate::video_cast::CastOwner::Immich);
                 }
                 self.cast_immich_asset(&asset_id, &target_id, None);
@@ -319,12 +320,14 @@ impl Runtime {
                 title,
                 target_id,
             } => {
+                self.pause_audio_if_playing();
                 if !target_id.is_empty() {
                     self.stop_other_casts(crate::video_cast::CastOwner::Immich);
                 }
                 self.cast_immich_video(&asset_id, &title, &target_id);
             }
             ImmichRequest::PlayLocalVideo { asset_id, title } => {
+                self.pause_audio_if_playing();
                 let Some(client) = self.immich.client.clone() else {
                     self.ui.flash("Sign in to Immich first");
                     return Ok(());
@@ -341,6 +344,7 @@ impl Runtime {
                 });
             }
             ImmichRequest::StartSlideshow { target_id, .. } => {
+                self.pause_audio_if_playing();
                 if !target_id.is_empty() {
                     self.stop_other_casts(crate::video_cast::CastOwner::Immich);
                 }
@@ -374,6 +378,15 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    fn pause_audio_if_playing(&mut self) {
+        if matches!(
+            self.model.playback,
+            reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering
+        ) {
+            self.pause();
+        }
     }
 
     pub(crate) fn immich_stop_slideshow(&mut self) {
@@ -680,6 +693,12 @@ impl Runtime {
             self.ui.immich.slideshow.interval_secs
         };
         let local = target_id.is_empty();
+        self.pause_audio_if_playing();
+        if !local {
+            self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+        }
+        self.ui.immich_began();
+        let seq = self.ui.immich.slideshow.seq;
         self.ui.immich.slideshow = reborn_ui::immich::SlideshowState {
             active: true,
             paused: false,
@@ -688,6 +707,7 @@ impl Runtime {
             target_name,
             target_id,
             interval_secs,
+            seq,
         };
         self.immich.last_slide = Instant::now();
         if local {
