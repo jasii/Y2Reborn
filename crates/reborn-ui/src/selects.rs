@@ -1169,6 +1169,7 @@ mod unified_cast_tests {
             target_name: "This Y2".into(),
             target_id: String::new(),
             interval_secs: 10,
+            auto_advance: true,
             seq: ui.immich.slideshow.seq,
         };
 
@@ -1176,6 +1177,8 @@ mod unified_cast_tests {
         let home = crate::pages::page(&ui, &m, &[]);
         let np_row = home.rows.iter().find(|r| r.key == "now_playing").unwrap();
         assert_eq!(np_row.secondary, "Immich: Sunset · This Y2");
+        let cast_row = home.rows.iter().find(|r| r.key == "cast").unwrap();
+        assert_eq!(cast_row.secondary, "");
 
         m.screen = Screen::NowPlaying;
         let np_page = crate::pages::page(&ui, &m, &[]);
@@ -1235,6 +1238,7 @@ mod unified_cast_tests {
             target_name: "This Y2".into(),
             target_id: String::new(),
             interval_secs: 10,
+            auto_advance: false,
             seq: 1,
         };
         ui.video = crate::views_videos::VideoPicture {

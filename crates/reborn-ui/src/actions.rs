@@ -362,6 +362,13 @@ impl Ui {
             self.start_home_move(m);
             return;
         }
+        if m.screen == Screen::ImmichViewer
+            || (m.screen == Screen::NowPlaying && self.immich_takeover(m))
+        {
+            Self::open_modal(m, Modal::ContextMenu);
+            m.navigation.context_target = Some(0);
+            return;
+        }
         if m.screen == Screen::NowPlaying && self.video_takeover(m) {
             Self::go(m, Screen::VideoOptions, "");
             return;

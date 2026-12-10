@@ -455,6 +455,7 @@ pub struct ImmichAsset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImmichRead {
     Recent,
+    ListPage { list: String, page: u32 },
     Favorites,
     Videos,
     Albums,
@@ -483,6 +484,7 @@ pub enum ImmichRequest {
         start_index: usize,
         target_id: String,
         interval_secs: u64,
+        auto_advance: bool,
     },
     SlideshowNext,
     SlideshowPrev,

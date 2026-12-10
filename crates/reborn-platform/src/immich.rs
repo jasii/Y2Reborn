@@ -15,6 +15,34 @@ const ALBUM_PAGE: u32 = 250;
 const ALBUM_PAGES: u32 = 8;
 const TIMEOUT_SECONDS: u32 = 15;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiKeyAccess {
+    ReadOnly,
+    ReadWrite,
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct ApiKeyMe {
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+pub fn classify_api_key_permissions(permissions: &[String]) -> ApiKeyAccess {
+    if permissions.is_empty() {
+        return ApiKeyAccess::Unknown;
+    }
+    let read_only = permissions.iter().all(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.ends_with(".read") || lower.ends_with(".view") || lower.ends_with(".download")
+    });
+    if read_only {
+        ApiKeyAccess::ReadOnly
+    } else {
+        ApiKeyAccess::ReadWrite
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Network(String),
@@ -190,9 +218,14 @@ impl Client {
     }
 
     pub fn recent_photos(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
+        self.recent_photos_page(limit, 1)
+    }
+
+    pub fn recent_photos_page(&self, limit: u32, page: u32) -> Result<Vec<ImmichAsset>, Error> {
         let body = serde_json::json!({
             "type": "IMAGE",
             "size": limit,
+            "page": page.max(1),
             "withExif": false,
         })
         .to_string();
@@ -200,10 +233,15 @@ impl Client {
     }
 
     pub fn favorites(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
+        self.favorites_page(limit, 1)
+    }
+
+    pub fn favorites_page(&self, limit: u32, page: u32) -> Result<Vec<ImmichAsset>, Error> {
         let body = serde_json::json!({
             "type": "IMAGE",
             "isFavorite": true,
             "size": limit,
+            "page": page.max(1),
             "withExif": false,
         })
         .to_string();
@@ -228,9 +266,14 @@ impl Client {
     }
 
     pub fn recent_videos(&self, limit: u32) -> Result<Vec<ImmichAsset>, Error> {
+        self.recent_videos_page(limit, 1)
+    }
+
+    pub fn recent_videos_page(&self, limit: u32, page: u32) -> Result<Vec<ImmichAsset>, Error> {
         let body = serde_json::json!({
             "type": "VIDEO",
             "size": limit,
+            "page": page.max(1),
             "withExif": false,
         })
         .to_string();
@@ -253,6 +296,18 @@ impl Client {
             encode_component(asset_id)
         );
         self.send_raw("GET", &path, None, 1024 * 1024)
+    }
+
+    /// Check whether the configured Immich API key is read-only or has write permissions.
+    pub fn check_api_key_access(&self) -> ApiKeyAccess {
+        let Ok(raw) = self.send_raw("GET", "/api/api-keys/me", None, subsonic::JSON_MAX_BYTES)
+        else {
+            return ApiKeyAccess::Unknown;
+        };
+        let Ok(me) = serde_json::from_slice::<ApiKeyMe>(&raw) else {
+            return ApiKeyAccess::Unknown;
+        };
+        classify_api_key_permissions(&me.permissions)
     }
 
     /// Preview URL for Chromecast (`CC1AD845`) in Direct mode.
@@ -916,5 +971,26 @@ esac"#,
         assert!(relay.headers.contains(&"x-api-key: key&1".to_owned()));
         assert!(relay.headers.contains(&"CF-Access: tok".to_owned()));
         assert!(!format!("{relay:?}").contains("key&1"));
+    }
+
+    #[test]
+    fn api_key_permissions_distinguish_read_only_from_read_write() {
+        assert_eq!(
+            classify_api_key_permissions(&["asset.read".into(), "album.read".into()]),
+            ApiKeyAccess::ReadOnly
+        );
+        assert_eq!(
+            classify_api_key_permissions(&[
+                "asset.read".into(),
+                "asset.upload".into(),
+                "album.delete".into()
+            ]),
+            ApiKeyAccess::ReadWrite
+        );
+        assert_eq!(
+            classify_api_key_permissions(&["all".into()]),
+            ApiKeyAccess::ReadWrite
+        );
+        assert_eq!(classify_api_key_permissions(&[]), ApiKeyAccess::Unknown);
     }
 }

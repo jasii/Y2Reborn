@@ -25,8 +25,20 @@ pub struct SlideshowState {
     pub target_name: String,
     pub target_id: String,
     pub interval_secs: u64,
+    /// True for an auto-advancing slideshow, false for viewing a single photo.
+    pub auto_advance: bool,
     /// When this slideshow last took Now Playing (`immich_began`).
     pub seq: u64,
+}
+
+pub const RECENT_PAGE_SIZE: usize = 50;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListPageState {
+    pub more: bool,
+    pub asking: bool,
+    pub page: u32,
+    pub error: Option<String>,
 }
 
 pub struct ImmichState {
@@ -39,6 +51,7 @@ pub struct ImmichState {
     pub albums: Load<Vec<ImmichAlbum>>,
     pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
     pub slideshow: SlideshowState,
+    pub pages: HashMap<String, ListPageState>,
 }
 
 impl Default for ImmichState {
@@ -51,6 +64,7 @@ impl Default for ImmichState {
             albums: Load::Loading,
             lists: HashMap::new(),
             slideshow: SlideshowState::default(),
+            pages: HashMap::new(),
         }
     }
 }
@@ -58,6 +72,7 @@ impl Default for ImmichState {
 pub(crate) fn list_key(read: &ImmichRead) -> String {
     match read {
         ImmichRead::Recent => "recent".into(),
+        ImmichRead::ListPage { list, .. } => list.clone(),
         ImmichRead::Favorites => "favorites".into(),
         ImmichRead::Videos => "videos".into(),
         ImmichRead::Albums => "albums".into(),
@@ -74,6 +89,19 @@ impl ImmichState {
     }
 
     pub fn apply_assets(&mut self, key: &str, result: Result<Vec<ImmichAsset>, String>) {
+        if matches!(key, "recent" | "favorites" | "videos") {
+            self.pages.insert(
+                key.to_owned(),
+                ListPageState {
+                    more: result
+                        .as_ref()
+                        .is_ok_and(|list| list.len() >= RECENT_PAGE_SIZE),
+                    asking: false,
+                    page: 1,
+                    error: None,
+                },
+            );
+        }
         self.lists.insert(
             key.to_owned(),
             match result {
@@ -81,6 +109,58 @@ impl ImmichState {
                 Err(why) => Load::Failed(why),
             },
         );
+    }
+
+    pub fn apply_list_page(
+        &mut self,
+        key: &str,
+        page: u32,
+        result: Result<Vec<ImmichAsset>, String>,
+    ) {
+        let state = self.pages.entry(key.to_owned()).or_default();
+        state.asking = false;
+        match result {
+            Ok(batch) => {
+                state.more = batch.len() >= RECENT_PAGE_SIZE;
+                state.page = page;
+                state.error = None;
+                if let Some(Load::Ready(existing)) = self.lists.get_mut(key) {
+                    for asset in batch {
+                        if !existing.iter().any(|a| a.id == asset.id) {
+                            existing.push(asset);
+                        }
+                    }
+                }
+            }
+            Err(why) => {
+                state.error = Some(why);
+            }
+        }
+    }
+
+    /// The next page of a paged Immich list (`recent`, `favorites`, `videos`) when focus nears
+    /// the loaded end.
+    pub fn next_page(&mut self, m: &AppModel) -> Option<ImmichRead> {
+        if m.screen != Screen::ImmichList {
+            return None;
+        }
+        let key = m.navigation.filter.split('\u{1f}').next().unwrap_or("");
+        if !matches!(key, "recent" | "favorites" | "videos") {
+            return None;
+        }
+        let len = match self.lists.get(key) {
+            Some(Load::Ready(list)) => list.len(),
+            _ => return None,
+        };
+        let state = self.pages.get_mut(key)?;
+        if !state.more || state.asking || state.error.is_some() || m.navigation.focus + 10 < len {
+            return None;
+        }
+        state.asking = true;
+        Some(ImmichRead::ListPage {
+            list: key.to_owned(),
+            page: state.page + 1,
+        })
     }
 
     pub fn apply_targets(&mut self, result: Result<Vec<CastTarget>, String>) {
@@ -99,6 +179,14 @@ impl ImmichState {
 }
 
 impl Ui {
+    pub fn immich_slide_secs(&self) -> u64 {
+        if self.immich.slideshow.interval_secs == 0 {
+            10
+        } else {
+            self.immich.slideshow.interval_secs
+        }
+    }
+
     pub(crate) fn immich_ask(&mut self, read: ImmichRead) -> Effect {
         match &read {
             ImmichRead::Albums => self.immich.albums = Load::Loading,
@@ -177,7 +265,7 @@ impl Ui {
                     self.flash("No photos loaded");
                     return Effect::None;
                 }
-                return self.start_immich_slideshow(m, assets, 0);
+                return self.start_immich_slideshow(m, assets, 0, true);
             }
             "im_ss_pause" => {
                 self.immich.slideshow.paused = !self.immich.slideshow.paused;
@@ -191,6 +279,18 @@ impl Ui {
                     Self::back(m);
                 }
                 return Effect::Immich(ImmichRequest::SlideshowStop);
+            }
+            "im_ss_interval" => {
+                const DURATIONS: [u64; 7] = [2, 3, 5, 10, 15, 20, 30];
+                let cur = self.immich_slide_secs();
+                let next = DURATIONS
+                    .iter()
+                    .copied()
+                    .find(|&s| s > cur)
+                    .unwrap_or(DURATIONS[0]);
+                self.immich.slideshow.interval_secs = next;
+                self.flash(format!("Slide duration: {next}s"));
+                return Effect::None;
             }
             "im_target_clear" => {
                 self.immich.target = None;
@@ -245,7 +345,7 @@ impl Ui {
             }
             let photos: Vec<ImmichAsset> = assets.into_iter().filter(|a| !a.is_video).collect();
             let photo_idx = photos.iter().position(|a| a.id == chosen.id).unwrap_or(0);
-            return self.start_immich_slideshow(m, photos, photo_idx);
+            return self.start_immich_slideshow(m, photos, photo_idx, false);
         }
         Effect::None
     }
@@ -292,18 +392,19 @@ impl Ui {
         m: &mut AppModel,
         assets: Vec<ImmichAsset>,
         start_index: usize,
+        auto_advance: bool,
     ) -> Effect {
         let (target_name, target_id) = match &self.immich.target {
             Some(t) => (t.name.clone(), t.id.clone()),
             None => ("This Y2".to_owned(), String::new()),
         };
-        let interval_secs = if self.immich.slideshow.interval_secs == 0 {
-            10
+        let interval_secs = self.immich_slide_secs();
+        let seq = if auto_advance || !target_id.is_empty() {
+            self.immich_began();
+            self.immich.slideshow.seq
         } else {
-            self.immich.slideshow.interval_secs
+            self.immich.slideshow.seq
         };
-        self.immich_began();
-        let seq = self.immich.slideshow.seq;
         self.immich.slideshow = SlideshowState {
             active: true,
             paused: false,
@@ -312,6 +413,7 @@ impl Ui {
             target_name,
             target_id: target_id.clone(),
             interval_secs,
+            auto_advance,
             seq,
         };
         Self::go(m, Screen::ImmichViewer, "");
@@ -320,6 +422,7 @@ impl Ui {
             start_index,
             target_id,
             interval_secs,
+            auto_advance,
         })
     }
 
@@ -510,5 +613,109 @@ mod tests {
                 title: "Clip".into(),
             })
         );
+    }
+
+    #[test]
+    fn recent_photos_pages_by_fifty_as_focus_nears_end() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::ImmichList,
+            ..Default::default()
+        };
+        m.navigation.filter = "recent\u{1f}Recent Photos".into();
+
+        let make_batch = |offset: usize, count: usize| -> Vec<ImmichAsset> {
+            (0..count)
+                .map(|i| ImmichAsset {
+                    id: format!("p{}", offset + i),
+                    title: format!("Photo {}", offset + i),
+                    date: String::new(),
+                    is_video: false,
+                    is_favorite: false,
+                })
+                .collect()
+        };
+
+        ui.immich.apply_assets("recent", Ok(make_batch(0, 50)));
+        m.navigation.focus = 10;
+        assert_eq!(ui.immich.next_page(&m), None, "far from end");
+
+        m.navigation.focus = 42;
+        assert_eq!(
+            ui.immich.next_page(&m),
+            Some(ImmichRead::ListPage {
+                list: "recent".into(),
+                page: 2
+            })
+        );
+        assert_eq!(ui.immich.next_page(&m), None, "already asking");
+
+        ui.immich
+            .apply_list_page("recent", 2, Ok(make_batch(50, 20)));
+        assert_eq!(
+            match ui.immich.lists.get("recent") {
+                Some(Load::Ready(list)) => list.len(),
+                _ => 0,
+            },
+            70
+        );
+        m.navigation.focus = 68;
+        assert_eq!(
+            ui.immich.next_page(&m),
+            None,
+            "last batch under 50 means no more pages"
+        );
+    }
+
+    #[test]
+    fn slide_duration_lives_on_immich_root_and_slideshow_long_press_menu() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::ImmichRoot,
+            ..Default::default()
+        };
+        ui.immich.signed_in = true;
+
+        let root = crate::pages::page(&ui, &m, &[]);
+        let dur = root
+            .rows
+            .iter()
+            .find(|r| r.key == "im_ss_interval")
+            .expect("Slide Duration on ImmichRoot");
+        assert_eq!(dur.secondary, "10s");
+
+        ui.immich_select(&mut m, "im_ss_interval");
+        assert_eq!(ui.immich_slide_secs(), 15);
+        for expected in [20, 30, 2, 3, 5, 10] {
+            ui.immich_select(&mut m, "im_ss_interval");
+            assert_eq!(ui.immich_slide_secs(), expected);
+        }
+
+        // Long press during slideshow opens context menu with Pause, Slide Duration, Stop.
+        m.screen = Screen::ImmichViewer;
+        ui.immich.slideshow.active = true;
+        ui.immich.slideshow.target_id = "cc:tv".into();
+        ui.action(&mut m, &[], Action::ContextMenu);
+        assert_eq!(m.navigation.modal, Some(reborn_core::Modal::ContextMenu));
+        let keys: Vec<String> = ui
+            .modal_rows_public(&m, &[])
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(keys, ["im_ss_pause", "im_ss_interval", "im_ss_stop"]);
+
+        // Adjusting Slide Duration keeps the menu open; Stop Casting closes and stops.
+        m.navigation.modal_focus = 1;
+        ui.action(&mut m, &[], Action::Select);
+        assert_eq!(ui.immich_slide_secs(), 15);
+        assert_eq!(m.navigation.modal, Some(reborn_core::Modal::ContextMenu));
+
+        m.navigation.modal_focus = 2;
+        assert_eq!(
+            ui.action(&mut m, &[], Action::Select),
+            Effect::Immich(ImmichRequest::SlideshowStop)
+        );
+        assert!(m.navigation.modal.is_none());
+        assert!(!ui.immich.slideshow.active);
     }
 }

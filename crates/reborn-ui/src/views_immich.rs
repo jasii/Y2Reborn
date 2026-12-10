@@ -338,15 +338,7 @@ pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], inter
                 ..reborn_graphics::Quad::rect(x, y, w, h, color::TEXT)
             });
         } else {
-            cover(
-                c,
-                ui,
-                cur.map(|a| a.id.as_str()),
-                title,
-                (WIDTH - HEIGHT) / 2.,
-                0.,
-                HEIGHT,
-            );
+            c.text_mid_center(WIDTH / 2., HEIGHT / 2., "Loading…", Face::S13, color::MUTED);
         }
         if ss.paused {
             c.rect(0., HEIGHT - 44., WIDTH, 44., 0x000000B8);
@@ -382,7 +374,11 @@ pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], inter
     } else {
         format!("Photo {} of {}", ss.index + 1, ss.assets.len())
     };
-    let status = if ss.paused { "Paused" } else { "Playing (10s)" };
+    let status = if ss.paused {
+        "Paused".to_owned()
+    } else {
+        format!("Playing ({}s)", ui.immich_slide_secs())
+    };
     let (x, w) = (264., WIDTH - 264. - 12.);
     c.text_mid(x, 62., w, title, Face::S15, color::TEXT);
     // One caption size, 13 px, so the lines read from across a table.

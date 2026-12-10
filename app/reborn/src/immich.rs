@@ -123,6 +123,15 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     "recent".into(),
                     client.recent_photos(50).map_err(|e| redact(&e.to_string())),
                 ),
+                ImmichRead::ListPage { list, page } => Reply::Assets(
+                    format!("{list}:{page}"),
+                    match list.as_str() {
+                        "favorites" => client.favorites_page(50, page),
+                        "videos" => client.recent_videos_page(50, page),
+                        _ => client.recent_photos_page(50, page),
+                    }
+                    .map_err(|e| redact(&e.to_string())),
+                ),
                 ImmichRead::Favorites => Reply::Assets(
                     "favorites".into(),
                     client.favorites(50).map_err(|e| redact(&e.to_string())),
@@ -197,7 +206,12 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                             let tmp = actual.with_extension("tmp");
                             std::fs::write(&tmp, &bytes)
                                 .and_then(|()| std::fs::rename(&tmp, &actual))
-                                .map(|()| actual)
+                                .map(|()| {
+                                    if let Some(dir) = actual.parent() {
+                                        prune_full_photo_cache(dir, 32 * 1024 * 1024);
+                                    }
+                                    actual
+                                })
                                 .map_err(|e| e.to_string())
                         })
                 };
@@ -391,8 +405,14 @@ impl Runtime {
                     dest,
                 });
             }
-            ImmichRequest::StartSlideshow { target_id, .. } => {
-                self.pause_audio_if_playing();
+            ImmichRequest::StartSlideshow {
+                target_id,
+                auto_advance,
+                ..
+            } => {
+                if auto_advance || !target_id.is_empty() {
+                    self.pause_audio_if_playing();
+                }
                 if !target_id.is_empty() {
                     self.stop_other_casts(crate::video_cast::CastOwner::Immich);
                 }
@@ -607,6 +627,14 @@ impl Runtime {
             match reply {
                 Reply::Albums(res) => self.ui.immich.apply_albums(res),
                 Reply::Assets(key, res) => {
+                    if let Some((list, page_str)) = key.split_once(':') {
+                        if matches!(list, "recent" | "favorites" | "videos") {
+                            if let Ok(page) = page_str.parse::<u32>() {
+                                self.ui.immich.apply_list_page(list, page, res);
+                                continue;
+                            }
+                        }
+                    }
                     let for_ss = self
                         .immich
                         .screensaver_pending_album
@@ -751,8 +779,11 @@ impl Runtime {
             targets.extend(self.airplay_cast_targets());
             self.ui.immich.apply_targets(Ok(targets));
         }
-        if self.ui.immich.slideshow.active && !self.ui.immich.slideshow.paused {
-            let interval = Duration::from_secs(self.ui.immich.slideshow.interval_secs.max(5));
+        if self.ui.immich.slideshow.active
+            && self.ui.immich.slideshow.auto_advance
+            && !self.ui.immich.slideshow.paused
+        {
+            let interval = Duration::from_secs(self.ui.immich.slideshow.interval_secs.max(2));
             if self.immich.last_slide.elapsed() >= interval {
                 let len = self.ui.immich.slideshow.assets.len();
                 if len > 1 {
@@ -785,6 +816,11 @@ impl Runtime {
         } else if !charging {
             self.immich.charging_active = false;
             self.immich.screensaver_pending_album = None;
+        }
+        if let Some(read) = self.ui.immich.next_page(&self.model) {
+            if let Some(client) = self.immich.client.clone() {
+                let _ = self.immich.jobs.send(Job::Browse { client, read });
+            }
         }
     }
 
@@ -823,6 +859,7 @@ impl Runtime {
             target_name,
             target_id,
             interval_secs,
+            auto_advance: true,
             seq,
         };
         self.immich.last_slide = Instant::now();
@@ -830,5 +867,40 @@ impl Runtime {
             reborn_ui::Ui::go(&mut self.model, Screen::ImmichViewer, "");
         }
         self.cast_current_slide();
+    }
+}
+
+fn prune_full_photo_cache(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("full_") || name.ends_with(".tmp") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((e.path(), meta.len(), mtime))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
