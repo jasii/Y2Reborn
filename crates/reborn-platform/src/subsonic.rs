@@ -950,6 +950,101 @@ impl Client {
         )
         .map_err(|e| self.scrub_error(e))
     }
+
+    /// Fetch a byte range (`bytes=start-end_inclusive`). Returns `Ok(Some((bytes, total_len)))`
+    /// when the server answers `206 Partial Content` with a `Content-Range` total length, or
+    /// `Ok(None)` when the server does not support range requests.
+    pub fn fetch_range(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        if !http_url(url) {
+            return Err(Error::InvalidUrl);
+        }
+        let mut command = curl_command(&self.curl);
+        let span = end_inclusive.saturating_sub(start).saturating_add(1);
+        let max_bytes = usize::try_from(span)
+            .unwrap_or(1024 * 1024)
+            .saturating_add(32 * 1024);
+        command
+            .arg("--include")
+            .args(["--max-time", "20"])
+            .args(["--write-out", "\n%{http_code}"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut headers = self.headers_for(url);
+        headers.push(format!("Range: bytes={start}-{end_inclusive}"));
+        let config = url_config(url, &headers);
+        let mut child =
+            spawn_with_config(&mut command, &config).map_err(|e| Error::Tool(e.to_string()))?;
+        let mut out = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let read = stdout.take(max_bytes as u64 + 16).read_to_end(&mut out);
+            if let Err(e) = read {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Io(e.to_string()));
+            }
+        }
+        if out.len() > max_bytes + 8 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        let stderr = read_stderr(&mut child);
+        let status = child.wait().map_err(|e| Error::Io(e.to_string()))?;
+        if !status.success() {
+            return Err(self.scrub_error(curl_error(status.code(), &stderr)));
+        }
+        let split = out.iter().rposition(|b| *b == b'\n');
+        let (raw_body, code) = split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 1..]));
+        let status = String::from_utf8_lossy(code)
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| Error::BadResponse("no HTTP status".into()))?;
+        if status != 206 {
+            return Ok(None);
+        }
+        let (body, content_range) = split_headers(raw_body);
+        let Some(total) = content_range.as_deref().and_then(parse_content_range_total) else {
+            return Ok(None);
+        };
+        Ok(Some((body, total)))
+    }
+}
+
+pub(crate) fn split_headers(raw: &[u8]) -> (Vec<u8>, Option<String>) {
+    let mut rest = raw;
+    let mut content_range = None;
+    while let Some(sep) = rest.windows(4).position(|w| w == b"\r\n\r\n") {
+        let head = String::from_utf8_lossy(&rest[..sep]);
+        let is_redirect = head
+            .lines()
+            .next()
+            .is_some_and(|status| status.starts_with("HTTP/") && status.contains(" 3"));
+        content_range = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-range")
+                .then(|| value.trim().to_owned())
+        });
+        rest = &rest[sep + 4..];
+        if !is_redirect {
+            break;
+        }
+    }
+    (rest.to_vec(), content_range)
+}
+
+pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.split_once('/')?;
+    let total = total.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
 // -------------------------------------------------------------------- curl

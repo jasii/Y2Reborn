@@ -815,7 +815,7 @@ impl Session {
                 if let Some(item) = self.queue.front() {
                     events.push(Event::Failed {
                         entry: item.entry,
-                        message: "The receiver couldn't play this song".into(),
+                        message: "The receiver couldn't play this".into(),
                     });
                 }
                 Ok(())

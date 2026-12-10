@@ -373,7 +373,10 @@ impl Runtime {
             } => {
                 if !target_id.is_empty() {
                     self.pause_audio_if_playing();
-                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                    self.stop_other_casts_for(
+                        crate::video_cast::CastOwner::Immich,
+                        Some(&target_id),
+                    );
                 }
                 self.cast_immich_asset(&asset_id, &target_id, None);
             }
@@ -384,7 +387,10 @@ impl Runtime {
             } => {
                 self.pause_audio_if_playing();
                 if !target_id.is_empty() {
-                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                    self.stop_other_casts_for(
+                        crate::video_cast::CastOwner::Immich,
+                        Some(&target_id),
+                    );
                 }
                 self.cast_immich_video(&asset_id, &title, &target_id);
             }
@@ -414,7 +420,10 @@ impl Runtime {
                     self.pause_audio_if_playing();
                 }
                 if !target_id.is_empty() {
-                    self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+                    self.stop_other_casts_for(
+                        crate::video_cast::CastOwner::Immich,
+                        Some(&target_id),
+                    );
                 }
                 self.immich.last_slide = Instant::now();
                 self.cast_current_slide();
@@ -847,7 +856,7 @@ impl Runtime {
         let local = target_id.is_empty();
         self.pause_audio_if_playing();
         if !local {
-            self.stop_other_casts(crate::video_cast::CastOwner::Immich);
+            self.stop_other_casts_for(crate::video_cast::CastOwner::Immich, Some(&target_id));
         }
         self.ui.immich_began();
         let seq = self.ui.immich.slideshow.seq;

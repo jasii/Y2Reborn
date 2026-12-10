@@ -342,7 +342,10 @@ impl Runtime {
 
     /// Enforce single-active-cast across apps: stop any cast owned by a different app
     /// before starting a new cast (or when returning Music to This Player).
-    pub(crate) fn stop_other_casts(&mut self, owner: CastOwner) {
+    /// When `next_target` is the same `cc:<id>` Chromecast, close the outgoing sender
+    /// without stopping the receiver app so the incoming cast is not killed by a race.
+    pub(crate) fn stop_other_casts_for(&mut self, owner: CastOwner, next_target: Option<&str>) {
+        let same_cc = |tid: &str| tid.starts_with("cc:") && next_target == Some(tid);
         if owner != CastOwner::Music {
             if matches!(
                 self.model.playback,
@@ -351,7 +354,12 @@ impl Runtime {
                 self.pause();
             }
             if !matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer) {
-                let resume = self.cast_stop();
+                let keep_app = matches!(
+                    &self.model.cast_target,
+                    reborn_core::CastTarget::Chromecast(dev)
+                        if next_target.and_then(|t| t.strip_prefix("cc:")) == Some(dev.id.as_str())
+                );
+                let resume = self.cast_stop_with(!keep_app);
                 if let Err(error) = self.airplay_leave() {
                     self.fail("cast", error);
                 }
@@ -371,7 +379,7 @@ impl Runtime {
             let tid = self.ui.jf.remote.target_id.clone();
             self.ui.jf.remote.active = false;
             if tid.starts_with("cc:") || tid.starts_with("ap:") {
-                self.video_cast_command(&tid, &TransportCommand::Stop);
+                self.video_cast_stop(&tid, !same_cc(&tid));
             } else {
                 self.jellyfin_stop_remote(&tid);
             }
@@ -380,7 +388,7 @@ impl Runtime {
             let tid = self.ui.plex.remote.target_id.clone();
             self.ui.plex.remote.active = false;
             if tid.starts_with("cc:") || tid.starts_with("ap:") {
-                self.video_cast_command(&tid, &TransportCommand::Stop);
+                self.video_cast_stop(&tid, !same_cc(&tid));
             } else {
                 self.plex_stop_remote(&tid);
             }
@@ -399,12 +407,12 @@ impl Runtime {
             if !same_video {
                 let tid = self.ui.cast_video.target_id.clone();
                 self.ui.cast_video.active = false;
-                self.video_cast_command(&tid, &TransportCommand::Stop);
+                self.video_cast_stop(&tid, !same_cc(&tid));
             }
         }
         if owner == CastOwner::Music {
             if let Some(tid) = self.video_cast.active_target.clone() {
-                self.video_cast_command(&tid, &TransportCommand::Stop);
+                self.video_cast_stop(&tid, !same_cc(&tid));
             }
         }
     }
@@ -453,7 +461,7 @@ impl Runtime {
                     .then_some(self.ui.plex.remote.target_id.as_str())
             })
             .map(str::to_owned);
-        let device = active_tid.and_then(|tid| {
+        let device = active_tid.as_deref().and_then(|tid| {
             let raw = tid
                 .strip_prefix("cc:")
                 .or_else(|| tid.strip_prefix("ap:"))?;
@@ -464,7 +472,7 @@ impl Runtime {
                 .find(|e| e.found && e.device.id == raw)
                 .map(|e| e.device.clone())
         });
-        self.stop_other_casts(CastOwner::Music);
+        self.stop_other_casts_for(CastOwner::Music, active_tid.as_deref());
         if matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer) {
             if let Some(dev) = device {
                 self.set_cast_target(reborn_core::CastTarget::of(dev));
@@ -628,19 +636,20 @@ impl Runtime {
         self.video_cast.active_target.clone()
     }
 
+    pub(crate) fn video_cast_stop(&mut self, target_id: &str, stop_app: bool) {
+        self.video_cast.epoch += 1;
+        self.video_cast.active_target = None;
+        self.video_cast_set_source(None, 0);
+        if target_id.starts_with("ap:") {
+            let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
+        } else if target_id.starts_with("cc:") {
+            let _ = self.video_cast.requests.send(Request::Close { stop_app });
+        }
+    }
+
     pub(crate) fn video_cast_command(&mut self, target_id: &str, command: &TransportCommand) {
         if matches!(command, TransportCommand::Stop) {
-            self.video_cast.epoch += 1;
-            self.video_cast.active_target = None;
-            self.video_cast_set_source(None, 0);
-            if target_id.starts_with("ap:") {
-                let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
-            } else if target_id.starts_with("cc:") {
-                let _ = self
-                    .video_cast
-                    .requests
-                    .send(Request::Close { stop_app: true });
-            }
+            self.video_cast_stop(target_id, true);
             return;
         }
         if !self.video_cast_is_active(target_id) {

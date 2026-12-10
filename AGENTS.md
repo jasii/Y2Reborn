@@ -10,3 +10,6 @@ copied here with `release.py sync-contract`.
 
 Preserve the existing configured Git author/committer identity. Do not modify identity settings or add model
 attribution.
+
+Use a single-branch workflow on `main` in both `Y2Reborn` and `Y2Linux`: all work, upstream merges, and releases
+land directly on `main`. Do not leave unmerged feature branches or extra worktrees.
