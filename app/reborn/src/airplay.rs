@@ -66,6 +66,7 @@ struct Session {
     device: CastDevice,
     target: Receiver,
     stream: Option<Arc<Stream>>,
+    last_retry: Option<Instant>,
     /// The player's own volume, back when the cast ends.
     local_volume: u8,
     /// The output the music was on before the receiver.
@@ -177,6 +178,7 @@ impl Link {
             device,
             target,
             stream: None,
+            last_retry: None,
             local_volume,
             before,
         });
@@ -231,6 +233,28 @@ impl Link {
     pub(crate) fn lost(&self) -> Option<String> {
         let session = locked(&self.session);
         session.as_ref()?.stream.as_ref()?.lost()
+    }
+
+    // Keep the selected receiver and volume, but never reuse the failed
+    // control connection. A second loss in the next minute ends the cast.
+    fn prepare_retry(&self) -> bool {
+        let mut guard = locked(&self.session);
+        let Some(session) = guard.as_mut() else {
+            return false;
+        };
+        if session
+            .last_retry
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            || !session
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.retryable_loss())
+        {
+            return false;
+        }
+        session.last_retry = Some(Instant::now());
+        session.stream = None;
+        true
     }
 
     /// Tell the receiver where the song is.
@@ -510,6 +534,23 @@ impl Runtime {
             return;
         }
         if let Some(why) = self.airplay.lost() {
+            self.airplay_network_summary();
+            if self.model.playback == PlaybackState::Playing
+                && self.pending_reconfiguration.is_none()
+                && self.seek_until.is_none()
+                && !self.casting()
+                && !self.video_cast.has_target()
+                && matches!(&self.model.output, AudioOutput::AirPlay(out) if *out == id)
+                && self.airplay.prepare_retry()
+            {
+                self.pause();
+                self.release_hold();
+                self.airplay_progress = None;
+                self.ui.flash("Reconnecting to AirPlay…");
+                if self.with_model_action(|runtime| runtime.load()).is_ok() {
+                    return;
+                }
+            }
             self.airplay_lost(&why);
             return;
         }
@@ -523,6 +564,27 @@ impl Runtime {
                     .progress(self.model.position_ms, track.duration_ms);
             }
             self.airplay_progress = Some(Instant::now());
+        }
+    }
+
+    fn airplay_network_summary(&self) {
+        let counts = locked(&self.airplay.session).as_ref().and_then(|session| {
+            session
+                .stream
+                .as_ref()
+                .map(|stream| stream.network_counts())
+        });
+        if let Some((errors, requested, resent, truncated)) = counts {
+            self.log.emit(
+                Level::Warn,
+                "cast",
+                "airplay_network",
+                "AirPlay packet counts at connection loss",
+                None,
+                json!({"send_errors":errors, "requested":requested, "resent":resent,
+                       "truncated":truncated, "wifi":self.wifi_state.readiness,
+                       "screen_off":self.model.screen_off}),
+            );
         }
     }
 
