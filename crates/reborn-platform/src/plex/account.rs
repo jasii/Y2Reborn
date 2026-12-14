@@ -289,6 +289,7 @@ pub fn credentials_for(
         token,
         machine_id: server.machine_id.clone(),
         account_token: account_token.to_owned(),
+        user_token: String::new(),
         connections: server.connections.clone(),
         server_name: server.name.clone(),
         user_uuid: user.map(|u| u.uuid.clone()).unwrap_or_default(),
@@ -313,8 +314,9 @@ pub fn sign_in_as(
         .ok_or_else(|| Error::BadResponse("this user cannot use the server".into()))?;
     let mut creds = credentials_for(&server, account_token, Some(user));
     if server.access_token.is_empty() {
-        creds.token = user_token;
+        creds.token = user_token.clone();
     }
+    creds.user_token = user_token;
     Ok(creds)
 }
 
@@ -460,6 +462,7 @@ printf '\n200'"#,
         };
         let next = switch_user(&old, "k-2", Some("1234"), &curl).expect("switch");
         assert_eq!(next.token, "kid-srv");
+        assert_eq!(next.resources_token(), "kid-user");
         assert_eq!(next.account_token, "acct");
         assert_eq!(next.user_uuid, "k-2");
         assert_eq!(next.user_title, "Kid");

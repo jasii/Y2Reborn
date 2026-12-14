@@ -126,16 +126,21 @@ pub(crate) struct Plex {
 }
 
 impl Plex {
-    pub(crate) fn load(root: &Path) -> Self {
-        let creds = plex::load_credentials(root);
-        let client = creds
-            .as_ref()
-            .and_then(|c| Client::from_credentials(c).ok());
+    fn worker() -> (Sender<Job>, Receiver<Reply>) {
         let (jobs_tx, jobs_rx) = channel::<Job>();
         let (replies_tx, replies) = channel::<Reply>();
         let _ = std::thread::Builder::new()
             .name("plex".into())
             .spawn(move || worker_loop(jobs_rx, replies_tx));
+        (jobs_tx, replies)
+    }
+
+    pub(crate) fn load(root: &Path) -> Self {
+        let creds = plex::load_credentials(root);
+        let client = creds
+            .as_ref()
+            .and_then(|c| Client::from_credentials(c).ok());
+        let (jobs_tx, replies) = Self::worker();
         Self {
             creds,
             client,
@@ -286,7 +291,7 @@ fn browse(client: &Client, read: PlexRead, scope: Option<&str>) -> Option<Reply>
             Reply::List(read, res)
         }
         PlexRead::SearchIn { library, query } => {
-            let res = list(client.search_in(query, Some(library)));
+            let res = list(client.search_in(query, Some(&bare(library))));
             Reply::List(read, res)
         }
         PlexRead::Recent(kind) => {
@@ -385,6 +390,18 @@ impl Runtime {
 
     /// Use new credentials: a fresh client, cached lists dropped, the connection probed again.
     fn plex_use_credentials(&mut self, creds: Option<Credentials>) {
+        if self.plex.creds.as_ref().map(|c| (&c.machine_id, &c.token))
+            != creds.as_ref().map(|c| (&c.machine_id, &c.token))
+            && self.ui.cast_video.active
+            && self.ui.cast_video.service == reborn_core::video_player::VideoService::Plex
+        {
+            // Close out the old profile's timeline before changing the report destination.
+            self.video_request(reborn_core::video_player::VideoCommand::Stop);
+        }
+        // A late list or opened server from the old profile must not repopulate the new one.
+        (self.plex.jobs, self.plex.replies) = Plex::worker();
+        self.plex.poll_inflight = false;
+        self.plex.companions.clear();
         self.plex.client = creds
             .as_ref()
             .and_then(|c| Client::from_credentials(c).ok());
@@ -395,6 +412,9 @@ impl Runtime {
         self.plex.last_probe = None;
         self.plex.others.clear();
         self.plex.other_clients.clear();
+        self.ui.plex.pages = Default::default();
+        self.ui.plex.targets = reborn_ui::navidrome_browse::Load::Loading;
+        self.ui.plex.users = None;
         self.ui.plex.entries.clear();
         self.ui.plex.items.clear();
         self.plex_show_account();
@@ -585,7 +605,7 @@ impl Runtime {
                     self.ui.flash("Sign in to Plex first");
                     return;
                 };
-                let account_token = creds.account_token().to_owned();
+                let account_token = creds.resources_token().to_owned();
                 let home = creds.machine_id.clone();
                 let _ = self.plex.jobs.send(Job::Servers {
                     account_token,
@@ -602,7 +622,7 @@ impl Runtime {
                     self.ui.plex.apply_list(&read, Err(why));
                     return;
                 };
-                let creds = account::credentials_for(server, creds.account_token(), None);
+                let creds = account::credentials_for(server, creds.resources_token(), None);
                 let creds = Box::new(creds);
                 let _ = self.plex.jobs.send(Job::OpenServer { creds });
                 return;
@@ -611,7 +631,9 @@ impl Runtime {
         }
         let id = match &read {
             PlexRead::Library(id) | PlexRead::Children(id) | PlexRead::Item(id) => id.as_str(),
-            PlexRead::LibraryPage { library, .. } => library.as_str(),
+            PlexRead::LibraryPage { library, .. } | PlexRead::SearchIn { library, .. } => {
+                library.as_str()
+            }
             _ => "",
         };
         let scope = plex::split_scoped(id).0.map(str::to_owned);
