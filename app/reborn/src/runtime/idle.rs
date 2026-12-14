@@ -2,13 +2,31 @@
 use crate::*;
 use reborn_platform::power::AwakeReason;
 
+// A receiver can be playing while the local decoder is stopped. Keep the
+// connection through pauses and while the remote controls are changing hands.
+fn cast_needs_network(
+    ui: &Ui,
+    output: &AudioOutput,
+    audio_remote: bool,
+    video_target: bool,
+) -> bool {
+    audio_remote
+        || matches!(output, AudioOutput::AirPlay(_))
+        || video_target
+        || ui.cast_video.active
+        || ui.jf.remote.active
+        || ui.plex.remote.active
+        || ui.immich.slideshow.active
+}
+
 impl Runtime {
-    fn any_casting_active(&self) -> bool {
-        self.casting()
-            || self.ui.jf.remote.active
-            || self.ui.plex.remote.active
-            || self.ui.immich.slideshow.active
-            || self.immich.has_photo_host()
+    pub(super) fn any_casting_active(&self) -> bool {
+        cast_needs_network(
+            &self.ui,
+            &self.model.output,
+            self.casting(),
+            self.video_cast.has_target(),
+        ) || self.immich.has_photo_host()
     }
 
     /// Block Wi-Fi at runtime once the player has been dark and idle on battery
@@ -31,9 +49,7 @@ impl Runtime {
             || self.any_casting_active()
             || self.web_setup.is_running()
             || self.ui.wifi_ssh.enabled
-            || reborn_platform::wifi_ssh::ssh_connected()
-            // The receiver is on Wi-Fi for as long as the output is on it.
-            || matches!(self.model.output, AudioOutput::AirPlay(_));
+            || reborn_platform::wifi_ssh::ssh_connected();
         if streaming && self.wifi_idle_off {
             return self.wifi_idle_restore();
         }
@@ -316,7 +332,7 @@ impl Runtime {
             )
             && !self.model.library.scanning
             && !self.navidrome_syncing()
-            && !self.casting()
+            && !self.any_casting_active()
             && self.query.is_none()
             && self.pending_reconfiguration.is_none()
             && self.model.platform.busy.is_none()
@@ -468,5 +484,43 @@ impl Runtime {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reborn_core::platform::{automatic_sleep_due, wifi_idle_power_down, WIFI_IDLE_OFF_SECS};
+
+    #[test]
+    fn a_video_target_alone_blocks_both_dark_timers() {
+        let ui = Ui::default();
+        for connected in [true, false] {
+            let active = cast_needs_network(&ui, &AudioOutput::Wired, false, connected);
+            assert_eq!(
+                automatic_sleep_due(true, Some(60), 60, None, false, active),
+                !connected
+            );
+            assert_eq!(
+                wifi_idle_power_down(WIFI_IDLE_OFF_SECS, true, active, true, false),
+                !connected
+            );
+        }
+    }
+
+    #[test]
+    fn remote_playback_keeps_the_network_until_disconnect() {
+        let mut ui = Ui::default();
+        let wired = AudioOutput::Wired;
+        assert!(cast_needs_network(&ui, &wired, true, false));
+        assert!(cast_needs_network(&ui, &wired, false, true));
+        let airplay = AudioOutput::AirPlay("receiver".into());
+        assert!(cast_needs_network(&ui, &airplay, false, false));
+
+        ui.cast_video.active = true;
+        ui.cast_video.paused = true;
+        assert!(cast_needs_network(&ui, &wired, false, false));
+        ui.cast_video.active = false;
+        assert!(!cast_needs_network(&ui, &wired, false, false));
     }
 }

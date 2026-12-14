@@ -42,7 +42,8 @@ impl Runtime {
         if matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
-        ) {
+        ) || self.any_casting_active()
+        {
             return Err("playback_active".into());
         }
         if self.playback.has_pending_start()
