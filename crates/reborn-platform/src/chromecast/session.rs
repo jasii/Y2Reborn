@@ -93,6 +93,7 @@ impl Seen {
 }
 
 pub struct Session {
+    pub(super) receiver_id: String,
     address: SocketAddr,
     conn: Connection,
     timing: Timing,
@@ -140,6 +141,7 @@ impl Session {
     pub fn open(address: SocketAddr, timing: Timing) -> Result<Session, Loss> {
         let conn = Connection::open(address).map_err(|e| Loss::Refused(e.text()))?;
         let mut session = Session {
+            receiver_id: String::new(),
             address,
             conn,
             timing,

@@ -193,11 +193,22 @@ pub struct Server {
 impl Server {
     /// Listen on `host` (the Wi-Fi address) and a port the system picks.
     pub fn start(host: Ipv4Addr) -> io::Result<Server> {
+        Self::listen(host, crate::share::random_hex(16)?, Arc::default())
+    }
+
+    /// Reopen on a changed Wi-Fi address, keeping the same protected paths and sources.
+    /// Bind first so a failure leaves the old listener intact.
+    pub fn rebind(&mut self, host: Ipv4Addr) -> io::Result<()> {
+        if self.address.ip() != host {
+            *self = Self::listen(host, self.token.clone(), Arc::clone(&self.files))?;
+        }
+        Ok(())
+    }
+
+    fn listen(host: Ipv4Addr, token: String, files: Files) -> io::Result<Server> {
         let listener = TcpListener::bind((host, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let token = crate::share::random_hex(16)?;
-        let files: Files = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Shared {
             token: token.clone(),
@@ -730,7 +741,12 @@ fn serve_stream(
     let mut buffer = vec![0u8; CHUNK];
     let mut sent_head = false;
     loop {
-        let read = match body.read(&mut buffer) {
+        let incoming = if sent_head {
+            body.read(&mut buffer)
+        } else {
+            crate::radio::prime(&mut body, &mut buffer, 0)
+        };
+        let read = match incoming {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -1010,6 +1026,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let (head, _) = get(&server, &path(&server, "7.mp3"), "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn rebinding_preserves_served_paths_and_files() {
+        let mut server = server();
+        let url = path(&server, "7.mp3");
+        let old = server.address();
+        server.rebind(Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(server.address(), old);
+        let host = Ipv4Addr::new(127, 0, 0, 2);
+        server.rebind(host).unwrap();
+        assert_eq!(server.address().ip(), host);
+        assert_eq!(get(&server, &url, "").1, BODY);
     }
 
     #[test]

@@ -449,6 +449,9 @@ pub(super) struct Inner {
     requested: AtomicU32,
     resent: AtomicU32,
     truncated: AtomicU32,
+    missing: AtomicU32,
+    control_ms: AtomicU32,
+    operation: Mutex<&'static str>,
     stopped: AtomicBool,
     timing: Mutex<Timing>,
 }
@@ -551,6 +554,9 @@ impl Stream {
             requested: AtomicU32::new(0),
             resent: AtomicU32::new(0),
             truncated: AtomicU32::new(0),
+            missing: AtomicU32::new(0),
+            control_ms: AtomicU32::new(0),
+            operation: Mutex::new("connect"),
             stopped: AtomicBool::new(false),
             timing: Mutex::new(Timing {
                 started: now,
@@ -604,7 +610,7 @@ impl Stream {
         locked(&self.inner.lost).clone()
     }
 
-    /// Only a network timeout or an unavailable route permits automatic recovery.
+    /// Network, address and timing timeouts can be transient. A deliberate close is final.
     pub fn retryable_loss(&self) -> bool {
         self.inner.retryable.load(Ordering::Acquire)
     }
@@ -617,6 +623,16 @@ impl Stream {
             inner.requested.load(Ordering::Relaxed),
             inner.resent.load(Ordering::Relaxed),
             inner.truncated.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Missing history entries and the most recent timed control exchange.
+    pub fn recovery_details(&self) -> (u32, &'static str, u32) {
+        let inner = &self.inner;
+        (
+            inner.missing.load(Ordering::Relaxed),
+            *locked(&inner.operation),
+            inner.control_ms.load(Ordering::Relaxed),
         )
     }
 
@@ -802,6 +818,14 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
         };
         // Only a request resets the wait: a quiet turn of the loop must not.
         let idle = command.is_none() && asked.elapsed() < keepalive;
+        let started = Instant::now();
+        let operation = match &command {
+            Some(Command::Close) => "close",
+            Some(Command::Volume(_)) => "volume",
+            Some(Command::Progress(_)) => "progress",
+            Some(Command::Flush { .. }) => "flush",
+            None => "keepalive",
+        };
         let result = match command {
             Some(Command::Close) => {
                 let _ = client.call(rtsp::Request {
@@ -856,13 +880,23 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
             None => Ok(()),
         };
         if !idle {
+            *locked(&inner.operation) = operation;
+            inner.control_ms.store(
+                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                Ordering::Relaxed,
+            );
             asked = Instant::now();
         }
         if let Err(error) = result {
             use std::io::ErrorKind::*;
             if matches!(
                 error.kind(),
-                TimedOut | WouldBlock | NetworkUnreachable | HostUnreachable | NetworkDown
+                TimedOut
+                    | WouldBlock
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | NetworkDown
+                    | AddrNotAvailable
             ) {
                 inner.retryable.store(true, Ordering::Release);
             }
@@ -877,6 +911,9 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
         }
         let listening = matches!(inner.setup.clock, Clock::Ntp);
         if listening && timing_gone(&locked(&inner.timing), Instant::now()) {
+            inner.control_ms.store(0, Ordering::Relaxed);
+            *locked(&inner.operation) = "timing";
+            inner.retryable.store(true, Ordering::Release);
             inner.lose("the receiver stopped asking for the time".into());
             client.shutdown();
             return;
@@ -909,10 +946,25 @@ fn timing_gone(timing: &Timing, now: Instant) -> bool {
     }
 }
 
-// One pass handles sequence wrap and holes left by a pause. Copy the
-// original encrypted bytes before releasing the history lock.
+// The common case is contiguous even across u16 wrap. A pause can leave holes,
+// so fall back to one bounded scan if the sequence span no longer fits.
 fn resend_packets(history: &VecDeque<Sent>, request: rtp::Resend, seq: [u8; 2]) -> Vec<Vec<u8>> {
     let count = request.count.min(RESEND_LIMIT);
+    let Some(first) = history.front() else {
+        return Vec::new();
+    };
+    if history
+        .back()
+        .is_some_and(|last| usize::from(last.seq.wrapping_sub(first.seq)) + 1 == history.len())
+    {
+        return (0..count)
+            .filter_map(|offset| {
+                let wanted = request.first.wrapping_add(offset);
+                let sent = history.get(usize::from(wanted.wrapping_sub(first.seq)))?;
+                (sent.seq == wanted).then(|| rtp::resent(seq, &sent.packet))
+            })
+            .collect();
+    }
     history
         .iter()
         .filter(|sent| sent.seq.wrapping_sub(request.first) < count)
@@ -943,6 +995,8 @@ fn answer_resends(inner: &Inner) {
             Ordering::Relaxed,
         );
         let answers = resend_packets(&inner.core().history, request, [buffer[2], buffer[3]]);
+        let missing = usize::from(request.count.min(RESEND_LIMIT)).saturating_sub(answers.len());
+        inner.missing.fetch_add(missing as u32, Ordering::Relaxed);
         for (index, answer) in answers.iter().enumerate() {
             if index > 0 && index % 16 == 0 {
                 thread::sleep(Duration::from_millis(1));
@@ -1196,6 +1250,13 @@ mod tests {
         let mut core = core_with(FRAMES * 200);
         core.next_seq = u16::MAX - 1;
         run(&mut core, Instant::now(), Duration::from_millis(1100));
+        let across = rtp::Resend {
+            first: u16::MAX - 2,
+            count: 5,
+        };
+        let answers = resend_packets(&core.history, across, [4, 5]);
+        assert_eq!(answers.len(), 4);
+        assert_eq!(&answers[2][4..], core.history[2].packet.as_slice());
         core.history.remove(1);
         let request = rtp::Resend {
             first: u16::MAX - 1,

@@ -249,9 +249,17 @@ impl RangeReader {
             return Ok(&self.chunks.last().expect("just pushed").1);
         }
         let end = (start + RANGE_CHUNK_BYTES - 1).min(self.total_len - 1);
-        let (bytes, _) = self
-            .client
-            .fetch_range(&self.address, start, end)
+        // A range is idempotent. Retry a dropped connection at exactly the
+        // same byte before giving up the decoder's current position.
+        let range = || self.client.fetch_range(&self.address, start, end);
+        let (bytes, _) = range()
+            .or_else(|error| {
+                if !matches!(error, Error::Unreachable { .. } | Error::Timeout { .. }) {
+                    return Err(error);
+                }
+                thread::sleep(std::time::Duration::from_millis(250));
+                range()
+            })
             .map_err(|e| std::io::Error::other(e.to_string()))?
             .ok_or_else(|| std::io::Error::other("range request unsupported"))?;
         if self.chunks.len() >= RANGE_MAX_CHUNKS {

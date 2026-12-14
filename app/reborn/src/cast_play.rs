@@ -54,6 +54,7 @@ pub(crate) struct Remote {
     /// The last Play (true) or Pause (false) sent.
     asked: Option<(bool, Instant)>,
     volume_sent: Option<Instant>,
+    reconnecting: bool,
     /// Gives the receiver the local songs; not running without a Wi-Fi address.
     server: Option<Server>,
 }
@@ -78,7 +79,13 @@ impl Remote {
             .spawn(move || worker.run())
             .ok()?;
         let epoch = 1;
-        requests.send(Request::Open { epoch, address }).ok()?;
+        requests
+            .send(Request::Open {
+                epoch,
+                address,
+                receiver_id: device.id.clone(),
+            })
+            .ok()?;
         Some(Remote {
             requests,
             replies,
@@ -91,6 +98,7 @@ impl Remote {
             loaded: false,
             asked: None,
             volume_sent: None,
+            reconnecting: false,
             server: reborn_platform::share::own_address().and_then(|host| Server::start(host).ok()),
         })
     }
@@ -263,7 +271,7 @@ impl Runtime {
             "cast_lost",
             &format!("{loss:?}"),
             None,
-            json!({"name":name}),
+            json!({"name":name, "network":self.cast_network_snapshot()}),
         );
         let position = self.cast_stop().map(|resume| resume.position_ms);
         self.model.cast_target = CastTarget::ThisPlayer;
@@ -663,6 +671,10 @@ impl Runtime {
             CastEvent::Failed { entry, message } => self.cast_failed(entry, &message),
             CastEvent::Volume(level) => self.cast_receiver_volume(level),
             CastEvent::Reconnecting => {
+                if let Some(remote) = &mut self.remote {
+                    remote.reconnecting = true;
+                }
+                self.cast_network_event("chromecast_reconnecting");
                 self.ui.flash("Reconnecting to Chromecast…");
                 self.dirty.mark_render();
             }
@@ -690,6 +702,24 @@ impl Runtime {
             .is_some_and(|(wanted, at)| wanted != playing && at.elapsed() < ASK_GRACE);
         if settling {
             return;
+        }
+        if remote.reconnecting {
+            remote.reconnecting = false;
+            if let (Some(server), Some(host)) = (
+                remote.server.as_mut(),
+                reborn_platform::share::own_address(),
+            ) {
+                let old = server.address();
+                if old.ip() != host && server.rebind(host).is_ok() {
+                    let _ = remote.requests.send(Request::Rebind {
+                        epoch: remote.epoch,
+                        entry: status.entry,
+                        old,
+                        new: server.address(),
+                    });
+                }
+            }
+            self.cast_network_event("chromecast_rejoined");
         }
         if self.seek_until.is_none() {
             self.model.position_ms = status.position_ms;
@@ -905,6 +935,7 @@ mod tests {
             loaded: true,
             asked: None,
             volume_sent: None,
+            reconnecting: false,
             server: None,
         }
     }

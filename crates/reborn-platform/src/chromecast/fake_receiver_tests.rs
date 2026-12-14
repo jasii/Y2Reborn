@@ -505,6 +505,7 @@ impl Harness {
         let thread = std::thread::spawn(move || worker.run());
         requests
             .send(Request::Open {
+                receiver_id: String::new(),
                 epoch: 1,
                 address: fake.address,
             })
@@ -1052,6 +1053,45 @@ fn recovery_joins_the_running_item_without_a_second_load() {
 }
 
 #[test]
+fn changed_player_address_moves_the_verified_queue_once_and_preserves_pause() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), Some(item(2, "two")), 12000));
+    h.until(is_playing(1));
+    h.fake.act(Act::Reconnect);
+    h.until(|event| matches!(event, Event::Reconnecting));
+    h.until(is_playing(1));
+    h.send(Request::Pause);
+    h.until(|e| {
+        matches!(
+            e,
+            Event::Status(Status {
+                state: PlayerState::Paused,
+                ..
+            })
+        )
+    });
+    h.send(Request::Rebind {
+        epoch: 1,
+        entry: 1,
+        old: "10.0.0.2:5000".parse().unwrap(),
+        new: "10.0.0.7:6100".parse().unwrap(),
+    });
+    let loads = h.fake.wait_for("QUEUE_LOAD", 2);
+    let items = &loads[1].body["items"];
+    assert_eq!(
+        items[0]["media"]["contentId"],
+        "http://10.0.0.7:6100/tok/one.mp3"
+    );
+    assert_eq!(
+        items[1]["media"]["contentId"],
+        "http://10.0.0.7:6100/tok/two.mp3"
+    );
+    assert_eq!(items[0]["autoplay"], false);
+    assert!(items[0]["startTime"].as_f64().unwrap() >= 12.);
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+}
+
+#[test]
 fn another_senders_media_is_left_alone_after_a_reconnect() {
     let h = Harness::start(Timing::default());
     h.send(load(item(1, "one"), None, 0));
@@ -1078,6 +1118,7 @@ fn closing_during_recovery_cancels_the_old_session() {
     h.send(Request::Close { stop_app: true });
     let other = Fake::start();
     h.send(Request::Open {
+        receiver_id: String::new(),
         epoch: 1,
         address: other.address,
     });
@@ -1146,6 +1187,7 @@ fn an_unreachable_receiver_says_so_and_a_new_open_starts_again() {
     let thread = std::thread::spawn(move || worker.run());
     requests
         .send(Request::Open {
+            receiver_id: String::new(),
             epoch: 4,
             address: dead,
         })
@@ -1162,6 +1204,7 @@ fn an_unreachable_receiver_says_so_and_a_new_open_starts_again() {
     let fake = Fake::start();
     requests
         .send(Request::Open {
+            receiver_id: String::new(),
             epoch: 5,
             address: fake.address,
         })
