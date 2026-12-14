@@ -306,7 +306,7 @@ impl Runtime {
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
         } else if let Some(abs_file) = reborn_platform::audiobookshelf_stream::File::of(track) {
-            self.cast_audiobookshelf(&abs_file, entry, &mut media)?;
+            self.cast_audiobookshelf(track, &abs_file, entry, &mut media)?;
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
@@ -361,6 +361,7 @@ impl Runtime {
 
     fn cast_audiobookshelf(
         &self,
+        track: &Track,
         file: &reborn_platform::audiobookshelf_stream::File,
         entry: u64,
         media: &mut Media,
@@ -372,13 +373,12 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this book")?;
-        let playable =
-            cast_formats::audiobookshelf(&file.ext).map_err(|refused| refused.message())?;
-        let served = if setup.is_cached(file) {
-            Served::file(setup.cache_path(file), playable)
-        } else {
-            Served::abs_stream(setup.client, file.address.clone(), playable)
+        let served = match cast_formats::audiobookshelf(&file.ext) {
+            Ok(playable) if setup.is_cached(file) => Served::file(setup.cache_path(file), playable),
+            Ok(playable) => Served::abs_stream(setup.client, file.address.clone(), playable),
+            Err(_) => crate::playback::cast_wav(track, &self.model.settings.music_directory)?,
         };
+        let playable = served.playable;
         server.add(entry, served);
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
@@ -386,21 +386,21 @@ impl Runtime {
     }
 
     /// A file of the player: the receiver fetches it from `cast_http`. A format it cannot play
-    /// is refused, unless the file is a synced Navidrome song: then the server's stream is given.
+    /// is decoded here, or by Navidrome for a synced song.
     fn cast_local(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
-        let playable = match cast_formats::local(&track.codec, &track.path) {
-            Ok(playable) => playable,
-            Err(refused) => {
+        let served = match cast_formats::local(&track.codec, &track.path) {
+            Ok(playable) => Served::file(track.path.clone(), playable),
+            Err(_) => {
                 let song =
                     reborn_platform::navidrome_sync::id_of_path(&track.path).map(|id| Song {
                         id,
                         suffix: track.codec.clone(),
                     });
                 // Why the server's stream cannot be had (not signed in, no Wi-Fi) is said as it is.
-                return match song {
-                    Some(song) => self.cast_navidrome(track, &song, entry, media),
-                    None => Err(refused.message()),
-                };
+                if let Some(song) = song {
+                    return self.cast_navidrome(track, &song, entry, media);
+                }
+                crate::playback::cast_wav(track, &self.model.settings.music_directory)?
             }
         };
         if !track.path.is_file() {
@@ -411,7 +411,8 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this song")?;
-        server.add(entry, Served::file(track.path.clone(), playable));
+        let playable = served.playable;
+        server.add(entry, served);
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
         Ok(())

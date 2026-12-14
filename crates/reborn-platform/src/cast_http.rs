@@ -62,11 +62,16 @@ const ACCEPT_POLL: Duration = Duration::from_millis(25);
 /// The size of one piece of a file sent.
 const CHUNK: usize = 64 * 1024;
 
+/// Open a bounded, generated representation at a byte offset on the serving thread.
+pub type OpenRange = Arc<dyn Fn(u64, u64) -> io::Result<Box<dyn Read>> + Send + Sync>;
+
 /// Where the bytes of a served song come from.
 #[derive(Clone)]
 pub enum Source {
     /// A file of the player.
     File(PathBuf),
+    /// Decoded locally on each GET. HEAD and invalid ranges never open a decoder.
+    Generated { len: u64, open: OpenRange },
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
     Stream { client: Box<Client>, url: String },
     /// An Audiobookshelf stream path, fetched here with the server's bearer token.
@@ -79,6 +84,7 @@ pub enum Source {
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Source::Generated { len, .. } => f.debug_tuple("Generated").field(len).finish(),
             Source::File(path) => f.debug_tuple("File").field(path).finish(),
             Source::Stream { .. } | Source::AbsStream { .. } => f.write_str("Stream(<redacted>)"),
         }
@@ -136,7 +142,7 @@ impl Served {
     /// server transcodes (`timeOffset` is for transcoded streams only).
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::AbsStream { .. } => false,
+            Source::File(_) | Source::Generated { .. } | Source::AbsStream { .. } => false,
             Source::Stream { url, .. } => transcoded(url),
         }
     }
@@ -144,7 +150,7 @@ impl Served {
     /// Whether the stream supports HTTP `Range` seeking by the Chromecast receiver.
     pub fn range_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::AbsStream { .. } => true,
+            Source::File(_) | Source::Generated { .. } | Source::AbsStream { .. } => true,
             Source::Stream { url, .. } => !transcoded(url),
         }
     }
@@ -505,6 +511,13 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         return not_found(&mut stream);
     };
     match &song.source {
+        Source::Generated { len, open } => serve_sized(
+            stream,
+            &request,
+            *len,
+            song.playable.content_type,
+            |start, count| open(start, count),
+        ),
         Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
         Source::Stream { client, url } => {
             if !transcoded(url) {
@@ -604,6 +617,19 @@ fn serve_file(
         return not_found(&mut stream);
     };
     let len = file.metadata()?.len();
+    serve_sized(stream, request, len, content_type, |start, _| {
+        file.seek(SeekFrom::Start(start))?;
+        Ok(file)
+    })
+}
+
+fn serve_sized<R: Read>(
+    mut stream: TcpStream,
+    request: &Request,
+    len: u64,
+    content_type: &str,
+    open: impl FnOnce(u64, u64) -> io::Result<R>,
+) -> io::Result<()> {
     let (status, start, count, range) = match span(request.range.as_deref(), len) {
         Span::Whole => ("200 OK", 0, len, None),
         Span::Part { start, end } => (
@@ -630,11 +656,13 @@ fn serve_file(
         head.push_str(&format!("Content-Range: {range}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
     if request.head_only || count == 0 {
-        return Ok(());
+        return stream.write_all(head.as_bytes());
     }
-    file.seek(SeekFrom::Start(start))?;
+    let Ok(mut file) = open(start, count) else {
+        return write_head(&mut stream, "500 Internal Server Error", &[]);
+    };
+    stream.write_all(head.as_bytes())?;
     let mut left = count;
     let mut buffer = vec![0u8; CHUNK];
     while left > 0 {
@@ -766,6 +794,36 @@ mod tests {
 
     fn status(head: &str) -> &str {
         head.lines().next().unwrap_or("")
+    }
+
+    #[test]
+    fn generated_audio_opens_only_the_requested_range() {
+        let server = server();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let calls = opens.clone();
+        let open: OpenRange = Arc::new(move |start, count| {
+            assert_eq!((start, count), (5, 3));
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(io::Cursor::new(b"abcde")))
+        });
+        server.add(
+            8,
+            Served {
+                source: Source::Generated { len: 12, open },
+                playable: crate::cast_formats::playable_of("audio/wav"),
+            },
+        );
+        let url = path(&server, "8.wav");
+        let (head, body) = ask(&server, &format!("HEAD {url} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(head.contains("Content-Length: 12\r\n"));
+        assert!(body.is_empty());
+        let (head, _) = get(&server, &url, "Range: bytes=12-\r\n");
+        assert!(head.contains("416"));
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        let (head, body) = get(&server, &url, "Range: bytes=5-7\r\n");
+        assert!(head.contains("Content-Range: bytes 5-7/12\r\n"));
+        assert_eq!(body, b"abc");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

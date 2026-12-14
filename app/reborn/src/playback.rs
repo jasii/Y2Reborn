@@ -20,6 +20,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod cast_pcm;
+pub(crate) use cast_pcm::cast_wav;
 mod click;
 mod dac_volume;
 mod decode;
