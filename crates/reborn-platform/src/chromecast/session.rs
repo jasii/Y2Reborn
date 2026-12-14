@@ -3,6 +3,7 @@
 //!
 //! The session is a state machine with no thread of its own: [`Session::step`] reads one
 //! message (or times out), keeps the heartbeat, and returns what the player should hear.
+mod recovery;
 use super::connection::Connection;
 use super::messages::{self as msg, MediaStatus};
 use super::proto::{CastMessage, Payload};
@@ -92,6 +93,7 @@ impl Seen {
 }
 
 pub struct Session {
+    address: SocketAddr,
     conn: Connection,
     timing: Timing,
     request: u64,
@@ -138,6 +140,7 @@ impl Session {
     pub fn open(address: SocketAddr, timing: Timing) -> Result<Session, Loss> {
         let conn = Connection::open(address).map_err(|e| Loss::Refused(e.text()))?;
         let mut session = Session {
+            address,
             conn,
             timing,
             request: 0,

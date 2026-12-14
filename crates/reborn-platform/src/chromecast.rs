@@ -14,9 +14,10 @@
 //! * [`Worker`]: a thread that owns one session and talks to the player by channels.
 //!
 //! `examples/cast_status.rs` connects and prints the receiver's status, nothing more.
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod connection;
 pub mod messages;
@@ -157,6 +158,7 @@ pub enum Event {
     },
     /// The receiver's volume, 0.0 to 1.0.
     Volume(f32),
+    Reconnecting,
     Lost(Loss),
 }
 
@@ -177,8 +179,11 @@ pub struct Worker {
 impl Worker {
     pub fn run(self) {
         let mut open: Option<(u64, Session)> = None;
+        let mut deferred = VecDeque::new();
         loop {
-            let request = if open.is_some() {
+            let request = if let Some(request) = deferred.pop_front() {
+                Some(request)
+            } else if open.is_some() {
                 match self.requests.try_recv() {
                     Ok(request) => Some(request),
                     Err(TryRecvError::Empty) => None,
@@ -191,7 +196,7 @@ impl Worker {
                 }
             };
             if let Some(request) = request {
-                if !self.handle(&mut open, request) {
+                if !self.handle(&mut open, request, &mut deferred) {
                     break;
                 }
                 continue;
@@ -210,8 +215,7 @@ impl Worker {
                     }
                 }
                 Err(loss) => {
-                    open = None;
-                    if self.say(epoch, Event::Lost(loss)).is_err() {
+                    if !self.recover(&mut open, loss, &mut deferred) {
                         break;
                     }
                 }
@@ -227,7 +231,12 @@ impl Worker {
     }
 
     /// Act on one request; false when the player is gone.
-    fn handle(&self, open: &mut Option<(u64, Session)>, request: Request) -> bool {
+    fn handle(
+        &self,
+        open: &mut Option<(u64, Session)>,
+        request: Request,
+        deferred: &mut VecDeque<Request>,
+    ) -> bool {
         let result = match request {
             Request::Open { epoch, address } => {
                 if let Some((_, mut old)) = open.take() {
@@ -254,11 +263,68 @@ impl Worker {
         };
         match result {
             Ok(()) => true,
-            Err(loss) => {
-                let epoch = open.take().map(|(epoch, _)| epoch);
-                epoch.is_none_or(|epoch| self.say(epoch, Event::Lost(loss)).is_ok())
+            Err(loss) => self.recover(open, loss, deferred),
+        }
+    }
+
+    fn recover(
+        &self,
+        open: &mut Option<(u64, Session)>,
+        mut loss: Loss,
+        deferred: &mut VecDeque<Request>,
+    ) -> bool {
+        let Some((epoch, mut session)) = open.take() else {
+            return true;
+        };
+        if session.can_rejoin() && matches!(loss, Loss::Disconnected(_) | Loss::Unreachable) {
+            if self.say(epoch, Event::Reconnecting).is_err() {
+                return false;
+            }
+            // One second with normal timing, scaled down with the heartbeat in tests.
+            let unit = self.timing.ping_every / 5;
+            let deadline = Instant::now() + unit * 20;
+            for delay in [0, 1, 2, 4, 8] {
+                let due = (Instant::now() + unit * delay).min(deadline);
+                loop {
+                    match self
+                        .requests
+                        .recv_timeout(due.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(request @ (Request::Open { .. } | Request::Close { .. })) => {
+                            deferred.clear();
+                            deferred.push_back(request);
+                            return true;
+                        }
+                        Ok(request) => {
+                            deferred.push_back(request);
+                            if Instant::now() >= due {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match session.rejoin(deadline) {
+                    Ok(events) => {
+                        *open = Some((epoch, session));
+                        return events
+                            .into_iter()
+                            .all(|event| self.say(epoch, event).is_ok());
+                    }
+                    Err(Loss::Unreachable | Loss::Disconnected(_)) => {}
+                    Err(reason) => {
+                        loss = reason;
+                        break;
+                    }
+                }
             }
         }
+        deferred.clear();
+        self.say(epoch, Event::Lost(loss)).is_ok()
     }
 
     fn command(epoch: u64, session: &mut Session, request: Request) -> Result<(), Loss> {
