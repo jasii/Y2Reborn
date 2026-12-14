@@ -123,7 +123,8 @@ impl Session {
     pub(crate) fn rejoin(&mut self, deadline: Instant) -> Result<Vec<Event>, Loss> {
         let app = self.app.as_ref().ok_or(Loss::AppClosed)?;
         let media_id = self.media_session.ok_or(Loss::AppClosed)?;
-        let mut fresh = Self::open(self.address, self.timing).map_err(|_| Loss::Unreachable)?;
+        let mut fresh = Self::connect(self.address, self.timing, Some(deadline))
+            .map_err(|_| Loss::Unreachable)?;
         let until = deadline.min(Instant::now() + STATUS_WAIT);
         let mut events = Vec::new();
         while Instant::now() < until {

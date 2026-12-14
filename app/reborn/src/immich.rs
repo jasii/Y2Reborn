@@ -252,16 +252,8 @@ impl Immich {
 }
 
 fn shuffle_assets(assets: &mut [ImmichAsset]) {
-    use std::io::Read as _;
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 8];
-        if f.read_exact(&mut buf).is_ok() {
-            seed = u64::from_le_bytes(buf);
-        }
-    }
+    use std::hash::{BuildHasher, RandomState};
+    let mut seed = RandomState::new().hash_one(assets.len());
     for i in (1..assets.len()).rev() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let j = ((seed >> 33) as usize) % (i + 1);

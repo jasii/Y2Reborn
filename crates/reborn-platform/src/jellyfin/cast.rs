@@ -40,14 +40,14 @@ fn request(options: &CastOptions, start_ms: u64) -> Value {
             "SubtitleProfiles": [{"Format": "", "Method": "Encode"}]
         }
     });
-    if let Some(index) = options.audio.as_ref().and_then(|id| id.parse::<i32>().ok()) {
-        body["AudioStreamIndex"] = json!(index);
+    if let Some(map) = body.as_object_mut() {
+        let index = |id: &str| id.parse::<i32>().ok();
+        if let Some(audio) = options.audio.as_deref().and_then(index) {
+            map.insert("AudioStreamIndex".into(), json!(audio));
+        }
+        let subtitle = options.subtitle.as_deref().and_then(index).unwrap_or(-1);
+        map.insert("SubtitleStreamIndex".into(), json!(subtitle));
     }
-    let subtitle = options
-        .subtitle
-        .as_ref()
-        .and_then(|id| id.parse::<i32>().ok());
-    body["SubtitleStreamIndex"] = json!(subtitle.unwrap_or(-1));
     body
 }
 
@@ -124,8 +124,8 @@ impl Client {
         let id = encode_component(item);
         let path = format!("/Items/{id}/PlaybackInfo");
         let mut body = request(options, start_ms);
-        if !self.user_id.is_empty() {
-            body["UserId"] = json!(self.user_id);
+        if let (Some(map), false) = (body.as_object_mut(), self.user_id.is_empty()) {
+            map.insert("UserId".into(), json!(self.user_id));
         }
         let body = body.to_string();
         let raw = self.send_raw("POST", &path, Some(&body))?;
@@ -167,7 +167,8 @@ mod tests {
     fn uses_the_servers_source_session_and_signed_url_under_the_base_path() {
         let raw = br#"{"PlaySessionId":"session","MediaSources":[{"Id":"skip"},
             {"Id":"version","RunTimeTicks":900000000,
-             "TranscodingUrl":"/videos/item/master.m3u8?MediaSourceId=version&api_key=existing"}]}"#;
+             "TranscodingUrl":"/videos/item/master.m3u8?MediaSourceId=version&api_key=existing"}
+        ]}"#;
         let stream = resolve(raw, "https://host/jellyfin/", "item", "secret").expect("stream");
         assert_eq!(stream.media_source_id, "version");
         assert_eq!(stream.play_session, "session");

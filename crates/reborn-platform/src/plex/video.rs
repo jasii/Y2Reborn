@@ -14,8 +14,9 @@ pub struct CastStream {
 fn check_decision(raw: &[u8]) -> Result<(), Error> {
     let data: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|_| Error::BadResponse("invalid transcode decision".into()))?;
-    let container = data["MediaContainer"]
-        .as_object()
+    let container = data
+        .get("MediaContainer")
+        .and_then(serde_json::Value::as_object)
         .ok_or_else(|| Error::BadResponse("missing transcode decision".into()))?;
     for field in [
         "generalDecisionCode",
@@ -132,7 +133,8 @@ impl Client {
         };
         let stream = format!(
             "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}\
-&mediaIndex=0&partIndex=0&protocol=hls&hasMDE=1&fastSeek=1&directPlay=0&directStream={copy}&location={location}\
+&mediaIndex=0&partIndex=0&protocol=hls&hasMDE=1&fastSeek=1&directPlay=0\
+&directStream={copy}&location={location}\
 {quality}&session={session}&X-Plex-Session-Identifier={session}&X-Plex-Client-Identifier={id}\
 &X-Plex-Platform=Chromecast&X-Plex-Device=Chromecast&X-Plex-Product=Plex%20Cast\
 &X-Plex-Version={version}&X-Plex-Client-Profile-Extra={extra}&X-Plex-Token={tok}",

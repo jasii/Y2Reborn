@@ -8,7 +8,7 @@ use super::proto::{take_frame, CastMessage, DecodeError};
 use openssl::ssl::{ErrorCode, HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a connect, a handshake or a write may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -53,13 +53,20 @@ pub struct Connection {
 
 impl Connection {
     /// Connect to `address` and finish the handshake.
-    pub fn open(address: SocketAddr) -> Result<Connection, Error> {
-        let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+    pub fn open(address: SocketAddr, deadline: Option<Instant>) -> Result<Connection, Error> {
+        // A receiver can accept TCP and then stall before it answers the TLS handshake.
+        let remaining = || match deadline {
+            Some(end) => end
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .map(|left| left.min(CONNECT_TIMEOUT))
+                .ok_or_else(|| Error::Io("reconnect deadline expired".into())),
+            None => Ok(CONNECT_TIMEOUT),
+        };
+        let tcp = TcpStream::connect_timeout(&address, remaining()?)
             .map_err(|e| Error::Io(e.to_string()))?;
         let io = |e: io::Error| Error::Io(e.to_string());
         tcp.set_nodelay(true).map_err(io)?;
-        tcp.set_read_timeout(Some(CONNECT_TIMEOUT)).map_err(io)?;
-        tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(io)?;
         let mut builder = SslConnector::builder(SslMethod::tls_client())
             .map_err(|e| Error::Tls(e.to_string()))?;
         builder.set_verify(SslVerifyMode::NONE);
@@ -69,11 +76,18 @@ impl Connection {
             .map_err(|e| Error::Tls(e.to_string()))?;
         config.set_use_server_name_indication(false);
         config.set_verify_hostname(false);
+        let handshake = remaining()?;
+        tcp.set_read_timeout(Some(handshake)).map_err(io)?;
+        tcp.set_write_timeout(Some(handshake)).map_err(io)?;
         let stream = config.connect("receiver", tcp).map_err(|e| match e {
             HandshakeError::SetupFailure(stack) => Error::Tls(stack.to_string()),
             HandshakeError::Failure(mid) => Error::Tls(mid.error().to_string()),
             HandshakeError::WouldBlock(_) => Error::Tls("handshake timed out".into()),
         })?;
+        stream
+            .get_ref()
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(io)?;
         Ok(Connection {
             stream,
             buffer: Vec::new(),

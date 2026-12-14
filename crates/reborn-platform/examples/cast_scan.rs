@@ -45,8 +45,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .raop_port
             .map_or(String::new(), |port| format!(" raop-port {port}"));
         println!(
-            "{:?}\t{}\t{}:{}{}\tid {}",
-            device.kind, device.name, device.address, device.port, raop, device.id
+            "{:?}\t{}\t{}:{}{}\tid {}\tvideo {}",
+            device.kind,
+            device.name,
+            device.address,
+            device.port,
+            raop,
+            device.id,
+            device.can_show_video()
         );
         for (key, value) in &device.txt {
             println!("\t\t{key}={value}");
