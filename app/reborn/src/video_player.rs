@@ -94,9 +94,7 @@ enum Reply {
         seq: u64,
         item_id: String,
         start_ms: u64,
-        stream: (String, String, String),
-        /// What went wrong on the way (the load still runs and reports its own failure).
-        warning: Option<String>,
+        result: Result<plex::CastStream, String>,
     },
     Details(Result<VideoDetails, String>),
     Info {
@@ -245,28 +243,14 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 options,
                 start_ms,
                 seq,
-            } => {
-                let mut warning = None;
-                let chosen = options.audio.is_some() || options.subtitle.is_some();
-                if let Some(part) = part_id.filter(|_| chosen) {
-                    let audio = options.audio.as_deref();
-                    let subtitle = options.subtitle.as_deref();
-                    if let Err(e) = client.select_streams(&part, audio, subtitle) {
-                        warning = Some(error_text(&e));
-                    }
-                }
-                let stream = client.cast_urls_with(&item_id, &options);
-                if let Err(e) = client.prepare_cast(&stream.0) {
-                    warning = Some(error_text(&e));
-                }
-                Reply::PlexLoad {
-                    seq,
-                    item_id: shown_id,
-                    start_ms,
-                    stream,
-                    warning,
-                }
-            }
+            } => Reply::PlexLoad {
+                seq,
+                item_id: shown_id,
+                start_ms,
+                result: client
+                    .prepare_video(&item_id, &options, part_id.as_deref())
+                    .map_err(|e| error_text(&e)),
+            },
             Job::PlexDetails {
                 client,
                 item_id,
@@ -277,6 +261,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     .map(|mut d| {
                         if let Some(machine) = scope {
                             let scoped = |id: String| plex::scoped_id(&machine, &id);
+                            d.item_id = scoped(d.item_id);
                             d.next = d.next.map(scoped);
                             d.previous = d.previous.map(scoped);
                         }
@@ -679,32 +664,53 @@ impl Runtime {
                     seq,
                     item_id,
                     start_ms,
-                    stream,
-                    warning,
+                    result,
                 } => {
-                    if let Some(error) = warning {
-                        self.log.emit(
-                            Level::Warn,
-                            "cast",
-                            "plex_cast_decision_failed",
-                            "Plex did not prepare the cast stream",
-                            None,
-                            json!({ "error": error }),
-                        );
+                    let v = &self.ui.cast_video;
+                    if seq != self.video_player.load_seq
+                        || !v.active
+                        || v.item_id != item_id
+                        || v.service != VideoService::Plex
+                    {
+                        continue;
                     }
-                    if seq == self.video_player.load_seq {
-                        let source = VideoSource::Plex {
-                            item_id: item_id.clone(),
-                            duration_ms: self.ui.cast_video.duration_ms,
-                        };
-                        self.video_send(&item_id, start_ms, stream, source);
+                    match result {
+                        Ok(stream) => {
+                            let source = VideoSource::Plex {
+                                item_id: item_id.clone(),
+                                duration_ms: v.duration_ms,
+                                session: stream.session,
+                            };
+                            self.video_send(&item_id, start_ms, stream.media, source);
+                        }
+                        Err(error) => {
+                            if !self.video_cast.has_target() {
+                                self.video_cast_stopped();
+                            }
+                            self.log.emit(
+                                Level::Warn,
+                                "cast",
+                                "plex_cast_decision_failed",
+                                "Plex did not prepare the cast stream",
+                                None,
+                                json!({"error":error}),
+                            );
+                            self.ui.flash(format!("Plex cast failed: {error}"));
+                            self.dirty.mark_both();
+                        }
                     }
                 }
                 Reply::Details(Ok(details)) => {
-                    if let Some(VideoSource::Plex { duration_ms, .. }) =
-                        self.video_cast_source_mut()
+                    if let Some(VideoSource::Plex {
+                        item_id,
+                        duration_ms,
+                        ..
+                    }) = self.video_cast_source_mut()
                     {
-                        if details.duration_ms > 0 && *duration_ms == 0 {
+                        if details.item_id == *item_id
+                            && details.duration_ms > 0
+                            && *duration_ms == 0
+                        {
                             *duration_ms = details.duration_ms;
                         }
                     }

@@ -52,9 +52,7 @@ enum Job {
     ReportProgress {
         client: Client,
         item_id: String,
-        time_ms: u64,
-        duration_ms: u64,
-        paused: bool,
+        report: plex::PlaybackReport,
     },
     /// Find the connection that answers (local, then remote, then relay).
     Probe {
@@ -235,11 +233,9 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             Job::ReportProgress {
                 client,
                 item_id,
-                time_ms,
-                duration_ms,
-                paused,
+                report,
             } => {
-                let _ = client.report_progress(&item_id, time_ms, duration_ms, paused);
+                let _ = client.report_playback(&item_id, &report);
                 continue;
             }
             Job::Probe { creds, generation } => Reply::Probed {
@@ -678,20 +674,12 @@ impl Runtime {
         self.ui.plex.apply_list(&PlexRead::Servers, rows);
     }
 
-    pub(crate) fn plex_report_progress(
-        &self,
-        item_id: &str,
-        time_ms: u64,
-        duration_ms: u64,
-        paused: bool,
-    ) {
+    pub(crate) fn plex_report_progress(&self, item_id: &str, report: plex::PlaybackReport) {
         if let Some((client, item_id)) = self.plex.client_for(item_id) {
             let _ = self.plex.jobs.send(Job::ReportProgress {
                 client,
                 item_id,
-                time_ms,
-                duration_ms,
-                paused,
+                report,
             });
         }
     }
