@@ -893,7 +893,13 @@ impl Runtime {
                 continue;
             }
             match reply.event {
+                Event::Reconnecting => {
+                    self.video_cast.recovering = Some(reply.epoch);
+                    self.ui.flash("Reconnecting to Chromecast…");
+                    changed = true;
+                }
                 Event::Status(st) => {
+                    self.video_cast.recovering = None;
                     if let Some(rate) = self.video_cast.pending_rate.take() {
                         let _ = self.video_cast.requests.send(Request::Rate(rate));
                     }
@@ -928,7 +934,15 @@ impl Runtime {
                     }
                     changed = true;
                 }
-                Event::Lost(_) => {
+                Event::Lost(loss) => {
+                    self.log.emit(
+                        Level::Warn,
+                        "cast",
+                        "video_cast_lost",
+                        "Chromecast control ended",
+                        None,
+                        json!({"reason":redact(&format!("{loss:?}"))}),
+                    );
                     self.clear_remote_ui();
                     changed = true;
                 }

@@ -635,6 +635,10 @@ impl Runtime {
             CastEvent::Ended { entry } => self.cast_ended(entry),
             CastEvent::Failed { entry, message } => self.cast_failed(entry, &message),
             CastEvent::Volume(level) => self.cast_receiver_volume(level),
+            CastEvent::Reconnecting => {
+                self.ui.flash("Reconnecting to Chromecast…");
+                self.dirty.mark_render();
+            }
             CastEvent::Lost(loss) => self.cast_lost(loss),
         }
     }

@@ -54,6 +54,9 @@ enum Act {
     Interrupt,
     /// The connection breaks.
     Drop,
+    /// Drop the socket but keep the running media session.
+    Reconnect,
+    ReplaceMedia,
     /// Stop answering pings.
     Silent,
     /// Say the player's state with no media change.
@@ -113,7 +116,22 @@ impl Fake {
                 return;
             };
             if let Ok(stream) = acceptor.accept(tcp) {
-                serve(stream, &seen, &rx);
+                let mut resume = None;
+                serve(stream, &seen, &rx, &mut resume);
+                if resume.is_some() {
+                    listener.set_nonblocking(true).unwrap();
+                    let until = Instant::now() + Duration::from_secs(4);
+                    while Instant::now() < until {
+                        if let Ok((tcp, _)) = listener.accept() {
+                            tcp.set_nonblocking(false).unwrap();
+                            if let Ok(second) = acceptor.accept(tcp) {
+                                serve(second, &seen, &rx, &mut resume);
+                            }
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
         });
         Fake {
@@ -196,19 +214,31 @@ fn state_name(state: &State) -> &'static str {
     }
 }
 
-fn serve(mut stream: SslStream<TcpStream>, log: &Arc<Mutex<Vec<Got>>>, acts: &Receiver<Act>) {
+fn serve(
+    mut stream: SslStream<TcpStream>,
+    log: &Arc<Mutex<Vec<Got>>>,
+    acts: &Receiver<Act>,
+    resume: &mut Option<State>,
+) {
     let _ = stream
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(20)));
-    let mut state = State {
+    let mut state = resume.take().unwrap_or_else(|| State {
         volume: 1.0,
         next_id: 1,
         ..State::default()
-    };
+    });
     let mut buffer = Vec::new();
     loop {
         while let Ok(act) = acts.try_recv() {
             let alive = match act {
+                Act::Reconnect | Act::ReplaceMedia => {
+                    if matches!(act, Act::ReplaceMedia) {
+                        state.queue[state.at].1 = "http://other/movie".into();
+                    }
+                    *resume = Some(state);
+                    return;
+                }
                 Act::Drop => return,
                 Act::Silent => {
                     state.silent = true;
@@ -429,7 +459,7 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             stream,
             "web-1",
             ns,
-            media_status(state, state_name(state), false, request),
+            media_status(state, state_name(state), true, request),
         ),
         _ => true,
     }
@@ -1001,8 +1031,64 @@ fn another_sender_taking_over_is_a_loss() {
 }
 
 #[test]
-fn a_broken_connection_is_a_loss() {
+fn recovery_joins_the_running_item_without_a_second_load() {
     let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Reconnect);
+    h.until(|event| matches!(event, Event::Reconnecting));
+    h.send(Request::Pause);
+    h.until(|event| {
+        matches!(
+            event,
+            Event::Status(Status {
+                state: PlayerState::Paused,
+                ..
+            })
+        )
+    });
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+}
+
+#[test]
+fn another_senders_media_is_left_alone_after_a_reconnect() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::ReplaceMedia);
+    h.until(|event| matches!(event, Event::Reconnecting));
+    h.send(Request::Pause);
+    assert_eq!(
+        h.until(|e| matches!(e, Event::Lost(_))),
+        Event::Lost(Loss::TakenOver)
+    );
+    assert!(h.fake.got("PAUSE").is_empty());
+    assert!(h.fake.got("STOP").is_empty());
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+}
+
+#[test]
+fn closing_during_recovery_cancels_the_old_session() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "one"), None, 0));
+    h.until(is_playing(1));
+    h.fake.act(Act::Drop);
+    h.until(|event| matches!(event, Event::Reconnecting));
+    h.send(Request::Close { stop_app: true });
+    let other = Fake::start();
+    h.send(Request::Open {
+        epoch: 1,
+        address: other.address,
+    });
+    h.send(load(item(2, "two"), None, 0));
+    h.until(is_playing(2));
+    assert_eq!(other.got("QUEUE_LOAD").len(), 1);
+}
+
+#[test]
+fn a_broken_connection_is_a_loss_after_retries() {
+    let h = Harness::start(quick());
     h.send(load(item(1, "one"), None, 0));
     h.until(is_playing(1));
     h.fake.act(Act::Drop);
