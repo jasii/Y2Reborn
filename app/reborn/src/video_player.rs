@@ -21,6 +21,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 const TICKS_PER_MS: u64 = 10_000;
 
 enum Job {
+    JellyfinLoad {
+        client: jellyfin::Client,
+        item_id: String,
+        options: CastOptions,
+        start_ms: u64,
+        seq: u64,
+    },
     /// Save the chosen streams on the part, build the stream address and let Plex decide on it.
     PlexLoad {
         client: plex::Client,
@@ -77,6 +84,12 @@ enum Job {
 }
 
 enum Reply {
+    JellyfinLoad {
+        item_id: String,
+        start_ms: u64,
+        seq: u64,
+        result: Result<jellyfin::CastStream, String>,
+    },
     PlexLoad {
         seq: u64,
         item_id: String,
@@ -100,11 +113,9 @@ enum Reply {
 pub(crate) struct VideoPlayerWork {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
-    /// The newest Plex load; an older one's answer is dropped.
+    /// The newest video load; an older one's answer is dropped.
     load_seq: u64,
     posters_fetching: HashSet<u64>,
-    /// The play session of the Jellyfin stream last built.
-    jf_session: String,
     /// Local music was playing at the last tick (its start takes Now Playing).
     music_playing: bool,
 }
@@ -121,7 +132,6 @@ impl VideoPlayerWork {
             replies,
             load_seq: 0,
             posters_fetching: HashSet::new(),
-            jf_session: String::new(),
             music_playing: false,
         }
     }
@@ -210,6 +220,23 @@ fn save(dest: &Path, bytes: &[u8]) -> bool {
 fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
+            Job::JellyfinLoad {
+                client,
+                item_id,
+                options,
+                start_ms,
+                seq,
+            } => {
+                let result = client
+                    .prepare_cast(&item_id, &options, start_ms)
+                    .map_err(|e| error_text(&e));
+                Reply::JellyfinLoad {
+                    item_id,
+                    start_ms,
+                    seq,
+                    result,
+                }
+            }
             Job::PlexLoad {
                 client,
                 item_id,
@@ -409,40 +436,37 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client() else {
                     return;
                 };
+                self.video_player.load_seq += 1;
+                let _ = self.video_player.jobs.send(Job::JellyfinLoad {
+                    client: client.clone(),
+                    item_id: item_id.clone(),
+                    options,
+                    start_ms,
+                    seq: self.video_player.load_seq,
+                });
                 if fetch_details {
-                    let _ = self.video_player.jobs.send(Job::JellyfinDetails {
-                        client: client.clone(),
-                        item_id: item_id.clone(),
-                    });
+                    let _ = self
+                        .video_player
+                        .jobs
+                        .send(Job::JellyfinDetails { client, item_id });
                 }
-                // One play session per stream: the transcode and the reports share it.
-                let session = jellyfin::new_play_session();
-                let stream = client.cast_stream(&item_id, &options, start_ms, &session);
-                self.video_player.jf_session = session;
-                // `master.m3u8` already begins at `start_ms` via `StartTimeTicks`; pass `0` to
-                // Chromecast Load so the receiver does not seek a second time inside the offset HLS.
-                self.video_send(&item_id, 0, stream);
             }
         }
     }
 
     /// Hand the stream to the receiver.
-    fn video_send(&mut self, item_id: &str, start_ms: u64, stream: (String, String, String)) {
+    fn video_send(
+        &mut self,
+        item_id: &str,
+        start_ms: u64,
+        stream: (String, String, String),
+        source: VideoSource,
+    ) {
         let v = &self.ui.cast_video;
         if !v.active || v.item_id != item_id {
             return;
         }
         let (url, content_type, thumb) = stream;
-        let source = match v.service {
-            VideoService::Plex => VideoSource::Plex {
-                item_id: item_id.to_owned(),
-                duration_ms: v.duration_ms,
-            },
-            VideoService::Jellyfin => VideoSource::Jellyfin {
-                item_id: item_id.to_owned(),
-                play_session: self.video_player.jf_session.clone(),
-            },
-        };
         let target_id = v.target_id.clone();
         let video = VideoLoad {
             url,
@@ -578,9 +602,64 @@ impl Runtime {
         self.ui.jf.remote.active = false;
     }
 
+    fn jellyfin_load_ready(
+        &mut self,
+        item_id: &str,
+        start_ms: u64,
+        seq: u64,
+        result: Result<jellyfin::CastStream, String>,
+    ) {
+        let v = &mut self.ui.cast_video;
+        if seq != self.video_player.load_seq
+            || !v.active
+            || v.item_id != item_id
+            || v.service != VideoService::Jellyfin
+        {
+            return;
+        }
+        match result {
+            Ok(stream) => {
+                if stream.duration_ms > 0 {
+                    v.duration_ms = stream.duration_ms;
+                }
+                let source = VideoSource::Jellyfin {
+                    item_id: item_id.to_owned(),
+                    media_source_id: stream.media_source_id,
+                    play_session: stream.play_session,
+                };
+                // Jellyfin's HLS timeline starts at zero. Both receivers seek on load.
+                let media = (stream.url, "application/x-mpegURL".into(), stream.thumb);
+                self.video_send(item_id, start_ms, media, source);
+            }
+            Err(error) => {
+                if !self.video_cast.has_target() {
+                    self.video_cast_stopped();
+                }
+                self.log.emit(
+                    Level::Warn,
+                    "cast",
+                    "jellyfin_playback_info_failed",
+                    "Jellyfin could not prepare the cast stream",
+                    None,
+                    json!({ "error": error }),
+                );
+                self.ui.flash(format!("Jellyfin cast failed: {error}"));
+                self.dirty.mark_both();
+            }
+        }
+    }
+
     pub(crate) fn video_player_tick(&mut self) {
         while let Ok(reply) = self.video_player.replies.try_recv() {
             match reply {
+                Reply::JellyfinLoad {
+                    item_id,
+                    start_ms,
+                    seq,
+                    result,
+                } => {
+                    self.jellyfin_load_ready(&item_id, start_ms, seq, result);
+                }
                 Reply::PlexLoad {
                     seq,
                     item_id,
@@ -599,7 +678,11 @@ impl Runtime {
                         );
                     }
                     if seq == self.video_player.load_seq {
-                        self.video_send(&item_id, start_ms, stream);
+                        let source = VideoSource::Plex {
+                            item_id: item_id.clone(),
+                            duration_ms: self.ui.cast_video.duration_ms,
+                        };
+                        self.video_send(&item_id, start_ms, stream, source);
                     }
                 }
                 Reply::Details(Ok(details)) => {

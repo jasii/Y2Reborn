@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod cast;
 mod info;
 mod playback;
 mod recent;
 mod video;
 
+pub use cast::CastStream;
 pub use playback::{new_play_session, PlaybackEvent, PlaybackReport};
 pub use reborn_core::video_player::CastOptions;
 
