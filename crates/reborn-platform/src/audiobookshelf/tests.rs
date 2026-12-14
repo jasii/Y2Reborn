@@ -1063,6 +1063,8 @@ fn a_401_refreshes_the_token_once_and_repeats_the_call() {
     put(&dir, "2", 200, fixture!("refresh"));
     put(&dir, "3", 200, fixture!("libraries"));
     let c = client(&recorder(&dir));
+    let before = c.credentials();
+    assert!(c.refreshed_since(before.clone()).is_none());
     let libraries = c.libraries().expect("libraries");
     assert_eq!(libraries.len(), 3);
     assert_eq!(runs(&dir), 3);
@@ -1077,6 +1079,8 @@ fn a_401_refreshes_the_token_once_and_repeats_the_call() {
 
     assert!(stdin(&dir, 3).contains("Authorization: Bearer eyJnew-access.payload.sig"));
     let kept = c.credentials();
+    let replaced = before.access.clone();
+    assert_eq!(c.refreshed_since(before), Some((replaced, kept.clone())));
     assert_eq!(kept.access, "eyJnew-access.payload.sig");
     assert_eq!(kept.refresh, "refresh-new-456");
 

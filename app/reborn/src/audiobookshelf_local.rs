@@ -4,7 +4,7 @@
 //! into the player's record of the item (`abs_play`), so it stays tied to the server's book.
 use crate::*;
 use reborn_core::audiobookshelf_play as play;
-use reborn_platform::audiobookshelf::{Error, LocalSessionResult};
+use reborn_platform::audiobookshelf::{Credentials, Error, LocalSessionResult};
 use reborn_platform::audiobookshelf_local::{Local, FILE};
 use reborn_platform::audiobookshelf_sync as sync;
 use std::sync::mpsc::{channel, Receiver};
@@ -15,7 +15,11 @@ const WRITE_EVERY: Duration = Duration::from_secs(60);
 /// Sessions are offered to the server again no sooner than this after a failure.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-type Sent = (Vec<String>, Result<Vec<LocalSessionResult>, Error>);
+struct Sent {
+    ids: Vec<String>,
+    result: Result<Vec<LocalSessionResult>, Error>,
+    refreshed: Option<(String, Credentials)>,
+}
 
 pub(crate) struct AbsLocal {
     local: Local,
@@ -67,7 +71,6 @@ impl Runtime {
         if !local.unwritten || !(now || local.written.elapsed() >= WRITE_EVERY) {
             return;
         }
-        local.unwritten = false;
         local.written = Instant::now();
         if let Err(e) = local.local.save(&local.file) {
             self.log.emit(
@@ -78,6 +81,8 @@ impl Runtime {
                 None,
                 json!({}),
             );
+        } else {
+            local.unwritten = false;
         }
     }
 
@@ -109,6 +114,17 @@ impl Runtime {
             self.abs_local.unwritten = true;
             self.abs_local_write(true);
         }
+        if !playing {
+            // A pause makes the session uploadable even if the user never switches books.
+            // Buffering is a gap inside playback, not a new listening session.
+            if self.model.playback != PlaybackState::Buffering && self.abs_local.local.close() {
+                self.abs_local.unwritten = true;
+                self.abs_local_write(true);
+                self.abs_write(true);
+            }
+            self.abs_local_write(false);
+            return;
+        }
         let Some(item) = item else {
             return;
         };
@@ -121,17 +137,16 @@ impl Runtime {
         let stamp = clock_ms();
         let local = &mut self.abs_local;
         if local.local.open_item().is_none() {
-            let id = format!("local-{stamp}-{item}");
+            let id = reborn_platform::audiobookshelf_local::session_id()
+                .unwrap_or_else(|_| format!("local-{stamp}-{item}"));
             local
                 .local
                 .begin(id, &item, (&title, &author, duration), at, stamp);
         }
-        if local.local.heard(if playing { dt } else { 0. }, at, stamp) && playing {
+        if local.local.heard(dt, at, stamp) {
             local.unwritten = true;
         }
-        if playing {
-            self.abs_remember(&item, at, false);
-        }
+        self.abs_remember(&item, at, false);
         self.abs_write(false);
         self.abs_local_write(false);
     }
@@ -156,24 +171,28 @@ impl Runtime {
 
     fn abs_local_send(&mut self) {
         if let Some(inbox) = &self.abs_local.sending {
-            let Ok((ids, result)) = inbox.try_recv() else {
-                return;
+            let reply = match inbox.try_recv() {
+                Ok(reply) => reply,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.abs_local.sending = None;
+                    self.abs_local.retry_at = Some(Instant::now() + RETRY_AFTER);
+                    return;
+                }
             };
             self.abs_local.sending = None;
-            match result {
-                Ok(results) => {
-                    // Accepted, or refused for good: neither is sent again.
-                    let done: Vec<String> = results
-                        .iter()
-                        .map(|r| r.id.clone())
-                        .filter(|id| ids.contains(id))
-                        .collect();
-                    self.abs_local.local.sent(&done);
-                    self.abs_local.unwritten = true;
+            self.abs_keep_refresh(reply.refreshed);
+            let mut complete = false;
+            if let Ok(results) = reply.result {
+                let local = &mut self.abs_local;
+                let count = local.local.pending().len();
+                complete = local.local.acknowledge(&reply.ids, &results);
+                if local.local.pending().len() < count {
+                    local.unwritten = true;
                     self.abs_local_write(true);
                 }
-                Err(_) => self.abs_local.retry_at = Some(Instant::now() + RETRY_AFTER),
             }
+            self.abs_local.retry_at = (!complete).then(|| Instant::now() + RETRY_AFTER);
             return;
         }
         let waiting = self.abs_local.local.pending();
@@ -200,10 +219,19 @@ impl Runtime {
         let spawned = std::thread::Builder::new()
             .name("audiobookshelf-local".into())
             .spawn(move || {
+                let mut refreshed = None;
                 let result =
                     reborn_platform::audiobookshelf::Client::from_credentials(&credentials)
-                        .and_then(|client| client.sync_local_sessions(&sessions, &device));
-                let _ = outbox.send((ids, result));
+                        .and_then(|client| {
+                            let result = client.sync_local_sessions(&sessions, &device);
+                            refreshed = client.refreshed_since(credentials);
+                            result
+                        });
+                let _ = outbox.send(Sent {
+                    ids,
+                    result,
+                    refreshed,
+                });
             });
         if spawned.is_ok() {
             self.abs_local.sending = Some(inbox);
@@ -216,6 +244,7 @@ impl Runtime {
     pub(crate) fn abs_local_forget(&mut self) {
         self.abs_local.local = Local::default();
         self.abs_local.sending = None;
+        self.abs_local.retry_at = None;
         let _ = std::fs::remove_file(&self.abs_local.file);
         self.abs_local.unwritten = false;
     }
