@@ -105,6 +105,10 @@ pub(crate) struct VideoCast {
 }
 
 impl VideoCast {
+    pub(crate) fn has_target(&self) -> bool {
+        self.active_target.is_some()
+    }
+
     pub(crate) fn new() -> Self {
         let (req_tx, req_rx) = channel();
         let (rep_tx, rep_rx) = channel();
