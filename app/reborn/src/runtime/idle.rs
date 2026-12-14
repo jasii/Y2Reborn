@@ -32,6 +32,12 @@ impl Runtime {
     /// Block Wi-Fi at runtime once the player has been dark and idle on battery
     /// long enough. The saved preference is untouched; wake restores the radio.
     pub(crate) fn wifi_idle_tick(&mut self) {
+        if self.any_casting_active() {
+            self.cast_network
+                .observe(&self.wifi_state, self.bt_state.powered);
+        } else if self.cast_network.active() {
+            self.cast_network = Default::default();
+        }
         let Some(since) = self.dark_since else {
             return;
         };
@@ -112,7 +118,9 @@ impl Runtime {
         let in_use = matches!(self.model.output, AudioOutput::Bluetooth(_))
             || self.lost_peer.is_some()
             || state.devices.iter().any(|d| d.connected);
-        let busy = self.model.platform.busy.is_some()
+        // Wi-Fi and Bluetooth share the radio. Defer idle transitions while casting.
+        let busy = self.any_casting_active()
+            || self.model.platform.busy.is_some()
             || state.pending.is_some()
             || state.discovering
             || state.waiting.is_some();
@@ -490,10 +498,13 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reborn_core::platform::{automatic_sleep_due, wifi_idle_power_down, WIFI_IDLE_OFF_SECS};
+    use reborn_core::platform::{
+        automatic_sleep_due, bluetooth_idle_power_down, wifi_idle_power_down,
+        BLUETOOTH_IDLE_OFF_SECS, WIFI_IDLE_OFF_SECS,
+    };
 
     #[test]
-    fn a_video_target_alone_blocks_both_dark_timers() {
+    fn a_video_target_alone_blocks_all_three_dark_timers() {
         let ui = Ui::default();
         for connected in [true, false] {
             let active = cast_needs_network(&ui, &AudioOutput::Wired, false, connected);
@@ -503,6 +514,10 @@ mod tests {
             );
             assert_eq!(
                 wifi_idle_power_down(WIFI_IDLE_OFF_SECS, true, active, true, false),
+                !connected
+            );
+            assert_eq!(
+                bluetooth_idle_power_down(BLUETOOTH_IDLE_OFF_SECS, true, false, true, active),
                 !connected
             );
         }

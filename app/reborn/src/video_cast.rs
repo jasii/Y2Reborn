@@ -620,6 +620,7 @@ impl Runtime {
             let _ = self.video_cast.requests.send(Request::Open {
                 epoch,
                 address: addr,
+                receiver_id: raw_id.to_owned(),
             });
         }
         let media = Media {
@@ -936,12 +937,15 @@ impl Runtime {
             }
             match reply.event {
                 Event::Reconnecting => {
+                    self.cast_network_event("video_cast_reconnecting");
                     self.video_cast.recovering = Some(reply.epoch);
                     self.ui.flash("Reconnecting to Chromecast…");
                     changed = true;
                 }
                 Event::Status(st) => {
-                    self.video_cast.recovering = None;
+                    if self.video_cast.recovering.take().is_some() {
+                        self.cast_network_event("video_cast_rejoined");
+                    }
                     if let Some(rate) = self.video_cast.pending_rate.take() {
                         let _ = self.video_cast.requests.send(Request::Rate(rate));
                     }
@@ -989,7 +993,7 @@ impl Runtime {
                         "video_cast_lost",
                         "Chromecast control ended",
                         None,
-                        json!({"reason":redact(&format!("{loss:?}"))}),
+                        json!({"reason":redact(&format!("{loss:?}")), "network": self.cast_network_snapshot()}),
                     );
                     self.ui.video_output = None;
                     self.clear_remote_ui();
@@ -1027,6 +1031,7 @@ impl Runtime {
                 AirPlayReply::PollMissed { epoch } if epoch == self.video_cast.epoch => {
                     self.video_cast.poll_pending = None;
                     if self.video_cast.recovering != Some(epoch) {
+                        self.cast_network_event("airplay_video_poll_missed");
                         self.ui.flash("Checking AirPlay connection…");
                         self.video_cast.recovering = Some(epoch);
                         changed = true;
@@ -1034,7 +1039,9 @@ impl Runtime {
                 }
                 AirPlayReply::Info { epoch, info } if epoch == self.video_cast.epoch => {
                     self.video_cast.poll_pending = None;
-                    self.video_cast.recovering = None;
+                    if self.video_cast.recovering.take().is_some() {
+                        self.cast_network_event("airplay_video_rejoined");
+                    }
                     self.video_cast.position_ms = info.position_ms;
                     self.receiver_state(if info.paused {
                         plex::PlaybackState::Paused

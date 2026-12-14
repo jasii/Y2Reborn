@@ -679,6 +679,10 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
     let part = part_of(&job.dest);
     let mut source: Option<fs::File> = None;
     let mut buffer = vec![0u8; 32 * 1024];
+    // The download already writes a file. Use that file as the reserve rather
+    // than allocating another buffer. This also covers Audiobookshelf pipes.
+    let started = Instant::now();
+    let mut priming = true;
     while !stop.load(Ordering::SeqCst) {
         if source.is_none() {
             source = fs::File::open(&part)
@@ -687,6 +691,17 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
         }
         // The phase before the read: what the job wrote before it said so is read below.
         let phase = job.phase();
+        if priming && phase == Phase::Running && started.elapsed() < Duration::from_millis(600) {
+            let ready = source
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .is_some_and(|m| m.len() >= 64 * 1024);
+            if !ready {
+                thread::sleep(FEED_POLL);
+                continue;
+            }
+        }
+        priming = false;
         let read = match source.as_mut() {
             Some(file) => file.read(&mut buffer).unwrap_or(0),
             None => 0,

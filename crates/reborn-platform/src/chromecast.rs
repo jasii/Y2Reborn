@@ -73,6 +73,7 @@ pub enum Request {
     Open {
         epoch: u64,
         address: SocketAddr,
+        receiver_id: String,
     },
     Load {
         epoch: u64,
@@ -82,6 +83,13 @@ pub enum Request {
     Next {
         epoch: u64,
         next: Option<Item>,
+    },
+    /// Change only URLs served by the player's old listener after a verified reconnect.
+    Rebind {
+        epoch: u64,
+        entry: u64,
+        old: SocketAddr,
+        new: SocketAddr,
     },
     /// How a seek reaches the song of queue entry `entry` (the default is [`Seek::Receiver`]).
     SeekMode {
@@ -238,12 +246,17 @@ impl Worker {
         deferred: &mut VecDeque<Request>,
     ) -> bool {
         let result = match request {
-            Request::Open { epoch, address } => {
+            Request::Open {
+                epoch,
+                address,
+                receiver_id,
+            } => {
                 if let Some((_, mut old)) = open.take() {
                     old.close(false);
                 }
                 match Session::open(address, self.timing) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        session.receiver_id = receiver_id;
                         *open = Some((epoch, session));
                         Ok(())
                     }
@@ -285,6 +298,10 @@ impl Worker {
             let deadline = Instant::now() + unit * 20;
             for delay in [0, 1, 2, 4, 8] {
                 let due = (Instant::now() + unit * delay).min(deadline);
+                // Spend part of the existing backoff on mDNS only after a failed direct try.
+                if delay == 1 || delay == 4 {
+                    session.rediscover(due);
+                }
                 loop {
                     match self
                         .requests
@@ -332,6 +349,13 @@ impl Worker {
             Request::Load { epoch: asked, load } if asked == epoch => session.load(*load),
             Request::Next { epoch: asked, next } if asked == epoch => session.set_next(next),
             Request::Load { .. } | Request::Next { .. } => Ok(()),
+            Request::Rebind {
+                epoch: asked,
+                entry,
+                old,
+                new,
+            } if asked == epoch => session.rebind(entry, old, new),
+            Request::Rebind { .. } => Ok(()),
             Request::Play => session.play(),
             Request::Pause => session.pause(),
             Request::Seek(ms) => session.seek(ms),

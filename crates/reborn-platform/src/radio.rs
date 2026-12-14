@@ -714,6 +714,29 @@ enum Receive {
     PipeClosed,
 }
 
+/// Gather a small reserve from a live source before feeding the decoder or
+/// receiver. Check elapsed time between reads, and keep short final blocks.
+pub(crate) fn prime(reader: &mut impl Read, buffer: &mut [u8], kbps: u32) -> io::Result<usize> {
+    let target = if kbps == 0 {
+        16 * 1024
+    } else {
+        (kbps.min(512) as usize * 94).max(1024)
+    };
+    let target = target.min(buffer.len());
+    let start = std::time::Instant::now();
+    let mut used = 0;
+    while used < target && (used == 0 || start.elapsed() < Duration::from_millis(750)) {
+        match reader.read(&mut buffer[used..target]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if used > 0 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(used)
+}
+
 fn receive(url: &str, pipe: &mut std::fs::File, shared: &Shared) -> Receive {
     let started = Instant::now();
     let Ok(mut child) = spawn_curl(url, true, &crate::subwave::headers_for(url)) else {
@@ -796,7 +819,12 @@ fn receive(url: &str, pipe: &mut std::fs::File, shared: &Shared) -> Receive {
     let mut audio = Vec::with_capacity(32768);
     let mut announced = false;
     loop {
-        let n = match reader.read(&mut buffer) {
+        let read = if announced {
+            reader.read(&mut buffer)
+        } else {
+            prime(&mut reader, &mut buffer, response.bitrate)
+        };
+        let n = match read {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
@@ -1343,6 +1371,19 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_favorites(&path).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn priming_keeps_short_streams_and_leaves_the_rest_in_order() {
+        let mut bytes = vec![0; 32 * 1024];
+        let mut short = &b"audio"[..];
+        assert_eq!(prime(&mut short, &mut bytes, 128).unwrap(), 5);
+        assert_eq!(&bytes[..5], b"audio");
+        let input = vec![7; 24000];
+        let mut source = input.as_slice();
+        let n = prime(&mut source, &mut bytes, 128).unwrap();
+        assert!(n > 0 && n < input.len());
+        assert_eq!(source.len() + n, input.len());
     }
 
     /// A tiny Shoutcast-like server on localhost: ICY titles every 1000

@@ -313,6 +313,7 @@ pub(crate) fn run() -> Result<(), String> {
         wifi,
         bluetooth,
         wifi_state: Default::default(),
+        cast_network: Default::default(),
         bt_state: Default::default(),
         bt_volume: BtVolume::default(),
         graphics,
