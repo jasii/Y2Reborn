@@ -260,8 +260,8 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     .video_details(&item_id)
                     .map(|mut d| {
                         if let Some(machine) = scope {
+                            d.item_id = plex::scoped_id(&machine, &d.item_id);
                             let scoped = |id: String| plex::scoped_id(&machine, &id);
-                            d.item_id = scoped(d.item_id);
                             d.next = d.next.map(scoped);
                             d.previous = d.previous.map(scoped);
                         }

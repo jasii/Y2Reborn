@@ -993,7 +993,10 @@ impl Runtime {
                         "video_cast_lost",
                         "Chromecast control ended",
                         None,
-                        json!({"reason":redact(&format!("{loss:?}")), "network": self.cast_network_snapshot()}),
+                        json!({
+                            "reason": redact(&format!("{loss:?}")),
+                            "network": self.cast_network_snapshot()
+                        }),
                     );
                     self.ui.video_output = None;
                     self.clear_remote_ui();

@@ -139,7 +139,15 @@ pub struct Session {
 impl Session {
     /// Connect to the receiver and ask for its status.
     pub fn open(address: SocketAddr, timing: Timing) -> Result<Session, Loss> {
-        let conn = Connection::open(address).map_err(|e| Loss::Refused(e.text()))?;
+        Self::connect(address, timing, None)
+    }
+
+    fn connect(
+        address: SocketAddr,
+        timing: Timing,
+        deadline: Option<Instant>,
+    ) -> Result<Session, Loss> {
+        let conn = Connection::open(address, deadline).map_err(|e| Loss::Refused(e.text()))?;
         let mut session = Session {
             receiver_id: String::new(),
             address,

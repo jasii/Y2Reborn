@@ -1486,7 +1486,8 @@ printf '<Timeline type="video" state="playing" time="8000"/>\n200'"#,
 
     #[test]
     fn parses_timeline_poll_xml() {
-        let xml = r#"<MediaContainer><Timeline type="video" state="playing" time="125000" duration="3600000" volume="80"/></MediaContainer>"#;
+        let xml = r#"<MediaContainer><Timeline type="video" state="playing"
+            time="125000" duration="3600000" volume="80"/></MediaContainer>"#;
         assert_eq!(xml_attr(xml, "state"), Some("playing"));
         assert_eq!(xml_attr(xml, "time"), Some("125000"));
         assert_eq!(xml_attr(xml, "volume"), Some("80"));

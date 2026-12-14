@@ -44,8 +44,9 @@ impl Client {
             self.server_request("POST", "/security/token?type=delegation&scope=all", &[])?;
         let value: serde_json::Value = serde_json::from_slice(&raw)
             .map_err(|_| Error::BadResponse("invalid delegation response".into()))?;
-        let token = value["MediaContainer"]["token"]
-            .as_str()
+        let token = value
+            .pointer("/MediaContainer/token")
+            .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::BadResponse("missing receiver token".into()))?;
         Ok((base, token.to_owned()))

@@ -97,8 +97,10 @@ impl Media {
                     .any(|p| p.eq_ignore_ascii_case("SegmentContainer=ts"))
             })
         {
-            media["hlsSegmentFormat"] = json!("ts");
-            media["hlsVideoSegmentFormat"] = json!("mpeg2_ts");
+            if let Some(map) = media.as_object_mut() {
+                map.insert("hlsSegmentFormat".into(), json!("ts"));
+                map.insert("hlsVideoSegmentFormat".into(), json!("mpeg2_ts"));
+            }
         }
         if let (Some(map), false) = (media.as_object_mut(), self.live || self.duration_ms == 0) {
             map.insert("duration".into(), json!(self.duration_ms as f64 / 1000.0));
