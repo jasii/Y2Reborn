@@ -879,10 +879,6 @@ impl Ui {
                     }
                     Purpose::SubWaveStationPassword { name, url } => {
                         let password = std::mem::take(&mut k.text);
-                        if password.is_empty() {
-                            self.flash("Type the stream password");
-                            return Effect::None;
-                        }
                         self.keyboard = None;
                         Effect::ServiceSetup(reborn_core::ServiceSetupRequest::AddSubWave {
                             name,

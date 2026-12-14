@@ -74,6 +74,8 @@ pub enum Source {
     Generated { len: u64, open: OpenRange },
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
     Stream { client: Box<Client>, url: String },
+    /// A live station whose credentials must stay on this player.
+    Station(Box<crate::subwave::Saved>),
     /// An Audiobookshelf stream path, fetched here with the server's bearer token.
     AbsStream {
         client: Box<crate::audiobookshelf::Client>,
@@ -86,7 +88,9 @@ impl std::fmt::Debug for Source {
         match self {
             Source::Generated { len, .. } => f.debug_tuple("Generated").field(len).finish(),
             Source::File(path) => f.debug_tuple("File").field(path).finish(),
-            Source::Stream { .. } | Source::AbsStream { .. } => f.write_str("Stream(<redacted>)"),
+            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_) => {
+                f.write_str("Stream(<redacted>)")
+            }
         }
     }
 }
@@ -134,7 +138,7 @@ impl Served {
     pub fn is_stream(&self) -> bool {
         matches!(
             self.source,
-            Source::Stream { .. } | Source::AbsStream { .. }
+            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_)
         )
     }
 
@@ -142,7 +146,10 @@ impl Served {
     /// server transcodes (`timeOffset` is for transcoded streams only).
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::Generated { .. } | Source::AbsStream { .. } => false,
+            Source::File(_)
+            | Source::Generated { .. }
+            | Source::AbsStream { .. }
+            | Source::Station(_) => false,
             Source::Stream { url, .. } => transcoded(url),
         }
     }
@@ -151,6 +158,7 @@ impl Served {
     pub fn range_seekable(&self) -> bool {
         match &self.source {
             Source::File(_) | Source::Generated { .. } | Source::AbsStream { .. } => true,
+            Source::Station(_) => false,
             Source::Stream { url, .. } => !transcoded(url),
         }
     }
@@ -540,6 +548,12 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 song.playable.content_type,
             )
         }
+        Source::Station(station) => serve_stream(
+            stream,
+            &request,
+            || station.open_relay().ok(),
+            song.playable.content_type,
+        ),
         Source::AbsStream { client, address } => serve_range_stream(
             stream,
             &request,
@@ -996,6 +1010,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let (head, _) = get(&server, &path(&server, "7.mp3"), "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn private_station_is_live_and_its_password_stays_off_the_receiver() {
+        let server = server();
+        let station = crate::subwave::Saved {
+            url: "https://station.example".into(),
+            password: "secret-station-password".into(),
+            ..Default::default()
+        };
+        let playable = crate::cast_formats::playable_of("audio/mpeg");
+        let served = Served {
+            source: Source::Station(Box::new(station)),
+            playable,
+        };
+        assert!(!served.range_seekable() && !served.offset_seekable());
+        assert!(!format!("{served:?}").contains("secret-station-password"));
+        server.add(23, served);
+        let url = server.url(23, &playable);
+        assert!(!url.contains("station.example") && !url.contains("auth="));
+        let path = url
+            .strip_prefix(&format!("http://{}", server.address()))
+            .unwrap();
+        let (head, body) = ask(&server, &format!("HEAD {path} HTTP/1.1\r\n\r\n"));
+        assert!(head.contains("200 OK") && head.contains("Accept-Ranges: none"));
+        assert!(body.is_empty());
     }
 
     /// A client whose curl is a script that prints `AUDIO` and records its arguments.

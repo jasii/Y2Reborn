@@ -18,6 +18,7 @@ fn status(status: &str) -> RequestStatus {
 #[test]
 fn a_receipt_starts_the_asking() {
     let ack = RequestAck {
+        message: None,
         success: true,
         request_id: Some("r-1".into()),
         status: "pending".into(),
@@ -29,7 +30,20 @@ fn a_receipt_starts_the_asking() {
 }
 
 #[test]
-fn a_receipt_without_an_id_is_refused() {
+fn a_success_without_an_id_needs_no_polling() {
+    let next = after_submit(
+        sent(),
+        Ok(RequestAck {
+            success: true,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(next.view.phase, RequestPhase::Accepted);
+    assert_eq!(next.follow, None);
+}
+
+#[test]
+fn a_reply_without_success_or_an_id_is_refused() {
     let next = after_submit(sent(), Ok(RequestAck::default()));
     assert_eq!(next.view.phase, RequestPhase::Refused);
     assert_eq!(next.follow, None);

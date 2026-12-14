@@ -62,11 +62,32 @@ fn state_reads_privacy_and_the_lyrics_switch() {
     assert!(state.lyrics.enabled);
     assert_eq!(
         config(&dir),
-        format!("url = \"https://radio.example.com/api/state\"\n{HEADER}")
+        "url = \"https://radio.example.com/api/state\"\n"
     );
     let bare = client(&dir, 200, "{}").state().expect("state");
     assert_eq!(bare, StationState::default());
     assert!(bare.requests_open(), "no field means open");
+}
+
+#[test]
+fn custom_login_headers_are_separate_from_station_passwords() {
+    let dir = sandbox("login");
+    let mut station = Saved {
+        url: "https://radio.example.com".into(),
+        ..Saved::default()
+    };
+    station.net.headers.push(crate::endpoints::Header {
+        name: "X-Station-Login".into(),
+        value: "login-value".into(),
+    });
+    assert!(station.needs_relay());
+    Client::new(&station)
+        .with_curl(&fake_curl(&dir, 200, "{}"))
+        .lyrics(None)
+        .unwrap();
+    let sent = config(&dir);
+    assert!(sent.contains("X-Station-Login: login-value"));
+    assert!(!sent.contains("x-station-auth"));
 }
 
 #[test]
@@ -92,7 +113,7 @@ fn state_says_whether_requests_are_open() {
 #[test]
 fn the_password_is_in_the_config_and_nowhere_on_the_command_line() {
     let dir = sandbox("secret");
-    client(&dir, 200, "{}").like_status().expect("like");
+    client(&dir, 200, "{}").lyrics(None).expect("lyrics");
     let argv = fs::read_to_string(dir.join("argv")).expect("argv");
     assert!(argv.contains("--config\n-\n"));
     for secret in [
@@ -201,7 +222,7 @@ fn like_errors_are_told_apart() {
 #[test]
 fn lyrics_synced_unsynced_and_empty() {
     let dir = sandbox("lyrics");
-    let synced = r#"{"songId":"s1","synced":true,"offsetMs":-250,"source":"music-server",
+    let synced = r#"{"songId":"s 1","synced":true,"offsetMs":-250,"source":"music-server",
         "pending":false,"lines":[{"startMs":1000,"text":"one"},{"startMs":null,"text":"two"}]}"#;
     let lyrics = client(&dir, 200, synced)
         .lyrics(Some("s 1"))
@@ -217,6 +238,27 @@ fn lyrics_synced_unsynced_and_empty() {
     let none = client(&dir, 200, none).lyrics(None).expect("lyrics");
     assert!(none.pending && none.lines.is_empty() && none.song_id.is_none());
     assert!(config(&dir).contains("/api/lyrics/current\"\n"));
+}
+
+#[test]
+fn lyrics_reject_a_different_song_and_respect_the_final_retry_header() {
+    let dir = sandbox("stale");
+    let c = client(&dir, 200, r#"{"songId":"b","lines":[{"text":"old"}]}"#);
+    assert_eq!(
+        c.lyrics(Some("a")),
+        Err(Error::Gone {
+            song_id: Some("b".into())
+        })
+    );
+    let reply =
+        "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 503\r\nretry-after: 47\r\n\r\n{}";
+    assert_eq!(
+        client(&dir, 503, reply).lyrics(Some("a")),
+        Err(Error::RetryAfter {
+            secs: 47,
+            message: None
+        })
+    );
 }
 
 #[test]
