@@ -570,6 +570,9 @@ pub struct Track {
     /// stored in the library. None: `album_artist` is the song's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_album_artist: Option<String>,
+    /// Opaque Subsonic coverArt identifier, retained when restoring a streamed queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navidrome_cover: Option<String>,
 }
 
 /// The largest left/right balance in dB (Settings > Sound > Balance).
@@ -592,6 +595,7 @@ impl Track {
         Self {
             id: -(((hash >> 1) | 2) as i64),
             source_id: NAVIDROME_SOURCE.into(),
+            navidrome_cover: song.cover_art.clone(),
             path: PathBuf::from(&song.id),
             filename: format!("{}.{}", song.id, song.suffix),
             size: song.size.max(1),
@@ -974,6 +978,7 @@ pub struct NavidromePlay {
 /// One Navidrome song as the pages know it: enough to make a queue entry (`Track::navidrome`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NavidromeSong {
+    pub cover_art: Option<String>,
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -3007,6 +3012,7 @@ mod tests {
     }
     fn nd_song(id: &str) -> NavidromeSong {
         NavidromeSong {
+            cover_art: Some(format!("mf-{id}_123")),
             id: id.into(),
             title: format!("Song {id}"),
             artist: "Northark".into(),

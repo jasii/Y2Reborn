@@ -52,6 +52,7 @@ fn setup_in(dir: &Path, script: &str, quality: StreamQuality) -> Setup {
 
 fn song(id: &str) -> Song {
     Song {
+        cover_art: None,
         id: id.into(),
         suffix: "flac".into(),
     }
@@ -144,6 +145,7 @@ fn a_song_that_needs_seeking_arrives_whole_before_it_opens() {
     let dir = sandbox("whole");
     let setup = setup_in(&dir, &serving("MOOV"), StreamQuality::Original);
     let s = Song {
+        cover_art: None,
         id: "m4a1".into(),
         suffix: "m4a".into(),
     };
@@ -401,6 +403,31 @@ fn ids_become_safe_file_names() {
 }
 
 #[test]
+fn same_format_resume_seeks_in_the_complete_file() {
+    let _turn = turn();
+    let dir = sandbox("same-format");
+    let setup = setup_in(&dir, &serving("MP3"), StreamQuality::Mp3320);
+    let mut s = song("same");
+    s.suffix = "mp3".into();
+    assert!(matches!(
+        setup.open(&s, 93_400, &never),
+        Ok(Opened::File { .. })
+    ));
+}
+
+#[test]
+fn changed_cover_ids_get_new_cache_entries() {
+    let dir = sandbox("cover-id");
+    let setup = setup_in(&dir, "exit 1", StreamQuality::Original);
+    let mut s = song("song");
+    assert!(setup.cover_dest(&s).is_none());
+    s.cover_art = Some("mf-song_123".into());
+    let first = setup.cover_dest(&s).unwrap();
+    s.cover_art = Some("mf-song_456".into());
+    assert_ne!(first, setup.cover_dest(&s).unwrap());
+}
+
+#[test]
 fn the_file_name_follows_the_quality() {
     let dir = sandbox("names");
     let original = setup_in(&dir, "exit 1", StreamQuality::Original);
@@ -414,9 +441,24 @@ fn the_file_name_follows_the_quality() {
     };
     assert_eq!(
         opus.cache_path(&song("id9")),
-        opus.cache_dir.join("id9.opus")
+        opus.cache_dir.join("id9.192.opus")
     );
+    assert_eq!(original.stream_options(None).format.as_deref(), Some("raw"));
+    let mut mp3 = song("id9");
+    mp3.suffix = "mp3".into();
+    for (quality, name) in [
+        (StreamQuality::Original, "id9.raw.mp3"),
+        (StreamQuality::Mp3128, "id9.128.mp3"),
+        (StreamQuality::Mp3320, "id9.320.mp3"),
+    ] {
+        let setup = Setup {
+            quality,
+            ..original.clone()
+        };
+        assert_eq!(setup.cache_path(&mp3), setup.cache_dir.join(name));
+    }
     let odd = Song {
+        cover_art: None,
         id: "id9".into(),
         suffix: "".into(),
     };
@@ -430,6 +472,7 @@ fn the_file_name_follows_the_quality() {
 fn only_navidrome_tracks_make_songs() {
     let track = Track::navidrome(&reborn_core::NavidromeSong {
         id: "abc".into(),
+        cover_art: Some("mf-abc_01".into()),
         title: "T".into(),
         suffix: "FLAC".into(),
         seconds: 200,
@@ -438,6 +481,7 @@ fn only_navidrome_tracks_make_songs() {
     assert_eq!(
         Song::of(&track),
         Some(Song {
+            cover_art: Some("mf-abc_01".into()),
             id: "abc".into(),
             suffix: "flac".into()
         })

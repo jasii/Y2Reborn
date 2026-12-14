@@ -620,6 +620,7 @@ fn a_synced_song_plays_from_its_file_and_counts_as_cached() {
         cap_bytes: 1 << 30,
     };
     let id = navidrome_stream::Song {
+        cover_art: None,
         id: "s-open".into(),
         suffix: "flac".into(),
     };

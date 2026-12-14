@@ -99,6 +99,7 @@ impl Remote for ClientRemote {
             .as_ref()
             .filter(|s| s.quality.transcode() == self.format.transcode())?;
         let id = navidrome_stream::Song {
+            cover_art: song.cover_art.clone(),
             id: song.id.clone(),
             suffix: song.suffix.clone().unwrap_or_default(),
         };

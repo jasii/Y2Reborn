@@ -130,7 +130,7 @@ fn stream_download_and_cover_urls() {
         .stream_url("tr-1", &options)
         .ends_with("&id=tr-1&format=opus&maxBitRate=192&timeOffset=75"));
     assert!(c.download_url("tr 2").contains("/rest/download?"));
-    assert!(c.download_url("tr 2").ends_with("&id=tr%202"));
+    assert!(c.download_url("tr 2").ends_with("&id=tr%202&format=raw"));
     assert!(c.cover_art_url("al-1", Some(240)).ends_with(
         "/rest/getCoverArt?u=joe&t=tok456&s=slt123&v=1.16.1&c=reborn-y2&f=json&id=al-1&size=240"
     ));
@@ -352,6 +352,9 @@ fn every_call_hits_its_endpoint_with_its_parameters() {
         1
     );
     assert!(args("args").contains("&type=newest&size=30&offset=60"));
+    c.album_list(AlbumList::Newest, 501, 0)
+        .expect("bounded list");
+    assert!(args("args").contains("&type=newest&size=500&offset=0"));
     let c = serving(&dir, PLAYLISTS);
     assert_eq!(c.playlists().expect("playlists").len(), 2);
     let c = serving(&dir, PLAYLIST);
@@ -391,6 +394,14 @@ fn every_album_list_kind_has_its_subsonic_name() {
 }
 
 // ----------------------------------------------------------- error mapping
+
+#[test]
+fn empty_artist_index_is_distinct_from_a_missing_artist() {
+    let dir = sandbox("no-artists");
+    let c = serving(&dir, FAILED_70);
+    assert_eq!(c.artists().unwrap(), Artists::default());
+    assert_eq!(c.artist("missing").unwrap_err(), Error::NotFound);
+}
 
 #[test]
 fn failed_replies_map_to_errors() {
