@@ -1,9 +1,9 @@
 //! What a Chromecast can play, and how a song is described to it.
 //!
 //! A Chromecast decodes MP3, AAC, FLAC, Vorbis, Opus and WAV (PCM). It cannot play ALAC, APE,
-//! WavPack, AIFF or the Windows formats. A local song in one of those is refused (the player
-//! says so and moves on); a Navidrome song in one is asked from the server as a 320 kbit/s MP3
-//! instead. The decision is made from the codec the library scan recorded (FFmpeg's name) and
+//! WavPack, AIFF or the Windows formats. Reborn can serve local and Audiobookshelf files
+//! as decoded PCM when direct play fails this check. Navidrome can convert on the server.
+//! The decision is made from the codec the library scan recorded (FFmpeg's name) and
 //! the file's extension, which the receiver also reads its container from.
 use crate::navidrome::StreamQuality;
 use std::path::Path;
