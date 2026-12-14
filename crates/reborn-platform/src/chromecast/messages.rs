@@ -87,6 +87,19 @@ impl Media {
             "streamType": if self.live { "LIVE" } else { "BUFFERED" },
             "metadata": metadata,
         });
+        // A playlist alone doesn't tell Cast whether AAC is packed in MPEG-TS.
+        if self
+            .content_type
+            .eq_ignore_ascii_case("application/x-mpegurl")
+            && self.url.split_once('?').is_some_and(|(_, query)| {
+                query
+                    .split('&')
+                    .any(|p| p.eq_ignore_ascii_case("SegmentContainer=ts"))
+            })
+        {
+            media["hlsSegmentFormat"] = json!("ts");
+            media["hlsVideoSegmentFormat"] = json!("mpeg2_ts");
+        }
         if let (Some(map), false) = (media.as_object_mut(), self.live || self.duration_ms == 0) {
             map.insert("duration".into(), json!(self.duration_ms as f64 / 1000.0));
         }
@@ -350,4 +363,26 @@ pub fn media_statuses(payload: &str) -> Vec<MediaStatus> {
     serde_json::from_str::<MediaStatusBody>(payload)
         .map(|body| body.status)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hls_load_identifies_transport_streams_and_seeks_in_seconds() {
+        let mut media = Media {
+            url: "http://jf/videos/1/master.m3u8?SegmentContainer=ts&VideoCodec=h264".into(),
+            content_type: "application/x-mpegURL".into(),
+            ..Media::default()
+        };
+        let payload = queue_load(1, "s", vec![queue_item(&media, 90_000, true)]);
+        let message: Value = serde_json::from_str(&payload).expect("queue load");
+        let item = &message["items"][0];
+        assert_eq!(item["startTime"], 90.0);
+        assert_eq!(item["media"]["hlsSegmentFormat"], "ts");
+        assert_eq!(item["media"]["hlsVideoSegmentFormat"], "mpeg2_ts");
+        media.url = "http://jf/master.m3u8?SegmentContainer=mp4".into();
+        assert!(media.json().get("hlsSegmentFormat").is_none());
+    }
 }

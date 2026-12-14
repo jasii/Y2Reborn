@@ -29,6 +29,7 @@ impl PlaybackEvent {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlaybackReport {
     pub item_id: String,
+    pub media_source_id: String,
     pub play_session: String,
     pub position_ticks: u64,
     pub paused: bool,
@@ -50,7 +51,7 @@ pub fn new_play_session() -> String {
 fn report_body(event: PlaybackEvent, report: &PlaybackReport) -> String {
     let mut body = serde_json::json!({
         "ItemId": report.item_id,
-        "MediaSourceId": report.item_id,
+        "MediaSourceId": report.media_source_id,
         "PositionTicks": report.position_ticks,
         "PlayMethod": "Transcode",
         "CanSeek": true,
@@ -122,6 +123,7 @@ mod tests {
     fn report() -> PlaybackReport {
         PlaybackReport {
             item_id: "e1".into(),
+            media_source_id: "version2".into(),
             play_session: "ps9".into(),
             position_ticks: 12_000_000_000,
             paused: true,
@@ -167,7 +169,7 @@ mod tests {
         let progress = report_body(PlaybackEvent::Progress, &report());
         for part in [
             "\"PlaySessionId\":\"ps9\"",
-            "\"MediaSourceId\":\"e1\"",
+            "\"MediaSourceId\":\"version2\"",
             "\"PositionTicks\":12000000000",
             "\"IsPaused\":true",
         ] {

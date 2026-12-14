@@ -25,6 +25,7 @@ pub(crate) enum VideoSource {
     /// `play_session`: the id the stream and every playback report carry.
     Jellyfin {
         item_id: String,
+        media_source_id: String,
         play_session: String,
     },
     Plex {
@@ -33,6 +34,26 @@ pub(crate) enum VideoSource {
     },
     Photo,
     ImmichVideo,
+}
+
+impl VideoSource {
+    fn jellyfin_report(&self, ms: u64, paused: bool) -> Option<PlaybackReport> {
+        let Self::Jellyfin {
+            item_id,
+            media_source_id,
+            play_session,
+        } = self
+        else {
+            return None;
+        };
+        Some(PlaybackReport {
+            item_id: item_id.clone(),
+            media_source_id: media_source_id.clone(),
+            play_session: play_session.clone(),
+            position_ticks: ms.saturating_mul(TICKS_PER_MS),
+            paused,
+        })
+    }
 }
 
 pub(crate) struct VideoLoad {
@@ -751,27 +772,15 @@ impl Runtime {
             // The same stream loaded again (a seek past what the receiver holds).
             return;
         }
-        let at = |item_id: &str, play_session: &str, ms: u64, paused: bool| PlaybackReport {
-            item_id: item_id.to_owned(),
-            play_session: play_session.to_owned(),
-            position_ticks: ms * TICKS_PER_MS,
-            paused,
-        };
-        if let Some(VideoSource::Jellyfin {
-            item_id,
-            play_session,
-        }) = &self.video_cast.source
-        {
-            let (ms, paused) = (self.video_cast.position_ms, self.video_cast.paused);
-            let report = at(item_id, play_session, ms, paused);
+        if let Some(report) = self.video_cast.source.as_ref().and_then(|old| {
+            old.jellyfin_report(self.video_cast.position_ms, self.video_cast.paused)
+        }) {
             self.jellyfin_report(PlaybackEvent::Stopped, report);
         }
-        if let Some(VideoSource::Jellyfin {
-            item_id,
-            play_session,
-        }) = &source
+        if let Some(report) = source
+            .as_ref()
+            .and_then(|new| new.jellyfin_report(start_ms, false))
         {
-            let report = at(item_id, play_session, start_ms, false);
             self.jellyfin_report(PlaybackEvent::Started, report);
         }
         self.video_cast.source = source;
@@ -782,17 +791,10 @@ impl Runtime {
         let pos_ms = self.video_cast.position_ms;
         let paused = self.video_cast.paused;
         match self.video_cast.source.clone() {
-            Some(VideoSource::Jellyfin {
-                item_id,
-                play_session,
-            }) => {
-                let report = PlaybackReport {
-                    item_id,
-                    play_session,
-                    position_ticks: pos_ms * TICKS_PER_MS,
-                    paused,
-                };
-                self.jellyfin_report(PlaybackEvent::Progress, report);
+            Some(source @ VideoSource::Jellyfin { .. }) => {
+                if let Some(report) = source.jellyfin_report(pos_ms, paused) {
+                    self.jellyfin_report(PlaybackEvent::Progress, report);
+                }
             }
             Some(VideoSource::Plex {
                 item_id,
