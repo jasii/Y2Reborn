@@ -163,6 +163,13 @@ pub fn navidrome(
         } else {
             "audio/ogg"
         };
+        // Navidrome returns the original for a matching format within the bitrate cap.
+        // Request it explicitly so the proxy uses byte ranges instead of timeOffset.
+        if suffix.eq_ignore_ascii_case(format)
+            && (1..=u64::from(kbps) * 1000).contains(&bitrate_bps)
+        {
+            return StreamPlan::Original { content_type };
+        }
         return StreamPlan::Convert {
             format,
             kbps,
@@ -301,6 +308,16 @@ mod tests {
                 content_type: "audio/mp4"
             }
         );
+        assert_eq!(
+            plan("MP3", 128, StreamQuality::Mp3128),
+            StreamPlan::Original {
+                content_type: "audio/mpeg"
+            }
+        );
+        assert!(matches!(
+            plan("mp3", 320, StreamQuality::Mp3128),
+            StreamPlan::Convert { .. }
+        ));
         assert_eq!(
             plan("flac", 900, StreamQuality::Mp3128),
             StreamPlan::Convert {

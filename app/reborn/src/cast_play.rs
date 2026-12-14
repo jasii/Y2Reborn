@@ -393,6 +393,7 @@ impl Runtime {
             Err(_) => {
                 let song =
                     reborn_platform::navidrome_sync::id_of_path(&track.path).map(|id| Song {
+                        cover_art: None,
                         id,
                         suffix: track.codec.clone(),
                     });
@@ -839,7 +840,10 @@ fn navidrome_media(
     server.add(entry, Served::stream(client.clone(), stream, playable));
     media.url = server.url(entry, &playable);
     media.content_type = content_type.into();
-    let cover = client.cover_art_url(&song.id, Some(COVER_SIZE));
+    let Some(cover_id) = &song.cover_art else {
+        return;
+    };
+    let cover = client.cover_art_url(cover_id, Some(COVER_SIZE));
     server.add(
         COVER | entry,
         Served::stream(client.clone(), cover, COVER_PLAYABLE),
@@ -900,6 +904,7 @@ mod tests {
             ..Track::default()
         };
         let song = Song {
+            cover_art: Some("mf-al-1_abc".into()),
             id: "al-1".into(),
             suffix: "flac".into(),
         };

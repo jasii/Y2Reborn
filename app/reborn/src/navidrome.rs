@@ -195,6 +195,7 @@ fn album(a: &subsonic::Album) -> NdAlbum {
 
 fn song(s: &subsonic::Song) -> NdSong {
     NdSong {
+        cover_art: s.cover_art.clone().filter(|id| !id.is_empty()),
         id: s.id.clone(),
         title: s.title.clone(),
         artist: s.artist.clone(),
