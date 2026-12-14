@@ -1242,7 +1242,7 @@ fn playback_summary(m: &AppModel) -> String {
 /// goes to checked. The last-used receiver stands first (greyed while no scan has seen it);
 /// what the scan is doing is the last row.
 fn cast(ui: &Ui, m: &AppModel) -> Page {
-    let chosen = m.cast_target.device();
+    let chosen = m.cast_target.device().or(ui.video_output.as_ref());
     let mut rows = Vec::new();
     let active_cast: Option<(&str, &str)> = if ui.cast_video.active {
         let app = match ui.cast_video.service {

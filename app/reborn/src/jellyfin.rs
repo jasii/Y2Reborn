@@ -291,13 +291,13 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
-                self.stop_other_casts_for(crate::video_cast::CastOwner::Jellyfin, Some(&target_id));
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     let service = reborn_core::video_player::VideoService::Jellyfin;
                     let start_ms = start_ticks / 10_000;
                     self.video_cast_start(service, &target_id, &item_id, start_ms);
                     return Ok(());
                 }
+                self.stop_other_casts_for(crate::video_cast::CastOwner::Jellyfin, Some(&target_id));
                 let _ = self.jellyfin.jobs.send(Job::Cast {
                     client,
                     item_id,

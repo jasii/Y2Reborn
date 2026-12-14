@@ -355,6 +355,20 @@ impl Runtime {
         item_id: &str,
         start_ms: u64,
     ) {
+        let Some(receiver) = self.cast.receiver_for(target_id).cloned() else {
+            self.ui.flash("Receiver not found — scan again");
+            return;
+        };
+        if !receiver.can_show_video() {
+            self.ui.flash("Choose a video receiver");
+            return;
+        }
+        let owner = match service {
+            VideoService::Jellyfin => crate::video_cast::CastOwner::Jellyfin,
+            VideoService::Plex => crate::video_cast::CastOwner::Plex,
+        };
+        self.stop_other_casts_for(owner, Some(target_id));
+        self.select_video_output(&receiver);
         let v = &self.ui.cast_video;
         if !(v.active && v.target_id == target_id && v.item_id == item_id) {
             let start = self.video_start_for(service, target_id, item_id, start_ms);
@@ -597,6 +611,7 @@ impl Runtime {
 
     /// The cast ended: the player closes and Now Playing returns to the music.
     pub(crate) fn video_cast_stopped(&mut self) {
+        self.ui.video_output = None;
         self.ui.cast_video.active = false;
         self.ui.plex.remote.active = false;
         self.ui.jf.remote.active = false;

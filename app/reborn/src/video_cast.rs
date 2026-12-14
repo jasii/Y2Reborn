@@ -414,6 +414,7 @@ impl Runtime {
         self.cast
             .chromecasts()
             .into_iter()
+            .filter(|d| d.can_show_video())
             .map(|d| CastTarget {
                 id: format!("cc:{}", d.id),
                 name: d.name,
@@ -429,6 +430,7 @@ impl Runtime {
         self.cast
             .airplays()
             .into_iter()
+            .filter(|d| d.can_show_video())
             .map(|d| CastTarget {
                 id: format!("ap:{}", d.id),
                 name: d.name,
@@ -449,6 +451,7 @@ impl Runtime {
     pub(crate) fn stop_other_casts_for(&mut self, owner: CastOwner, next_target: Option<&str>) {
         let same_cc = |tid: &str| tid.starts_with("cc:") && next_target == Some(tid);
         if owner != CastOwner::Music {
+            self.ui.video_output = None;
             if matches!(
                 self.model.playback,
                 reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering
@@ -522,7 +525,8 @@ impl Runtime {
     /// When audio playback (Music, Audiobookshelf, Navidrome, Radio) starts while another
     /// app is casting, stop that app's cast and take over its Chromecast/AirPlay receiver
     /// so playback continues on the active cast stream.
-    pub(crate) fn takeover_cast_for_audio(&mut self) {
+    /// Returns true when activating the output already loaded the current song.
+    pub(crate) fn takeover_cast_for_audio(&mut self) -> Result<bool, String> {
         let immich_owning = self.ui.immich.slideshow.active
             && (self.ui.immich.slideshow.auto_advance
                 || !self.ui.immich.slideshow.target_id.is_empty());
@@ -531,8 +535,8 @@ impl Runtime {
             || self.ui.jf.remote.active
             || self.ui.plex.remote.active
             || self.video_cast.active_target.is_some();
-        if !other_active {
-            return;
+        if !other_active && self.ui.video_output.is_none() {
+            return Ok(false);
         }
         let active_tid = self
             .video_cast
@@ -563,23 +567,23 @@ impl Runtime {
                     .then_some(self.ui.plex.remote.target_id.as_str())
             })
             .map(str::to_owned);
-        let device = active_tid.as_deref().and_then(|tid| {
-            let raw = tid
-                .strip_prefix("cc:")
-                .or_else(|| tid.strip_prefix("ap:"))?;
-            self.ui
-                .cast
-                .devices
-                .iter()
-                .find(|e| e.found && e.device.id == raw)
-                .map(|e| e.device.clone())
-        });
-        self.stop_other_casts_for(CastOwner::Music, active_tid.as_deref());
-        if matches!(self.model.cast_target, reborn_core::CastTarget::ThisPlayer) {
-            if let Some(dev) = device {
-                self.set_cast_target(reborn_core::CastTarget::of(dev));
+        let device = self
+            .cast
+            .audio_receiver_for(self.ui.video_output.as_ref(), active_tid.as_deref())?;
+        if let Some(device) = device {
+            let playing = matches!(
+                self.model.playback,
+                reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering
+            );
+            self.route_audio(reborn_core::CastTarget::of(device.clone()), true);
+            if self.model.cast_target.device() != Some(&device) {
+                return Err("Could not switch to the selected receiver".into());
             }
+            // AirPlay switches the local sink, which reloads active playback itself.
+            return Ok(playing && !self.casting());
         }
+        self.stop_other_casts_for(CastOwner::Music, active_tid.as_deref());
+        Ok(false)
     }
 
     /// Start casting a Jellyfin or Plex video URL to a discovered Chromecast (`cc:<id>`).
@@ -751,6 +755,7 @@ impl Runtime {
 
     pub(crate) fn video_cast_command(&mut self, target_id: &str, command: &TransportCommand) {
         if matches!(command, TransportCommand::Stop) {
+            self.ui.video_output = None;
             self.video_cast_stop(target_id, true);
             return;
         }
@@ -943,6 +948,7 @@ impl Runtime {
                         None,
                         json!({"reason":redact(&format!("{loss:?}"))}),
                     );
+                    self.ui.video_output = None;
                     self.clear_remote_ui();
                     changed = true;
                 }
@@ -996,6 +1002,7 @@ impl Runtime {
                     self.video_cast.recovering = Some(epoch);
                     self.ui.flash(redact(&why));
                     if fatal {
+                        self.ui.video_output = None;
                         self.clear_remote_ui();
                     }
                     changed = true;

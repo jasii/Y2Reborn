@@ -156,6 +156,7 @@ impl Runtime {
         device: CastDevice,
         address: SocketAddr,
         resume: Option<Resume>,
+        loading: bool,
     ) {
         let playing = resume.as_ref().map_or_else(
             || {
@@ -188,7 +189,7 @@ impl Runtime {
             None,
             json!({"name":name,"playing":playing}),
         );
-        if self.model.current().is_some() {
+        if !loading && self.model.current().is_some() {
             if let Err(error) = self.cast_load(playing) {
                 self.fail("cast", error);
             }

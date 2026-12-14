@@ -39,7 +39,9 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
-        self.takeover_cast_for_audio();
+        if self.takeover_cast_for_audio()? {
+            return Ok(());
+        }
         if self.casting() {
             return self.cast_load(true);
         }
@@ -326,6 +328,7 @@ impl Runtime {
         // A held stream on the other route (headphones went in or out while
         // paused; the kernel turned a held speaker off) opens anew instead.
         if self.model.playback != PlaybackState::Paused
+            || self.ui.video_output.is_some()
             || !self.playback.is_held()
             || self.pending_reconfiguration.is_some()
             || self.model.speaker_active != self.speaker_route()

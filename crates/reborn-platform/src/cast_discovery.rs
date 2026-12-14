@@ -79,6 +79,30 @@ pub struct CastDevice {
     pub txt: Vec<(String, String)>,
 }
 
+impl CastDevice {
+    /// Keep legacy receivers with no usable capabilities. Only hide known speakers.
+    pub fn can_show_video(&self) -> bool {
+        match self.kind {
+            Kind::Chromecast => {
+                // Google Cast ca is decimal: video out, audio out and multizone group.
+                let flags = txt_value(&self.txt, "ca")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                flags & 1 != 0 || flags & ((1 << 2) | (1 << 5)) == 0
+            }
+            Kind::AirPlay1 | Kind::AirPlay2 => {
+                // Video, HLS or VideoV2 take precedence over the audio bit.
+                let flags = ["features", "ft"]
+                    .iter()
+                    .filter_map(|key| txt_value(&self.txt, key))
+                    .map(features)
+                    .fold(0, |a, b| a | b);
+                flags & (1 | (1 << 4) | (1 << 49)) != 0 || flags & (1 << 9) == 0
+            }
+        }
+    }
+}
+
 /// A DNS name as its labels. A label may hold a dot (an instance name: "Kitchen v2.0").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name(Vec<String>);
@@ -905,6 +929,26 @@ mod tests {
             labels.extend(Name::dotted(service).0);
             Name(labels)
         }
+    }
+
+    #[test]
+    fn video_targets_exclude_speakers_but_keep_unknown_receivers() {
+        let mut directory = Directory::default();
+        chromecast(&mut directory);
+        let mut device = directory.devices().remove(0);
+        for (value, expected) in [("4", false), ("32", false), ("5", true), ("?", true)] {
+            device.txt = vec![("ca".into(), value.into())];
+            assert_eq!(device.can_show_video(), expected);
+        }
+        device.kind = Kind::AirPlay2;
+        device.txt = vec![("ft".into(), "0x200".into())];
+        assert!(!device.can_show_video());
+        device.txt.push(("features".into(), "0x200,0x20000".into()));
+        assert!(device.can_show_video());
+        device.txt = vec![("features".into(), "0x201".into())];
+        assert!(device.can_show_video());
+        device.txt.clear();
+        assert!(device.can_show_video());
     }
 
     #[test]
