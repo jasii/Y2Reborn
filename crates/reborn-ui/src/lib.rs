@@ -726,6 +726,8 @@ pub struct Ui {
     pub audiobookshelf: AudiobookshelfView,
     /// The Cast page's receivers.
     pub cast: CastView,
+    /// Receiver reserved for the next audio load while video owns the transport.
+    pub video_output: Option<reborn_core::CastDevice>,
     /// What the Navidrome library pages show.
     pub nd: navidrome_browse::NdBrowse,
     /// What the Audiobookshelf library pages show.
