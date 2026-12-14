@@ -73,6 +73,9 @@ pub struct Credentials {
     /// The plex.tv account (admin) token: lists Plex Home users and switches between them.
     #[serde(default)]
     pub account_token: String,
+    /// The active Home profile's plex.tv token for its own list of servers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_token: String,
     /// Every connection plex.tv lists for the server.
     #[serde(default)]
     pub connections: Vec<Connection>,
@@ -115,6 +118,17 @@ impl Credentials {
             &self.token
         } else {
             &self.account_token
+        }
+    }
+
+    /// Older Home sign-ins only stored the server token. Never fall back to the owner.
+    pub fn resources_token(&self) -> &str {
+        if self.user_uuid.is_empty() {
+            self.account_token()
+        } else if self.user_token.is_empty() {
+            &self.token
+        } else {
+            &self.user_token
         }
     }
 }
@@ -226,31 +240,33 @@ impl Client {
             curl: curl.to_owned(),
             reach: Reach::Unknown,
         };
-        let raw = tmp.send_server("GET", "/identity")?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct IdentityWrap {
-            media_container: IdentityContainer,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct IdentityContainer {
-            #[serde(default)]
-            machine_identifier: String,
-        }
-        let parsed: IdentityWrap =
-            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed.media_container.machine_identifier)
+        // /identity is public. The server root also validates this sign-in.
+        let raw = tmp.send_server("GET", "/")?;
+        connections::identity_machine(&raw)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::BadResponse("missing server machine identifier".into()))
     }
 
     fn send_server(&self, method: &str, path: &str) -> Result<Vec<u8>, Error> {
+        self.server_request(method, path, &[]).map(|(_, data)| data)
+    }
+
+    /// Return the address that answered too, so a receiver uses the same server route.
+    fn server_request(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[String],
+    ) -> Result<(&str, Vec<u8>), Error> {
+        let mut headers = self.net.headers();
+        headers.extend_from_slice(extra);
         let mut last_err = Error::Network("no server URL".into());
         for base in &self.bases {
             let url = format!("{base}{path}");
-            match self.send_url(method, &url, Some(&self.token), &self.net.headers()) {
+            match self.send_url(method, &url, Some(&self.token), &headers) {
                 Ok(bytes) => {
                     self.net.good(base);
-                    return Ok(bytes);
+                    return Ok((base, bytes));
                 }
                 Err(e @ Error::SignInRequired) | Err(e @ Error::Http(_)) => return Err(e),
                 Err(e) => last_err = e,
@@ -297,33 +313,11 @@ impl Client {
     }
 
     pub fn continue_watching(&self) -> Result<Vec<MediaItem>, Error> {
-        let raw = self.send_server("GET", "/hubs/continueWatching")?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsWrap {
-            media_container: HubsContainer,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsContainer {
-            #[serde(default)]
-            hub: Vec<HubRecord>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubRecord {
-            #[serde(default)]
-            metadata: Vec<MetadataRecord>,
-        }
-        let parsed: HubsWrap =
-            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed
-            .media_container
-            .hub
-            .into_iter()
-            .flat_map(|h| h.metadata)
-            .map(MetadataRecord::into_media_item)
-            .collect())
+        let raw = self.send_server(
+            "GET",
+            "/hubs?identifier=home.continue%2Chome.ondeck&count=20",
+        )?;
+        continue_items(&raw)
     }
 
     pub fn libraries(&self) -> Result<Vec<MediaItem>, Error> {
@@ -412,7 +406,7 @@ impl Client {
     /// Search every library, or one section when `section` is given.
     pub fn search_in(&self, query: &str, section: Option<&str>) -> Result<Vec<MediaItem>, Error> {
         let raw = self.send_server("GET", &search_path(query, section))?;
-        parse_hubs(&raw)
+        parse_hubs(&raw, section)
     }
 
     fn fetch_metadata(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
@@ -635,6 +629,10 @@ struct MetadataRecord {
     media_type: String,
     #[serde(default)]
     grandparent_title: String,
+    #[serde(default)]
+    grandparent_rating_key: Option<String>,
+    #[serde(default, rename = "librarySectionID", deserialize_with = "section_id")]
+    library_section_id: Option<String>,
     #[serde(default)]
     parent_index: Option<u32>,
     #[serde(default)]
@@ -888,7 +886,7 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
-/// Sign in manually with a server URL and X-Plex-Token, verifying `/identity` and saving
+/// Sign in manually with a server URL and X-Plex-Token, verifying the server root and saving
 /// `state/plex.json`.
 pub fn sign_in_manual(
     state: &Path,
@@ -908,6 +906,7 @@ pub fn sign_in_manual(
         token: token.to_owned(),
         machine_id,
         account_token: String::new(),
+        user_token: String::new(),
         connections: Vec::new(),
         server_name: String::new(),
         user_uuid: String::new(),
@@ -1037,8 +1036,48 @@ fn search_path(query: &str, section: Option<&str>) -> String {
     )
 }
 
-/// The items of every hub a search answered with.
-fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
+fn parse_hubs(raw: &[u8], section: Option<&str>) -> Result<Vec<MediaItem>, Error> {
+    // Plex treats sectionId as a ranking hint. Enforce the library boundary here.
+    Ok(hub_records(raw, false)?
+        .into_iter()
+        .filter(|item| section.is_none_or(|id| item.library_section_id.as_deref() == Some(id)))
+        .map(MetadataRecord::into_media_item)
+        .collect())
+}
+
+/// Keep one episode per show across Continue Watching and On Deck, preferring a resume point.
+fn continue_items(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
+    let mut seen = std::collections::HashMap::new();
+    let mut items: Vec<MediaItem> = Vec::new();
+    for record in hub_records(raw, true)? {
+        let key = match record.media_type.as_str() {
+            "movie" => (false, record.rating_key.clone()),
+            "episode" => match &record.grandparent_rating_key {
+                Some(show) if !show.is_empty() => (true, show.clone()),
+                _ => (false, record.rating_key.clone()),
+            },
+            _ => continue,
+        };
+        let item = record.into_media_item();
+        let index = *seen.entry(key).or_insert(items.len());
+        if index == items.len() {
+            items.push(item);
+        } else if items[index].resume_ticks == 0 && item.resume_ticks > 0 {
+            items[index] = item;
+        }
+    }
+    Ok(items)
+}
+
+fn section_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+fn hub_records(raw: &[u8], continuing: bool) -> Result<Vec<MetadataRecord>, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct HubsWrap {
@@ -1053,6 +1092,10 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct HubRecord {
+        #[serde(default, rename = "hubIdentifier")]
+        id: String,
+        #[serde(default, rename = "librarySectionID", deserialize_with = "section_id")]
+        section: Option<String>,
         #[serde(default)]
         metadata: Vec<MetadataRecord>,
     }
@@ -1062,8 +1105,15 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
         .media_container
         .hub
         .into_iter()
-        .flat_map(|h| h.metadata)
-        .map(MetadataRecord::into_media_item)
+        .filter(|h| !continuing || matches!(h.id.as_str(), "" | "home.continue" | "home.ondeck"))
+        .flat_map(|h| {
+            h.metadata.into_iter().map(move |mut item| {
+                if item.library_section_id.is_none() {
+                    item.library_section_id.clone_from(&h.section);
+                }
+                item
+            })
+        })
         .collect())
 }
 
@@ -1071,6 +1121,22 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
 mod tests {
     use super::*;
     use crate::curl_exchange::test_support::{fake_curl, sandbox};
+
+    #[test]
+    fn server_discovery_stays_with_the_active_home_profile() {
+        let mut creds = Credentials {
+            account_token: "owner".into(),
+            token: "server".into(),
+            ..Default::default()
+        };
+        assert_eq!(creds.resources_token(), "owner");
+        creds.user_uuid = "child".into();
+        assert_eq!(creds.resources_token(), "server");
+        creds.user_token = "profile".into();
+        assert_eq!(creds.resources_token(), "profile");
+        assert_eq!(creds.account_token(), "owner");
+        assert!(!format!("{creds:?}").contains("profile"));
+    }
 
     #[test]
     fn cast_urls_carry_chromecast_identity() {
@@ -1115,6 +1181,29 @@ mod tests {
     }
 
     #[test]
+    fn continue_watching_prefers_the_in_progress_episode_and_ignores_unrelated_hubs() {
+        let raw = br#"{"MediaContainer":{"Hub":[
+            {"hubIdentifier":"home.ondeck","Metadata":[{"ratingKey":"3","grandparentRatingKey":"9","type":"episode"}]},
+            {"hubIdentifier":"home.continue","Metadata":[{"ratingKey":"2","grandparentRatingKey":"9","type":"episode","viewOffset":123}]},
+            {"hubIdentifier":"home.recent","Metadata":[{"ratingKey":"7","type":"movie"}]}
+        ]}}"#;
+        let items = continue_items(raw).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "2");
+        assert_eq!(items[0].resume_ticks, 123 * TICKS_PER_MS);
+    }
+
+    #[test]
+    fn scoped_search_checks_section_ids_on_items_and_hubs() {
+        let raw = br#"{"MediaContainer":{"Hub":[{"librarySectionID":3,"Metadata":[
+            {"ratingKey":"1"}, {"ratingKey":"2","librarySectionID":"5"}
+        ]}]}}"#;
+        assert_eq!(parse_hubs(raw, Some("3")).unwrap()[0].id, "1");
+        assert_eq!(parse_hubs(raw, Some("5")).unwrap()[0].id, "2");
+        assert!(parse_hubs(raw, Some("7")).unwrap().is_empty());
+    }
+
+    #[test]
     fn parses_search_hubs() {
         let json = br#"{"MediaContainer":{"Hub":[
             {"type":"movie","Metadata":[
@@ -1123,13 +1212,13 @@ mod tests {
                 {"ratingKey":"20","title":"Kid A","type":"album"}]},
             {"type":"actor"}
         ]}}"#;
-        let items = parse_hubs(json).expect("hubs");
+        let items = parse_hubs(json, None).expect("hubs");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "10");
         assert_eq!(items[0].subtitle, "1979");
         assert_eq!(items[0].kind, Some(MediaKind::Movie));
         assert_eq!(items[1].kind, Some(MediaKind::Series));
-        assert!(parse_hubs(b"{}").is_err());
+        assert!(parse_hubs(b"{}", None).is_err());
     }
 
     #[test]
