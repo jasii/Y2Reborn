@@ -5,6 +5,39 @@ use super::{encode_component, new_session_id, Client, Error, Reach, CLIENT_ID};
 use reborn_core::video_player::{neighbours, CastOptions, Chapter, VideoDetails, VideoStream};
 use serde::Deserialize;
 
+/// The receiver URLs contain a temporary credential. Keep them out of logs.
+pub struct CastStream {
+    pub media: (String, String, String),
+    pub session: String,
+}
+
+fn check_decision(raw: &[u8]) -> Result<(), Error> {
+    let data: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|_| Error::BadResponse("invalid transcode decision".into()))?;
+    let container = data["MediaContainer"]
+        .as_object()
+        .ok_or_else(|| Error::BadResponse("missing transcode decision".into()))?;
+    for field in [
+        "generalDecisionCode",
+        "transcodeDecisionCode",
+        "mdeDecisionCode",
+    ] {
+        let Some(value) = container.get(field) else {
+            continue;
+        };
+        let code = value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .ok_or_else(|| Error::BadResponse("invalid decision code".into()))?;
+        if code >= 2000 {
+            return Err(Error::BadResponse(format!(
+                "Plex declined the stream (code {code})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 const STREAM_AUDIO: u32 = 2;
 const STREAM_SUBTITLE: u32 = 3;
 
@@ -29,8 +62,13 @@ fn quality_params(options: &CastOptions) -> String {
         let (w, h) = options.quality.max_size();
         out.push_str(&format!("&maxVideoBitrate={kbps}&videoResolution={w}x{h}"));
     }
+    if let Some(id) = &options.audio {
+        out.push_str(&format!("&audioStreamID={}", encode_component(id)));
+    }
     if options.subtitle.is_some() {
         out.push_str("&subtitles=burn");
+    } else {
+        out.push_str("&subtitles=none");
     }
     out
 }
@@ -38,14 +76,49 @@ fn quality_params(options: &CastOptions) -> String {
 impl Client {
     /// The HLS address (and poster address) of a video for a Chromecast or AirPlay receiver,
     /// at `options`' quality, burning in the subtitle saved on the part when one is chosen.
-    pub fn cast_urls_with(
+    #[cfg(test)]
+    pub(super) fn cast_urls_with(
         &self,
         rating_key: &str,
         options: &CastOptions,
     ) -> (String, String, String) {
-        let base = &self.bases[0];
+        self.receiver_stream(&self.bases[0], &self.token, rating_key, options)
+            .media
+    }
+
+    /// Prepare exactly the session the receiver will open. A decision can fail inside HTTP 200.
+    pub fn prepare_video(
+        &self,
+        rating_key: &str,
+        options: &CastOptions,
+        part_id: Option<&str>,
+    ) -> Result<CastStream, Error> {
+        if options.subtitle.is_some() || options.audio.is_some() {
+            let part = part_id.filter(|p| !p.is_empty()).ok_or_else(|| {
+                Error::BadResponse("missing media part for stream selection".into())
+            })?;
+            self.select_streams(part, options.audio.as_deref(), options.subtitle.as_deref())?;
+        }
+        let (base, token) = self.receiver_token()?;
+        let stream = self.receiver_stream(base, &token, rating_key, options);
+        let decision = stream.media.0.replacen("/start.m3u8?", "/decision?", 1);
+        let raw = self.send_url("GET", &decision, None, &self.net.headers())?;
+        check_decision(&raw)?;
+        Ok(stream)
+    }
+
+    fn receiver_stream(
+        &self,
+        base: &str,
+        token: &str,
+        rating_key: &str,
+        options: &CastOptions,
+    ) -> CastStream {
+        // The receiver always opens HLS. Allow remuxing only when neither a cap nor
+        // subtitle burn-in requires the server to encode the video.
+        let copy = u8::from(options.quality.max_kbps().is_none() && options.subtitle.is_none());
         let key = encode_component(rating_key);
-        let tok = encode_component(&self.token);
+        let tok = encode_component(token);
         let id = encode_component(CLIENT_ID);
         let session = new_session_id();
         let (width, height) = options.quality.max_size();
@@ -59,7 +132,7 @@ impl Client {
         };
         let stream = format!(
             "{base}/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F{key}\
-&mediaIndex=0&partIndex=0&protocol=hls&fastSeek=1&directPlay=1&directStream=1&location={location}\
+&mediaIndex=0&partIndex=0&protocol=hls&hasMDE=1&fastSeek=1&directPlay=0&directStream={copy}&location={location}\
 {quality}&session={session}&X-Plex-Session-Identifier={session}&X-Plex-Client-Identifier={id}\
 &X-Plex-Platform=Chromecast&X-Plex-Device=Chromecast&X-Plex-Product=Plex%20Cast\
 &X-Plex-Version={version}&X-Plex-Client-Profile-Extra={extra}&X-Plex-Token={tok}",
@@ -69,7 +142,10 @@ impl Client {
             "{base}/photo/:/transcode?width=480&height=720\
 &url=%2Flibrary%2Fmetadata%2F{key}%2Fthumb&X-Plex-Token={tok}"
         );
-        (stream, "application/x-mpegURL".to_owned(), thumb)
+        CastStream {
+            media: (stream, "application/x-mpegURL".to_owned(), thumb),
+            session,
+        }
     }
 
     /// A video's streams, chapters and neighbouring episodes.
@@ -338,7 +414,8 @@ mod tests {
         assert!(url.contains("video.width%26value%3D1920%29"), "{url}");
         assert!(url.contains("X-Plex-Platform=Chromecast"));
         assert!(!url.contains("maxVideoBitrate"));
-        assert!(!url.contains("subtitles=burn"));
+        assert!(url.contains("&subtitles=none"));
+        assert!(url.contains("&directPlay=0&directStream=1"));
     }
 
     #[test]
@@ -353,9 +430,81 @@ mod tests {
             url.contains("&maxVideoBitrate=4000&videoResolution=1280x720"),
             "{url}"
         );
-        assert!(url.contains("&subtitles=burn"), "{url}");
+        assert!(url.contains("&audioStreamID=7&subtitles=burn"), "{url}");
+        assert!(url.contains("&directPlay=0&directStream=0"));
         assert!(url.contains("video.height%26value%3D720%29"), "{url}");
         assert!(url.contains("video.width%26value%3D1280%29"), "{url}");
+    }
+
+    #[test]
+    fn decisions_check_the_body_even_on_success() {
+        assert!(check_decision(br#"{"MediaContainer":{"generalDecisionCode":1001}}"#).is_ok());
+        for raw in [
+            r#"{"MediaContainer":{"generalDecisionCode":2000}}"#,
+            r#"{"MediaContainer":{"transcodeDecisionCode":"4005"}}"#,
+            r#"{"MediaContainer":{"mdeDecisionCode":3000}}"#,
+            "{}",
+            "not json",
+        ] {
+            assert!(check_decision(raw.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn receiver_urls_share_the_delegated_token_and_session() {
+        let stream =
+            client().receiver_stream("https://other", "short token", "8", &CastOptions::default());
+        let (url, _, thumb) = stream.media;
+        for address in [&url, &thumb] {
+            assert!(address.starts_with("https://other/"));
+            assert!(address.contains("X-Plex-Token=short%20token"));
+        }
+        assert!(url.contains(&format!(
+            "&session={}&X-Plex-Session-Identifier={}",
+            stream.session, stream.session
+        )));
+    }
+
+    #[test]
+    fn prepared_session_uses_the_same_decision_and_timeline_identity() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        use crate::plex::{PlaybackReport, PlaybackState};
+        let dir = sandbox("plex-video-session");
+        let script = format!(
+            r#"cfg=$(cat)
+while [ "$#" -gt 0 ] && [ "$1" != "-X" ]; do shift; done
+printf '%s %s\n' "$2" "$cfg" >> '{d}/sent'
+case "$cfg" in
+  *security/token*) printf '%s' '{{"MediaContainer":{{"token":"temporary"}}}}' ;;
+  */decision*) printf '%s' '{{"MediaContainer":{{"generalDecisionCode":1001}}}}' ;;
+esac
+printf '\n200'"#,
+            d = dir.display()
+        );
+        let client = client().with_curl(&fake_curl(&dir, &script));
+        let stream = client
+            .prepare_video("42", &CastOptions::default(), None)
+            .unwrap();
+        let mut report = PlaybackReport {
+            session: stream.session,
+            time_ms: 880,
+            duration_ms: 1000,
+            state: PlaybackState::Paused,
+        };
+        client.report_playback("42", &report).unwrap();
+        report.state = PlaybackState::Stopped;
+        client.report_playback("42", &report).unwrap();
+        let log = std::fs::read_to_string(dir.join("sent")).unwrap();
+        assert!(log.contains(&stream.media.0.replace("/start.m3u8?", "/decision?")));
+        assert!(stream.media.0.contains("X-Plex-Token=temporary"));
+        assert!(log.contains(&format!("X-Plex-Session-Identifier: {}", report.session)));
+        assert_eq!(
+            log.matches("POST url = \"http://pms:32400/:/timeline")
+                .count(),
+            2
+        );
+        assert_eq!(log.matches("/ping?session=").count(), 1);
+        assert!(log.contains("&state=stopped&time=880"));
     }
 
     #[test]

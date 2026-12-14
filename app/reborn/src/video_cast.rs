@@ -9,6 +9,7 @@ use reborn_platform::chromecast::{
     Event, Item, Load, Media, PlayerState, Reply, Request, Timing, Worker,
 };
 use reborn_platform::jellyfin::{PlaybackEvent, PlaybackReport};
+use reborn_platform::plex;
 use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
 use reborn_platform::subsonic::redact;
 use serde_json::json;
@@ -33,6 +34,7 @@ pub(crate) enum VideoSource {
     },
     Plex {
         item_id: String,
+        session: String,
         duration_ms: u64,
     },
     Photo,
@@ -122,6 +124,7 @@ pub(crate) struct VideoCast {
     active_target: Option<String>,
     source: Option<VideoSource>,
     last_report: Instant,
+    plex_state: plex::PlaybackState,
     last_ap_poll: Instant,
     poll_pending: Option<u64>,
     recovering: Option<u64>,
@@ -163,6 +166,7 @@ impl VideoCast {
             active_target: None,
             source: None,
             last_report: Instant::now(),
+            plex_state: plex::PlaybackState::Stopped,
             last_ap_poll: Instant::now(),
             poll_pending: None,
             recovering: None,
@@ -854,6 +858,7 @@ impl Runtime {
             // The same stream loaded again (a seek past what the receiver holds).
             return;
         }
+        self.report_plex_state(plex::PlaybackState::Stopped);
         if let Some(report) = self.video_cast.source.as_ref().and_then(|old| {
             old.jellyfin_report(self.video_cast.position_ms, self.video_cast.paused)
         }) {
@@ -866,6 +871,41 @@ impl Runtime {
             self.jellyfin_report(PlaybackEvent::Started, report);
         }
         self.video_cast.source = source;
+        if matches!(self.video_cast.source, Some(VideoSource::Plex { .. })) {
+            self.video_cast.position_ms = start_ms;
+            self.video_cast.plex_state = plex::PlaybackState::Buffering;
+            self.report_plex_state(self.video_cast.plex_state);
+        }
+    }
+
+    fn report_plex_state(&self, state: plex::PlaybackState) {
+        if let Some(VideoSource::Plex {
+            item_id,
+            duration_ms,
+            session,
+        }) = &self.video_cast.source
+        {
+            self.plex_report_progress(
+                item_id,
+                plex::PlaybackReport {
+                    session: session.clone(),
+                    time_ms: self.video_cast.position_ms,
+                    duration_ms: *duration_ms,
+                    state,
+                },
+            );
+        }
+    }
+
+    fn receiver_state(&mut self, state: plex::PlaybackState) {
+        self.video_cast.paused = state == plex::PlaybackState::Paused;
+        if self.video_cast.plex_state != state
+            && matches!(self.video_cast.source, Some(VideoSource::Plex { .. }))
+        {
+            self.video_cast.plex_state = state;
+            self.video_cast.last_report = Instant::now();
+            self.report_plex_state(state);
+        }
     }
 
     /// Report the position to the server now (before another video takes the reports).
@@ -881,11 +921,8 @@ impl Runtime {
                     self.jellyfin_report(PlaybackEvent::Progress, report);
                 }
             }
-            Some(VideoSource::Plex {
-                item_id,
-                duration_ms,
-            }) => {
-                self.plex_report_progress(&item_id, pos_ms, duration_ms, paused);
+            Some(VideoSource::Plex { .. }) => {
+                self.report_plex_state(self.video_cast.plex_state);
             }
             Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
         }
@@ -909,7 +946,13 @@ impl Runtime {
                         let _ = self.video_cast.requests.send(Request::Rate(rate));
                     }
                     self.video_cast.position_ms = st.position_ms;
-                    self.video_cast.paused = st.state == PlayerState::Paused;
+                    self.receiver_state(match st.state {
+                        PlayerState::Paused => plex::PlaybackState::Paused,
+                        PlayerState::Playing => plex::PlaybackState::Playing,
+                        PlayerState::Buffering | PlayerState::Idle => {
+                            plex::PlaybackState::Buffering
+                        }
+                    });
                     self.sync_remote_ui(
                         st.position_ms * TICKS_PER_MS,
                         None,
@@ -993,7 +1036,11 @@ impl Runtime {
                     self.video_cast.poll_pending = None;
                     self.video_cast.recovering = None;
                     self.video_cast.position_ms = info.position_ms;
-                    self.video_cast.paused = info.paused;
+                    self.receiver_state(if info.paused {
+                        plex::PlaybackState::Paused
+                    } else {
+                        plex::PlaybackState::Playing
+                    });
                     let dur = (info.duration_ms > 0).then_some(info.duration_ms * TICKS_PER_MS);
                     self.sync_remote_ui(info.position_ms * TICKS_PER_MS, dur, info.paused);
                     changed = true;

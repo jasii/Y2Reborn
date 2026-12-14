@@ -18,10 +18,13 @@ use std::time::Duration;
 pub mod account;
 mod connections;
 mod info;
+mod playback;
 mod recent;
 mod video;
 pub use connections::{probe, Connection, Reach};
+pub use playback::{PlaybackReport, PlaybackState};
 pub use reborn_core::video_player::CastOptions;
+pub use video::CastStream;
 
 pub const IMPORT_FILE: &str = "Plex.json";
 pub const STATE_FILE: &str = "state/plex.json";
@@ -151,8 +154,7 @@ pub struct CompanionClient {
     pub host: String,
     pub port: u16,
     pub machine_id: String,
-    /// Listed by the signed-in server's `/clients` (its `machineIdentifier`), so the account
-    /// token may be sent. A client that only answered GDM on the LAN is unauthenticated.
+    /// Listed by the signed-in server's `/clients`, so a temporary token may be sent. A client that only answered GDM on the LAN is unauthenticated.
     pub confirmed: bool,
 }
 
@@ -277,8 +279,7 @@ impl Client {
 
     /// One request. `token` is the account token for the server; a companion client gets
     /// `None`: it is a LAN device, not the account's server.
-    /// `custom` are the typed custom headers: only calls to the server itself pass them, never a
-    /// companion client on the LAN.
+    /// Only server calls include the configured proxy headers.
     fn send_url(
         &self,
         method: &str,
@@ -290,7 +291,9 @@ impl Client {
         if let Some(token) = token {
             headers.push(format!("X-Plex-Token: {token}"));
         }
-        headers.push("Accept: application/json".to_owned());
+        if !custom.iter().any(|header| header.starts_with("Accept:")) {
+            headers.push("Accept: application/json".to_owned());
+        }
         headers.push(format!("X-Plex-Client-Identifier: {CLIENT_ID}"));
         headers.extend(custom.iter().cloned());
         let (http, body) = curl_exchange::request(
@@ -441,43 +444,15 @@ impl Client {
         Ok((items, total))
     }
 
-    /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
-    pub fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
+    #[cfg(test)]
+    fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
         self.cast_urls_with(rating_key, &CastOptions::default())
-    }
-
-    /// Ask the server for its transcode decision for a `cast_urls` stream. The server answers
-    /// `start.m3u8` with 400 Bad Request until a decision exists for that session, so this
-    /// must run before the receiver is told to load the stream.
-    pub fn prepare_cast(&self, stream_url: &str) -> Result<(), Error> {
-        let url = stream_url.replacen("/start.m3u8?", "/decision?", 1);
-        self.send_url("GET", &url, None, &self.net.headers())
-            .map(|_| ())
-    }
-
-    /// Report playback progress back to Plex (`/:/timeline`) so watch state stays in sync when
-    /// casting to Chromecast or AirPlay.
-    pub fn report_progress(
-        &self,
-        rating_key: &str,
-        time_ms: u64,
-        duration_ms: u64,
-        paused: bool,
-    ) -> Result<(), Error> {
-        let state = if paused { "paused" } else { "playing" };
-        let path = format!(
-            "/:/timeline?ratingKey={}&key={}&state={state}&time={time_ms}&duration={duration_ms}",
-            encode_component(rating_key),
-            encode_component(&format!("/library/metadata/{rating_key}")),
-        );
-        self.send_server("GET", &path)?;
-        Ok(())
     }
 
     /// Discover Plex Companion players from the server `/clients`
     /// endpoint and LAN GDM UDP broadcast (`32412`).
     ///
-    /// Only clients the server lists are `confirmed` (and get the account token). A GDM reply
+    /// Only clients the server lists are `confirmed` (and get a temporary token). A GDM reply
     /// is unauthenticated: anyone on the LAN can send one, so it never overrides the server's
     /// address for the same machine and a GDM-only client stays unconfirmed.
     pub fn discover_clients(&self) -> Result<Vec<CompanionClient>, Error> {
@@ -487,6 +462,14 @@ impl Client {
         }
         merge_gdm(&mut out, discover_gdm());
         Ok(out)
+    }
+
+    fn companion_request(&self, client: &CompanionClient, url: &str) -> Result<Vec<u8>, Error> {
+        let headers = [
+            format!("X-Plex-Target-Client-Identifier: {}", client.machine_id),
+            "Accept: application/xml".to_owned(),
+        ];
+        self.send_url("GET", url, None, &headers)
     }
 
     /// Create a server playQueue and send `/player/playback/playMedia` to the target client.
@@ -529,23 +512,22 @@ impl Client {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PqContainer {
-            #[serde(default, rename = "playQueueID")]
+            #[serde(rename = "playQueueID")]
             play_queue_id: u64,
         }
         let pq: PqWrap =
             serde_json::from_slice(&pq_raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        let (srv_proto, srv_host, srv_port) = parse_base(&self.bases[0]);
-        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
-        let url = format!(
-            "http://{}:{}/player/playback/playMedia?key={}&offset={start_ms}&machineIdentifier={}&protocol={srv_proto}&address={srv_host}&port={srv_port}&playQueueID={}&commandID={cmd_id}&X-Plex-Token={}",
-            client.host,
-            client.port,
-            encode_component(&format!("/library/metadata/{rating_key}")),
-            encode_component(&machine_id),
+        let (base, token) = self.receiver_token()?;
+        let url = companion_url(
+            client,
+            base,
+            &machine_id,
+            rating_key,
+            start_ms,
             pq.media_container.play_queue_id,
-            encode_component(&self.token),
+            &token,
         );
-        self.send_url("GET", &url, Some(&self.token), &[])?;
+        self.companion_request(client, &url)?;
         Ok(())
     }
 
@@ -555,35 +537,30 @@ impl Client {
         command: &TransportCommand,
         currently_paused: bool,
     ) -> Result<(), Error> {
-        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
-        let base = format!("http://{}:{}", client.host, client.port);
-        let url = match command {
-            TransportCommand::PlayPause => {
-                let verb = if currently_paused { "play" } else { "pause" };
-                format!("{base}/player/playback/{verb}?commandID={cmd_id}")
-            }
-            TransportCommand::Play => format!("{base}/player/playback/play?commandID={cmd_id}"),
-            TransportCommand::Pause => format!("{base}/player/playback/pause?commandID={cmd_id}"),
-            TransportCommand::Stop => format!("{base}/player/playback/stop?commandID={cmd_id}"),
-            TransportCommand::Next => format!("{base}/player/playback/skipNext?commandID={cmd_id}"),
-            TransportCommand::Previous => {
-                format!("{base}/player/playback/skipPrevious?commandID={cmd_id}")
-            }
-            TransportCommand::SeekTicks(ticks) => {
-                let ms = ticks / TICKS_PER_MS;
-                format!("{base}/player/playback/seekTo?offset={ms}&commandID={cmd_id}")
-            }
+        let action = match command {
+            TransportCommand::PlayPause if currently_paused => "play".to_owned(),
+            TransportCommand::PlayPause | TransportCommand::Pause => "pause".to_owned(),
+            TransportCommand::Play => "play".to_owned(),
+            TransportCommand::Stop => "stop".to_owned(),
+            TransportCommand::Next => "skipNext".to_owned(),
+            TransportCommand::Previous => "skipPrevious".to_owned(),
+            TransportCommand::SeekTicks(ticks) => format!("seekTo?offset={}", ticks / TICKS_PER_MS),
             TransportCommand::SkipSeconds(delta) => {
                 let state = self.poll_client(client)?;
-                let cur_ms = i64::try_from(state.position_ticks / TICKS_PER_MS).unwrap_or(0);
-                let next_ms = (cur_ms + i64::from(*delta) * 1000).max(0);
-                format!("{base}/player/playback/seekTo?offset={next_ms}&commandID={cmd_id}")
+                let ms = (state.position_ticks / TICKS_PER_MS)
+                    .saturating_add_signed(i64::from(*delta) * 1000);
+                format!("seekTo?offset={ms}")
             }
-            TransportCommand::SetVolume(vol) => {
-                format!("{base}/player/playback/setParameters?volume={vol}&commandID={cmd_id}")
-            }
+            TransportCommand::SetVolume(vol) => format!("setParameters?volume={vol}"),
         };
-        self.send_url("GET", &url, None, &[])?;
+        // A relative seek polls first. Its command id must be newer than the poll's.
+        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
+        let sep = if action.contains('?') { '&' } else { '?' };
+        let url = format!(
+            "http://{}:{}/player/playback/{action}{sep}commandID={cmd_id}&type=video",
+            client.host, client.port
+        );
+        self.companion_request(client, &url)?;
         Ok(())
     }
 
@@ -593,10 +570,35 @@ impl Client {
             "http://{}:{}/player/timeline/poll?wait=0&commandID={cmd_id}",
             client.host, client.port
         );
-        let raw = self.send_url("GET", &url, None, &[])?;
+        let raw = self.companion_request(client, &url)?;
         let text = String::from_utf8_lossy(&raw);
         Ok(remote_state_from_poll(client, &text))
     }
+}
+
+fn companion_url(
+    client: &CompanionClient,
+    base: &str,
+    machine: &str,
+    key: &str,
+    start_ms: u64,
+    queue: u64,
+    token: &str,
+) -> String {
+    let (proto, host, port) = parse_base(base);
+    let command = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "http://{}:{}/player/playback/playMedia?key={}&offset={start_ms}&machineIdentifier={}\
+&protocol={proto}&address={}&port={port}&type=video&providerIdentifier=com.plexapp.plugins.library\
+&containerKey={}&commandID={command}&token={}",
+        client.host,
+        client.port,
+        encode_component(&format!("/library/metadata/{key}")),
+        encode_component(machine),
+        encode_component(host),
+        encode_component(&format!("/playQueues/{queue}?window=100&own=1")),
+        encode_component(token),
+    )
 }
 
 /// The video timeline of a poll reply as a [`RemoteState`]; no video timeline is "stopped".
@@ -1248,6 +1250,25 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
     }
 
     #[test]
+    fn companion_load_uses_a_queue_container_and_delegated_token() {
+        let url = companion_url(
+            &companion(true),
+            "https://pms:32400",
+            "m",
+            "42",
+            123,
+            8,
+            "short token",
+        );
+        assert!(url.contains("containerKey=%2FplayQueues%2F8%3Fwindow%3D100%26own%3D1"));
+        assert!(url.contains(
+            "&offset=123&machineIdentifier=m&protocol=https&address=pms&port=32400&type=video"
+        ));
+        assert!(url.ends_with("&token=short%20token"));
+        assert!(!url.contains("X-Plex-Token"));
+    }
+
+    #[test]
     fn poll_reads_the_video_timeline_only() {
         let xml = r#"<MediaContainer commandID="3">
 <Timeline type="music" state="playing" time="1000" duration="2000" volume="10"/>
@@ -1307,6 +1328,66 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         );
         assert!(out[0].confirmed);
         assert!(!out[1].confirmed);
+    }
+
+    #[test]
+    fn relative_seek_uses_a_newer_command_id_than_its_poll() {
+        let dir = sandbox("plex-seek");
+        let log = dir.join("requests");
+        let script = format!(
+            r#"cat >> '{}'
+printf '<Timeline type="video" state="playing" time="8000"/>\n200'"#,
+            log.display()
+        );
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
+            token: "never-sent".into(),
+            machine_id: "srv".into(),
+            curl: fake_curl(&dir, &script),
+            reach: Reach::Unknown,
+        };
+        let target = companion(true);
+        client
+            .send_command(&target, &TransportCommand::SkipSeconds(-3), false)
+            .unwrap();
+        let requests = fs::read_to_string(log).unwrap();
+        assert!(requests.contains("/seekTo?offset=5000&"));
+        assert!(requests.contains(&format!(
+            "X-Plex-Target-Client-Identifier: {}",
+            target.machine_id
+        )));
+        assert!(!requests.contains("never-sent"));
+        let ids: Vec<u64> = requests
+            .split("commandID=")
+            .skip(1)
+            .map(|s| {
+                s.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[1] > ids[0]);
+    }
+
+    #[test]
+    fn manual_sign_in_rejects_a_public_identity_with_an_invalid_token() {
+        let dir = sandbox("plex-public-identity");
+        let curl = fake_curl(
+            &dir,
+            r#"case "$(cat)" in
+            */identity*) printf '{"MediaContainer":{"machineIdentifier":"abc"}}\n200' ;;
+            *) printf '\n401' ;;
+        esac"#,
+        );
+        assert!(matches!(
+            sign_in_manual(&dir, "http://example", "invalid", &curl),
+            Err(Error::SignInRequired)
+        ));
+        assert!(!dir.join(STATE_FILE).exists());
     }
 
     #[test]

@@ -342,3 +342,20 @@ fn grid_view_selects_like_the_list() {
     };
     assert_eq!(choose(VideoView::List), choose(VideoView::GridLarge));
 }
+
+#[test]
+fn plex_toggle_sends_the_intended_action_to_the_active_player() {
+    use reborn_core::video_cast::TransportCommand;
+    let (mut ui, _) = signed_in();
+    ui.plex.remote.active = true;
+    ui.plex.remote.target_id = "den".into();
+    for expected in [TransportCommand::Pause, TransportCommand::Play] {
+        assert_eq!(
+            ui.px_cmd(TransportCommand::PlayPause),
+            Effect::Plex(PlexRequest::Command {
+                target_id: "den".into(),
+                command: expected
+            })
+        );
+    }
+}
