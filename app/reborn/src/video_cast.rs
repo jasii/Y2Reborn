@@ -16,6 +16,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod recovery_tests;
+
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const AIRPLAY_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const TICKS_PER_MS: u64 = 10_000;
@@ -92,11 +95,14 @@ enum AirPlayJob {
 }
 
 enum AirPlayReply {
+    PollMissed {
+        epoch: u64,
+    },
     Info {
         epoch: u64,
         info: PlaybackInfo,
     },
-    /// `fatal` when the session never started (play or photo); a failed command is not.
+    /// Fatal errors end the session. A failed command alone does not.
     Failed {
         epoch: u64,
         why: String,
@@ -117,6 +123,8 @@ pub(crate) struct VideoCast {
     source: Option<VideoSource>,
     last_report: Instant,
     last_ap_poll: Instant,
+    poll_pending: Option<u64>,
+    recovering: Option<u64>,
     position_ms: u64,
     paused: bool,
     /// Content type of the last chromecast load, for failure logs.
@@ -156,6 +164,8 @@ impl VideoCast {
             source: None,
             last_report: Instant::now(),
             last_ap_poll: Instant::now(),
+            poll_pending: None,
+            recovering: None,
             position_ms: 0,
             paused: false,
             content_type: String::new(),
@@ -164,10 +174,19 @@ impl VideoCast {
     }
 }
 
+// AirPlay status lacks a content ID. Reject a different duration after a
+// control outage, allowing for rounding and HLS segment boundaries.
+fn compatible_duration(expected: u64, actual: u64) -> bool {
+    expected == 0 || (actual > 0 && expected.abs_diff(actual) <= 5_000)
+}
+
 fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
     let mut active: Option<(u64, AirPlayVideo)> = None;
     // The open connection shows photos, so the next photo can reuse it.
     let mut photo_session = false;
+    let mut credentials = None;
+    let mut missed = 0u8;
+    let mut expected_duration = 0;
     let mut paused = false;
     let mut position_ms = 0u64;
     while let Ok(job) = jobs.recv() {
@@ -184,13 +203,18 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
             } => {
                 photo_session = false;
                 if let Some((_, mut prev)) = active.take() {
-                    let _ = prev.stop();
+                    if missed == 0 {
+                        let _ = prev.stop();
+                    }
                 }
                 match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
                     Ok(mut client) => match client.play(&url, start_ms, duration_ms) {
                         Ok(()) => {
                             paused = false;
                             position_ms = start_ms;
+                            credentials = pairing;
+                            expected_duration = duration_ms;
+                            missed = 0;
                             active = Some((epoch, client));
                         }
                         Err(why) => {
@@ -218,6 +242,11 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 pairing,
                 jpeg,
             } => {
+                if missed > 0 {
+                    active = None;
+                }
+                missed = 0;
+                credentials = None;
                 // The next slide goes down the connection the last one used.
                 if photo_session {
                     if let Some((at, client)) = active.as_mut() {
@@ -257,6 +286,14 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 let Some((epoch, client)) = active.as_mut() else {
                     continue;
                 };
+                if missed > 0 && !photo_session {
+                    let _ = replies.send(AirPlayReply::Failed {
+                        epoch: *epoch,
+                        why: "AirPlay reconnecting. Try again shortly.".into(),
+                        fatal: false,
+                    });
+                    continue;
+                }
                 let res = match cmd {
                     TransportCommand::PlayPause => {
                         paused = !paused;
@@ -292,6 +329,7 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     | TransportCommand::Previous => Ok(()),
                 };
                 if let Err(why) = res {
+                    missed = 1;
                     let _ = replies.send(AirPlayReply::Failed {
                         epoch: *epoch,
                         why,
@@ -306,15 +344,54 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 if *cur_ep != epoch {
                     continue;
                 }
-                if let Ok(info) = client.playback_info() {
-                    position_ms = info.position_ms;
-                    paused = info.paused;
-                    let _ = replies.send(AirPlayReply::Info { epoch, info });
+                let info = if missed == 0 {
+                    client.playback_info()
+                } else {
+                    client.refresh_playback_info(credentials.as_ref())
+                };
+                match info {
+                    Ok(info)
+                        if info.active
+                            && (missed == 0
+                                || compatible_duration(expected_duration, info.duration_ms)) =>
+                    {
+                        missed = 0;
+                        if info.duration_ms > 0 {
+                            expected_duration = info.duration_ms;
+                        }
+                        position_ms = info.position_ms;
+                        paused = info.paused;
+                        let _ = replies.send(AirPlayReply::Info { epoch, info });
+                    }
+                    Ok(info) if info.active && info.duration_ms > 0 => {
+                        active = None;
+                        let _ = replies.send(AirPlayReply::Failed {
+                            epoch,
+                            why: "Another video is playing on AirPlay".into(),
+                            fatal: true,
+                        });
+                    }
+                    _ => {
+                        missed += 1;
+                        if missed < 4 {
+                            let _ = replies.send(AirPlayReply::PollMissed { epoch });
+                        } else {
+                            // Drop the control socket without stopping whatever is on the TV.
+                            active = None;
+                            let _ = replies.send(AirPlayReply::Failed {
+                                epoch,
+                                why: "Lost AirPlay video control".into(),
+                                fatal: true,
+                            });
+                        }
+                    }
                 }
             }
             AirPlayJob::Stop => {
                 if let Some((ep, mut prev)) = active.take() {
-                    let _ = prev.stop();
+                    if missed == 0 {
+                        let _ = prev.stop();
+                    }
                     let _ = replies.send(AirPlayReply::Stopped { epoch: ep });
                 }
             }
@@ -788,6 +865,9 @@ impl Runtime {
 
     /// Report the position to the server now (before another video takes the reports).
     pub(crate) fn video_cast_report_now(&mut self) {
+        if self.video_cast.recovering == Some(self.video_cast.epoch) {
+            return;
+        }
         let pos_ms = self.video_cast.position_ms;
         let paused = self.video_cast.paused;
         match self.video_cast.source.clone() {
@@ -881,7 +961,17 @@ impl Runtime {
         }
         while let Ok(ap_reply) = self.video_cast.ap_replies.try_recv() {
             match ap_reply {
+                AirPlayReply::PollMissed { epoch } if epoch == self.video_cast.epoch => {
+                    self.video_cast.poll_pending = None;
+                    if self.video_cast.recovering != Some(epoch) {
+                        self.ui.flash("Checking AirPlay connection…");
+                        self.video_cast.recovering = Some(epoch);
+                        changed = true;
+                    }
+                }
                 AirPlayReply::Info { epoch, info } if epoch == self.video_cast.epoch => {
+                    self.video_cast.poll_pending = None;
+                    self.video_cast.recovering = None;
                     self.video_cast.position_ms = info.position_ms;
                     self.video_cast.paused = info.paused;
                     let dur = (info.duration_ms > 0).then_some(info.duration_ms * TICKS_PER_MS);
@@ -889,6 +979,7 @@ impl Runtime {
                     changed = true;
                 }
                 AirPlayReply::Failed { epoch, why, fatal } if epoch == self.video_cast.epoch => {
+                    self.video_cast.recovering = Some(epoch);
                     self.ui.flash(redact(&why));
                     if fatal {
                         self.clear_remote_ui();
@@ -910,8 +1001,11 @@ impl Runtime {
             .active_target
             .as_deref()
             .is_some_and(|id| id.starts_with("ap:"))
+            && !matches!(self.video_cast.source, Some(VideoSource::Photo))
+            && self.video_cast.poll_pending != Some(self.video_cast.epoch)
             && self.video_cast.last_ap_poll.elapsed() >= AIRPLAY_POLL_INTERVAL
         {
+            self.video_cast.poll_pending = Some(self.video_cast.epoch);
             self.video_cast.last_ap_poll = Instant::now();
             let _ = self
                 .video_cast
@@ -919,6 +1013,7 @@ impl Runtime {
                 .send(AirPlayJob::Poll(self.video_cast.epoch));
         }
         if self.video_cast.active_target.is_some()
+            && self.video_cast.recovering != Some(self.video_cast.epoch)
             && self.video_cast.last_report.elapsed() >= PROGRESS_REPORT_INTERVAL
         {
             self.video_cast.last_report = Instant::now();

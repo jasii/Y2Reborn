@@ -120,6 +120,16 @@ impl AirPlayVideo {
         Ok(())
     }
 
+    /// Reopen control after a missed poll. Never repeat /play or a transport command.
+    pub fn refresh_playback_info(
+        &mut self,
+        pairing: Option<&Pairing>,
+    ) -> Result<PlaybackInfo, String> {
+        self.hap = None;
+        *self = Self::connect(self.mode, self.address, self.port, pairing)?;
+        self.playback_info()
+    }
+
     pub fn playback_info(&mut self) -> Result<PlaybackInfo, String> {
         let body = self.send("GET", "/playback-info", None)?;
         Ok(parse_playback_info(&body))
@@ -255,13 +265,27 @@ fn plain_exchange(
     Ok(body)
 }
 
-/// Parse XML/text `/playback-info` (`position`, `duration`, `rate`) into `PlaybackInfo`.
+/// AirPlay receivers return either XML or a binary property list.
 pub fn parse_playback_info(raw: &[u8]) -> PlaybackInfo {
-    let text = String::from_utf8_lossy(raw);
-    let position_s = plist_real(&text, "position").unwrap_or(0.0);
-    let duration_s = plist_real(&text, "duration").unwrap_or(0.0);
-    let rate = plist_real(&text, "rate").unwrap_or(1.0);
-    let ready = text.contains("<key>readyToPlay</key>");
+    let binary = raw
+        .starts_with(b"bplist00")
+        .then(|| bplist::decode(raw).ok())
+        .flatten();
+    let text = String::from_utf8_lossy(if binary.is_some() { &[] } else { raw });
+    let number = |key: &str| match binary.as_ref().and_then(|dict| dict.get(key)) {
+        Some(bplist::Value::Int(n)) => Some(*n as f64),
+        Some(bplist::Value::Real(n)) if n.is_finite() => Some(*n),
+        _ => plist_real(&text, key).filter(|n| n.is_finite()),
+    };
+    let position_s = number("position").unwrap_or(0.0);
+    let duration_s = number("duration").unwrap_or(0.0);
+    let rate = number("rate").unwrap_or(1.0);
+    let ready = match binary {
+        Some(ref dict) => dict.get("readyToPlay").and_then(bplist::Value::as_bool) == Some(true),
+        None => text
+            .split_once("<key>readyToPlay</key>")
+            .is_some_and(|(_, value)| value.trim_start().starts_with("<true")),
+    };
     PlaybackInfo {
         position_ms: (position_s.max(0.0) * 1000.0) as u64,
         duration_ms: (duration_s.max(0.0) * 1000.0) as u64,
@@ -288,6 +312,20 @@ fn plist_real(xml: &str, key: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_video_status_preserves_pause_and_false_ready_is_inactive() {
+        let status = bplist::Value::dict(vec![
+            ("position", bplist::Value::Real(12.25)),
+            ("duration", bplist::Value::Int(600)),
+            ("rate", bplist::Value::Int(0)),
+        ]);
+        let info = parse_playback_info(&bplist::encode(&status));
+        assert!(info.paused && info.active);
+        assert_eq!(info.position_ms, 12_250);
+        assert_eq!(info.duration_ms, 600_000);
+        assert!(!parse_playback_info(b"<key>readyToPlay</key><false/>").active);
+    }
 
     #[test]
     fn parses_airplay_playback_info_plist() {
