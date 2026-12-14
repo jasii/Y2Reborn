@@ -683,6 +683,18 @@ impl Client {
         }
     }
 
+    /// A worker can finish after another call has already rotated the account tokens.
+    /// Return only real changes, together with the token they replace.
+    pub fn refreshed_since(&self, mut previous: Credentials) -> Option<(String, Credentials)> {
+        let session = lock(&self.inner.session);
+        if previous.access == session.access && previous.refresh == session.refresh {
+            return None;
+        }
+        let before = std::mem::replace(&mut previous.access, session.access.clone());
+        previous.refresh.clone_from(&session.refresh);
+        Some((before, previous))
+    }
+
     pub fn user_id(&self) -> String {
         lock(&self.inner.session).user_id.clone()
     }

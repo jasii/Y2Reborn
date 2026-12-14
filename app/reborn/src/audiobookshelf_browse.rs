@@ -982,13 +982,30 @@ impl Runtime {
     /// Tokens a call refreshed are saved, for the account that is still signed in.
     pub(crate) fn audiobookshelf_keep_tokens(&mut self, credentials: Credentials) {
         let a = &mut self.audiobookshelf;
-        let same =
-            a.state.credentials.as_ref().is_some_and(|now| {
-                now.user_id == credentials.user_id && now.url == credentials.url
-            });
-        if same && a.state.credentials.as_ref() != Some(&credentials) {
-            a.state.credentials = Some(credentials);
+        let Some(now) = a.state.credentials.as_mut() else {
+            return;
+        };
+        if now.user_id == credentials.user_id
+            && now.url == credentials.url
+            && (now.access != credentials.access || now.refresh != credentials.refresh)
+        {
+            now.access = credentials.access;
+            now.refresh = credentials.refresh;
             let _ = a.state.save(&a.path);
+        }
+    }
+
+    pub(crate) fn abs_keep_refresh(&mut self, refreshed: Option<(String, Credentials)>) {
+        if let Some((before, credentials)) = refreshed {
+            if self
+                .audiobookshelf
+                .state
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.access == before)
+            {
+                self.audiobookshelf_keep_tokens(credentials);
+            }
         }
     }
 

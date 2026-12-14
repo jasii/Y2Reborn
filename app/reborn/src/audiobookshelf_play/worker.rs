@@ -2,6 +2,7 @@
 //! that keep the server's place current and the session's end. One call at a time, in order, so
 //! a report never overtakes the one before it.
 
+use super::session::Closing;
 use reborn_core::audiobookshelf_episode::split_item;
 use reborn_core::audiobookshelf_play::{self as play, AbsChapter, AbsPart, Stamped};
 use reborn_core::books::Span;
@@ -33,7 +34,7 @@ pub(super) enum Call {
     /// End a session (if there is one); `finished` is a book to mark finished after it.
     Close {
         session: Option<String>,
-        last: Option<SyncPoint>,
+        last: Option<Closing>,
         finished: Option<String>,
     },
 }
@@ -95,8 +96,8 @@ pub(super) struct Reply {
     pub kind: Kind,
     /// The session a report or a close was about.
     pub session: Option<String>,
-    /// The tokens as the call left them.
-    pub credentials: Credentials,
+    /// A token rotation and the access token it replaced.
+    pub refreshed: Option<(String, Credentials)>,
     pub result: Result<Answer, Error>,
 }
 
@@ -112,8 +113,14 @@ impl Worker {
         let jobs = std::thread::Builder::new()
             .name("audiobookshelf-play".into())
             .spawn(move || {
+                // The UI can queue Close before it has read the preceding Sync reply.
+                let mut synced = None;
                 while let Ok(job) = queue.recv() {
-                    if replies_tx.send(run(job)).is_err() {
+                    let reply = run(job, synced.as_deref());
+                    if reply.kind == Kind::Sync {
+                        synced = reply.session.clone().filter(|_| reply.result.is_ok());
+                    }
+                    if replies_tx.send(reply).is_err() {
                         break;
                     }
                 }
@@ -131,31 +138,30 @@ impl Worker {
     }
 }
 
-fn run(job: Job) -> Reply {
+fn run(job: Job, synced: Option<&str>) -> Reply {
     let Job {
         sequence,
         credentials,
         call,
     } = job;
     let (kind, session) = (call.kind(), call.session());
-    let (credentials, result) = match Client::from_credentials(&credentials) {
+    let (refreshed, result) = match Client::from_credentials(&credentials) {
         Ok(client) => {
-            let result = carry_out(&client, call);
-            // A refreshed token is in the client now.
-            (client.credentials(), result)
+            let result = carry_out(&client, call, synced);
+            (client.refreshed_since(credentials), result)
         }
-        Err(error) => (credentials, Err(error)),
+        Err(error) => (None, Err(error)),
     };
     Reply {
         sequence,
         kind,
         session,
-        credentials,
+        refreshed,
         result,
     }
 }
 
-fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
+fn carry_out(client: &Client, call: Call, synced: Option<&str>) -> Result<Answer, Error> {
     match call {
         Call::Start {
             item,
@@ -171,7 +177,12 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
                 seconds: if p.is_finished { 0. } else { p.current_time },
                 updated_ms: p.last_update,
             });
-            started(&item, session, start, server, local, now_ms).map(Answer::Started)
+            let id = session.id.clone();
+            started(&item, session, start, server, local, now_ms)
+                .map(Answer::Started)
+                .inspect_err(|_| {
+                    let _ = client.close_session(&id, None);
+                })
         }
         Call::Reopen { item, device } => {
             let (show, episode) = split_item(&item);
@@ -190,7 +201,10 @@ fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
             finished,
         } => {
             let closed = match &session {
-                Some(session) => client.close_session(session, last),
+                Some(session) => client.close_session(
+                    session,
+                    last.map(|closing| closing.after_sync(synced == Some(session.as_str()))),
+                ),
                 None => Ok(()),
             };
             if let Some(item) = finished {

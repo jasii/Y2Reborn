@@ -12,12 +12,12 @@ use crate::navidrome::{network_for, start_needs, Start};
 use crate::*;
 use reborn_core::audiobookshelf_play::{self as play};
 use reborn_core::{books::Listening, BookStart};
-use reborn_platform::audiobookshelf::{Credentials, Error, SyncPoint};
+use reborn_platform::audiobookshelf::{Credentials, Error};
 use reborn_platform::audiobookshelf_account as account;
 use reborn_platform::audiobookshelf_progress::{Progress, FILE};
 use reborn_platform::audiobookshelf_stream::{self, File, Setup};
 use reborn_platform::navidrome_stream::{self, Network, Prefetch};
-use session::Session;
+use session::{Closing, Session};
 use worker::{Answer, Call, Job, Kind, Reply, Started, Worker};
 
 mod session;
@@ -48,7 +48,7 @@ pub(crate) struct AbsPlay {
     reopen_not_before: Option<Instant>,
     session: Option<Session>,
     /// Seconds listened in a session the server lost, told with the next one.
-    carry: f64,
+    carry: Option<(String, f64)>,
     pub(crate) progress: Progress,
     progress_file: PathBuf,
     unwritten: bool,
@@ -61,6 +61,13 @@ pub(crate) struct AbsPlay {
 }
 
 impl AbsPlay {
+    fn take_listened(&mut self, item: &str) -> f64 {
+        self.carry
+            .take()
+            .filter(|(id, _)| id == item)
+            .map_or(0., |(_, seconds)| seconds)
+    }
+
     pub(crate) fn load(root: &Path) -> AbsPlay {
         let progress_file = root.join(FILE);
         AbsPlay {
@@ -70,7 +77,7 @@ impl AbsPlay {
             reopening: None,
             reopen_not_before: None,
             session: None,
-            carry: 0.,
+            carry: None,
             progress: Progress::load(&progress_file),
             progress_file,
             unwritten: false,
@@ -135,6 +142,9 @@ impl Runtime {
         if !self.abs_online() {
             return Err(OFFLINE.into());
         }
+        // Opening another session on the same device makes ABS discard the old one.
+        // Queue its final position first, on the same ordered worker.
+        self.abs_end_session(false);
         let local = self.abs_play.progress.stamped(item);
         let play = &mut self.abs_play;
         play.latest += 1;
@@ -164,7 +174,13 @@ impl Runtime {
             return Ok(());
         };
         let target = match start {
-            BookStart::Resume => return Ok(()),
+            BookStart::Resume => {
+                return if self.model.playback == PlaybackState::Paused {
+                    self.toggle()
+                } else {
+                    Ok(())
+                };
+            }
             BookStart::Beginning => (0, 0),
             BookStart::At(seconds) => play::locate(&listening.part_ms, u64::from(seconds) * 1000),
             BookStart::Chapter(n) => listening
@@ -227,7 +243,7 @@ impl Runtime {
         self.paused_at = None;
         let now = Instant::now();
         let seconds = at_ms as f64 / 1000.;
-        let carried = std::mem::take(&mut self.abs_play.carry);
+        let carried = self.abs_play.take_listened(&item);
         let mut open = Session::new(session, item.clone(), duration, carried, now);
         open.at = seconds;
         self.abs_play.session = Some(open);
@@ -247,10 +263,10 @@ impl Runtime {
         };
         let mut last = session.closing();
         if finished {
-            last.current_time = session.duration;
+            last.point.current_time = session.duration;
         }
         let item = session.item.clone();
-        self.abs_remember(&item, last.current_time, finished);
+        self.abs_remember(&item, last.point.current_time, finished);
         self.abs_write(true);
         self.abs_send_close(Some(session.id), Some(last), finished.then_some(item));
     }
@@ -258,7 +274,7 @@ impl Runtime {
     fn abs_send_close(
         &mut self,
         session: Option<String>,
-        last: Option<SyncPoint>,
+        last: Option<Closing>,
         done: Option<String>,
     ) {
         let Some(credentials) = self.audiobookshelf.state.credentials.clone() else {
@@ -312,7 +328,7 @@ impl Runtime {
         let play = &mut self.abs_play;
         play.starting = None;
         play.reopening = None;
-        play.carry = 0.;
+        play.carry = None;
         play.progress = Progress::default();
         let _ = std::fs::remove_file(&play.progress_file);
         play.unwritten = false;
@@ -365,8 +381,8 @@ impl Runtime {
 
     fn abs_replies(&mut self) {
         let replies: Vec<Reply> = self.abs_play.worker.replies.try_iter().collect();
-        for reply in replies {
-            self.audiobookshelf_keep_tokens(reply.credentials.clone());
+        for mut reply in replies {
+            self.abs_keep_refresh(reply.refreshed.take());
             match reply.kind {
                 Kind::Start => self.abs_start_reply(reply),
                 Kind::Reopen => self.abs_reopen_reply(reply),
@@ -397,6 +413,9 @@ impl Runtime {
 
     fn abs_reopen_reply(&mut self, reply: Reply) {
         let Some((sequence, item)) = self.abs_play.reopening.take() else {
+            if let Ok(Answer::Reopened { session, .. }) = reply.result {
+                self.abs_send_close(Some(session), None, None);
+            }
             return;
         };
         if sequence != reply.sequence {
@@ -405,14 +424,15 @@ impl Runtime {
         }
         match reply.result {
             Ok(Answer::Reopened { session, duration }) => {
-                let wanted = self.abs_play.session.is_none()
+                let wanted = self.abs_play.starting.is_none()
+                    && self.abs_play.session.is_none()
                     && self
                         .model
                         .book
                         .as_ref()
                         .is_some_and(|b| b.key == play::book_key(&item));
                 if wanted {
-                    let carried = std::mem::take(&mut self.abs_play.carry);
+                    let carried = self.abs_play.take_listened(&item);
                     let now = Instant::now();
                     self.abs_play.session =
                         Some(Session::new(session, item, duration, carried, now));
@@ -436,8 +456,8 @@ impl Runtime {
             Ok(_) => session.acked(),
             // The server forgot the session: what was not told goes into the next.
             Err(Error::NotFound) => {
-                let lost = session.closing().time_listened;
-                self.abs_play.carry += lost;
+                let lost = session.closing().after_sync(false).time_listened;
+                self.abs_play.carry = Some((session.item.clone(), lost));
                 self.abs_play.session = None;
             }
             Err(error) => {
@@ -582,6 +602,20 @@ impl Runtime {
             directory: self.model.settings.music_directory.join(account::CACHE_DIR),
         };
         if self.abs_play.configured.as_ref() == Some(&now) {
+            // Range requests from the decoder or cast proxy may have refreshed this client.
+            // Keep the live client so active reads and prefetch share the new tokens.
+            if let Some(previous) = now.credentials {
+                if let Some(refresh) = audiobookshelf_stream::setup()
+                    .and_then(|setup| setup.client.refreshed_since(previous))
+                {
+                    self.abs_keep_refresh(Some(refresh));
+                    if let Some(configured) = &mut self.abs_play.configured {
+                        configured
+                            .credentials
+                            .clone_from(&self.audiobookshelf.state.credentials);
+                    }
+                }
+            }
             return;
         }
         let first = self.abs_play.configured.is_none();
