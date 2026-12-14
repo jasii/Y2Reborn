@@ -1102,7 +1102,7 @@ pub(crate) fn config_line(key: &str, value: &str) -> String {
 /// The curl config for `url` and the custom `headers` (`Name: value` lines): the address
 /// carries the sign-in and a header is a secret, so they go to curl on stdin (`--config -`),
 /// never on the command line where any local process could read them.
-fn url_config(url: &str, headers: &[String]) -> String {
+pub(crate) fn url_config(url: &str, headers: &[String]) -> String {
     let mut config = config_line("url", url);
     for header in headers {
         config.push_str(&config_line("header", header));

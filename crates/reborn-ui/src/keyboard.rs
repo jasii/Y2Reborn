@@ -339,7 +339,7 @@ impl Purpose {
             Self::ImmichApiKey { .. } => "Immich API key".into(),
             Self::SubWaveStationName => "Station name (optional)".into(),
             Self::SubWaveStationUrl { .. } => "Station URL (http:// or https://)".into(),
-            Self::SubWaveStationPassword { .. } => "Stream password".into(),
+            Self::SubWaveStationPassword { .. } => "Password (optional)".into(),
             Self::ServiceBackup(_) => "Backup address (empty: none)".into(),
             Self::ServiceLocalUrl(_) => "Local address (empty: none)".into(),
             Self::ServiceLocalSsid(_) => "Home Wi-Fi name (empty: none)".into(),

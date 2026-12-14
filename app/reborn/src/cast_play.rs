@@ -302,7 +302,7 @@ impl Runtime {
             ..Media::default()
         };
         if track.is_radio() {
-            self.cast_station(track, &mut media)?;
+            self.cast_station(track, entry, &mut media)?;
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
         } else if let Some(abs_file) = reborn_platform::audiobookshelf_stream::File::of(track) {
@@ -313,13 +313,37 @@ impl Runtime {
         Ok(Item { entry, media })
     }
 
-    fn cast_station(&self, track: &Track, media: &mut Media) -> Result<(), String> {
+    fn cast_station(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
         let url = track.path.to_string_lossy().into_owned();
         if url.starts_with("fm:") {
             return Err("Can't cast FM radio".into());
         }
-        media.content_type = cast_formats::station(&track.codec, &url).into();
-        media.url = reborn_platform::subwave::playable_url(&url);
+        let content_type = cast_formats::station(&track.codec, &url);
+        media.content_type = content_type.into();
+        media.url = match reborn_platform::subwave::saved(&url) {
+            Some(station) if station.needs_relay() => {
+                let server = self
+                    .remote
+                    .as_ref()
+                    .and_then(|remote| remote.server.as_ref())
+                    .ok_or("Connect to Wi-Fi to cast this station")?;
+                let playable = cast_formats::playable_of(content_type);
+                server.add(
+                    entry,
+                    Served {
+                        source: reborn_platform::cast_http::Source::Station(Box::new(station)),
+                        playable,
+                    },
+                );
+                server.url(entry, &playable)
+            }
+            Some(station) => format!(
+                "{}/stream.{}",
+                station.net().first(),
+                station.format.extension()
+            ),
+            None => url.clone(),
+        };
         media.live = true;
         media.duration_ms = 0;
         media.images = self
