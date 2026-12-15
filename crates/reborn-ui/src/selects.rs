@@ -417,19 +417,28 @@ impl Ui {
                 }
                 Effect::None
             }
+            "cast_refresh" => Effect::RefreshCast,
             "cast_set:this" => {
                 self.sync_cast_target(None);
                 Effect::SetCastTarget(reborn_core::CastTarget::ThisPlayer)
             }
             k if k.starts_with("cast_set:") => {
                 let id = &k["cast_set:".len()..];
-                let device = self
-                    .cast
-                    .devices
-                    .iter()
-                    .find(|e| e.found && e.device.id == id)?
-                    .device
-                    .clone();
+                let entry = self.cast.devices.iter().find(|e| e.device.id == id)?;
+                if !entry.found {
+                    return Some(match self.cast.phase {
+                        CastPhase::Searching => {
+                            self.flash("Still looking for this device…");
+                            Effect::None
+                        }
+                        CastPhase::Offline => {
+                            self.flash("Waiting for Wi-Fi…");
+                            Effect::None
+                        }
+                        _ => Effect::RefreshCast,
+                    });
+                }
+                let device = entry.device.clone();
                 self.sync_cast_target(Some(&device));
                 Effect::SetCastTarget(reborn_core::CastTarget::of(device))
             }
