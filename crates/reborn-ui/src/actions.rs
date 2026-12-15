@@ -440,6 +440,8 @@ impl Ui {
         // fast as a long library list.
         let accelerate = m.navigation.modal.is_none()
             && (Self::is_catalog(m.screen)
+                || Self::nd_lettered(m)
+                || Self::video_library(m)
                 || matches!(
                     m.screen,
                     Screen::TimeZone | Screen::Audiobooks | Screen::AudiobookshelfList
@@ -451,6 +453,17 @@ impl Ui {
         // the last one: turning back after overshooting stays by letter.
         let stay = m.settings.fast_scroll.stay();
         let lettered = accelerate && self.fast_scroll_until.is_some_and(|until| now < until);
+        if accelerate
+            && Self::video_library(m)
+            && (lettered || suggested.abs() >= LETTER_SCROLL_STEPS)
+        {
+            let pages = if m.screen == Screen::PlexList {
+                &mut self.plex.pages
+            } else {
+                &mut self.jf.pages
+            };
+            pages.fast_until = Some(now + stay);
+        }
         let forward = direction > 0;
         if lettered && Self::lettered(m) && self.letter_too_soon(now, forward) {
             // A fast spin's detents come 31 ms apart: one letter each crossed the alphabet in a
@@ -510,6 +523,12 @@ impl Ui {
         if m.screen == Screen::AudiobookshelfList {
             return self.abs_letter_step(m, forward);
         }
+        if Self::nd_lettered(m) {
+            return self.nd_letter_step(m, forward);
+        }
+        if Self::video_library(m) {
+            return self.video_letters(m)?.step(m.navigation.focus, forward);
+        }
         let mut c = self.catalog.borrow_mut();
         self.ensure_catalog(&mut c, m, tracks);
         let by_artist = m.settings.album_order == reborn_core::AlbumOrder::Artist;
@@ -526,6 +545,8 @@ impl Ui {
                 Screen::Artists | Screen::Folders => true,
                 Screen::Tracks => m.navigation.filter.is_empty(),
                 Screen::AudiobookshelfList => Self::abs_lettered(m),
+                Screen::PlexList | Screen::JellyfinList => Self::video_library(m),
+                Screen::NavidromeArtists | Screen::NavidromeAlbumList => Self::nd_lettered(m),
                 _ => false,
             }
     }
@@ -544,6 +565,12 @@ impl Ui {
         if m.screen == Screen::AudiobookshelfList {
             return self.abs_letter(m, index);
         }
+        if Self::nd_lettered(m) {
+            return self.nd_letter(m, index);
+        }
+        if Self::video_library(m) {
+            return self.video_letters(m)?.letter(index);
+        }
         let mut c = self.catalog.borrow_mut();
         self.ensure_catalog(&mut c, m, tracks);
         let by_artist = m.settings.album_order == reborn_core::AlbumOrder::Artist;
@@ -555,9 +582,13 @@ impl Ui {
             return;
         }
         let modal = m.navigation.modal.is_some();
+        let flat_count = self
+            .abs_rows(m)
+            .map(|list| list.selectable())
+            .or_else(|| self.window(m).map(|rows| rows.selectable()));
         let rows = if modal {
             Some(self.modal_rows(m, tracks))
-        } else if !Self::is_catalog(m.screen) && m.screen != Screen::Queue {
+        } else if !Self::is_catalog(m.screen) && m.screen != Screen::Queue && flat_count.is_none() {
             Some(self.rows(m, tracks))
         } else {
             None
@@ -565,6 +596,7 @@ impl Ui {
         let count = rows
             .as_ref()
             .map(|r| r.len())
+            .or(flat_count)
             .unwrap_or_else(|| self.row_count(m, tracks));
         if count == 0 {
             return;

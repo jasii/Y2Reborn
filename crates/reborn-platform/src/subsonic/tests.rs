@@ -718,3 +718,119 @@ fn http_errors_do_not_fall_back_to_backup_address() {
     let calls = fs::read_to_string(dir.join("calls")).expect("calls");
     assert!(!calls.contains("second.example"));
 }
+
+#[test]
+fn favorite_and_playlist_writes_use_the_subsonic_song_and_occurrence_parameters() {
+    use reborn_core::NavidromeEdit::*;
+    let dir = sandbox("edits");
+    let c = serving(
+        &dir,
+        r#"{"subsonic-response":{"status":"ok","starred2":{"song":[{"id":"a&b","starred":"2026-01-01T01:00:00Z"}]},"playlist":{"entry":[{"id":"x"},{"id":"a&b"}]}}}"#,
+    );
+    let args = || fs::read_to_string(dir.join("args")).unwrap();
+    assert!(c.favorites().unwrap()[0].starred.is_some());
+    assert!(args().contains("/rest/getStarred2?"));
+    for (edit, endpoint, params) in [
+        (
+            Rename {
+                playlist: "p".into(),
+                name: "Rain".into(),
+            },
+            "updatePlaylist",
+            "&playlistId=p&name=Rain",
+        ),
+        (
+            Favorite {
+                song: "a&b".into(),
+                starred: true,
+            },
+            "star",
+            "&id=a%26b",
+        ),
+        (
+            Favorite {
+                song: "a&b".into(),
+                starred: false,
+            },
+            "unstar",
+            "&id=a%26b",
+        ),
+        (
+            Add {
+                song: "a&b".into(),
+                playlist: "p".into(),
+            },
+            "updatePlaylist",
+            "&playlistId=p&songIdToAdd=a%26b",
+        ),
+        (
+            Create {
+                song: "a&b".into(),
+                name: "Jazz & Pop".into(),
+            },
+            "createPlaylist",
+            "&name=Jazz%20%26%20Pop&songId=a%26b",
+        ),
+        (
+            Remove {
+                song: "a&b".into(),
+                playlist: "p".into(),
+                index: 1,
+            },
+            "updatePlaylist",
+            "&playlistId=p&songIndexToRemove=1",
+        ),
+    ] {
+        c.edit(&edit).unwrap();
+        assert!(args().contains(&format!("/rest/{endpoint}?")));
+        assert!(args().contains(params));
+    }
+    assert!(c
+        .edit(&Remove {
+            song: "x".into(),
+            playlist: "p".into(),
+            index: 1
+        })
+        .is_err());
+    assert!(args().contains("/rest/getPlaylist?"));
+    fs::write(
+        dir.join("reply.json"),
+        r#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"Forbidden"}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        c.edit(&Favorite {
+            song: "x".into(),
+            starred: true
+        }),
+        Err(Error::NotAuthorized)
+    ));
+}
+
+#[test]
+fn remote_lyrics_prefer_timestamps_and_fall_back_to_plain_text() {
+    let dir = sandbox("remote-lyrics");
+    let c = serving(
+        &dir,
+        r#"{"subsonic-response":{"status":"ok","lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"other"}]},{"synced":true,"offset":100,"line":[{"start":2000,"value":"two"},{"start":0,"value":"one"}]}]}}}"#,
+    );
+    let doc = c.song_lyrics("s1", "A", "B").unwrap().unwrap();
+    assert!(doc.synced);
+    assert_eq!(doc.active(1899), Some(0));
+    assert_eq!(doc.active(1900), Some(1));
+    assert_eq!(&*doc.lines[1].text, "two");
+    assert!(fs::read_to_string(dir.join("args"))
+        .unwrap()
+        .contains("/rest/getLyricsBySongId?"));
+    fs::write(
+        dir.join("reply.json"),
+        r#"{"subsonic-response":{"status":"ok","lyrics":{"value":"first\nsecond"}}}"#,
+    )
+    .unwrap();
+    let doc = c.song_lyrics("s1", "A & B", "Title").unwrap().unwrap();
+    assert!(!doc.synced);
+    assert_eq!(doc.lines.len(), 2);
+    assert!(fs::read_to_string(dir.join("args"))
+        .unwrap()
+        .contains("&artist=A%20%26%20B&title=Title"));
+}

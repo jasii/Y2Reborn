@@ -107,8 +107,8 @@ impl PlexState {
             PlexRead::LibraryPage { start, .. } => *start,
             _ => 0,
         };
-        let lists = (&mut self.entries, &mut self.items);
-        self.pages.apply(lists, read_key(read), start, result);
+        self.pages
+            .apply(&mut self.entries, read_key(read), start, result);
     }
 
     /// The next library page to ask for: the list on screen has more on the server and

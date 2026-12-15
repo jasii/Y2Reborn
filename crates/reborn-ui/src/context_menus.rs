@@ -253,6 +253,13 @@ impl Ui {
             Self::close_modal(m);
             return self.immich_select(m, menu_key);
         }
+        if matches!(menu_key, "nd_favorite" | "nd_add" | "nd_remove") {
+            return self.nd_edit_song(m, &source_key, menu_key);
+        }
+        if menu_key == "abs_go_book" {
+            Self::close_modal(m);
+            return self.abs_go_book(m);
+        }
         if menu_key == "abs_add_bookmark" {
             return self.abs_bookmark_now(m);
         }
@@ -321,6 +328,18 @@ impl Ui {
             };
         }
         let queue_target = self.queue_target(m, Some(&source_key));
+        if matches!(menu_key, "go_album" | "go_artist") {
+            let entry = if m.screen == Screen::NowPlaying {
+                Some(m.queue_position)
+            } else {
+                queue_target
+            };
+            if let Some(index) = entry.filter(|&i| m.queue.get(i).is_some_and(Track::is_navidrome))
+            {
+                Self::close_modal(m);
+                return self.navidrome_related(m, index, menu_key == "go_album");
+            }
+        }
         let track_index = if m.screen == Screen::NowPlaying {
             self.current_index(m, tracks)
         } else {
@@ -988,6 +1007,29 @@ impl Ui {
                         self.keyboard = None;
                         Effect::Radio(RadioRequest::SubWaveName(text))
                     }
+                    Purpose::NavidromeRename(playlist) => {
+                        let name = text.trim().to_owned();
+                        if name.is_empty() {
+                            self.flash("Type a playlist name");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Effect::Navidrome(reborn_core::NavidromeRequest::Edit(
+                            reborn_core::NavidromeEdit::Rename { playlist, name },
+                        ))
+                    }
+                    Purpose::NavidromeCreate(song) => {
+                        let name = text.trim().to_owned();
+                        if name.is_empty() {
+                            self.flash("Type a playlist name");
+                            return Effect::None;
+                        }
+                        self.keyboard = None;
+                        Self::back(m);
+                        Effect::Navidrome(reborn_core::NavidromeRequest::Edit(
+                            reborn_core::NavidromeEdit::Create { song, name },
+                        ))
+                    }
                     Purpose::NavidromeSearch => {
                         if text.is_empty() {
                             self.flash("Type a name to search for");
@@ -1025,6 +1067,9 @@ impl Ui {
     /// (#25, #60), while the song playing came from it (not one you queued)
     /// and that place is still there.
     pub(crate) fn origin_label(&self, m: &AppModel) -> Option<&'static str> {
+        if m.current().is_some_and(Track::is_navidrome) {
+            return None;
+        }
         let origin = m.queue_origin.as_ref()?;
         if m.current_entry_id().is_none_or(|id| m.is_queued(id)) {
             return None;
@@ -1095,7 +1140,7 @@ impl Ui {
     /// skin's `favorite`, the rows of its menu) and finding it can read the whole library, so
     /// the answer is kept until the song or the library changes.
     pub(crate) fn current_index(&self, m: &AppModel, tracks: &[Track]) -> Option<usize> {
-        let current = m.current()?;
+        let current = m.current().filter(|t| !t.is_streamed() && !t.is_radio())?;
         let stamp = crate::library_stamp(tracks);
         let mut cache = self.playing_index.borrow_mut();
         if let Some((seen, id, source, index)) = &*cache {

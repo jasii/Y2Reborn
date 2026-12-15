@@ -341,14 +341,25 @@ impl Ui {
         let Some(index) = Self::entry_of(m, key).and_then(|id| m.entry_index(id)) else {
             return vec![];
         };
+        let track = &m.queue[index];
+        let mut related = Vec::new();
+        if track.is_navidrome() {
+            related.extend(Self::nd_edit_rows(
+                track.navidrome_links.as_ref().is_some_and(|l| l.starred),
+            ));
+        } else if !track.is_streamed() && !track.is_radio() {
+            related.push(Item::new("Add to Playlist…", "add_playlist"));
+        }
+        if !track.is_audiobookshelf() && !track.is_radio() {
+            related.push(Item::new("Go to Album", "go_album"));
+            related.push(Item::new("Go to Artist", "go_artist"));
+        }
         // The song playing holds what acts on the whole list.
         if index == m.queue_position {
-            let mut rows = vec![
-                Item::new("Add to Playlist…", "add_playlist"),
-                Item::new("Go to Album", "go_album"),
-                Item::new("Go to Artist", "go_artist"),
-                Item::new("Save Up Next as Playlist…", "save_queue"),
-            ];
+            let mut rows = related;
+            if m.queue.iter().any(|t| !t.is_streamed() && !t.is_radio()) {
+                rows.push(Item::new("Save Up Next as Playlist…", "save_queue"));
+            }
             if m.queued_count() > 0 {
                 rows.push(Item::new("Clear Queue", "clear_queued"));
             }
@@ -370,11 +381,9 @@ impl Ui {
         rows.extend([
             Item::new("Move", "queue_move"),
             Item::new("Remove from Queue", "queue_remove"),
-            Item::new("Add to Playlist…", "add_playlist"),
-            Item::new("Go to Album", "go_album"),
-            Item::new("Go to Artist", "go_artist"),
-            Item::new("Select Songs…", "select_songs"),
         ]);
+        rows.extend(related);
+        rows.push(Item::new("Select Songs…", "select_songs"));
         rows
     }
 

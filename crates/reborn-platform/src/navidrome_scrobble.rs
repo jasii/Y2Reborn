@@ -256,6 +256,7 @@ mod tests {
     #[test]
     fn a_stream_and_a_synced_file_map_to_the_servers_id() {
         let song = reborn_core::NavidromeSong {
+            links: Default::default(),
             cover_art: None,
             id: "s-1".into(),
             title: "T".into(),
@@ -354,6 +355,7 @@ mod tests {
 
     fn nd_track(id: &str, seconds: u32) -> Track {
         Track::navidrome(&reborn_core::NavidromeSong {
+            links: Default::default(),
             cover_art: None,
             id: id.into(),
             title: "T".into(),

@@ -48,20 +48,29 @@ impl Ui {
         }
         // The song after this one, named where Up Next opens.
         let next = m
-            .queue
-            .get(m.queue_position + 1)
-            .filter(|_| m.settings.repeat != RepeatMode::Track)
-            .map(|t| track_title(t).to_owned())
+            .next_entry()
+            .map(|(t, _)| track_title(t).to_owned())
             .unwrap_or_default();
-        vec![
+        let mut rows = vec![
             Item::new("Up Next", "show_queue").with_secondary(next),
             Item::new("Sleep Timer", "sleep_timer").with_secondary(sleep_label(m, false)),
             Item::new("Shuffle", "toggle_shuffle")
                 .with_secondary(m.settings.shuffle_mode().label()),
             Item::new("Repeat", "cycle_repeat").with_secondary(repeat_label(m.settings.repeat)),
-            self.favorite_row(m, tracks, self.current_index(m, tracks)),
-            Item::new("Add to Playlist…", "add_playlist"),
-            Item::new("Lyrics", "lyrics"),
+        ];
+        if current.is_navidrome() {
+            rows.extend(Self::nd_edit_rows(
+                current.navidrome_links.as_ref().is_some_and(|l| l.starred),
+            ));
+            rows.push(Item::new("Lyrics", "lyrics"));
+        } else if !current.is_streamed() {
+            rows.extend([
+                self.favorite_row(m, tracks, self.current_index(m, tracks)),
+                Item::new("Add to Playlist…", "add_playlist"),
+                Item::new("Lyrics", "lyrics"),
+            ]);
+        }
+        rows.extend([
             // Back to where the music came from (#25, #60): the Go to
             // row of that place, Go to Album's for a playlist or folder.
             match self.origin_label(m) {
@@ -72,7 +81,8 @@ impl Ui {
                 Some(label @ "Go to Artist") => Item::new(label, "go_source"),
                 _ => Item::new("Go to Artist", "go_artist"),
             },
-        ]
+        ]);
+        rows
     }
 
     pub fn rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
@@ -172,6 +182,12 @@ impl Ui {
             .collect()
     }
     pub(crate) fn row_count(&self, m: &AppModel, tracks: &[Track]) -> usize {
+        if let Some(list) = self.abs_rows(m) {
+            return list.len();
+        }
+        if let Some(rows) = self.window(m) {
+            return rows.len();
+        }
         if Self::is_catalog(m.screen) {
             let mut c = self.catalog.borrow_mut();
             self.ensure_catalog(&mut c, m, tracks);
@@ -206,6 +222,8 @@ impl Ui {
                     | Screen::NavidromeAlbum
                     | Screen::NavidromeSearch
                     | Screen::NavidromeSynced
+                    | Screen::PlexList
+                    | Screen::JellyfinList
                     | Screen::AudiobookshelfList
                     | Screen::TimeZone
                     | Screen::Audiobooks
@@ -243,6 +261,10 @@ impl Ui {
     ) -> Option<Item> {
         if Self::is_catalog(m.screen) {
             self.track_rows_page(m, tracks, index, 1).pop()
+        } else if let Some(list) = self.abs_rows(m) {
+            list.get(index)
+        } else if let Some(rows) = self.window(m) {
+            rows.get(index)
         } else if m.screen == Screen::Queue {
             self.up_next_item(m, tracks, &self.up_next(m, tracks), index)
         } else if matches!(m.screen, Screen::Playlists | Screen::Playlist) {
@@ -262,7 +284,13 @@ impl Ui {
         offset: usize,
         count: usize,
     ) -> Vec<Item> {
-        if Self::is_catalog(m.screen) || m.screen == Screen::Queue {
+        if let Some(list) = self.abs_rows(m) {
+            (offset..offset.saturating_add(count).min(list.len()))
+                .filter_map(|i| list.get(i))
+                .collect()
+        } else if let Some(rows) = self.window(m) {
+            rows.range(offset, count).map(|(_, row)| row).collect()
+        } else if Self::is_catalog(m.screen) || m.screen == Screen::Queue {
             (offset..offset + count)
                 .filter_map(|i| self.row_at(m, tracks, i))
                 .collect()

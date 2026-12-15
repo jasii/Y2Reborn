@@ -38,6 +38,8 @@ pub enum Purpose {
     LibrarySearch,
     /// Searching the Navidrome server.
     NavidromeSearch,
+    NavidromeCreate(String),
+    NavidromeRename(String),
     /// Searching the Audiobookshelf server.
     AudiobookshelfSearch,
     /// The title of a new Audiobookshelf bookmark at `time` seconds of the book `item`, and the
@@ -155,7 +157,10 @@ impl Purpose {
             | Self::LibrarySearch
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => 40,
-            Self::PlaylistNew | Self::PlaylistRename => 60,
+            Self::NavidromeCreate(_)
+            | Self::PlaylistNew
+            | Self::NavidromeRename(_)
+            | Self::PlaylistRename => 60,
             Self::AudiobookshelfNewList { .. } => crate::audiobookshelf_lists::NAME_MAX,
             Self::AudiobookshelfBookmark { .. } | Self::AudiobookshelfBookmarkRename { .. } => {
                 crate::audiobookshelf_bookmarks::TITLE_MAX
@@ -217,8 +222,12 @@ impl Purpose {
             | Self::LibrarySearch
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => "Search",
-            Self::PlaylistNew | Self::AudiobookshelfNewList { .. } => "Create",
-            Self::PlaylistRename | Self::AudiobookshelfBookmarkRename { .. } => "Rename",
+            Self::NavidromeCreate(_) | Self::PlaylistNew | Self::AudiobookshelfNewList { .. } => {
+                "Create"
+            }
+            Self::NavidromeRename(_)
+            | Self::PlaylistRename
+            | Self::AudiobookshelfBookmarkRename { .. } => "Rename",
             Self::AudiobookshelfBookmark { .. } => "Save",
             Self::LastFmUser => "Next",
             Self::LastFmPassword { .. }
@@ -261,9 +270,9 @@ impl Purpose {
             Self::LibrarySearch => "Search".into(),
             Self::NavidromeSearch => "Navidrome Search".into(),
             Self::AudiobookshelfSearch => "Audiobookshelf Search".into(),
-            Self::PlaylistNew => "New Playlist".into(),
+            Self::NavidromeCreate(_) | Self::PlaylistNew => "New Playlist".into(),
             Self::AudiobookshelfNewList { kind, .. } => format!("New {}", kind.word()),
-            Self::PlaylistRename => "Rename Playlist".into(),
+            Self::NavidromeRename(_) | Self::PlaylistRename => "Rename Playlist".into(),
             Self::AudiobookshelfBookmark { .. } => "Add Bookmark".into(),
             Self::AudiobookshelfBookmarkRename { .. } => "Rename Bookmark".into(),
             Self::LastFmUser => "Last.fm Username".into(),
@@ -310,7 +319,10 @@ impl Purpose {
             Self::RadioSearch => "Station name".into(),
             Self::LibrarySearch | Self::NavidromeSearch => "Artist, album or song".into(),
             Self::AudiobookshelfSearch => "Title, author or series".into(),
-            Self::PlaylistNew | Self::PlaylistRename => "Playlist name".into(),
+            Self::NavidromeCreate(_)
+            | Self::PlaylistNew
+            | Self::NavidromeRename(_)
+            | Self::PlaylistRename => "Playlist name".into(),
             Self::AudiobookshelfNewList { kind, .. } => {
                 format!("{} name", kind.word())
             }

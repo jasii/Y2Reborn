@@ -359,3 +359,31 @@ fn plex_toggle_sends_the_intended_action_to_the_active_player() {
         );
     }
 }
+
+#[test]
+fn virtual_library_preserves_selection_letters_and_page_boundaries() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    let first = PlexRead::Library("1".into());
+    let mut page = movies(0, 100);
+    page[99].title = "Jazz".into();
+    ui.plex.apply_page(&first, Ok((page, Some(200))));
+    assert_eq!(ui.letter_step(&m, &[], true), Some(99));
+    assert_eq!(ui.row_letter(&m, &[], 100), None);
+    assert_eq!(ui.visible_rows(&m, &[], 97, 8), ui.rows(&m, &[])[97..]);
+    let _ = ui.model_action(&mut m, Action::WheelClockwise(3));
+    let next = ui.plex.next_page(&m).expect("fast spin reads ahead");
+    assert!(ui.plex.next_page(&m).is_none());
+    let mut tail = movies(100, 100);
+    for row in &mut tail {
+        row.title = "Zulu".into();
+    }
+    ui.plex.apply_page(&next, Ok((tail, Some(200))));
+    m.navigation.focus = 99;
+    assert_eq!(ui.letter_step(&m, &[], true), Some(100));
+    m.navigation.focus = 150;
+    assert_eq!(ui.letter_step(&m, &[], false), Some(100));
+    assert_eq!(ui.row_at(&m, &[], 150), Some(ui.rows(&m, &[])[150].clone()));
+    ui.plex.apply_page(&first, Ok((movies(0, 1), Some(1))));
+    assert_eq!(ui.row_letter(&m, &[], 100), None);
+}

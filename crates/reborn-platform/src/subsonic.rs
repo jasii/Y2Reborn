@@ -8,6 +8,8 @@
 //! reads the JSON and manages downloads. Nothing here logs or returns the
 //! token: every error text goes through [`redact`].
 
+mod library;
+
 use crate::endpoints::{Endpoints, Net};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -375,6 +377,7 @@ pub struct Album {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Song {
+    pub starred: Option<String>,
     pub id: String,
     pub title: String,
     pub album: String,

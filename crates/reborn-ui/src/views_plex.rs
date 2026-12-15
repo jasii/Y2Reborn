@@ -183,7 +183,23 @@ pub(crate) fn media_list(
     thumb: ThumbAddress,
 ) {
     use crate::views_video_grid as grid;
-    if let Some((items, g)) = items.and_then(|i| grid::layout_for(view, i).map(|g| (i, g))) {
+    let key = m
+        .navigation
+        .filter
+        .split('\u{1f}')
+        .next()
+        .unwrap_or_default();
+    let paging = if m.screen == reborn_core::Screen::PlexList {
+        &ui.plex.pages
+    } else {
+        &ui.jf.pages
+    };
+    let layout = |i: &[MediaItem]| match paging.stills.get(key) {
+        Some(true) => None,
+        Some(false) => grid::GridLayout::of(view),
+        None => grid::layout_for(view, i),
+    };
+    if let Some((items, g)) = items.and_then(|i| layout(i).map(|g| (i, g))) {
         grid::grid(c, ui, m, screen, (items, g), thumb);
         return;
     }
@@ -204,14 +220,15 @@ pub(crate) fn cover_list(
         views_system::page(c, ui, m, tracks, interactive);
         return;
     };
-    let page = pages::page(ui, m, tracks);
-    let rows = &page.rows;
+    let Some(rows) = ui.window(m) else {
+        return views_system::page(c, ui, m, tracks, interactive);
+    };
     components::status_bar(c, ui, m, &screen_title(m), true);
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
     let first = components::list_window(m, focus, ROWS);
     let (from, shown) = components::scroll_rows(ui, first, ROWS, rows.len());
     let rows_start = c.draw.len();
-    for (i, row) in rows.iter().enumerate().skip(from).take(shown) {
+    for (i, row) in rows.range(from, shown) {
         let y = 38. + (i as f32 - first as f32) * ROW_H;
         let selected = interactive && i == focus;
         if selected {
@@ -253,6 +270,18 @@ pub(crate) fn cover_list(
             Face::R11,
             color::MUTED,
         );
+    }
+    for item in items.iter().skip(first + ROWS).take(2) {
+        let (key, address) = ui.scoped_poster(thumb(
+            &item.id,
+            item.kind == Some(reborn_core::video_cast::MediaKind::Episode),
+        ));
+        if !ui.thumb_resident(key) {
+            ui.want_logo(key, &address);
+        }
+    }
+    if Ui::lettered(m) {
+        crate::views_library::letter_bubble(c, ui, m, tracks, focus);
     }
     if rows.len() > ROWS {
         components::scroll_rail(c, 44., 286., first, rows.len(), ROWS, ui.accent());

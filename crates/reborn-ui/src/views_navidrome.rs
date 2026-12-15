@@ -14,21 +14,25 @@ use crate::{
 use reborn_core::{AppModel, Screen, Track};
 
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+    if let Some(rows) = ui.window(m) {
+        if matches!(m.screen, Screen::NavidromeAlbum | Screen::NavidromePlaylist) {
+            return songs(c, ui, m, &rows, interactive);
+        }
+        return list(c, ui, m, &rows, interactive);
+    }
     let page = pages::page(ui, m, tracks);
     if page.hero.is_some() {
         views_system::page(c, ui, m, tracks, interactive);
         return;
     }
     match m.screen {
-        Screen::NavidromeAlbum | Screen::NavidromePlaylist => {
-            songs(c, ui, m, &page.rows, interactive)
+        Screen::NavidromeSynced | Screen::NavidromeSearch => {
+            if let Some(rows) =
+                pages::window::Window::new(page.rows.len(), |i| page.rows[i].clone())
+            {
+                list(c, ui, m, &rows, interactive);
+            }
         }
-        Screen::NavidromeArtists
-        | Screen::NavidromeArtist
-        | Screen::NavidromeAlbumList
-        | Screen::NavidromePlaylists
-        | Screen::NavidromeSynced
-        | Screen::NavidromeSearch => list(c, ui, m, &page.rows, interactive),
         _ => views_system::page(c, ui, m, tracks, interactive),
     }
 }
@@ -55,6 +59,22 @@ pub(crate) fn cover(
         ui.want_logo(key, &address);
     }
     initials_tile(c, name, x, y, size);
+}
+
+fn album_at<'a>(ui: &'a Ui, m: &AppModel, i: usize) -> Option<&'a nd::NdAlbum> {
+    let filter = &m.navigation.filter;
+    match m.screen {
+        Screen::NavidromeAlbumList => ui
+            .nd
+            .list(reborn_core::AlbumKind::from_key(filter)?)?
+            .albums
+            .get(i),
+        Screen::NavidromeArtist => match ui.nd.artist_albums(id_and_name(filter).0)? {
+            Load::Ready(albums) => albums.get(i),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 const ROW_H: f32 = 53.;
@@ -97,14 +117,20 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
 
 /// Artists, an artist's albums, an album list, playlists and results: one row each, 38 px
 /// tile and two lines.
-fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
+fn list(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    rows: &pages::window::Window<'_>,
+    interactive: bool,
+) {
     let accent = ui.accent();
     components::status_bar(c, ui, m, &screen_title(m), true);
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
     let first = components::list_window(m, focus, ROWS);
     let (from, shown) = components::scroll_rows(ui, first, ROWS, rows.len());
     let rows_start = c.draw.len();
-    for (i, row) in rows.iter().enumerate().skip(from).take(shown) {
+    for (i, row) in rows.range(from, shown) {
         let y = 38. + (i as f32 - first as f32) * ROW_H;
         let selected = interactive && i == focus;
         if row.key.starts_with("nd_head:") {
@@ -115,7 +141,11 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        tile(c, ui, row, 20., y + 7.);
+        if let Some(album) = album_at(ui, m, i) {
+            cover(c, ui, album.cover.as_deref(), &row.label, 20., y + 7., 38.);
+        } else {
+            tile(c, ui, &row, 20., y + 7.);
+        }
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
@@ -147,6 +177,14 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
         }
     }
+    for i in [first + ROWS, first + ROWS + 1, first.saturating_sub(1)] {
+        if let Some(id) = album_at(ui, m, i).and_then(|a| a.cover.as_deref()) {
+            let (key, address) = nd::cover_address(id);
+            if !ui.thumb_resident(key) {
+                ui.want_logo(key, &address);
+            }
+        }
+    }
     c.mark_moving(Moving::List {
         start: rows_start,
         end: c.draw.len(),
@@ -158,11 +196,20 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
     if rows.len() > ROWS {
         components::scroll_rail(c, 44., 286., first, rows.len(), ROWS, accent);
     }
+    if Ui::lettered(m) && ui.nd_letter(m, focus).is_some() {
+        crate::views_library::letter_bubble(c, ui, m, &[], focus);
+    }
 }
 
 /// An album's or a playlist's page: the cover and what the header says stay, the songs under
 /// them scroll.
-fn songs(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
+fn songs(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    rows: &pages::window::Window<'_>,
+    interactive: bool,
+) {
     let accent = ui.accent();
     components::status_bar(c, ui, m, &screen_title(m), true);
     let (id, name) = id_and_name(&m.navigation.filter);
@@ -216,7 +263,7 @@ fn songs(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool
         Face::S20,
         color::TEXT,
     );
-    let seconds: u32 = page.songs.iter().map(|s| s.seconds).sum();
+    let seconds = ui.nd.seconds(id, m.screen == Screen::NavidromePlaylist);
     let mut facts = vec![components::count(page.songs.len(), "song", "songs")];
     if seconds > 0 {
         facts.push(minutes(seconds));
@@ -229,7 +276,7 @@ fn songs(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool
     if let Some(year) = page.year.filter(|y| *y > 0) {
         byline.push(year.to_string());
     }
-    if m.screen == Screen::NavidromePlaylist {
+    if m.screen == Screen::NavidromePlaylist && !id.is_empty() {
         byline.insert(0, "Playlist".to_owned());
     }
     let key = match m.screen {
