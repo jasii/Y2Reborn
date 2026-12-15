@@ -91,6 +91,7 @@ pub(crate) fn wifi_view(s: &wifi::Status) -> WifiView {
             ssid: j.ssid.clone(),
             outcome: match j.outcome {
                 wifi::JoinOutcome::Checking => reborn_ui::WifiJoinOutcome::Checking,
+                wifi::JoinOutcome::JoinedUnsaved => reborn_ui::WifiJoinOutcome::JoinedUnsaved,
                 wifi::JoinOutcome::Joined => reborn_ui::WifiJoinOutcome::Joined,
                 wifi::JoinOutcome::WrongPassword => reborn_ui::WifiJoinOutcome::WrongPassword,
                 wifi::JoinOutcome::NotFound => reborn_ui::WifiJoinOutcome::NotFound,

@@ -269,6 +269,7 @@ pub struct NetworkView {
 pub enum WifiJoinOutcome {
     Checking,
     Joined,
+    JoinedUnsaved,
     WrongPassword,
     NotFound,
     Failed,
