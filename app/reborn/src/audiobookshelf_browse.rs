@@ -751,13 +751,54 @@ fn author_page(client: &Client, id: &str) -> Result<AbsData, Error> {
     }))
 }
 
+/// An omitted series limit can become LIMIT 0. Each result includes all of
+/// its books, so retain only the display records between requests.
+fn series_pages<T, R>(
+    limit: u32,
+    mut fetch: impl FnMut(Paging) -> Result<reborn_platform::audiobookshelf::Page<T>, Error>,
+    record: impl Fn(&T) -> R,
+) -> Result<Vec<R>, Error> {
+    let mut rows = Vec::new();
+    for index in 0.. {
+        let page = fetch(Paging {
+            limit: Some(limit),
+            page: Some(index),
+            descending: false,
+        })?;
+        let count = page.results.len();
+        if (index > 0 && page.page != index) || (count == 0 && rows.len() < page.total as usize) {
+            return Err(Error::BadResponse(
+                "Incomplete series results. Try again.".into(),
+            ));
+        }
+        rows.extend(page.results.iter().map(&record));
+        if page.total > 0 {
+            if rows.len() >= page.total as usize {
+                break;
+            }
+        } else if count < limit as usize {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
 fn series_page(client: &Client, library: &str, id: &str) -> Result<AbsData, Error> {
-    let query = ItemsQuery {
-        filter: Some(Filter::Series(id.to_owned())),
-        ..ItemsQuery::default()
-    };
-    let page = client.items(library, &query)?;
-    let mut books = books_of(&page.results, &progresses(client), Some(id));
+    let progress = progresses(client);
+    let mut books = series_pages(
+        ABS_BATCH,
+        |paging| {
+            client.items(
+                library,
+                &ItemsQuery {
+                    paging,
+                    filter: Some(Filter::Series(id.to_owned())),
+                    ..ItemsQuery::default()
+                },
+            )
+        },
+        |item| book_record(item, &progress, Some(id)),
+    )?;
     in_series_order(&mut books);
     Ok(AbsData::Books(books))
 }
@@ -897,11 +938,11 @@ fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelive
                     names.sort_by_key(|n| n.name.to_lowercase());
                     AbsData::Narrators(names)
                 }
-                AbsRead::SeriesList => {
-                    let page =
-                        client.series(library, Paging::default(), Some(SeriesSort::Name), None)?;
-                    AbsData::Series(page.results.iter().map(series_record).collect())
-                }
+                AbsRead::SeriesList => AbsData::Series(series_pages(
+                    25,
+                    |paging| client.series(library, paging, Some(SeriesSort::Name), None),
+                    series_record,
+                )?),
                 AbsRead::Collections => {
                     let page = client.collections(library, Paging::default())?;
                     AbsData::Groups(
@@ -1174,6 +1215,46 @@ mod tests {
             sequence: sequence.into(),
             ..AbsBook::default()
         }
+    }
+
+    #[test]
+    fn the_series_index_requests_a_positive_limit_and_reads_all_pages() {
+        let mut requests = Vec::new();
+        let rows = series_pages(
+            2,
+            |paging| {
+                requests.push((paging.limit, paging.page));
+                let reply = match paging.page {
+                    Some(0) => {
+                        r#"{"results":[{"id":"a","name":"Alpha","books":[{},{}]},
+                    {"id":"b","name":"Bravo"}],"total":3,"limit":"2","page":"0"}"#
+                    }
+                    Some(1) => {
+                        r#"{"results":[{"id":"c","name":"Cradle"}],
+                    "total":3,"limit":"2","page":"1"}"#
+                    }
+                    _ => panic!("unexpected page"),
+                };
+                Ok(serde_json::from_str(reply).unwrap())
+            },
+            series_record,
+        )
+        .unwrap();
+        assert_eq!(requests, [(Some(2), Some(0)), (Some(2), Some(1))]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].books, 2);
+        assert_eq!(rows[2].name, "Cradle");
+    }
+
+    #[test]
+    fn a_missing_series_page_is_not_a_complete_empty_catalog() {
+        let fetch = |_| {
+            Ok(reborn_platform::audiobookshelf::Page {
+                total: 7,
+                ..Default::default()
+            })
+        };
+        assert!(series_pages(25, fetch, series_record).is_err());
     }
 
     #[test]
