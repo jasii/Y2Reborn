@@ -43,6 +43,9 @@ pub struct AbsBook {
     /// Absent in earlier SQLite catalogs and in ordinary book records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_count: Option<u32>,
+    /// Library item used for the cover, independent of the series navigation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_book: Option<Box<str>>,
     pub id: String,
     pub title: String,
     pub author: String,
@@ -121,8 +124,11 @@ pub struct AbsName {
     pub books: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsSeries {
+    /// Library item used for the cover, independent of the series navigation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_book: Option<Box<str>>,
     pub id: String,
     pub name: String,
     pub books: u32,

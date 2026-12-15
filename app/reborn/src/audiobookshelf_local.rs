@@ -4,7 +4,7 @@
 //! into the player's record of the item (`abs_play`), so it stays tied to the server's book.
 use crate::*;
 use reborn_core::audiobookshelf_play as play;
-use reborn_platform::audiobookshelf::{Credentials, Error, LocalSessionResult};
+use reborn_platform::audiobookshelf::{Credentials, Error, LocalSessionResult, ProgressUpdate};
 use reborn_platform::audiobookshelf_local::{Local, FILE};
 use reborn_platform::audiobookshelf_sync as sync;
 use std::sync::mpsc::{channel, Receiver};
@@ -15,7 +15,10 @@ const WRITE_EVERY: Duration = Duration::from_secs(60);
 /// Sessions are offered to the server again no sooner than this after a failure.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+const REPORT_EVERY: Duration = Duration::from_secs(15);
+
 struct Sent {
+    // A position-only PATCH has no closed sessions to acknowledge.
     ids: Vec<String>,
     result: Result<Vec<LocalSessionResult>, Error>,
     refreshed: Option<(String, Credentials)>,
@@ -29,6 +32,7 @@ pub(crate) struct AbsLocal {
     unwritten: bool,
     sending: Option<Receiver<Sent>>,
     retry_at: Option<Instant>,
+    report_at: Instant,
     /// The file was damaged and set aside; the player says so once.
     damaged: bool,
 }
@@ -45,9 +49,30 @@ impl AbsLocal {
             unwritten: true,
             sending: None,
             retry_at: None,
+            report_at: Instant::now() + REPORT_EVERY,
             damaged,
         }
     }
+
+    fn due(&self, now: Instant, playing: bool) -> Option<Report> {
+        if !self.local.pending().is_empty() && self.retry_at.is_none_or(|at| now >= at) {
+            return Some(Report::Closed);
+        }
+        if !playing || now < self.report_at {
+            return None;
+        }
+        let session = self.local.active()?;
+        let mut point = ProgressUpdate::at(session.current, session.duration);
+        // Playback hasn't ended. Leave completion and listening time to local-all.
+        point.is_finished = None;
+        Some(Report::Position(session.item.clone(), point))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Report {
+    Closed,
+    Position(String, ProgressUpdate),
 }
 
 fn clock_ms() -> i64 {
@@ -137,6 +162,7 @@ impl Runtime {
         let stamp = clock_ms();
         let local = &mut self.abs_local;
         if local.local.open_item().is_none() {
+            local.report_at = now + REPORT_EVERY;
             let id = reborn_platform::audiobookshelf_local::session_id()
                 .unwrap_or_else(|_| format!("local-{stamp}-{item}"));
             local
@@ -182,6 +208,11 @@ impl Runtime {
             };
             self.abs_local.sending = None;
             self.abs_keep_refresh(reply.refreshed);
+            if reply.ids.is_empty() {
+                // On failure the next interval sends the latest position.
+                // Do not delay a pause or finish waiting behind this report.
+                return;
+            }
             let mut complete = false;
             if let Ok(results) = reply.result {
                 let local = &mut self.abs_local;
@@ -195,23 +226,29 @@ impl Runtime {
             self.abs_local.retry_at = (!complete).then(|| Instant::now() + RETRY_AFTER);
             return;
         }
-        let waiting = self.abs_local.local.pending();
-        if waiting.is_empty() || !self.abs_online() {
+        let now = Instant::now();
+        if !self.abs_online() {
             return;
         }
-        if self
+        let Some(report) = self
             .abs_local
-            .retry_at
-            .is_some_and(|at| Instant::now() < at)
-        {
+            .due(now, self.model.playback == PlaybackState::Playing)
+        else {
             return;
-        }
+        };
         let state = &self.audiobookshelf.state;
         let (Some(credentials), Some(device)) = (
             state.credentials.clone(),
             state.device(env!("CARGO_PKG_VERSION")),
         ) else {
             return;
+        };
+        let waiting = match &report {
+            Report::Closed => self.abs_local.local.pending(),
+            Report::Position(..) => {
+                self.abs_local.report_at = now + REPORT_EVERY;
+                &[][..]
+            }
         };
         let ids: Vec<String> = waiting.iter().map(|s| s.id.clone()).collect();
         let sessions: Vec<_> = waiting.iter().map(|s| s.to_session(&device)).collect();
@@ -223,7 +260,15 @@ impl Runtime {
                 let result =
                     reborn_platform::audiobookshelf::Client::from_credentials(&credentials)
                         .and_then(|client| {
-                            let result = client.sync_local_sessions(&sessions, &device);
+                            let result = if let Report::Position(item, point) = report {
+                                let (book, episode) =
+                                    reborn_core::audiobookshelf_episode::split_item(&item);
+                                client
+                                    .update_progress(book, episode, &point)
+                                    .map(|()| Vec::new())
+                            } else {
+                                client.sync_local_sessions(&sessions, &device)
+                            };
                             refreshed = client.refreshed_since(credentials);
                             result
                         });
@@ -253,6 +298,38 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_reports_the_latest_place_without_splitting_listening_time() {
+        let mut state = AbsLocal::load(&std::env::temp_dir().join("abs-checkpoint-test"));
+        let due = state.report_at;
+        state
+            .local
+            .begin("session".into(), "book", ("Title", "Author", 300.), 60., 0);
+        state.local.heard(15., 75., 15_000);
+        assert_eq!(state.due(due - Duration::from_millis(1), true), None);
+        assert_eq!(state.due(due, false), None);
+        let Some(Report::Position(item, point)) = state.due(due, true) else {
+            panic!("expected a position after 15 seconds");
+        };
+        assert_eq!(item, "book");
+        assert_eq!(
+            serde_json::to_value(point).unwrap(),
+            json!({"currentTime":75.0,"duration":300.0,"progress":0.25})
+        );
+        // A Wi-Fi gap: report the newest place, not each missed interval.
+        state.local.heard(45., 120., 60_000);
+        let later = due + Duration::from_secs(45);
+        let Some(Report::Position(_, point)) = state.due(later, true) else {
+            panic!("missing progress on reconnect");
+        };
+        assert_eq!(point.current_time, Some(120.));
+        assert!(state.local.pending().is_empty());
+        state.local.close();
+        assert_eq!(state.due(later, false), Some(Report::Closed));
+        assert_eq!(state.local.pending().len(), 1);
+        assert_eq!(state.local.pending()[0].listened, 60.);
+    }
 
     #[test]
     fn a_new_player_has_nothing_to_send() {

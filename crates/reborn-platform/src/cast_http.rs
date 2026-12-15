@@ -1094,20 +1094,12 @@ mod tests {
 
     /// A client whose curl is a script that prints `AUDIO` and records its arguments.
     fn fake_client(name: &str, script: &str) -> (Client, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("cast-http-curl-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let temp = dir.join(".curl.tmp");
+        let dir = crate::curl_exchange::test_support::sandbox(&format!("cast-http-{name}"));
         let script = script.replace("{dir}", &dir.to_string_lossy());
-        std::fs::write(&temp, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let program = dir.join("curl");
-        std::fs::rename(&temp, &program).unwrap();
+        let program = crate::curl_exchange::test_support::fake_curl(&dir, &script);
         let client = Client::new("http://music.example", "joe", "slt123", "tok456")
             .unwrap()
-            .with_curl(&program.to_string_lossy());
+            .with_curl(&program);
         (client, dir)
     }
 

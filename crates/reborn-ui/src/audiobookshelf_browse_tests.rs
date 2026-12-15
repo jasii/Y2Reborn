@@ -560,6 +560,7 @@ fn an_author_page_lists_series_then_books() {
         read.clone(),
         AbsData::Author(AbsAuthorPage {
             series: vec![AbsSeries {
+                first_book: Some("b1".into()),
                 id: "s1".into(),
                 name: "Rings".into(),
                 books: 3,
@@ -881,6 +882,56 @@ fn deep_window_and_letter_runs_follow_appends_retries_and_replacements() {
 }
 
 #[test]
+fn series_menu_displays_series_and_opens_their_books() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let mut m = at(Screen::AudiobookshelfRoot, "");
+    let key = rows(&ui, &m)
+        .into_iter()
+        .find(|r| r.label == "Series")
+        .unwrap()
+        .key;
+    assert_eq!(
+        the_request(select(&mut ui, &mut m, &key)),
+        Request::Browse {
+            library: "l1".into(),
+            read: AbsRead::SeriesList,
+        }
+    );
+    deliver(
+        &mut ui,
+        AbsRead::SeriesList,
+        AbsData::Series(vec![AbsSeries {
+            first_book: Some("b1".into()),
+            id: "s1".into(),
+            name: "Cradle".into(),
+            books: 12,
+            seconds: 0,
+        }]),
+        false,
+        0,
+    );
+    let frame = ui.draw(&m, &[], true);
+    assert!(crate::tests::drawn_text(&frame).contains("Cradle"));
+    assert!(ui.take_wanted_logos().contains(&cover_address("item:b1")));
+    let read = AbsRead::Series("s1".into());
+    assert_eq!(
+        the_request(ui.model_action(&mut m, Action::Select)),
+        Request::Browse {
+            library: "l1".into(),
+            read: read.clone(),
+        }
+    );
+    deliver(
+        &mut ui,
+        read,
+        AbsData::Books(vec![book("b6", "Underlord", 10)]),
+        false,
+        1,
+    );
+    assert_eq!(labels(&ui, &m), ["Underlord"]);
+}
+
+#[test]
 fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     ui.audiobookshelf.collapse_series = true;
@@ -900,6 +951,7 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     );
     let group = AbsBook {
         series_count: Some(12),
+        first_book: Some("b1".into()),
         ..book("s1", "The Cradle", 0)
     };
     deliver(
@@ -926,6 +978,7 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     assert!(keys(&ui, &m)[1].starts_with("abs_book:"));
     let frame = ui.draw(&m, &[], true);
     assert!(crate::tests::drawn_text(&frame).contains("Cradle, The"));
+    assert!(ui.take_wanted_logos().contains(&cover_address("item:b1")));
     let effect = ui.model_action(&mut m, Action::Select);
     assert_eq!(
         the_request(effect),

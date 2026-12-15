@@ -34,10 +34,11 @@ pub(super) fn restored_job(
     asked: &mut Option<u64>,
     cache: &Path,
 ) -> Option<artwork::Job> {
-    // A streamed song has no file to read until it plays.
+    // A restored library reference has no file revision until rehydrate_queue.
+    // The artwork worker rejects a zero size, consuming the only boot request.
     let track = model
         .current()
-        .filter(|t| !t.is_radio() && !t.is_streamed())?;
+        .filter(|t| !t.is_radio() && !t.is_streamed() && t.size > 0)?;
     if art || asked.is_some() || model.generation != 0 || model.playback != PlaybackState::Paused {
         return None;
     }

@@ -410,8 +410,10 @@ fn a_pause_flushes_and_resuming_sends_the_unheard_music_again() {
     let pcm = music(FRAMES * 120);
     play(&pipe, &pcm);
     wait_for("audio", || fake.audio_packets().len() >= 60);
-    let heard = pcm.len() as u64 / 4 - pipe.delay();
     pipe.pause(true);
+    // Only the paused clock is stable. The last packet can end in silence.
+    let remaining = pipe.delay() as usize;
+    let packets = remaining.div_ceil(FRAMES);
     let flush = fake.request("FLUSH").unwrap();
     assert!(flush.header("RTP-Info").unwrap().contains("rtptime="));
     let before = fake.audio_packets().len();
@@ -423,15 +425,16 @@ fn a_pause_flushes_and_resuming_sends_the_unheard_music_again() {
     );
     pipe.pause(false);
     wait_for("the rest", || {
-        let sent: usize = fake.audio_packets()[before..].len();
-        sent * FRAMES >= 120 * FRAMES - heard as usize - FRAMES
+        fake.audio_packets().len() >= before + packets
     });
     let again = fake.audio_packets()[before..].to_vec();
     assert_eq!(again[0][1], 0xe0);
     let music_again = decoded(&again);
     // What plays after the pause starts at the first frame not heard before it.
-    let from = heard as usize * 4;
-    assert_eq!(music_again[..], pcm[from..from + music_again.len()]);
+    assert_eq!(again.len(), packets);
+    let bytes = remaining * 4;
+    assert_eq!(music_again[..bytes], pcm[pcm.len() - bytes..]);
+    assert!(music_again[bytes..].iter().all(|&byte| byte == 0));
 }
 
 #[test]

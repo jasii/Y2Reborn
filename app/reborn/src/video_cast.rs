@@ -10,7 +10,7 @@ use reborn_platform::chromecast::{
 };
 use reborn_platform::jellyfin::{PlaybackEvent, PlaybackReport};
 use reborn_platform::plex;
-use reborn_platform::raop::airplay2::{Pairing, Store as AirPlayStore};
+use reborn_platform::raop::airplay2::{self as two, Pairing};
 use reborn_platform::subsonic::redact;
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -93,10 +93,23 @@ enum AirPlayJob {
     },
     Command(TransportCommand),
     Poll(u64),
-    Stop,
+    WaitForAudio(Receiver<()>),
+    Stop(Option<Sender<()>>),
+}
+
+/// Only a failed authentication may resume a pending URL after a PIN.
+pub(crate) struct VideoPin {
+    epoch: u64,
+    address: Ipv4Addr,
+    port: u16,
+    url: String,
+    start_ms: u64,
+    duration_ms: u64,
 }
 
 enum AirPlayReply {
+    NeedsPin(VideoPin),
+    Preparing(u64),
     PollMissed {
         epoch: u64,
     },
@@ -137,6 +150,36 @@ pub(crate) struct VideoCast {
 }
 
 impl VideoCast {
+    /// One Cast connection follows the selected TV across music, books and video.
+    /// Each handoff gets fresh reply routing even when both items use entry 1.
+    pub(crate) fn open_chromecast(
+        &mut self,
+        address: SocketAddr,
+        id: &str,
+    ) -> Option<(u64, Sender<Request>)> {
+        self.epoch += 1;
+        self.recovering = None;
+        self.poll_pending = None;
+        self.requests
+            .send(Request::Open {
+                epoch: self.epoch,
+                address,
+                receiver_id: id.to_owned(),
+            })
+            .ok()?;
+        Some((self.epoch, self.requests.clone()))
+    }
+
+    pub(crate) fn release_chromecast(&self) {
+        let _ = self.requests.send(Request::Close { stop_app: false });
+    }
+
+    pub(crate) fn current_chromecast(&self) -> Option<&str> {
+        self.active_target
+            .as_deref()
+            .filter(|id| id.starts_with("cc:"))
+    }
+
     pub(crate) fn has_target(&self) -> bool {
         self.active_target.is_some()
     }
@@ -193,6 +236,8 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
     let mut expected_duration = 0;
     let mut paused = false;
     let mut position_ms = 0u64;
+    let mut startup_polls = 0u8;
+    let mut previous_duration = None;
     while let Ok(job) = jobs.recv() {
         match job {
             AirPlayJob::Play {
@@ -205,16 +250,39 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 start_ms,
                 duration_ms,
             } => {
-                photo_session = false;
-                if let Some((_, mut prev)) = active.take() {
-                    if missed == 0 {
+                // A replacement /play on the same session avoids a delayed /stop
+                // reaching the new movie. Only reconnect before sending /play.
+                let previous = active.take().and_then(|(_, mut prev)| {
+                    if !photo_session && prev.is_for(mode, address, port) {
+                        if missed == 0 && pairing == credentials && prev.ready_for_replacement() {
+                            return Some(prev);
+                        }
+                    } else if missed == 0 {
                         let _ = prev.stop();
                     }
-                }
-                match AirPlayVideo::connect(mode, address, port, pairing.as_ref()) {
+                    None
+                });
+                let replaced_duration = previous.as_ref().map(|_| expected_duration);
+                photo_session = false;
+                match previous.map_or_else(
+                    || AirPlayVideo::try_connect(mode, address, port, pairing.as_ref()),
+                    Ok,
+                ) {
+                    Err(two::Error::PinNeeded | two::Error::Unpaired) => {
+                        let _ = replies.send(AirPlayReply::NeedsPin(VideoPin {
+                            epoch,
+                            address,
+                            port,
+                            url,
+                            start_ms,
+                            duration_ms,
+                        }));
+                    }
                     Ok(mut client) => match client.play(&url, start_ms, duration_ms) {
                         Ok(()) => {
                             paused = false;
+                            startup_polls = 6;
+                            previous_duration = replaced_duration;
                             position_ms = start_ms;
                             credentials = pairing;
                             expected_duration = duration_ms;
@@ -229,10 +297,10 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                             });
                         }
                     },
-                    Err(why) => {
+                    Err(error) => {
                         let _ = replies.send(AirPlayReply::Failed {
                             epoch,
-                            why,
+                            why: error.text(),
                             fatal: true,
                         });
                     }
@@ -354,12 +422,29 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     client.refresh_playback_info(credentials.as_ref())
                 };
                 match info {
+                    // A TV may report no playable item, or keep reporting the
+                    // previous film, while the new URL buffers. The control
+                    // connection is healthy. Leave it open and poll again.
+                    Ok(info)
+                        if startup_polls > 0
+                            && missed == 0
+                            && (!info.active
+                                || previous_duration.is_some_and(|old| {
+                                    old > 0
+                                        && compatible_duration(old, info.duration_ms)
+                                        && !compatible_duration(expected_duration, info.duration_ms)
+                                })) =>
+                    {
+                        startup_polls -= 1;
+                        let _ = replies.send(AirPlayReply::Preparing(epoch));
+                    }
                     Ok(info)
                         if info.active
                             && (missed == 0
                                 || compatible_duration(expected_duration, info.duration_ms)) =>
                     {
                         missed = 0;
+                        startup_polls = 0;
                         if info.duration_ms > 0 {
                             expected_duration = info.duration_ms;
                         }
@@ -391,12 +476,18 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     }
                 }
             }
-            AirPlayJob::Stop => {
+            AirPlayJob::WaitForAudio(done) => {
+                let _ = done.recv_timeout(Duration::from_secs(6));
+            }
+            AirPlayJob::Stop(done) => {
                 if let Some((ep, mut prev)) = active.take() {
                     if missed == 0 {
                         let _ = prev.stop();
                     }
                     let _ = replies.send(AirPlayReply::Stopped { epoch: ep });
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
                 }
             }
         }
@@ -453,7 +544,10 @@ impl Runtime {
     /// When `next_target` is the same `cc:<id>` Chromecast, close the outgoing sender
     /// without stopping the receiver app so the incoming cast is not killed by a race.
     pub(crate) fn stop_other_casts_for(&mut self, owner: CastOwner, next_target: Option<&str>) {
-        let same_cc = |tid: &str| tid.starts_with("cc:") && next_target == Some(tid);
+        let keep_session = |tid: &str| {
+            next_target == Some(tid)
+                && (tid.starts_with("cc:") || (owner != CastOwner::Music && tid.starts_with("ap:")))
+        };
         if owner != CastOwner::Music {
             self.ui.video_output = None;
             if matches!(
@@ -482,13 +576,17 @@ impl Runtime {
             }
         }
         if owner != CastOwner::Immich && self.ui.immich.slideshow.active {
+            let id = self.ui.immich.slideshow.target_id.clone();
+            if keep_session(&id) && self.video_cast_is_active(&id) {
+                self.video_cast_stop(&id, false);
+            }
             self.immich_stop_slideshow();
         }
         if owner != CastOwner::Jellyfin && self.ui.jf.remote.active {
             let tid = self.ui.jf.remote.target_id.clone();
             self.ui.jf.remote.active = false;
             if tid.starts_with("cc:") || tid.starts_with("ap:") {
-                self.video_cast_stop(&tid, !same_cc(&tid));
+                self.video_cast_stop(&tid, !keep_session(&tid));
             } else {
                 self.jellyfin_stop_remote(&tid);
             }
@@ -497,7 +595,7 @@ impl Runtime {
             let tid = self.ui.plex.remote.target_id.clone();
             self.ui.plex.remote.active = false;
             if tid.starts_with("cc:") || tid.starts_with("ap:") {
-                self.video_cast_stop(&tid, !same_cc(&tid));
+                self.video_cast_stop(&tid, !keep_session(&tid));
             } else {
                 self.plex_stop_remote(&tid);
             }
@@ -516,12 +614,12 @@ impl Runtime {
             if !same_video {
                 let tid = self.ui.cast_video.target_id.clone();
                 self.ui.cast_video.active = false;
-                self.video_cast_stop(&tid, !same_cc(&tid));
+                self.video_cast_stop(&tid, !keep_session(&tid));
             }
         }
         if owner == CastOwner::Music {
             if let Some(tid) = self.video_cast.active_target.clone() {
-                self.video_cast_stop(&tid, !same_cc(&tid));
+                self.video_cast_stop(&tid, !keep_session(&tid));
             }
         }
     }
@@ -598,17 +696,12 @@ impl Runtime {
             return;
         };
         let addr = SocketAddr::new(std::net::IpAddr::V4(dev.address), dev.port);
-        let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
+        let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop(None));
         self.video_cast.pending_rate = None;
-        // A slideshow swaps photos on the session it already has: reconnecting and
-        // relaunching the receiver app for every slide blanks the screen and stalls.
-        let reuse = matches!(video.source, VideoSource::Photo)
-            && matches!(self.video_cast.source, Some(VideoSource::Photo))
-            && self.video_cast.active_target.as_deref() == Some(target_id);
-        if !reuse {
-            self.video_cast.epoch += 1;
-        }
-        let epoch = self.video_cast.epoch;
+        let Some((epoch, _)) = self.video_cast.open_chromecast(addr, raw_id) else {
+            self.ui.flash("Chromecast player unavailable");
+            return;
+        };
         self.video_cast.active_target = Some(target_id.to_owned());
         self.video_cast_set_source(Some(video.source), video.start_ms);
         self.video_cast.content_type = video.content_type.clone();
@@ -616,13 +709,6 @@ impl Runtime {
         self.video_cast.paused = false;
         self.video_cast.last_report = Instant::now();
 
-        if !reuse {
-            let _ = self.video_cast.requests.send(Request::Open {
-                epoch,
-                address: addr,
-                receiver_id: raw_id.to_owned(),
-            });
-        }
         let media = Media {
             url: video.url,
             content_type: video.content_type,
@@ -662,13 +748,16 @@ impl Runtime {
             Kind::AirPlay2 => AirPlayMode::AirPlay2,
             _ => AirPlayMode::AirPlay1,
         };
-        let port = match dev.kind {
-            Kind::AirPlay2 => dev.port,
-            _ => 7000,
-        };
-        let address = dev.address;
+        let (address, port) = dev.airplay_video.unwrap_or((
+            dev.address,
+            if mode == AirPlayMode::AirPlay2 {
+                dev.port
+            } else {
+                7000
+            },
+        ));
         let pairing = if mode == AirPlayMode::AirPlay2 {
-            AirPlayStore::load(&self.root).get(raw_id).cloned()
+            self.airplay.pairing(raw_id)
         } else {
             None
         };
@@ -687,6 +776,9 @@ impl Runtime {
         self.video_cast.last_report = Instant::now();
         self.video_cast.last_ap_poll = Instant::now();
 
+        self.wait_for_audio_release();
+        self.video_cast.poll_pending = None;
+        self.video_cast.recovering = None;
         let _ = self.video_cast.ap_requests.send(AirPlayJob::Play {
             epoch,
             mode,
@@ -710,13 +802,16 @@ impl Runtime {
             Kind::AirPlay2 => AirPlayMode::AirPlay2,
             _ => AirPlayMode::AirPlay1,
         };
-        let port = match dev.kind {
-            Kind::AirPlay2 => dev.port,
-            _ => 7000,
-        };
-        let address = dev.address;
+        let (address, port) = dev.airplay_video.unwrap_or((
+            dev.address,
+            if mode == AirPlayMode::AirPlay2 {
+                dev.port
+            } else {
+                7000
+            },
+        ));
         let pairing = if mode == AirPlayMode::AirPlay2 {
-            AirPlayStore::load(&self.root).get(raw_id).cloned()
+            self.airplay.pairing(raw_id)
         } else {
             None
         };
@@ -728,6 +823,7 @@ impl Runtime {
         let epoch = self.video_cast.epoch;
         self.video_cast.active_target = Some(target_id.to_owned());
         self.video_cast_set_source(Some(VideoSource::Photo), 0);
+        self.wait_for_audio_release();
         let _ = self.video_cast.ap_requests.send(AirPlayJob::Photo {
             epoch,
             mode,
@@ -736,6 +832,27 @@ impl Runtime {
             pairing,
             jpeg,
         });
+    }
+
+    fn wait_for_audio_release(&self) {
+        if let Some(done) = self.airplay.take_release() {
+            let _ = self
+                .video_cast
+                .ap_requests
+                .send(AirPlayJob::WaitForAudio(done));
+        }
+    }
+
+    pub(crate) fn release_airplay_video(&self) {
+        let (done, released) = channel();
+        if self
+            .video_cast
+            .ap_requests
+            .send(AirPlayJob::Stop(Some(done)))
+            .is_ok()
+        {
+            self.airplay.after_release(released);
+        }
     }
 
     /// Whether `target_id` is the device a cast is currently running on.
@@ -748,13 +865,28 @@ impl Runtime {
     }
 
     pub(crate) fn video_cast_stop(&mut self, target_id: &str, stop_app: bool) {
+        if self.remote.is_some()
+            || self
+                .video_cast
+                .active_target
+                .as_deref()
+                .is_some_and(|id| id != target_id)
+        {
+            return;
+        }
         self.video_cast.epoch += 1;
         self.video_cast.active_target = None;
         self.video_cast_set_source(None, 0);
         if target_id.starts_with("ap:") {
-            let _ = self.video_cast.ap_requests.send(AirPlayJob::Stop);
+            if stop_app {
+                self.release_airplay_video();
+            }
         } else if target_id.starts_with("cc:") {
-            let _ = self.video_cast.requests.send(Request::Close { stop_app });
+            let _ = self.video_cast.requests.send(if stop_app {
+                Request::Close { stop_app }
+            } else {
+                Request::Pause
+            });
         }
     }
 
@@ -932,7 +1064,13 @@ impl Runtime {
     pub(crate) fn video_cast_tick(&mut self) {
         let mut changed = false;
         while let Ok(reply) = self.video_cast.replies.try_recv() {
-            if reply.epoch != self.video_cast.epoch {
+            if self.remote.is_some() {
+                self.cast_reply(reply);
+                continue;
+            }
+            if reply.epoch != self.video_cast.epoch
+                || self.video_cast.current_chromecast().is_none()
+            {
                 continue;
             }
             match reply.event {
@@ -1031,6 +1169,13 @@ impl Runtime {
         }
         while let Ok(ap_reply) = self.video_cast.ap_replies.try_recv() {
             match ap_reply {
+                AirPlayReply::NeedsPin(pin) if self.video_pin_current(&pin) => {
+                    self.request_video_pin(pin);
+                    changed = true;
+                }
+                AirPlayReply::Preparing(epoch) if epoch == self.video_cast.epoch => {
+                    self.video_cast.poll_pending = None;
+                }
                 AirPlayReply::PollMissed { epoch } if epoch == self.video_cast.epoch => {
                     self.video_cast.poll_pending = None;
                     if self.video_cast.recovering != Some(epoch) {
@@ -1125,6 +1270,63 @@ impl Runtime {
             }
             Some(VideoSource::Photo | VideoSource::ImmichVideo) | None => {}
         }
+    }
+
+    pub(crate) fn video_pin_current(&self, pin: &VideoPin) -> bool {
+        pin.epoch == self.video_cast.epoch && self.video_cast.active_target.is_some()
+    }
+
+    fn request_video_pin(&mut self, pin: VideoPin) {
+        let found = self
+            .video_cast
+            .active_target
+            .as_deref()
+            .and_then(|id| id.strip_prefix("ap:"))
+            .and_then(|id| self.cast.found_airplay(id))
+            .filter(|d| d.address == pin.address && d.port == pin.port);
+        let Some(found) = found else {
+            self.clear_remote_ui();
+            self.ui.flash("AirPlay receiver changed. Scan again.");
+            return;
+        };
+        let device = reborn_core::CastDevice {
+            name: found.name.clone(),
+            id: found.id.clone(),
+            kind: reborn_core::CastKind::AirPlay2,
+        };
+        let target = two::Target {
+            address: pin.address,
+            port: pin.port,
+            volume: 0,
+        };
+        self.video_cast.poll_pending = Some(pin.epoch);
+        self.start_pin_for(device, target, "", Some(pin));
+    }
+
+    pub(crate) fn finish_video_pin(&mut self, pin: VideoPin, pairing: Option<Pairing>) {
+        if !self.video_pin_current(&pin) {
+            return;
+        }
+        self.video_cast.poll_pending = None;
+        if let Some(pairing) = pairing {
+            self.video_cast.last_ap_poll = Instant::now();
+            let job = AirPlayJob::Play {
+                epoch: pin.epoch,
+                mode: AirPlayMode::AirPlay2,
+                address: pin.address,
+                port: pin.port,
+                pairing: Some(pairing),
+                url: pin.url,
+                start_ms: pin.start_ms,
+                duration_ms: pin.duration_ms,
+            };
+            if self.video_cast.ap_requests.send(job).is_ok() {
+                return;
+            }
+            self.ui.flash("AirPlay worker unavailable");
+        }
+        self.ui.video_output = None;
+        self.clear_remote_ui();
     }
 
     fn clear_remote_ui(&mut self) {

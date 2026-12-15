@@ -251,8 +251,14 @@ impl Worker {
                 address,
                 receiver_id,
             } => {
+                if let Some((active, session)) = open.as_mut() {
+                    if session.handoff(address, &receiver_id) {
+                        *active = epoch;
+                        return true;
+                    }
+                }
                 if let Some((_, mut old)) = open.take() {
-                    old.close(false);
+                    old.close(!receiver_id.is_empty() && old.receiver_id != receiver_id);
                 }
                 match Session::open(address, self.timing) {
                     Ok(mut session) => {

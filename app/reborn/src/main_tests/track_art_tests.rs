@@ -6,6 +6,7 @@ fn restored() -> AppModel {
     AppModel {
         queue: vec![Track {
             id: 7,
+            size: 100,
             album: "Album".into(),
             artist: "Artist".into(),
             ..Default::default()
@@ -18,6 +19,32 @@ fn restored() -> AppModel {
 
 fn ask(model: &AppModel, art: bool, asked: &mut Option<u64>) -> Option<artwork::Job> {
     restored_job(model, art, asked, Path::new("/cache"))
+}
+
+#[test]
+fn a_downloaded_book_waits_for_its_library_record_before_loading_art() {
+    let mut model = restored();
+    let mut asked = None;
+    model.queue[0] = Track {
+        id: 7,
+        source_id: "internal".into(),
+        path: "/data/Audiobooks/Underlord/01.m4b".into(),
+        ..Default::default()
+    };
+    assert!(ask(&model, false, &mut asked).is_none());
+    assert_eq!(asked, None);
+    model.library.tracks = vec![Track {
+        size: 12345,
+        mtime: 6789,
+        album: "Underlord".into(),
+        artwork: true,
+        ..model.queue[0].clone()
+    }];
+    model.rehydrate_queue();
+    let job = ask(&model, false, &mut asked).unwrap();
+    let (_, owner) = restored_picture(&model, false, job.thumb, Some(vec![1; 4])).unwrap();
+    assert_eq!(Some(owner), art_owner_of(&model));
+    assert!(ask(&model, false, &mut asked).is_none());
 }
 
 #[test]

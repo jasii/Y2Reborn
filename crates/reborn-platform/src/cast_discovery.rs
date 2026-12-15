@@ -75,6 +75,8 @@ pub struct CastDevice {
     /// The RAOP service's port when the receiver has one (the fallback of an AirPlay 2
     /// receiver).
     pub raop_port: Option<u16>,
+    /// Video service, which can differ from the RAOP audio endpoint.
+    pub airplay_video: Option<(Ipv4Addr, u16)>,
     /// The TXT records of the service `port` belongs to, then the other service's new keys.
     pub txt: Vec<(String, String)>,
 }
@@ -556,6 +558,7 @@ impl Directory {
                 address: found.address,
                 port: found.port,
                 raop_port: None,
+                airplay_video: None,
                 txt: found.txt,
             })
             .collect();
@@ -602,6 +605,9 @@ fn merge(id: String, raop: Option<Found>, airplay: Option<Found>) -> Option<Cast
         .into_iter()
         .flatten()
         .any(|f| airplay2(f.features));
+    let airplay_video = airplay
+        .as_ref()
+        .map(|service| (service.address, service.port));
     let raop_port = raop.as_ref().map(|f| f.port);
     // The AirPlay record's name is the one the owner gave the receiver.
     let name = airplay.as_ref().or(raop.as_ref())?.name.clone();
@@ -627,6 +633,7 @@ fn merge(id: String, raop: Option<Found>, airplay: Option<Found>) -> Option<Cast
         address: main.address,
         port: main.port,
         raop_port,
+        airplay_video,
         txt,
     })
 }
@@ -994,6 +1001,22 @@ mod tests {
         assert_eq!((device.port, device.raop_port), (7001, Some(7000)));
         assert_eq!(txt_value(&device.txt, "model"), Some("AudioAccessory5,1"));
         assert_eq!(txt_value(&device.txt, "am"), Some("AudioAccessory5,1"));
+    }
+
+    #[test]
+    fn legacy_video_keeps_the_advertised_airplay_port_separate_from_audio() {
+        let service = |port| Found {
+            name: "TV".into(),
+            mac: None,
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            txt: Vec::new(),
+            features: 1,
+        };
+        let tv = merge("tv".into(), Some(service(5000)), Some(service(7002))).unwrap();
+        assert_eq!(tv.kind, Kind::AirPlay1);
+        assert_eq!(tv.port, 5000);
+        assert_eq!(tv.airplay_video, Some((Ipv4Addr::LOCALHOST, 7002)));
     }
 
     #[test]

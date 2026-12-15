@@ -1,6 +1,6 @@
 use super::*;
+use crate::curl_exchange::test_support::fake_curl;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -23,33 +23,6 @@ pub(super) fn sandbox(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     dir
-}
-
-/// A stand-in for curl: a shell script run instead of `/usr/bin/curl`.
-fn fake_curl(dir: &Path, script: &str) -> String {
-    use std::io::Write;
-    let path = dir.join("curl");
-    // Written under another name, synced and closed, then renamed: no thread of this process holds
-    // the executable open for writing when another test runs it ("Text file busy").
-    let temp = dir.join(".curl.tmp");
-    let mut file = fs::File::create(&temp).expect("script");
-    file.write_all(format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{script}\n").as_bytes())
-        .expect("script");
-    file.sync_all().expect("sync");
-    drop(file);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
-    fs::rename(&temp, &path).expect("rename");
-    // A child forked by another test may still hold the file open for a moment: wait until it
-    // can run.
-    for _ in 0..200 {
-        match std::process::Command::new(&path).arg("--probe").status() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            _ => break,
-        }
-    }
-    path.to_string_lossy().into_owned()
 }
 
 /// The reply of the `n`th curl run: the body, a newline and the HTTP status, as `--write-out`

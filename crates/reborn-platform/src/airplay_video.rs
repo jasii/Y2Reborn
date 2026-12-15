@@ -3,11 +3,11 @@
 //! - AirPlay 1: plain HTTP `POST /play`, `/rate`, `/scrub`, `/stop`, `GET /playback-info` on
 //!   port 7000 (or the advertised `_airplay._tcp` port).
 //! - AirPlay 2: HAP-authenticated & encrypted control connection via
-//!   `raop::airplay2::session::open_control`, sending binary-plist `/play` and `/scrub` /
+//!   `raop::airplay2::session::video_control`, sending binary-plist `/play` and `/scrub` /
 //!   `/rate` / `/stop` / `/playback-info`.
 
+use crate::raop::airplay2::session::VideoControl;
 use crate::raop::airplay2::{self, bplist, Pairing};
-use crate::raop::rtsp::Client;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
@@ -33,7 +33,9 @@ pub struct AirPlayVideo {
     mode: Mode,
     address: Ipv4Addr,
     port: u16,
-    hap: Option<Client>,
+    hap: Option<VideoControl>,
+    session_id: String,
+    started: bool,
 }
 
 impl AirPlayVideo {
@@ -43,15 +45,27 @@ impl AirPlayVideo {
         port: u16,
         pairing: Option<&Pairing>,
     ) -> Result<Self, String> {
+        Self::try_connect(mode, address, port, pairing).map_err(|e| e.text())
+    }
+
+    /// Preserve pairing challenges until the caller can offer a PIN keyboard.
+    pub fn try_connect(
+        mode: Mode,
+        address: Ipv4Addr,
+        port: u16,
+        pairing: Option<&Pairing>,
+    ) -> Result<Self, airplay2::Error> {
         let hap = match mode {
             Mode::AirPlay1 => None,
-            Mode::AirPlay2 => {
-                let client = airplay2::session::open_control(address, port, pairing)
-                    .map_err(|e| e.text())?;
-                Some(client)
-            }
+            Mode::AirPlay2 => Some(airplay2::session::video_control(address, port, pairing)?),
+        };
+        let session_id = match &hap {
+            Some(control) => control.id.clone(),
+            None => airplay2::pairing::uuid()?,
         };
         Ok(Self {
+            session_id,
+            started: false,
             mode,
             address,
             port,
@@ -62,6 +76,16 @@ impl AirPlayVideo {
     /// Whether this connection is to the receiver described by the arguments.
     pub fn is_for(&self, mode: Mode, address: Ipv4Addr, port: u16) -> bool {
         self.mode == mode && self.address == address && self.port == port
+    }
+
+    /// Probe an existing encrypted session before replacing a film. A failed
+    /// probe can safely reconnect because no new /play has been sent.
+    pub fn ready_for_replacement(&mut self) -> bool {
+        self.started
+            && self
+                .hap
+                .as_mut()
+                .is_none_or(|control| control.feedback().is_ok())
     }
 
     pub fn play(&mut self, url: &str, start_ms: u64, duration_ms: u64) -> Result<(), String> {
@@ -77,12 +101,22 @@ impl AirPlayVideo {
                 self.http_plain("POST", "/play", Some(("text/parameters", body.as_bytes())))?;
             }
             Mode::AirPlay2 => {
+                let control = self.hap.as_mut().ok_or("AirPlay 2 session closed")?;
+                if !self.started {
+                    control.begin().map_err(|e| e.text())?;
+                }
                 let plist = bplist::encode(&bplist::Value::Dict(vec![
                     (
                         "Content-Location".into(),
                         bplist::Value::String(url.to_owned()),
                     ),
-                    ("Start-Position".into(), bplist::Value::Real(start_fraction)),
+                    (
+                        "Start-Position-Seconds".into(),
+                        bplist::Value::Real(start_ms as f64 / 1000.0),
+                    ),
+                    ("uuid".into(), bplist::Value::text(&control.id)),
+                    ("streamType".into(), bplist::Value::Int(1)),
+                    ("mediaType".into(), bplist::Value::text("file")),
                     ("rate".into(), bplist::Value::Real(1.0)),
                 ]));
                 self.hap_request(
@@ -90,8 +124,10 @@ impl AirPlayVideo {
                     "/play",
                     Some(("application/x-apple-binary-plist", &plist)),
                 )?;
+                self.set_rate(true)?;
             }
         }
+        self.started = true;
         Ok(())
     }
 
@@ -125,12 +161,18 @@ impl AirPlayVideo {
         &mut self,
         pairing: Option<&Pairing>,
     ) -> Result<PlaybackInfo, String> {
-        self.hap = None;
-        *self = Self::connect(self.mode, self.address, self.port, pairing)?;
+        if let Some(control) = self.hap.as_mut() {
+            control
+                .reconnect(self.port, pairing)
+                .map_err(|e| e.text())?;
+        }
         self.playback_info()
     }
 
     pub fn playback_info(&mut self) -> Result<PlaybackInfo, String> {
+        if let Some(control) = self.hap.as_mut() {
+            control.feedback().map_err(|e| e.text())?;
+        }
         let body = self.send("GET", "/playback-info", None)?;
         Ok(parse_playback_info(&body))
     }
@@ -157,17 +199,28 @@ impl AirPlayVideo {
             .hap
             .as_mut()
             .ok_or_else(|| "AirPlay 2 session closed".to_owned())?;
+        let http = matches!(path, "/play" | "/playback-info");
+        let mut headers = vec![("X-Apple-Session-ID", client.id.clone())];
+        if http {
+            headers.push(("Host", format!("{}:{}", self.address, self.port)));
+            headers.push(("X-Apple-ProtocolVersion", "1".into()));
+            headers.push(("X-Apple-Stream-ID", "1".into()));
+        }
         let req = crate::raop::rtsp::Request {
             method,
             uri: path,
-            headers: Vec::new(),
+            headers,
             body: body.map(|(ctype, b)| (ctype, b.to_vec())),
         };
-        let reply = client
-            .call(req)
-            .map_err(|e| format!("AirPlay 2 error: {e}"))?;
-        if reply.status >= 400 {
-            return Err(format!("AirPlay 2 HTTP {}", reply.status));
+        let stage = path.split('?').next().unwrap_or("video");
+        let reply = if http {
+            client.client().http(req)
+        } else {
+            client.client().call(req)
+        }
+        .map_err(|e| format!("AirPlay 2 {stage}: {e}"))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("AirPlay 2 {stage} refused ({})", reply.status));
         }
         Ok(reply.body)
     }
@@ -179,7 +232,7 @@ impl AirPlayVideo {
         body: Option<(&str, &[u8])>,
     ) -> Result<Vec<u8>, String> {
         let addr = SocketAddr::new(std::net::IpAddr::V4(self.address), self.port);
-        plain_exchange(addr, method, path, body)
+        plain_exchange(addr, &self.session_id, method, path, body)
     }
 }
 
@@ -191,6 +244,7 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// `Content-Length`, or to the end of the connection when the reply has none.
 fn plain_exchange(
     addr: SocketAddr,
+    session_id: &str,
     method: &str,
     path: &str,
     body: Option<(&str, &[u8])>,
@@ -201,7 +255,7 @@ fn plain_exchange(
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: MediaControl/1.0\r\n\
-         Connection: close\r\n",
+         X-Apple-Session-ID: {session_id}\r\nConnection: close\r\n",
         addr
     );
     let payload = body.map_or(&[][..], |(_, bytes)| bytes);
@@ -382,7 +436,7 @@ mod tests {
     fn plain_exchange_stops_at_content_length_and_asks_for_close() {
         let (addr, handle) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
         let started = std::time::Instant::now();
-        let body = plain_exchange(addr, "GET", "/playback-info", None).expect("reply");
+        let body = plain_exchange(addr, "test-id", "GET", "/playback-info", None).expect("reply");
         assert_eq!(body, b"hello");
         assert!(started.elapsed() < Duration::from_millis(1200));
         let request = handle.join().expect("server");
@@ -392,7 +446,13 @@ mod tests {
     #[test]
     fn plain_exchange_fails_on_http_error_status() {
         let (addr, handle) = serve_once(b"HTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\nbody");
-        let err = plain_exchange(addr, "POST", "/play", Some(("text/parameters", b"x")));
+        let err = plain_exchange(
+            addr,
+            "test-id",
+            "POST",
+            "/play",
+            Some(("text/parameters", b"x")),
+        );
         assert_eq!(err, Err("AirPlay HTTP 500".to_owned()));
         let _ = handle.join();
     }

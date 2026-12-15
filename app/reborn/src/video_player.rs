@@ -420,6 +420,11 @@ impl Runtime {
     /// Load the player's video at `start_ms` with its options (a reload keeps the place).
     fn video_load(&mut self, start_ms: u64) {
         self.video_player.load_seq += 1;
+        // Late events from the old film must not cancel this load while the
+        // server prepares the URL, even for two films on the same server.
+        if let Some(old) = self.video_cast_active_target() {
+            self.video_cast_stop(&old, old != self.ui.cast_video.target_id);
+        }
         let v = &self.ui.cast_video;
         let (item_id, options) = (v.item_id.clone(), v.options.clone());
         let fetch_details = v.details.is_none();
@@ -633,6 +638,15 @@ impl Runtime {
 
     /// The cast ended: the player closes and Now Playing returns to the music.
     pub(crate) fn video_cast_stopped(&mut self) {
+        if self.ui.cast_video.active && !self.video_cast.has_target() && !self.casting() {
+            // The server failed before the new URL reached the receiver.
+            // Release the connection held during preparation without stopping another sender.
+            if self.ui.cast_video.target_id.starts_with("cc:") {
+                self.video_cast.release_chromecast();
+            } else if self.ui.cast_video.target_id.starts_with("ap:") {
+                self.release_airplay_video();
+            }
+        }
         self.ui.video_output = None;
         self.ui.cast_video.active = false;
         self.ui.plex.remote.active = false;
