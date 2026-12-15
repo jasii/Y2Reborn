@@ -151,6 +151,8 @@ impl Saved {
 struct Scan {
     sequence: u64,
     started: Instant,
+    // Display names only. Never use a previous scan's addresses for a new connection.
+    previous: Vec<CastDevice>,
 }
 
 /// The receivers found, the last one chosen and the scan.
@@ -196,12 +198,12 @@ pub(crate) fn view(
     found: &[discovery::CastDevice],
     last: Option<&CastDevice>,
 ) -> CastView {
-    let seen = |id: &str| found.iter().any(|d| d.id == id);
     let mut devices: Vec<CastEntry> = Vec::new();
     if let Some(device) = last {
+        let current = found.iter().find(|d| d.id == device.id).filter(|_| online);
         devices.push(CastEntry {
-            device: device.clone(),
-            found: online && seen(&device.id),
+            device: current.map(device_of).unwrap_or_else(|| device.clone()),
+            found: current.is_some(),
         });
     }
     for item in found {
@@ -215,8 +217,8 @@ pub(crate) fn view(
     }
     let phase = match scanning {
         _ if !online => CastPhase::Offline,
-        _ if devices.iter().any(|e| e.found) => CastPhase::Found,
         Some(elapsed) if elapsed < NOTHING_AFTER => CastPhase::Searching,
+        _ if devices.iter().any(|e| e.found) => CastPhase::Found,
         _ => CastPhase::Empty,
     };
     CastView { phase, devices }
@@ -341,21 +343,36 @@ impl Cast {
         }
     }
 
+    fn refresh(&mut self) {
+        self.sequence += 1;
+        let mut previous: Vec<_> = self.found.iter().map(device_of).collect();
+        if let Some(scan) = self
+            .scan
+            .take()
+            .filter(|s| s.started.elapsed() < NOTHING_AFTER)
+        {
+            for device in scan.previous {
+                if !previous.iter().any(|d| d.id == device.id) {
+                    previous.push(device);
+                }
+            }
+        }
+        self.found.clear();
+        self.unavailable = false;
+        self.scan = Some(Scan {
+            sequence: self.sequence,
+            started: Instant::now(),
+            previous,
+        });
+        self.send(Request::Scan {
+            sequence: self.sequence,
+        });
+    }
+
     /// Start or stop the scan to match whether the page wants one.
     fn follow(&mut self, wanted: bool) {
         match (wanted, self.scan.is_some()) {
-            (true, false) => {
-                self.sequence += 1;
-                self.found.clear();
-                self.unavailable = false;
-                self.scan = Some(Scan {
-                    sequence: self.sequence,
-                    started: Instant::now(),
-                });
-                self.send(Request::Scan {
-                    sequence: self.sequence,
-                });
-            }
+            (true, false) => self.refresh(),
             (false, true) => {
                 self.scan = None;
                 self.send(Request::Stop);
@@ -404,6 +421,15 @@ impl Runtime {
         Ok((device.clone(), target))
     }
 
+    pub(crate) fn refresh_cast(&mut self) {
+        if self.model.screen == Screen::Cast && self.ui.online() {
+            self.cast.refresh();
+            self.cast_tick();
+            self.ui.flash("Searching for devices…");
+            self.dirty.mark_render();
+        }
+    }
+
     /// Once per tick: the scan follows the page and Wi-Fi, and the page reads what it found.
     pub(crate) fn cast_tick(&mut self) {
         let online = matches!(
@@ -441,9 +467,25 @@ impl Runtime {
                 elapsed
             }
         });
-        let view = view(online, scanning, &self.cast.found, self.cast.last.as_ref());
+        let mut view = view(online, scanning, &self.cast.found, self.cast.last.as_ref());
+        if view.phase == CastPhase::Searching {
+            if let Some(scan) = &self.cast.scan {
+                for device in &scan.previous {
+                    if !view
+                        .devices
+                        .iter()
+                        .any(|entry| entry.device.id == device.id)
+                    {
+                        view.devices.push(CastEntry {
+                            device: device.clone(),
+                            found: false,
+                        });
+                    }
+                }
+            }
+        }
         if view != self.ui.cast {
-            self.ui.cast = view;
+            self.ui.update_cast(&mut self.model, view);
             self.dirty.mark_render();
         }
     }
@@ -622,7 +664,11 @@ mod tests {
         let secs = Some(Duration::from_secs(1));
         let page = view(true, secs, &list, Some(&last));
         assert_eq!(ids(&page), [("z", false), ("a", true)]);
-        assert_eq!(page.phase, CastPhase::Found);
+        assert_eq!(page.phase, CastPhase::Searching);
+        assert_eq!(
+            view(true, Some(NOTHING_AFTER), &list, Some(&last)).phase,
+            CastPhase::Found
+        );
         // Seen: first, once, and with the name it has now.
         let list = [
             found("a", "Den", Kind::AirPlay1),
@@ -630,6 +676,7 @@ mod tests {
         ];
         let page = view(true, secs, &list, Some(&last));
         assert_eq!(ids(&page), [("z", true), ("a", true)]);
+        assert_eq!(page.devices[0].device.name, "Zed Room");
         // Only the remembered one, not seen: still searching, nothing to choose.
         let page = view(true, secs, &[], Some(&last));
         assert_eq!(page.phase, CastPhase::Searching);
@@ -746,6 +793,34 @@ mod tests {
         assert!(cast.collect());
         assert!(!cast.unavailable);
         assert_eq!(cast.found.len(), 1);
+    }
+
+    #[test]
+    fn refresh_retains_names_but_rejects_addresses_from_the_previous_scan() {
+        let mut cast = cast_in(&std::env::temp_dir());
+        let (tx, replies) = channel();
+        cast.replies = replies;
+        cast.follow(true);
+        let tv = found("a", "Den", Kind::AirPlay2);
+        cast.found.push(tv.clone());
+        cast.refresh();
+        let scan = cast.scan.as_ref().unwrap();
+        assert_eq!(scan.previous[0].name, "Den");
+        assert_eq!(scan.sequence, 2);
+        tx.send(Reply {
+            sequence: 1,
+            answer: Answer::Devices(vec![tv.clone()]),
+        })
+        .unwrap();
+        assert!(!cast.collect());
+        assert!(cast.found_airplay("a").is_none());
+        tx.send(Reply {
+            sequence: 2,
+            answer: Answer::Devices(vec![tv]),
+        })
+        .unwrap();
+        assert!(cast.collect());
+        assert!(cast.found_airplay("a").is_some());
     }
 
     #[test]

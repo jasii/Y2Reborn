@@ -13,8 +13,8 @@ mod plezy;
 mod radio;
 pub(crate) mod window;
 use crate::{
-    components::output_label, BluetoothDeviceView, CastPhase, Item, NetworkView, RowKind, Ui,
-    WifiStatus,
+    components::output_label, BluetoothDeviceView, CastPhase, CastView, Item, NetworkView, RowKind,
+    Ui, WifiStatus,
 };
 use reborn_core::{
     platform::{
@@ -1274,25 +1274,80 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
     rows.push(
         row("This Player", "cast_set:this", this_note).with_kind(RowKind::Check(chosen.is_none())),
     );
+    let searching = ui.cast.phase == CastPhase::Searching;
+    let offline = ui.cast.phase == CastPhase::Offline;
+    rows.push(if offline {
+        match ui.wifi.status {
+            WifiStatus::Connecting(_) | WifiStatus::GettingAddress(_) => {
+                row("Wi-Fi Settings", "wifi", "Connecting…")
+            }
+            _ => row("Connect to Wi-Fi", "wifi", ""),
+        }
+        .with_kind(RowKind::Chevron)
+    } else {
+        row(
+            "Refresh",
+            "cast_refresh",
+            if searching { "Searching…" } else { "" },
+        )
+    });
     rows.extend(ui.cast.devices.iter().map(|entry| {
         let device = &entry.device;
         let current = chosen.is_some_and(|d| d.id == device.id);
-        let item = row(
+        row(
             &device.name,
             &format!("cast_set:{}", device.id),
-            device.kind.label(),
+            if offline {
+                "Waiting for Wi-Fi"
+            } else if entry.found {
+                device.kind.label()
+            } else if searching {
+                "Checking…"
+            } else {
+                "Unavailable"
+            },
         )
-        .with_kind(RowKind::Check(current));
-        disabled(item, entry.found)
+        .with_kind(RowKind::Check(current))
     }));
-    let status = match ui.cast.phase {
-        CastPhase::Offline => Some("Connect to Wi-Fi first"),
-        CastPhase::Searching => Some("Searching…"),
-        CastPhase::Empty => Some("No devices found"),
+    let mut page = Page::rows(rows);
+    page.status = match ui.cast.phase {
+        CastPhase::Offline => Some(
+            match ui.wifi.status {
+                WifiStatus::Connecting(_) => "Connecting to Wi-Fi…",
+                WifiStatus::GettingAddress(_) => "Getting network address…",
+                _ => "Connect to Wi-Fi first",
+            }
+            .into(),
+        ),
+        CastPhase::Searching => Some("Searching for devices…".into()),
+        CastPhase::Empty => Some("No devices found".into()),
         CastPhase::Found => None,
     };
-    rows.extend(status.map(|text| disabled(row(text, "cast_status", ""), false)));
-    Page::rows(rows)
+    page
+}
+
+impl Ui {
+    /// Discovery can insert rows above the wheel selection between a turn and Select.
+    pub fn update_cast(&mut self, m: &mut AppModel, view: CastView) {
+        if m.screen != Screen::Cast {
+            self.cast = view;
+            return;
+        }
+        let old = cast(self, m);
+        let key = old.rows.get(m.navigation.focus).map(|r| &r.key);
+        self.cast = view;
+        let page = cast(self, m);
+        m.navigation.focus = page
+            .rows
+            .iter()
+            .position(|r| r.enabled && Some(&r.key) == key)
+            .or_else(|| {
+                page.rows
+                    .iter()
+                    .position(|r| matches!(r.key.as_str(), "cast_refresh" | "wifi"))
+            })
+            .unwrap_or(0);
+    }
 }
 
 /// Where music plays (the current one checked), then the headphone jack's
