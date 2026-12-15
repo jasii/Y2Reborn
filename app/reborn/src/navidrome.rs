@@ -305,10 +305,18 @@ fn songs_of(client: &Client, play: &NavidromePlay) -> Result<NavidromePlay, Erro
     })
 }
 
+/// The server can file "the bird and the bee" under T. Order the complete
+/// index on the worker with the same key the wheel uses for letter jumps.
+fn artist_list(mut artists: Vec<NdArtist>) -> Delivered {
+    use reborn_core::sort::{sort_key, SortAs};
+    artists.sort_by_cached_key(|artist| sort_key(&artist.name, SortAs::Artist));
+    Delivered::Artists(artists)
+}
+
 /// One read of the library, as the pages show it.
 fn read(client: &Client, browse: &Browse) -> Result<Delivered, Error> {
     Ok(match browse {
-        Browse::Artists => Delivered::Artists(
+        Browse::Artists => artist_list(
             client
                 .artists()?
                 .index
