@@ -223,6 +223,7 @@ mod tests {
             kind: Kind::Chromecast,
             txt: vec![],
             raop_port: None,
+            airplay_video: None,
         };
         let found = |d: &CastDevice| receiver_address("speaker", std::slice::from_ref(d));
         assert_eq!(found(&d), None);
