@@ -45,12 +45,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.THIS_IS_REBORN == 'true' && github.repository || 'SchulzCode/Y2Reborn' }}
+          repository: ${{ env.THIS_IS_REBORN == 'true' && github.repository || format('{0}/Y2Reborn', github.repository_owner) }}
           ref: ${{ env.THIS_IS_REBORN == 'true' && github.ref || 'main' }}
           path: Y2Reborn
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.THIS_IS_REBORN == 'true' && 'SchulzCode/Y2Linux' || github.repository }}
+          repository: ${{ env.THIS_IS_REBORN == 'true' && format('{0}/Y2Linux', github.repository_owner) || github.repository }}
           ref: ${{ env.THIS_IS_REBORN == 'true' && 'main' || github.ref }}
           path: Y2Linux
 
@@ -144,13 +144,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.THIS_IS_REBORN == 'true' && github.repository || 'SchulzCode/Y2Reborn' }}
+          repository: ${{ env.THIS_IS_REBORN == 'true' && github.repository || format('{0}/Y2Reborn', github.repository_owner) }}
           ref: ${{ env.THIS_IS_REBORN == 'true' && github.ref || 'main' }}
           path: Y2Reborn
       # The whole history: record-compat.py compares with the last `release:` commit.
       - uses: actions/checkout@v4
         with:
-          repository: ${{ env.THIS_IS_REBORN == 'true' && 'SchulzCode/Y2Linux' || github.repository }}
+          repository: ${{ env.THIS_IS_REBORN == 'true' && format('{0}/Y2Linux', github.repository_owner) || github.repository }}
           ref: ${{ env.THIS_IS_REBORN == 'true' && 'main' || github.ref }}
           path: Y2Linux
           fetch-depth: 0

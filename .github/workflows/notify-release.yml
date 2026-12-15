@@ -1,0 +1,22 @@
+# After CI passes on a push to main, asks Y2Linux to release (its auto-release.yml decides whether
+# there is anything new). Needs the secret RELEASE_TOKEN, as described there.
+name: Notify release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'jasii/Y2Reborn' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: gh workflow run auto-release.yml --repo jasii/Y2Linux --ref main
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
