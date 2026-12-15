@@ -21,10 +21,15 @@ Typing a password on the wheel is slow, so Reborn reads a small file instead. Ma
   time.
 - `user` and `password` are your Audiobookshelf account.
 
-Reborn signs in when it sees the file (it waits for Wi-Fi if needed), keeps a sign-in token on the
-player, and then deletes the file. The password is not stored. If the sign-in fails, the file stays
-where it is and the Audiobookshelf page tells you why ("Wrong user name or password.", "Couldn't
-reach ...").
+Reborn waits quietly for Wi-Fi, signs in, saves a token and deletes the imported file.
+A failed import leaves the file in place, including its password. Check Settings → Library →
+Audiobookshelf for the import result. An existing account keeps working with its saved token.
+
+If the server rejects the password, Reborn remembers the file path, size and modification
+time to avoid repeating the same login at every boot. Correct the file and change its
+modification time, or save credentials again in Web Setup to retry immediately. Remove an
+obsolete setup file from the top folder of Internal Storage or the SD card if you no longer
+need it.
 
 You can also sign in with the on-screen keyboard: Settings, Library, Audiobookshelf.
 
@@ -50,10 +55,14 @@ Listening, and add it to a playlist or collection.
 
 ## Streaming and downloading
 
-Streaming starts a play session on the server and plays the book file by file, with the next file
-fetched ahead. Wi-Fi stays on while a book streams. Without Wi-Fi a streamed book says "Connect to
-Wi-Fi to stream". Chapters, speed, the sleep timer and smart rewind work the same as for any
-audiobook on the player.
+Streaming starts a play session on the server. To resume a book or open a container such as M4B,
+the player requests just the parts of the file it needs. This requires HTTP byte ranges through
+any proxy between the player and your server. When a large file comes back in full instead,
+the player prompts you to download the book. The next file can load ahead once the current one
+is available locally. Wi-Fi stays on during streaming.
+
+In Now Playing, press Select and choose Go to Book or Go to Podcast to return to Audiobookshelf.
+Chapters, speed, the sleep timer and smart rewind work as they do for local books.
 
 A download saves the book's files to the player, so it plays with Wi-Fi off. Books go to
 `Audiobooks/<Author>/<Title>/` and podcast episodes to `Podcasts/<Podcast>/`, on Internal Storage or
@@ -110,8 +119,8 @@ Settings, Library, Audiobookshelf:
 
 ## Limits
 
-- You can only seek inside a streamed file once it has been fully fetched; downloaded books seek
-  freely.
+- You can seek within a verified range stream or a downloaded file. A plain sequential stream
+  started at the beginning must finish caching before you can scrub through it.
 - No sign-in through single sign-on (OIDC).
 - Server 2.26 or newer only.
 - No ebooks, PDF reading or read-along; this is for listening.

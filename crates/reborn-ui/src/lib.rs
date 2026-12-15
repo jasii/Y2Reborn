@@ -417,6 +417,7 @@ pub struct AudiobookshelfView {
     pub auto_podcasts: bool,
     /// When a book ends, the next one plays.
     pub smart_continue: bool,
+    pub collapse_series: bool,
     /// The outcome of the last Test Connection or sign-in, or why it could not run.
     pub status: Option<String>,
     /// A sign-in or connection test is running.

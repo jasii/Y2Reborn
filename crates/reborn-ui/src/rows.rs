@@ -35,7 +35,15 @@ impl Ui {
         // A book: its chapters; shuffle and repeat do not apply to it.
         if let Some((book, _)) = m.book_part() {
             let mut rows = playing_book_rows(m, book);
-            rows.extend(Self::abs_playing_bookmark_row(m));
+            if let Some(id) = reborn_core::audiobookshelf_play::item_of_key(&book.key) {
+                let label = if reborn_core::audiobookshelf_episode::is_episode(id) {
+                    "Go to Podcast"
+                } else {
+                    "Go to Book"
+                };
+                rows.push(Item::new(label, "abs_go_book"));
+                rows.push(Item::new("Add Bookmark", "abs_add_bookmark"));
+            }
             return rows;
         }
         // The song after this one, named where Up Next opens.

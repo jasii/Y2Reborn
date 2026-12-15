@@ -110,6 +110,7 @@ pub fn library() -> AbsBrowse {
     put(AbsRead::Shelf("recently-added".into()), shelf(&[5, 1, 2]));
     put(
         AbsRead::Books {
+            collapse_series: false,
             sort: AbsSort::Title,
             offset: 0,
         },
@@ -286,6 +287,7 @@ pub fn cases(
 ) -> Vec<(&'static str, AppModel, Setup)> {
     let list = |read: &AbsRead, name: &str| named(&read.key(), name);
     let by_title = AbsRead::Books {
+        collapse_series: false,
         sort: AbsSort::Title,
         offset: 0,
     };
