@@ -99,6 +99,8 @@ pub enum Request {
     Play,
     Pause,
     Seek(u64),
+    /// Relative to the receiver clock or the most recent pending seek.
+    SkipSeconds(i32),
     /// 0.0 to 1.0.
     Volume(f32),
     /// Playback speed (1.0 normal). Best effort: a receiver may ignore it.
@@ -158,6 +160,11 @@ pub enum Event {
     /// The receiver finished its last song.
     Ended {
         entry: u64,
+    },
+    /// Reloading after an audio seek failed. Keep the requested position for Play.
+    SeekFailed {
+        entry: u64,
+        position_ms: u64,
     },
     /// The receiver cannot play this song.
     Failed {
@@ -365,6 +372,7 @@ impl Worker {
             Request::Play => session.play(),
             Request::Pause => session.pause(),
             Request::Seek(ms) => session.seek(ms),
+            Request::SkipSeconds(delta) => session.skip_seconds(delta),
             Request::SeekMode { entry, mode } => {
                 session.set_seek_mode(entry, mode);
                 Ok(())

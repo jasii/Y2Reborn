@@ -4,6 +4,7 @@
 //! The session is a state machine with no thread of its own: [`Session::step`] reads one
 //! message (or times out), keeps the heartbeat, and returns what the player should hear.
 mod recovery;
+mod seeking;
 use super::connection::Connection;
 use super::messages::{self as msg, MediaStatus};
 use super::proto::{CastMessage, Payload};
@@ -136,6 +137,8 @@ pub struct Session {
     ended: bool,
     want_playing: Option<bool>,
     want_seek: Option<u64>,
+    pending_seek: Option<seeking::PendingSeek>,
+    seek_reload: Option<u64>,
 }
 
 impl Session {
@@ -180,6 +183,8 @@ impl Session {
             ended: false,
             want_playing: None,
             want_seek: None,
+            pending_seek: None,
+            seek_reload: None,
         };
         session.send(msg::NS_CONNECTION, msg::RECEIVER, msg::connect())?;
         let request = session.next_request();
@@ -237,6 +242,8 @@ impl Session {
         self.current_item = None;
         self.want_playing = None;
         self.want_seek = None;
+        self.pending_seek = None;
+        self.seek_reload = None;
         self.idle_since = None;
         self.ended = false;
         self.load_sent = None;
@@ -292,6 +299,15 @@ impl Session {
         let request = self.next_request();
         let payload = if load.current.media.live {
             msg::load(request, &app.session, &load.current.media, 0, load.autoplay)
+        } else if self.single_video() {
+            // A resume point is a position in the full movie, not a queue item's start boundary.
+            msg::load(
+                request,
+                &app.session,
+                &load.current.media,
+                load.start_ms,
+                load.autoplay,
+            )
         } else {
             let (media, start_ms, base_ms) = self.start_of(&load.current, load.start_ms);
             self.offset = (base_ms > 0).then_some((load.current.entry, base_ms));
@@ -442,6 +458,9 @@ impl Session {
     }
 
     fn transport(&mut self, kind: &str, playing: bool) -> Result<(), Loss> {
+        if let Some(seek) = &mut self.pending_seek {
+            seek.autoplay = playing;
+        }
         self.want_playing = Some(playing);
         let Some(media_session) = self.media_session else {
             return Ok(());
@@ -491,21 +510,21 @@ impl Session {
                 let playing = self
                     .seen
                     .is_none_or(|seen| seen.state != PlayerState::Paused);
-                return self.load(Load {
-                    current,
-                    next: self.queue.get(1).cloned(),
-                    start_ms: to_ms,
-                    autoplay: playing,
-                });
+                return self.reload_seek(current, to_ms, playing);
             }
             Seek::Offset => {}
         }
+        let to_ms = self.limit_video_seek(to_ms);
         self.want_seek = Some(to_ms);
+        if self.pending_seek.is_some() {
+            return Ok(());
+        }
         let Some(media_session) = self.media_session else {
             return Ok(());
         };
         let request = self.next_request();
         self.want_seek = None;
+        self.track_pending_seek(request, to_ms);
         if let Some(seen) = &mut self.seen {
             *seen = Seen {
                 position_ms: to_ms,
@@ -556,6 +575,7 @@ impl Session {
     }
 
     fn timers(&mut self, now: Instant, events: &mut Vec<Event>) -> Result<(), Loss> {
+        self.expire_pending_seek(now)?;
         if now.saturating_duration_since(self.last_ping) >= self.timing.ping_every {
             self.missed = if self.heard { 0 } else { self.missed + 1 };
             if self.missed >= self.timing.missed_limit {
@@ -594,12 +614,7 @@ impl Session {
         {
             self.load_in_flight = false;
             self.load_sent = None;
-            if let Some(item) = self.queue.front() {
-                events.push(Event::Failed {
-                    entry: item.entry,
-                    message: "The receiver didn't load the song".into(),
-                });
-            }
+            self.media_failed(events, "The receiver didn't load the media".into());
         }
         if self.queue_edit.as_ref().is_some_and(|edit| {
             now.saturating_duration_since(edit.sent) >= self.timing.load_timeout
@@ -725,24 +740,26 @@ impl Session {
                 }
                 Ok(())
             }
+            "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "LOAD_FAILED" | "ERROR"
+                if self
+                    .pending_seek
+                    .is_some_and(|seek| seek.request == header.request_id) =>
+            {
+                self.retry_pending_seek()
+            }
             "ITEM_IDS" => self.item_ids_reply(header.request_id, text),
-            "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST"
+            "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" | "ERROR"
                 if header.request_id == self.load_request && self.load_in_flight =>
             {
                 self.load_in_flight = false;
-                if let Some(item) = self.queue.front() {
-                    let mut why = header.kind.clone();
-                    if let Some(reason) = &header.reason {
-                        why = format!("{why}: {reason}");
-                    }
-                    if let Some(code) = header.detailed_error_code {
-                        why = format!("{why} (code {code})");
-                    }
-                    events.push(Event::Failed {
-                        entry: item.entry,
-                        message: why,
-                    });
+                let mut why = header.kind.clone();
+                if let Some(reason) = &header.reason {
+                    why = format!("{why}: {reason}");
                 }
+                if let Some(code) = header.detailed_error_code {
+                    why = format!("{why} (code {code})");
+                }
+                self.media_failed(events, why);
                 Ok(())
             }
             _ => Ok(()),
@@ -778,6 +795,12 @@ impl Session {
         } else if !self.load_in_flight {
             return Ok(());
         }
+        if self
+            .pending_seek
+            .is_some_and(|seek| request_id != 0 && request_id < seek.request)
+        {
+            return Ok(());
+        }
         let state = match status.player_state.as_str() {
             "PLAYING" => PlayerState::Playing,
             "PAUSED" => PlayerState::Paused,
@@ -786,6 +809,10 @@ impl Session {
         };
         let reason = status.idle_reason.as_deref().unwrap_or("");
         if state == PlayerState::Idle {
+            if self.pending_seek.is_some() && reason == "ERROR" {
+                return self.retry_pending_seek();
+            }
+            self.pending_seek = None;
             return self.idle(&status, request_id, reason, events);
         }
         // While a LOAD is out, a status of the media before it is not its answer: it changes
@@ -802,13 +829,21 @@ impl Session {
         let Some(entry) = self.entry_of(&status, events) else {
             return Ok(());
         };
+        if self.awaiting_pending_seek(&status, state, request_id) {
+            return Ok(());
+        }
+        if state != PlayerState::Buffering {
+            self.seek_reload = None;
+        }
         let base_ms = self
             .offset
             .filter(|(offset_entry, _)| *offset_entry == entry)
             .map_or(0, |(_, base)| base);
-        let position_ms = status.current_time.map_or(0, |seconds| {
-            base_ms.saturating_add((seconds.max(0.0) * 1000.0) as u64)
-        });
+        let position_ms = match status.current_time {
+            Some(seconds) => base_ms.saturating_add((seconds.max(0.0) * 1000.0) as u64),
+            None if self.single_video() || self.seek_reload.is_some() => self.position_ms(),
+            None => 0,
+        };
         let live = self.queue.front().is_some_and(is_live);
         let position_ms = if live { 0 } else { position_ms };
         self.seen = Some(Seen {
@@ -878,6 +913,9 @@ impl Session {
             self.current_item = Some(id);
         }
         if index > 0 {
+            self.pending_seek = None;
+            self.want_seek = None;
+            self.seek_reload = None;
             self.queue.drain(..index);
             events.push(Event::Advanced { entry });
         }
@@ -913,12 +951,7 @@ impl Session {
                     self.load_in_flight = false;
                     self.load_sent = None;
                 }
-                if let Some(item) = self.queue.front() {
-                    events.push(Event::Failed {
-                        entry: item.entry,
-                        message: "The receiver couldn't play this".into(),
-                    });
-                }
+                self.media_failed(events, "The receiver couldn't play this".into());
                 Ok(())
             }
             "INTERRUPTED" if !self.load_in_flight => Err(Loss::TakenOver),
