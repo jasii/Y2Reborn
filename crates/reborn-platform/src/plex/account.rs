@@ -52,7 +52,12 @@ fn call(curl: &str, method: &str, url: &str, token: Option<&str>) -> Result<Vec<
     if let Some(token) = token {
         headers.push(format!("X-Plex-Token: {token}"));
     }
-    let (http, body) = curl_exchange::request(
+    let exchange = if method == "GET" {
+        curl_exchange::check
+    } else {
+        curl_exchange::request
+    };
+    let (http, body) = exchange(
         curl,
         method,
         url,
@@ -291,6 +296,7 @@ pub fn credentials_for(
         account_token: account_token.to_owned(),
         user_token: String::new(),
         connections: server.connections.clone(),
+        selected_servers: Vec::new(),
         server_name: server.name.clone(),
         user_uuid: user.map(|u| u.uuid.clone()).unwrap_or_default(),
         user_title: user.map(|u| u.title.clone()).unwrap_or_default(),
@@ -335,6 +341,7 @@ pub fn switch_user(
     let mut next = sign_in_as(curl, &account, &creds.machine_id, &user, pin)?;
     // The typed addresses and headers belong to the server, not to the user signed in on it.
     next.net = creds.net.clone();
+    next.selected_servers = creds.selected_servers.clone();
     if next.connections.is_empty() {
         next.url = trim_slash(&creds.url);
         next.alt_url = creds.alt_url.clone();

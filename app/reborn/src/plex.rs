@@ -424,6 +424,7 @@ impl Runtime {
 
     /// Web Setup saved a Plex sign-in or user switch.
     pub(crate) fn plex_signed_in_from_web(&mut self) {
+        self.cancel_service_import(reborn_core::NetService::Plex);
         self.plex_use_credentials(plex::load_credentials(&self.root));
         if self.plex.client.is_some() {
             self.ui.flash("Signed in to Plex");
@@ -490,23 +491,13 @@ impl Runtime {
     }
 
     pub(crate) fn plex_import(&mut self, root: &Path) {
-        match plex::import_if_present(root, &self.root, "curl") {
-            Ok(Some(creds)) => {
-                self.plex_use_credentials(Some(creds));
-                self.ui.flash("Signed in to Plex");
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.ui
-                    .flash(format!("Plex sign-in failed: {}", redact(&e.to_string())));
-                self.dirty.mark_render();
-            }
-        }
+        self.queue_service_import(reborn_core::NetService::Plex, plex::find_import_file(root));
     }
 
     pub(crate) fn plex_request(&mut self, req: PlexRequest) -> Result<(), String> {
         match req {
             PlexRequest::Forget => {
+                self.cancel_service_import(reborn_core::NetService::Plex);
                 plex::delete_credentials(&self.root);
                 self.plex_use_credentials(None);
                 return Ok(());
@@ -658,7 +649,13 @@ impl Runtime {
 
     /// The Servers list arrived: kept for opening, shown as rows.
     fn plex_servers(&mut self, res: Result<Vec<account::Server>, String>) {
-        let rows = res.map(|list| {
+        let rows = res.map(|mut list| {
+            // The list comes from the active profile. A saved selection never grants access.
+            if let Some(creds) = &self.plex.creds {
+                if !creds.selected_servers.is_empty() {
+                    list.retain(|s| creds.selected_servers.contains(&s.machine_id));
+                }
+            }
             let rows = list
                 .iter()
                 .map(|s| MediaItem {

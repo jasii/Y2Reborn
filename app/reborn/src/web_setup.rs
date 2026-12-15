@@ -13,6 +13,9 @@ pub(crate) struct WebSetup {
     server: Option<Server>,
     /// Last Wi-Fi snapshot handed to the server, to push only on change.
     last_wifi: Option<WifiSnapshot>,
+    ssh_key: bool,
+    pub(crate) abs_pending: Option<String>,
+    pub(crate) abs_import: Option<(String, bool)>,
 }
 
 fn wifi_snapshot(s: &wifi::Status) -> WifiSnapshot {
@@ -68,12 +71,13 @@ impl Runtime {
         ServiceStatus {
             navidrome: self.ui.navidrome.signed_in,
             audiobookshelf: self.ui.audiobookshelf.signed_in,
+            abs_import: self.web_setup.abs_import.clone(),
             subwave: !self.ui.radio.subwave_stations.is_empty(),
             jellyfin: self.ui.jf.signed_in,
             plex: self.ui.plex.signed_in,
             immich: self.ui.immich.signed_in,
             lastfm: self.ui.lastfm.user.is_some(),
-            ssh_key: reborn_platform::wifi_ssh::has_public_keys(),
+            ssh_key: self.web_setup.ssh_key,
         }
     }
 
@@ -83,6 +87,7 @@ impl Runtime {
         }
         let state_root = self.root.clone();
         let import_root = self.model.settings.music_directory.clone();
+        self.web_setup.ssh_key = reborn_platform::wifi_ssh::has_public_keys();
         let status = self.web_setup_status();
         match Server::start(state_root, import_root, DEFAULT_PORT, status) {
             Ok(server) => {
@@ -166,6 +171,10 @@ impl Runtime {
             }
         }
         if events.is_empty() {
+            // Imports finish on workers, often long after the original save event.
+            if let Some(server) = &self.web_setup.server {
+                server.update_status(self.web_setup_status());
+            }
             return;
         }
         let import_root = self.model.settings.music_directory.clone();
@@ -193,11 +202,14 @@ impl Runtime {
                     self.ui.web_setup.saved += 1;
                     self.web_setup_net_saved(svc);
                 }
-                WebSetupEvent::Saved(svc) => {
+                WebSetupEvent::Saved(svc, id) => {
                     self.ui.web_setup.saved += 1;
                     match svc {
                         Service::Navidrome => self.navidrome_import(),
-                        Service::Audiobookshelf => self.audiobookshelf_import(),
+                        Service::Audiobookshelf => {
+                            self.web_setup.abs_pending = Some(id);
+                            self.audiobookshelf_import();
+                        }
                         Service::SubWave => self.subwave_import(),
                         Service::Jellyfin => self.jellyfin_import(&import_root),
                         Service::Plex => self.plex_import(&import_root),
@@ -238,6 +250,7 @@ impl Runtime {
             }
         }
         self.refresh_net_views();
+        self.web_setup.ssh_key = reborn_platform::wifi_ssh::has_public_keys();
         let next_status = self.web_setup_status();
         if let Some(server) = &self.web_setup.server {
             server.update_status(next_status);

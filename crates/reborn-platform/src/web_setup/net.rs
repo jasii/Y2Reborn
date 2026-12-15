@@ -4,6 +4,8 @@
 //! Saved header values are secrets: the page gets the names only, and an edit that leaves a
 //! value empty keeps the saved one.
 
+mod check;
+
 use super::{json_error, Request, Service, Shared, WebSetupEvent};
 use crate::endpoints::{self, Endpoints, Local};
 use crate::net_state::{self, HeaderEdit};
@@ -111,6 +113,9 @@ pub(super) fn route(
     if req.method != "POST" {
         return None;
     }
+    if let Some(name) = req.path.strip_prefix("/check/") {
+        return Some(check::route(name, req, shared, now));
+    }
     let (saving, name) = match (
         req.path.strip_prefix("/net/"),
         req.path.strip_prefix("/test/"),
@@ -174,12 +179,28 @@ fn save(
 }
 
 fn test(shared: &Shared, name: &str, ep: &Endpoints, now: Instant) -> (u16, String) {
-    {
-        let mut last = shared.last_test.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| now.duration_since(t) < TEST_GAP) {
-            return json_error(429, "Wait a moment before testing again");
+    if let Some(error) = limit(shared, now) {
+        return error;
+    }
+    // Only use the saved token with the saved server. An edited address gets a
+    // public identity check until explicitly saved.
+    if name == "plex" {
+        if let Some(creds) = crate::plex::load_credentials(&shared.state_root) {
+            if !creds.machine_id.is_empty() && creds.endpoints() == *ep {
+                let reply = match crate::plex::probe(&creds, shared.curl()) {
+                    Some((address, reach)) => json!({
+                        "ok": true, "address": address, "route": reach.label(),
+                        "kind": ep.kind(&address).map(endpoints::Kind::as_str),
+                    }),
+                    None => json!({
+                        "ok": false,
+                        "error":
+                            "No address verified this Plex server. Check its address and token."
+                    }),
+                };
+                return (200, reply.to_string());
+            }
         }
-        *last = Some(now);
     }
     let ssid = crate::wifi::current_ssid();
     let res = net_state::probe_endpoints(shared.curl(), name, ep, ssid.as_deref());
@@ -199,6 +220,15 @@ fn test(shared: &Shared, name: &str, ep: &Endpoints, now: Instant) -> (u16, Stri
         })
     };
     (200, reply.to_string())
+}
+
+fn limit(shared: &Shared, now: Instant) -> Option<(u16, String)> {
+    let mut last = shared.last_test.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| now.duration_since(t) < TEST_GAP) {
+        return Some(json_error(429, "Wait a moment before testing again"));
+    }
+    *last = Some(now);
+    None
 }
 
 #[cfg(test)]
