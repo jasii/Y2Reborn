@@ -20,6 +20,7 @@ fn page(offset: u32, id: &str, more: bool) -> Delivered {
         offset,
         more,
         albums: vec![NdAlbum {
+            artist_id: None,
             id: id.into(),
             title: id.into(),
             artist: "Group".into(),

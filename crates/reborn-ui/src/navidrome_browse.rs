@@ -24,6 +24,8 @@ pub struct NdArtist {
     pub id: String,
     pub name: String,
     pub albums: u32,
+    #[serde(default)]
+    pub cover: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub struct NdAlbum {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
     pub year: Option<i32>,
     pub songs: u32,
     pub cover: Option<String>,
@@ -105,6 +109,7 @@ pub enum Load<T> {
 /// One of the album lists: the batches so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NdAlbumList {
+    by_artist: HashMap<String, usize>,
     pub albums: Vec<NdAlbum>,
     /// The first batch has arrived.
     pub loaded: bool,
@@ -346,6 +351,7 @@ impl NdBrowse {
                 let list = self.lists.entry(kind).or_default();
                 if offset == 0 {
                     list.albums.clear();
+                    list.by_artist.clear();
                 }
                 list.next = offset + albums.len() as u32;
                 // A refreshed prefix can span many pages. Avoid scanning the
@@ -355,6 +361,13 @@ impl NdBrowse {
                 let start = list.albums.len();
                 list.albums
                     .extend(albums.into_iter().filter(|a| seen.insert(a.id.clone())));
+                for (i, album) in list.albums.iter().enumerate().skip(start) {
+                    if let Some(id) = album.artist_id.as_ref().filter(|id| !id.is_empty()) {
+                        if album.cover.as_ref().is_some_and(|c| !c.is_empty()) {
+                            list.by_artist.entry(id.clone()).or_insert(i);
+                        }
+                    }
+                }
                 if kind == AlbumKind::AlphabeticalByName {
                     self.album_index.extend(
                         start,
@@ -427,6 +440,26 @@ impl NdBrowse {
             .chain(in_search)
             .flatten()
             .find(|a| a.id == id)
+    }
+
+    /// Resolve visible rows by index. Never scan the full library for each tile.
+    pub(crate) fn artist_cover(&self, artist: &NdArtist) -> Option<&str> {
+        if let Some(Load::Ready(albums)) = self.artist_albums(&artist.id) {
+            if let Some(id) = albums
+                .first()
+                .and_then(|a| a.cover.as_deref())
+                .filter(|c| !c.is_empty())
+            {
+                return Some(id);
+            }
+        }
+        AlbumKind::ALL.iter().find_map(|kind| {
+            let list = self.lists.get(kind)?;
+            list.albums
+                .get(*list.by_artist.get(&artist.id)?)?
+                .cover
+                .as_deref()
+        })
     }
 
     pub fn find_artist(&self, id: &str) -> Option<&NdArtist> {
