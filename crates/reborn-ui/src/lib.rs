@@ -417,6 +417,7 @@ pub struct AudiobookshelfView {
     pub auto_podcasts: bool,
     /// When a book ends, the next one plays.
     pub smart_continue: bool,
+    pub collapse_series: bool,
     /// The outcome of the last Test Connection or sign-in, or why it could not run.
     pub status: Option<String>,
     /// A sign-in or connection test is running.
@@ -726,6 +727,8 @@ pub struct Ui {
     pub audiobookshelf: AudiobookshelfView,
     /// The Cast page's receivers.
     pub cast: CastView,
+    /// Receiver reserved for the next audio load while video owns the transport.
+    pub video_output: Option<reborn_core::CastDevice>,
     /// What the Navidrome library pages show.
     pub nd: navidrome_browse::NdBrowse,
     /// What the Audiobookshelf library pages show.

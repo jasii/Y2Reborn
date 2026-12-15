@@ -143,18 +143,35 @@ impl Saved {
     }
 
     /// The address the stream is fetched from, with the password: on the address to try first.
-    fn play_url(&self) -> String {
-        format!(
-            "{}/stream.{}?auth={}",
-            self.net().first(),
-            self.format.extension(),
-            encode(&self.password)
-        )
+    pub(crate) fn play_url(&self) -> String {
+        let url = format!("{}/stream.{}", self.net().first(), self.format.extension());
+        if self.password.is_empty() {
+            url
+        } else {
+            format!("{url}?auth={}", encode(&self.password))
+        }
     }
 
-    /// What the station's own feed answers to (on the primary address).
+    /// Relay only audio to a cast receiver. Keep the stream password and headers on stdin.
+    pub(crate) fn open_relay(&self) -> io::Result<std::process::Child> {
+        use crate::subsonic;
+        let config = subsonic::url_config(&self.play_url(), &self.net().headers());
+        let mut command = subsonic::curl_command_no_redirects(&subsonic::curl());
+        command
+            .args(["--fail", "--speed-limit", "1", "--speed-time", "15"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        subsonic::spawn_with_config(&mut command, &config)
+    }
+
+    /// A private station needs the player to relay the stream to the receiver.
+    pub fn needs_relay(&self) -> bool {
+        !self.password.is_empty() || !self.net.headers.is_empty()
+    }
+
+    /// What the station's own feed answers to on the selected address.
     pub fn api_url(&self) -> String {
-        format!("{}/api/now-playing", self.url)
+        format!("{}/api/now-playing", self.net().first())
     }
 
     /// The cover of the song with this id (a public address: no password), on the address
@@ -288,8 +305,8 @@ impl State {
     /// display name.
     pub fn add_manual(&mut self, name: &str, url: &str, password: &str) -> Result<String, String> {
         let url = check_address(url)?;
-        if password.is_empty() || password.len() > PASSWORD_MAX {
-            return Err("the password can't be empty".into());
+        if password.len() > PASSWORD_MAX {
+            return Err("the password is too long".into());
         }
         if password.chars().any(char::is_control) {
             return Err("the password has characters that can't be used".into());
@@ -349,8 +366,11 @@ pub fn headers_for(url: &str) -> Vec<String> {
         .filter(|station| !station.net.headers.is_empty())
         .find(|station| {
             station.net().all().iter().any(|base| {
-                url.strip_prefix(base.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+                url.strip_prefix(base.as_str()).is_some_and(|rest| {
+                    let path = rest.split('?').next().unwrap_or_default();
+                    path == format!("/stream.{}", station.format.extension())
+                        || path.starts_with("/api/cover/")
+                })
             })
         })
         .map(|station| station.net().headers())
@@ -376,6 +396,7 @@ fn encode(text: &str) -> String {
 #[derive(Deserialize)]
 struct ImportFile {
     url: String,
+    #[serde(default)]
     password: String,
     name: Option<String>,
     format: Option<String>,
@@ -461,8 +482,8 @@ fn read_import(path: &Path) -> Result<Saved, String> {
     if url.is_empty() {
         return Err(ADDRESS_RULE.into());
     }
-    if file.password.is_empty() || file.password.len() > PASSWORD_MAX {
-        return Err("the password can't be empty".into());
+    if file.password.len() > PASSWORD_MAX {
+        return Err("the password is too long".into());
     }
     if file.password.chars().any(char::is_control) {
         return Err("the password has characters that can't be used".into());
@@ -729,7 +750,10 @@ pub fn parse_feed(station: &Saved, body: &[u8]) -> Result<Option<OnAir>, String>
 
 /// Ask the station's feed what is on.
 pub fn now_playing(station: &Saved) -> Result<Option<OnAir>, String> {
-    parse_feed(station, &radio::fetch(&station.api_url())?)
+    parse_feed(
+        station,
+        &radio::fetch_with_headers(&station.api_url(), &station.net().headers())?,
+    )
 }
 
 #[cfg(test)]
@@ -866,6 +890,19 @@ mod tests {
     }
 
     #[test]
+    fn public_stations_need_no_password_in_the_file_or_on_the_player() {
+        let root = scratch("public");
+        let path = root.join(IMPORT_FILE);
+        fs::write(&path, r#"{"url":"https://x.example"}"#).unwrap();
+        let station = read_import(&path).unwrap();
+        assert_eq!(station.play_url(), "https://x.example/stream.mp3");
+        assert!(!station.needs_relay());
+        let mut state = State::default();
+        state.add_manual("", "https://x.example", "").unwrap();
+        assert_eq!(state.stations[0].play_url(), station.play_url());
+    }
+
+    #[test]
     fn a_bad_file_stays_and_changes_nothing() {
         let root = scratch("bad");
         let state_path = root.join("state/subwave.json");
@@ -874,7 +911,6 @@ mod tests {
             r#"{"url":"ftp://x","password":"a"}"#,
             r#"{"url":"https://u:p@x.example","password":"a"}"#,
             r#"{"url":"https://x.example/?auth=a","password":"a"}"#,
-            r#"{"url":"https://x.example","password":""}"#,
             r#"{"url":"https://x.example","password":"a","format":"wav"}"#,
         ] {
             let file = root.join(IMPORT_FILE);

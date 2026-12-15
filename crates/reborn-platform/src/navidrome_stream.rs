@@ -101,6 +101,7 @@ pub fn setup() -> Option<Setup> {
 /// The part of a queue entry the cache needs: the server's id and the original's extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Song {
+    pub cover_art: Option<String>,
     pub id: String,
     pub suffix: String,
 }
@@ -109,6 +110,7 @@ impl Song {
     /// `None` for anything but a Navidrome song.
     pub fn of(track: &Track) -> Option<Song> {
         track.is_navidrome().then(|| Song {
+            cover_art: track.navidrome_cover.clone(),
             id: track.path.to_string_lossy().into_owned(),
             suffix: track.codec.clone(),
         })
@@ -122,7 +124,14 @@ pub(crate) fn file_stem(id: &str) -> String {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if plain {
+    // Hex doubles the length. Leave room for a cover hash, extension and .part
+    // under the filesystem's 255-byte component limit, including long book URLs.
+    if id.len() > 100 {
+        format!(
+            "long_{}",
+            crate::lastfm::hex(&crate::lastfm::md5(id.as_bytes()))
+        )
+    } else if plain {
         id.to_owned()
     } else {
         let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
@@ -174,8 +183,17 @@ impl Setup {
 
     /// Where the complete song is (or will be) in the cache.
     pub fn cache_path(&self, song: &Song) -> PathBuf {
-        self.cache_dir
-            .join(format!("{}.{}", file_stem(&song.id), self.extension(song)))
+        let stem = file_stem(&song.id);
+        let extension = self.extension(song);
+        // Older caches keyed only by extension may contain a different bitrate or a transcode.
+        let name = match self.quality.transcode() {
+            Some((_, rate)) => format!("{stem}.{rate}.{extension}"),
+            None if matches!(extension.as_str(), "mp3" | "opus") => {
+                format!("{stem}.raw.{extension}")
+            }
+            None => format!("{stem}.{extension}"),
+        };
+        self.cache_dir.join(name)
     }
 
     /// The song is whole on the player: synced to Internal Storage, or in the cache.
@@ -191,9 +209,7 @@ impl Setup {
 
     /// The Now Playing picture of the song, once it has been fetched.
     pub fn cover_path(&self, song: &Song) -> Option<PathBuf> {
-        let path = self
-            .cache_dir
-            .join(format!("{}.cover", file_stem(&song.id)));
+        let path = self.cover_dest(song)?;
         path.is_file().then_some(path)
     }
 
@@ -212,7 +228,7 @@ impl Setup {
     fn stream_options(&self, offset: Option<u32>) -> StreamOptions {
         let (format, max_bit_rate) = match self.quality.transcode() {
             Some((format, rate)) => (Some(format.to_owned()), Some(rate)),
-            None => (None, None),
+            None => (Some("raw".to_owned()), None),
         };
         StreamOptions {
             format,
@@ -670,6 +686,10 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
     let part = part_of(&job.dest);
     let mut source: Option<fs::File> = None;
     let mut buffer = vec![0u8; 32 * 1024];
+    // The download already writes a file. Use that file as the reserve rather
+    // than allocating another buffer. This also covers Audiobookshelf pipes.
+    let started = Instant::now();
+    let mut priming = true;
     while !stop.load(Ordering::SeqCst) {
         if source.is_none() {
             source = fs::File::open(&part)
@@ -678,6 +698,17 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
         }
         // The phase before the read: what the job wrote before it said so is read below.
         let phase = job.phase();
+        if priming && phase == Phase::Running && started.elapsed() < Duration::from_millis(600) {
+            let ready = source
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .is_some_and(|m| m.len() >= 64 * 1024);
+            if !ready {
+                thread::sleep(FEED_POLL);
+                continue;
+            }
+        }
+        priming = false;
         let read = match source.as_mut() {
             Some(file) => file.read(&mut buffer).unwrap_or(0),
             None => 0,
@@ -787,7 +818,12 @@ impl Setup {
         await_network(cancelled)?;
         self.fetch_cover(song);
         let seconds = u32::try_from(position_ms / 1000).unwrap_or(u32::MAX);
-        if position_ms >= 1000 && self.quality.transcode().is_some() {
+        // When the target format matches the source, Navidrome may send the original
+        // and silently ignore timeOffset. Seek locally once that file is complete.
+        let converts = self.quality.transcode().is_some_and(|(format, _)| {
+            !song.suffix.is_empty() && !format.eq_ignore_ascii_case(&song.suffix)
+        });
+        if position_ms >= 1000 && converts {
             let lease = self.attach(song, Some(seconds));
             let stream = Stream::start(lease).map_err(|e| OpenError(e.to_string()))?;
             return Ok(Opened::Pipe {
@@ -803,17 +839,26 @@ impl Setup {
         Ok(Opened::Pipe { stream, base_ms: 0 })
     }
 
+    fn cover_dest(&self, song: &Song) -> Option<PathBuf> {
+        let art = song.cover_art.as_deref()?;
+        let hash = crate::lastfm::hex(&crate::lastfm::md5(art.as_bytes()));
+        Some(
+            self.cache_dir
+                .join(format!("{}.{hash}.cover", file_stem(&song.id))),
+        )
+    }
+
     /// Fetch the cover for Now Playing in the background; the song's own tags are used when
     /// it has no picture here.
     fn fetch_cover(&self, song: &Song) {
-        let dest = self
-            .cache_dir
-            .join(format!("{}.cover", file_stem(&song.id)));
+        let (Some(id), Some(dest)) = (&song.cover_art, self.cover_dest(song)) else {
+            return;
+        };
         if dest.exists() || part_of(&dest).exists() {
             return;
         }
         let client = self.client.clone();
-        let url = client.cover_art_url(&song.id, Some(COVER_SIZE));
+        let url = client.cover_art_url(id, Some(COVER_SIZE));
         let _ = thread::Builder::new()
             .name("navidrome-cover".into())
             .spawn(move || {

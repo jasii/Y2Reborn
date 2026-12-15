@@ -205,7 +205,7 @@ fn outcome(call: &Call, result: Result<Answer, Error>) -> Outcome {
             out.song_id = Some(song_id);
         }
         Ok(Answer::Liked(ack)) => {
-            out.like = Some(view(ack.liked || ack.ok, ack.count));
+            out.like = Some(view(ack.liked || ack.ok || ack.already_liked, ack.count));
             if ack.already_liked {
                 out.flash = Some("Already liked".into());
             }
@@ -370,6 +370,17 @@ mod tests {
         let out = outcome(&Call::Like("s1".into()), Ok(Answer::Liked(ack)));
         assert_eq!(out.like, Some(LikeView::Liked { count: 7 }));
         assert_eq!(out.flash, None);
+    }
+
+    #[test]
+    fn an_already_liked_reply_needs_no_other_flags() {
+        let ack = LikeAck {
+            already_liked: true,
+            count: 2,
+            ..Default::default()
+        };
+        let out = outcome(&Call::Like("s1".into()), Ok(Answer::Liked(ack)));
+        assert_eq!(out.like, Some(LikeView::Liked { count: 2 }));
     }
 
     #[test]

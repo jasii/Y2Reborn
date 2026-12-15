@@ -297,6 +297,7 @@ dependencies = [
  "reborn-observability",
  "reborn-platform",
  "reborn-ui",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

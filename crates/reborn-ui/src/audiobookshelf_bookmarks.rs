@@ -129,13 +129,6 @@ impl crate::audiobookshelf_browse::AbsBrowse {
 }
 
 impl Ui {
-    /// Now Playing's Add Bookmark row, for a book of the Audiobookshelf server.
-    pub(crate) fn abs_playing_bookmark_row(m: &AppModel) -> Option<Item> {
-        let (book, _) = m.book_part()?;
-        audiobookshelf_play::item_of_key(&book.key)?;
-        Some(Item::new("Add Bookmark", "abs_add_bookmark"))
-    }
-
     /// Add Bookmark: the keyboard opens with the chapter's name and the time to edit.
     pub(crate) fn abs_bookmark_now(&mut self, m: &mut AppModel) -> Effect {
         Self::close_modal(m);

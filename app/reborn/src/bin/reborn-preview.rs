@@ -49,11 +49,13 @@ fn navidrome_library() -> reborn_ui::navidrome_browse::NdBrowse {
         Delivered, NdAlbum, NdArtist, NdBrowse, NdFound, NdPlaylist, NdSong, NdSongs,
     };
     let artist = |id: &str, name: &str, albums| NdArtist {
+        cover: None,
         id: id.into(),
         name: name.into(),
         albums,
     };
     let album = |id: &str, title: &str, who: &str, year| NdAlbum {
+        artist_id: None,
         id: id.into(),
         title: title.into(),
         artist: who.into(),
@@ -2282,11 +2284,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fn nd_with_synced(ui: &mut Ui, m: &mut AppModel) {
         nd_on(ui, m);
-        ui.nd.sync.items = vec![
+        ui.nd.sync.set_items(vec![
             nd_synced_item(false, "al1", "Night Drive", "Northark", 6, true),
             nd_synced_item(false, "al3", "Low Tide", "Quiet Harbour", 9, true),
             nd_synced_item(true, "pl1", "Morning Run", "", 24, false),
-        ];
+        ]);
     }
     case!(
         "99a-navidrome-sync-progress",

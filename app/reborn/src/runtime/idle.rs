@@ -2,18 +2,42 @@
 use crate::*;
 use reborn_platform::power::AwakeReason;
 
+// A receiver can be playing while the local decoder is stopped. Keep the
+// connection through pauses and while the remote controls are changing hands.
+fn cast_needs_network(
+    ui: &Ui,
+    output: &AudioOutput,
+    audio_remote: bool,
+    video_target: bool,
+) -> bool {
+    audio_remote
+        || matches!(output, AudioOutput::AirPlay(_))
+        || video_target
+        || ui.cast_video.active
+        || ui.jf.remote.active
+        || ui.plex.remote.active
+        || ui.immich.slideshow.active
+}
+
 impl Runtime {
-    fn any_casting_active(&self) -> bool {
-        self.casting()
-            || self.ui.jf.remote.active
-            || self.ui.plex.remote.active
-            || self.ui.immich.slideshow.active
-            || self.immich.has_photo_host()
+    pub(super) fn any_casting_active(&self) -> bool {
+        cast_needs_network(
+            &self.ui,
+            &self.model.output,
+            self.casting(),
+            self.video_cast.has_target(),
+        ) || self.immich.has_photo_host()
     }
 
     /// Block Wi-Fi at runtime once the player has been dark and idle on battery
     /// long enough. The saved preference is untouched; wake restores the radio.
     pub(crate) fn wifi_idle_tick(&mut self) {
+        if self.any_casting_active() {
+            self.cast_network
+                .observe(&self.wifi_state, self.bt_state.powered);
+        } else if self.cast_network.active() {
+            self.cast_network = Default::default();
+        }
         let Some(since) = self.dark_since else {
             return;
         };
@@ -31,9 +55,7 @@ impl Runtime {
             || self.any_casting_active()
             || self.web_setup.is_running()
             || self.ui.wifi_ssh.enabled
-            || reborn_platform::wifi_ssh::ssh_connected()
-            // The receiver is on Wi-Fi for as long as the output is on it.
-            || matches!(self.model.output, AudioOutput::AirPlay(_));
+            || reborn_platform::wifi_ssh::ssh_connected();
         if streaming && self.wifi_idle_off {
             return self.wifi_idle_restore();
         }
@@ -96,7 +118,9 @@ impl Runtime {
         let in_use = matches!(self.model.output, AudioOutput::Bluetooth(_))
             || self.lost_peer.is_some()
             || state.devices.iter().any(|d| d.connected);
-        let busy = self.model.platform.busy.is_some()
+        // Wi-Fi and Bluetooth share the radio. Defer idle transitions while casting.
+        let busy = self.any_casting_active()
+            || self.model.platform.busy.is_some()
             || state.pending.is_some()
             || state.discovering
             || state.waiting.is_some();
@@ -316,7 +340,7 @@ impl Runtime {
             )
             && !self.model.library.scanning
             && !self.navidrome_syncing()
-            && !self.casting()
+            && !self.any_casting_active()
             && self.query.is_none()
             && self.pending_reconfiguration.is_none()
             && self.model.platform.busy.is_none()
@@ -412,6 +436,7 @@ impl Runtime {
                 self.pause();
                 Ok(())
             }
+            PlaybackAction::Resume if self.casting() => self.cast_play(),
             PlaybackAction::Resume => {
                 if self.resume_in_place() {
                     Ok(())
@@ -420,6 +445,13 @@ impl Runtime {
                 }
             }
             PlaybackAction::Stop => {
+                if self.casting() {
+                    self.cast_stop();
+                    self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
+                    self.cap_wired_volume();
+                    self.playback.set_volume(self.sink_volume());
+                }
+                self.seek_until = None;
                 // A start still opening its sink: without this it stays
                 // pending for good and every action answers "Audio output
                 // is still starting".
@@ -434,7 +466,11 @@ impl Runtime {
             }
             PlaybackAction::Next => self.effect(Effect::NextTrack),
             PlaybackAction::Previous => self.effect(Effect::PreviousTrack),
-            PlaybackAction::Seek(_) if self.navidrome_seek_refused() || self.abs_seek_refused() => {
+            PlaybackAction::Seek(_) if self.model.current().is_none_or(Track::is_radio) => Ok(()),
+            PlaybackAction::Seek(_)
+                if !self.casting()
+                    && (self.navidrome_seek_refused() || self.abs_seek_refused()) =>
+            {
                 Ok(())
             }
             PlaybackAction::Seek(ms) => {
@@ -445,7 +481,14 @@ impl Runtime {
                         .unwrap_or(0),
                 );
                 self.dirty.mark_both();
-                if self.model.playback == PlaybackState::Playing {
+                self.seek_until = None;
+                if self.casting() {
+                    self.cast_seek();
+                    Ok(())
+                } else if matches!(
+                    self.model.playback,
+                    PlaybackState::Playing | PlaybackState::Buffering
+                ) {
                     self.load()
                 } else {
                     self.release_hold();
@@ -454,6 +497,11 @@ impl Runtime {
             }
             PlaybackAction::Wired => self.switch(AudioOutput::Wired),
             PlaybackAction::Bluetooth(s) => self.switch(AudioOutput::Bluetooth(s)),
+            PlaybackAction::Volume(v) if self.casting() => {
+                let delta = v.min(100) as i8 - self.model.settings.volume.min(100) as i8;
+                self.cast_volume(delta);
+                Ok(())
+            }
             PlaybackAction::Volume(v) => {
                 // No one to ask here: never above the agreed wired level.
                 let limit = if self.wired_sink() {
@@ -468,5 +516,50 @@ impl Runtime {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reborn_core::platform::{
+        automatic_sleep_due, bluetooth_idle_power_down, wifi_idle_power_down,
+        BLUETOOTH_IDLE_OFF_SECS, WIFI_IDLE_OFF_SECS,
+    };
+
+    #[test]
+    fn a_video_target_alone_blocks_all_three_dark_timers() {
+        let ui = Ui::default();
+        for connected in [true, false] {
+            let active = cast_needs_network(&ui, &AudioOutput::Wired, false, connected);
+            assert_eq!(
+                automatic_sleep_due(true, Some(60), 60, None, false, active),
+                !connected
+            );
+            assert_eq!(
+                wifi_idle_power_down(WIFI_IDLE_OFF_SECS, true, active, true, false),
+                !connected
+            );
+            assert_eq!(
+                bluetooth_idle_power_down(BLUETOOTH_IDLE_OFF_SECS, true, false, true, active),
+                !connected
+            );
+        }
+    }
+
+    #[test]
+    fn remote_playback_keeps_the_network_until_disconnect() {
+        let mut ui = Ui::default();
+        let wired = AudioOutput::Wired;
+        assert!(cast_needs_network(&ui, &wired, true, false));
+        assert!(cast_needs_network(&ui, &wired, false, true));
+        let airplay = AudioOutput::AirPlay("receiver".into());
+        assert!(cast_needs_network(&ui, &airplay, false, false));
+
+        ui.cast_video.active = true;
+        ui.cast_video.paused = true;
+        assert!(cast_needs_network(&ui, &wired, false, false));
+        ui.cast_video.active = false;
+        assert!(!cast_needs_network(&ui, &wired, false, false));
     }
 }

@@ -349,6 +349,8 @@ fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         series_part: r.get(22)?,
         book: false,
         own_album_artist: None,
+        navidrome_cover: None,
+        navidrome_links: None,
     };
     track.book = reborn_core::books::is_book(&track);
     Ok(track)
@@ -1751,6 +1753,8 @@ impl ScanBatch<'_> {
                     // Not stored: `from_row` derives it when the catalog loads.
                     book: false,
                     own_album_artist: None,
+                    navidrome_cover: None,
+                    navidrome_links: None,
                 }
             }
             Err(e) => {

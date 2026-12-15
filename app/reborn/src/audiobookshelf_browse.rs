@@ -2,7 +2,7 @@
 //! for them, the covers it fetches and the record building that turns the server's answers
 //! into what the pages show.
 //!
-//! One thread runs the calls one after another so the screen never waits for the network. Each
+//! The browse worker serializes calls, with a separate queue for cover downloads. Each
 //! call is named by a [`Key`]; an answer to an older call than the newest about the same thing
 //! is dropped. Every answer carries the account's tokens as the call left them (a refresh
 //! changes them) and the tick saves any change.
@@ -22,6 +22,9 @@ use reborn_ui::audiobookshelf_browse::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+#[path = "audiobookshelf_catalog.rs"]
+mod catalog;
 
 /// The size covers are asked for.
 const COVER_SIZE: u32 = 256;
@@ -92,10 +95,17 @@ impl Call {
 }
 
 pub(crate) enum Answer {
+    Offline,
     Browsed(AbsDelivered),
     Done,
     /// The cover is on disk (`true`) or could not be fetched.
     Cover(bool),
+}
+
+enum Work {
+    Network(bool),
+    Request(Box<Job>),
+    Clear,
 }
 
 struct Job {
@@ -107,8 +117,8 @@ struct Job {
 pub(crate) struct Reply {
     sequence: u64,
     key: Key,
-    /// The tokens as the call left them.
-    credentials: Credentials,
+    /// A reply from the disk cache must never restore an old token.
+    refresh: Option<(String, Credentials)>,
     result: Result<Answer, Error>,
 }
 
@@ -143,7 +153,10 @@ impl Pending {
 
 /// The worker and what the application tracks about its calls.
 pub(crate) struct Browser {
-    jobs: Option<Sender<Job>>,
+    covers: Option<Sender<Job>>,
+    jobs: Option<Sender<Work>>,
+    online: bool,
+    refreshed: Receiver<(String, Credentials)>,
     replies: Receiver<Reply>,
     pending: Pending,
     fetching: HashSet<u64>,
@@ -151,22 +164,63 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    pub(crate) fn start() -> Browser {
-        let (jobs, queue) = channel::<Job>();
+    pub(crate) fn start(root: &Path) -> Browser {
+        let path = root.join("cache/audiobookshelf.sqlite");
+
+        let (refresh, refreshed) = channel();
+        let (jobs, queue) = channel::<Work>();
         let (replies_tx, replies) = channel::<Reply>();
+        // Slow or obsolete thumbnails must not queue ahead of a catalog read.
+        let (covers, images) = channel::<Job>();
+        let finished = replies_tx.clone();
+        let covers = std::thread::Builder::new()
+            .name("audiobookshelf-covers".into())
+            .spawn(move || {
+                for job in images {
+                    if finished.send(run(job, None, true)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()
+            .map(|_| covers);
         let jobs = std::thread::Builder::new()
             .name("audiobookshelf-browse".into())
             .spawn(move || {
-                while let Ok(job) = queue.recv() {
-                    let reply = run(job);
-                    if replies_tx.send(reply).is_err() {
-                        break;
+                let mut cache = catalog::Catalog::new(path, refresh);
+                let mut online = false;
+                loop {
+                    let work = if cache.syncing() && online {
+                        match queue.recv_timeout(Duration::from_millis(150)) {
+                            Ok(work) => work,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(_) => {
+                                cache.step();
+                                continue;
+                            }
+                        }
+                    } else {
+                        let Ok(work) = queue.recv() else { break };
+                        work
+                    };
+                    match work {
+                        Work::Network(connected) => online = connected,
+                        Work::Clear => cache.clear(),
+                        Work::Request(job) => {
+                            let reply = run(*job, Some(&mut cache), online);
+                            if replies_tx.send(reply).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             })
             .ok()
             .map(|_| jobs);
         Browser {
+            covers,
+            online: false,
+            refreshed,
             jobs,
             replies,
             pending: Pending::default(),
@@ -183,14 +237,36 @@ impl Browser {
             credentials,
             call,
         };
+        if matches!(job.call, Call::Cover { .. }) {
+            if let Some(covers) = &self.covers {
+                return covers.send(job).is_ok();
+            }
+        }
         self.jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok())
+            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok())
+    }
+
+    /// Wake a paused scan when Wi-Fi returns, without polling while offline.
+    fn set_online(&mut self, online: bool) {
+        if self.online != online {
+            self.online = online;
+            if let Some(jobs) = &self.jobs {
+                let _ = jobs.send(Work::Network(online));
+            }
+        }
+    }
+
+    pub(crate) fn clear_catalog(&mut self) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Work::Clear);
+        }
     }
 
     /// Every answer still on the way is stale (sign out, another account).
     pub(crate) fn forget(&mut self) {
         self.pending.forget();
+        self.clear_catalog();
     }
 
     /// A cover that does not decode is not asked for again.
@@ -243,7 +319,7 @@ fn cover_path(what: &str) -> Option<String> {
     }
 }
 
-fn run(job: Job) -> Reply {
+fn run(job: Job, cache: Option<&mut catalog::Catalog>, online: bool) -> Reply {
     let Job {
         sequence,
         credentials,
@@ -256,17 +332,22 @@ fn run(job: Job) -> Reply {
             return Reply {
                 sequence,
                 key,
-                credentials,
+                refresh: None,
                 result: Err(error),
             }
         }
     };
-    let result = carry_out(&client, call);
+    let result = match (&call, cache) {
+        (Call::Browse { library, read }, Some(cache)) if catalog::supported(read) => {
+            cache.read(&client, library, read, online)
+        }
+        _ => carry_out(&client, call),
+    };
+    let after = client.credentials();
     Reply {
         sequence,
         key,
-        // A refreshed token is in the client now.
-        credentials: client.credentials(),
+        refresh: (credentials.access != after.access).then_some((credentials.access, after)),
         result,
     }
 }
@@ -374,6 +455,7 @@ pub(crate) fn book_record(
         .or_else(|| metadata.series_name.clone())
         .unwrap_or_default();
     AbsBook {
+        series_count: None,
         id: item.id.clone(),
         title: item.title().to_owned(),
         author: item.author(),
@@ -439,6 +521,43 @@ fn series_record(series: &Series) -> AbsSeries {
         books: series.books.len() as u32,
         seconds: whole(series.total_duration),
     }
+}
+
+/// A collapsed row is a link to the series, never to its representative book.
+/// Series detail, downloaded books and other shelves still return real books.
+fn catalog_books(items: &[LibraryItem], progress: &Progresses, read: &AbsRead) -> Vec<AbsBook> {
+    if !matches!(
+        read,
+        AbsRead::Books {
+            collapse_series: true,
+            ..
+        }
+    ) {
+        return books_of(items, progress, None);
+    }
+    items
+        .iter()
+        .map(|item| {
+            if let Some(series) = item
+                .collapsed_series
+                .as_ref()
+                .filter(|s| !s.id.is_empty() && !s.name.trim().is_empty())
+            {
+                let count = if series.num_books == 0 {
+                    series.library_item_ids.len() as u32
+                } else {
+                    series.num_books
+                };
+                return AbsBook {
+                    id: series.id.clone(),
+                    title: series.name.clone(),
+                    series_count: Some(count),
+                    ..Default::default()
+                };
+            }
+            book_record(item, progress, None)
+        })
+        .collect()
 }
 
 fn books_of(items: &[LibraryItem], progress: &Progresses, series: Option<&str>) -> Vec<AbsBook> {
@@ -534,6 +653,13 @@ fn batch(
             descending: sort.1,
         },
         sort: Some(sort.0),
+        collapse_series: matches!(
+            read,
+            AbsRead::Books {
+                collapse_series: true,
+                ..
+            }
+        ),
         episode_counts: podcasts,
         ..ItemsQuery::default()
     };
@@ -548,7 +674,7 @@ fn batch(
         read: read.clone(),
         more: next < page.total && !page.results.is_empty(),
         next,
-        data: AbsData::Books(books_of(&page.results, &progress, None)),
+        data: AbsData::Books(catalog_books(&page.results, &progress, read)),
     })
 }
 
@@ -724,7 +850,7 @@ fn search_page(client: &Client, library: &str, query: &str) -> Result<AbsData, E
 /// Read one page of a library.
 fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelivered, Error> {
     Ok(match read {
-        AbsRead::Books { sort, offset } => {
+        AbsRead::Books { sort, offset, .. } => {
             batch(client, library, read, *offset, sort_of(*sort), false)?
         }
         AbsRead::Podcasts { offset } => batch(
@@ -900,7 +1026,9 @@ impl Runtime {
             .credentials
             .clone()
             .ok_or("Sign in first")?;
-        if !self.abs_online() {
+        let online = self.abs_online();
+        self.audiobookshelf.browser.set_online(online);
+        if !online && !matches!(&call, Call::Browse { read, .. } if catalog::supported(read)) {
             return Err(crate::audiobookshelf::OFFLINE.into());
         }
         if self.audiobookshelf.browser.send(credentials, call) {
@@ -934,12 +1062,16 @@ impl Runtime {
 
     /// Answers from the browse worker.
     pub(crate) fn audiobookshelf_browse_tick(&mut self) {
+        self.audiobookshelf.browser.set_online(self.abs_online());
+        while let Ok(refresh) = self.audiobookshelf.browser.refreshed.try_recv() {
+            self.abs_keep_refresh(Some(refresh));
+        }
         let replies: Vec<Reply> = self.audiobookshelf.browser.replies.try_iter().collect();
         for reply in replies {
             let Reply {
                 sequence,
                 key,
-                credentials,
+                refresh,
                 result,
             } = reply;
             if let Key::Cover(thumb) = &key {
@@ -948,11 +1080,26 @@ impl Runtime {
             if !self.audiobookshelf.browser.pending.accept(&key, sequence) {
                 continue;
             }
-            self.audiobookshelf_keep_tokens(credentials);
+            self.abs_keep_refresh(refresh);
             match (key, result) {
-                (Key::Browse(_, _), Ok(Answer::Browsed(mut delivered))) => {
+                (Key::Browse(library, read), Ok(Answer::Browsed(mut delivered))) => {
                     self.abs_bookmarks_merge(&mut delivered);
+                    let next = catalog::prefetch(&delivered);
                     self.ui.abs.apply(delivered);
+                    // Keep filling the open list without requiring another wheel event.
+                    // Leaving the page returns the remaining sync to the idle worker.
+                    if let Some(next) = next.filter(|_| {
+                        self.ui.abs.library().is_some_and(|l| l.id == library)
+                            && self.ui.abs_read(&self.model) == Some(read.at(0))
+                    }) {
+                        self.ui.abs.asking(&next);
+                        self.audiobookshelf_browse(library, next);
+                    }
+                }
+                (Key::Browse(_, read), Ok(Answer::Offline)) => {
+                    self.ui
+                        .abs
+                        .fail(&read, crate::audiobookshelf::OFFLINE.into());
                 }
                 (Key::Browse(_, read), Err(error)) => {
                     if !self.abs_read_local(&read) {
@@ -982,13 +1129,30 @@ impl Runtime {
     /// Tokens a call refreshed are saved, for the account that is still signed in.
     pub(crate) fn audiobookshelf_keep_tokens(&mut self, credentials: Credentials) {
         let a = &mut self.audiobookshelf;
-        let same =
-            a.state.credentials.as_ref().is_some_and(|now| {
-                now.user_id == credentials.user_id && now.url == credentials.url
-            });
-        if same && a.state.credentials.as_ref() != Some(&credentials) {
-            a.state.credentials = Some(credentials);
+        let Some(now) = a.state.credentials.as_mut() else {
+            return;
+        };
+        if now.user_id == credentials.user_id
+            && now.url == credentials.url
+            && (now.access != credentials.access || now.refresh != credentials.refresh)
+        {
+            now.access = credentials.access;
+            now.refresh = credentials.refresh;
             let _ = a.state.save(&a.path);
+        }
+    }
+
+    pub(crate) fn abs_keep_refresh(&mut self, refreshed: Option<(String, Credentials)>) {
+        if let Some((before, credentials)) = refreshed {
+            if self
+                .audiobookshelf
+                .state
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.access == before)
+            {
+                self.audiobookshelf_keep_tokens(credentials);
+            }
         }
     }
 

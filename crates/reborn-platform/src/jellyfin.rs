@@ -13,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod cast;
 mod info;
 mod playback;
 mod recent;
 mod video;
 
+pub use cast::CastStream;
 pub use playback::{new_play_session, PlaybackEvent, PlaybackReport};
 pub use reborn_core::video_player::CastOptions;
 
@@ -140,13 +142,22 @@ impl Client {
         password: &str,
         curl: &str,
     ) -> Result<Credentials, Error> {
+        Self::authenticate(Net::for_service("jellyfin", net), username, password, curl)
+    }
+
+    pub(crate) fn authenticate(
+        network: Net,
+        username: &str,
+        password: &str,
+        curl: &str,
+    ) -> Result<Credentials, Error> {
         let body = serde_json::json!({
             "Username": username,
             "Pw": password,
         })
         .to_string();
         let client = Self {
-            net: Net::for_service("jellyfin", net.clone()),
+            net: network,
             user_id: String::new(),
             token: String::new(),
             curl: curl.to_owned(),
@@ -167,6 +178,7 @@ impl Client {
         }
         let auth: AuthReply =
             serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
+        let net = client.net.endpoints();
         let (url, alt_url) = net.legacy_pair();
         Ok(Credentials {
             url,
@@ -198,9 +210,18 @@ impl Client {
         let headers = self
             .net
             .with_headers(vec![format!("Authorization: {}", self.auth_header())]);
-        for base in &self.net.bases() {
+        let bases = self.net.bases();
+        let check =
+            path == "/Users/AuthenticateByName" || (method == "GET" && path.starts_with("/Users/"));
+        for (index, base) in bases.iter().enumerate() {
             let url = format!("{base}{path}");
-            let reply = curl_exchange::request(
+            let last = index + 1 == bases.len();
+            let exchange = if check && last {
+                curl_exchange::check
+            } else {
+                curl_exchange::request
+            };
+            let reply = exchange(
                 &self.curl,
                 method,
                 &url,
@@ -223,6 +244,9 @@ impl Client {
                     continue;
                 }
             };
+            if check && !last && crate::connection_retry::status(http) {
+                continue;
+            }
             if http == 401 {
                 return Err(Error::SignInRequired);
             }
@@ -634,8 +658,17 @@ pub fn import_if_present(
         return Ok(None);
     };
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
+    let creds = credentials_from_import(&bytes, curl)?;
+    save_credentials(state, &creds)?;
+    let _ = fs::remove_file(&file);
+    Ok(Some(creds))
+}
+
+/// Check a setup file on the network worker. The caller saves the result
+/// only if this is still the current import.
+pub fn credentials_from_import(bytes: &[u8], curl: &str) -> Result<Credentials, Error> {
     let spec: ImportSpec =
-        serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
     let net = spec
         .net
         .checked(&spec.url, spec.alt_url.as_deref())
@@ -653,12 +686,16 @@ pub fn import_if_present(
     } else {
         Client::sign_in_with(net, &spec.user, &spec.password, curl)?
     };
-    save_credentials(state, &creds)?;
-    let _ = fs::remove_file(&file);
-    Ok(Some(creds))
+    Ok(creds)
 }
 
-fn find_import_file(root: &Path) -> Option<PathBuf> {
+/// An API key with a user id can be imported even when Wi-Fi is off.
+pub fn import_needs_network(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<ImportSpec>(bytes)
+        .is_ok_and(|spec| spec.api_key.is_empty() || spec.user_id.is_empty())
+}
+
+pub fn find_import_file(root: &Path) -> Option<PathBuf> {
     let exact = root.join(IMPORT_FILE);
     if exact.is_file() {
         return Some(exact);

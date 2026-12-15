@@ -1,7 +1,7 @@
 //! The SUB/WAVE listener API (`<station>/api/...`): typed replies and the calls.
 //!
 //! As in [`crate::subsonic`], the network side is the spawned `curl`. The station password goes
-//! in the `x-station-auth` header of every call, and the header reaches curl through the config
+//! in the `x-station-auth` header for lyrics, and the header reaches curl through the config
 //! on stdin (`--config -`), never the command line, the address or a log. Replies are read
 //! tolerantly: unknown fields are ignored and optional ones may be missing. Every failure is an
 //! [`Error`] the screen can answer with the right words.
@@ -9,7 +9,7 @@
 use super::{encode, text, tolerant, Saved};
 use crate::subsonic;
 use serde::Deserialize;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// A reply larger than this is refused (a song's lyrics are a few tens of KB).
 const MAX_BYTES: u32 = 2_000_000;
@@ -160,10 +160,12 @@ pub struct Lyrics {
     pub pending: bool,
 }
 
-/// The `202` reply of `POST /api/request`: the id to poll.
+/// A successful request may be accepted immediately or supply an id for polling.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RequestAck {
+    #[serde(deserialize_with = "text")]
+    pub message: Option<String>,
     pub success: bool,
     #[serde(rename = "requestId", deserialize_with = "text")]
     pub request_id: Option<String>,
@@ -227,6 +229,7 @@ struct Failure {
 pub struct Client {
     base: String,
     password: String,
+    headers: Vec<String>,
     curl: String,
 }
 
@@ -242,14 +245,14 @@ enum Call {
 impl Client {
     pub fn new(station: &Saved) -> Client {
         Client {
-            base: format!("{}/api", station.url),
+            base: format!("{}/api", station.net().first()),
+            headers: station.net().headers(),
             password: station.password.clone(),
             curl: subsonic::curl(),
         }
     }
 
-    /// Run curl through another program (tests).
-    #[cfg(test)]
+    /// Select the curl program for a new client.
     pub(crate) fn with_curl(mut self, program: &str) -> Client {
         self.curl = program.to_string();
         self
@@ -277,7 +280,13 @@ impl Client {
             Some(id) => format!("lyrics/current?songId={}", encode(id)),
             None => "lyrics/current".to_owned(),
         };
-        self.get(&path, Call::Lyrics)
+        let lyrics: Lyrics = self.get(&path, Call::Lyrics)?;
+        if song_id.is_some() && lyrics.song_id.as_deref() != song_id {
+            return Err(Error::Gone {
+                song_id: lyrics.song_id,
+            });
+        }
+        Ok(lyrics)
     }
 
     /// `POST /request`: ask for a song. `text` is 1..=280 characters, `name` at most 40.
@@ -314,11 +323,13 @@ impl Client {
 
     /// The curl config for one call: address, the password header, and a JSON body for a POST.
     fn config(&self, path: &str, body: Option<&str>) -> String {
-        let mut config = subsonic::config_line("url", &format!("{}/{path}", self.base));
-        config.push_str(&subsonic::config_line(
-            "header",
-            &format!("x-station-auth: {}", self.password),
-        ));
+        let mut config = subsonic::url_config(&format!("{}/{path}", self.base), &self.headers);
+        if path.starts_with("lyrics/") && !self.password.is_empty() {
+            config.push_str(&subsonic::config_line(
+                "header",
+                &format!("x-station-auth: {}", self.password),
+            ));
+        }
         if let Some(body) = body {
             config.push_str(&subsonic::config_line(
                 "header",
@@ -330,35 +341,41 @@ impl Client {
     }
 
     fn run<T: for<'de> Deserialize<'de>>(&self, config: &str, call: Call) -> Result<T, Error> {
-        let (status, body) = self.exchange(config)?;
+        let exchange = || self.exchange(config);
+        let (status, raw) = if call == Call::Read {
+            crate::connection_retry::run(exchange, crate::connection_retry::http)
+        } else {
+            exchange()
+        }
+        .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
+        let (body, retry_after) = split_response(&raw);
         if status == 404 && call == Call::RequestStatus {
             return serde_json::from_str(r#"{"status":"unknown"}"#)
                 .map_err(|e| Error::Network(e.to_string()));
         }
         if (200..300).contains(&status) {
-            return serde_json::from_slice(&body)
+            return serde_json::from_slice(body)
                 .map_err(|_| Error::Network("The station's reply was unreadable.".into()));
         }
-        Err(failure(status, &body, call))
+        Err(failure(status, body, call, retry_after))
     }
 
     /// Run curl; the HTTP status and the body. Any status is a reply: only a curl failure is an
     /// error here.
-    fn exchange(&self, config: &str) -> Result<(u16, Vec<u8>), Error> {
+    fn exchange(&self, config: &str) -> Result<(u16, Vec<u8>), subsonic::Error> {
         let mut command = subsonic::curl_command_no_redirects(&self.curl);
         command
             .args(["--max-time", "20", "--max-filesize", &MAX_BYTES.to_string()])
+            .args(["--dump-header", "-"])
             .args(["--write-out", "\n%{http_code}"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = spawn(&mut command, config)?;
-        let output = child
-            .wait_with_output()
-            .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
+        let child = subsonic::spawn_with_config(&mut command, config)
+            .map_err(|e| subsonic::Error::Tool(e.to_string()))?;
+        let output = child.wait_with_output().map_err(subsonic::io_error)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let why = subsonic::curl_error(output.status.code(), &stderr).to_string();
-            return Err(Error::Network(self.scrub(&why)));
+            return Err(subsonic::curl_error(output.status.code(), &stderr));
         }
         let split = output.stdout.iter().rposition(|b| *b == b'\n');
         let (body, code) = split.map_or((&output.stdout[..], &[][..]), |at| {
@@ -367,7 +384,7 @@ impl Client {
         let status = String::from_utf8_lossy(code)
             .trim()
             .parse::<u16>()
-            .map_err(|_| Error::Network("The station did not answer.".into()))?;
+            .map_err(|_| subsonic::Error::BadResponse("The station did not answer.".into()))?;
         Ok((status, body.to_vec()))
     }
 
@@ -381,11 +398,6 @@ impl Client {
     }
 }
 
-fn spawn(command: &mut Command, config: &str) -> Result<std::process::Child, Error> {
-    subsonic::spawn_with_config(command, config)
-        .map_err(|e| Error::Network(format!("Network tool unavailable: {e}")))
-}
-
 /// A server text fit for the screen: no control characters, bounded.
 fn tidy(text: &str) -> String {
     text.chars()
@@ -396,15 +408,42 @@ fn tidy(text: &str) -> String {
         .to_owned()
 }
 
+/// Keep Retry-After from the final HTTP response, skipping proxy or interim headers.
+fn split_response(mut raw: &[u8]) -> (&[u8], Option<u64>) {
+    let mut wait = None;
+    while raw.starts_with(b"HTTP/") {
+        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        wait = String::from_utf8_lossy(&raw[..end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("retry-after") {
+                    value.trim().parse::<u64>().ok().filter(|n| *n > 0)
+                } else {
+                    None
+                }
+            });
+        raw = &raw[end + 4..];
+    }
+    (raw, wait)
+}
+
 /// The error for a non-2xx reply.
-fn failure(status: u16, body: &[u8], call: Call) -> Error {
+fn failure(status: u16, body: &[u8], call: Call, retry_after: Option<u64>) -> Error {
     let reply: Failure = serde_json::from_slice(body).unwrap_or_default();
     let message = reply
         .message
         .or(reply.error)
         .map(|m| tidy(&m))
         .filter(|m| !m.is_empty());
-    let wait = |secs: Option<u64>| secs.unwrap_or(RETRY_DEFAULT_SECONDS).min(RETRY_MAX_SECONDS);
+    let wait = |secs: Option<u64>| {
+        secs.filter(|n| *n > 0)
+            .max(retry_after)
+            .unwrap_or(RETRY_DEFAULT_SECONDS)
+            .min(RETRY_MAX_SECONDS)
+    };
     match status {
         401 => Error::Unauthorized,
         403 => Error::Off,

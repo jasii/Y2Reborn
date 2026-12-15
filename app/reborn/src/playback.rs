@@ -20,6 +20,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod cast_pcm;
+pub(crate) use cast_pcm::cast_wav;
 mod click;
 mod dac_volume;
 mod decode;
@@ -87,6 +89,18 @@ struct BoundDecoder {
     /// restarted at a seek starts there.
     base_ms: u64,
 }
+/// Only a local file is safe to pre-open on the thread feeding the current decoder.
+/// A remote open can wait for Wi-Fi, an HTTP response or an entire container.
+pub(crate) fn stream_cached(track: &Track) -> bool {
+    if let Some(song) = navidrome_stream::Song::of(track) {
+        return navidrome_stream::setup().is_some_and(|setup| setup.is_cached(&song));
+    }
+    if let Some(file) = audiobookshelf_stream::File::of(track) {
+        return audiobookshelf_stream::setup().is_some_and(|setup| setup.is_cached(&file));
+    }
+    false
+}
+
 impl BoundDecoder {
     fn open(
         track: &Track,
@@ -111,7 +125,7 @@ impl BoundDecoder {
             return Self::open_navidrome(track, position, spec, dsp, cancel);
         }
         if track.is_audiobookshelf() {
-            return Self::open_audiobookshelf(track, position, spec, dsp, cancel);
+            return Self::open_audiobookshelf(track, position, spec, dsp, cancel, None);
         }
         if track.is_radio() && reborn_platform::fm::is_fm(&track.path.to_string_lossy()) {
             // The tuner's sound as a WAV stream through the same decoder.
@@ -172,7 +186,11 @@ impl BoundDecoder {
         spec: OutputSpec,
         dsp: DspConfig,
         cancel: Cancel,
+        opening: Option<&BookOpening>,
     ) -> Result<Self, String> {
+        if let Some(state) = opening {
+            state.stage(1);
+        }
         let setup =
             audiobookshelf_stream::setup().ok_or("Sign in to Audiobookshelf to play this book")?;
         let file = audiobookshelf_stream::File::of(track).ok_or("not an Audiobookshelf file")?;
@@ -181,6 +199,9 @@ impl BoundDecoder {
                 cancel.is_cancelled()
             })
             .map_err(|e| e.0)?;
+        if let Some(state) = opening {
+            state.stage(2);
+        }
         Self::bind_streamed(opened, spec, dsp, cancel)
     }
     /// The decoder of a file of a server, opened from the cache or as a pipe from the stream.
@@ -289,7 +310,30 @@ pub struct LoadRequest {
     /// Fade the new stream in: its DSP plays louder than the last one's.
     pub fade_in: bool,
 }
+/// Each load gets its own progress marker so a cancelled decoder cannot
+/// change the status of the next book.
+#[derive(Clone, Default)]
+struct BookOpening(Arc<AtomicU8>);
+
+impl BookOpening {
+    fn stage(&self, step: u8) {
+        self.0.store(step, Ordering::Relaxed);
+    }
+
+    fn label(&self) -> &'static str {
+        match self.0.load(Ordering::Relaxed) {
+            0 => "Opening audio output",
+            1 => "Fetching audio",
+            2 => "Reading book header",
+            3 => "Seeking to chapter",
+            4 => "Decoding audio",
+            _ => "Starting audio output",
+        }
+    }
+}
+
 struct Job {
+    opening: Option<BookOpening>,
     track: Track,
     music_root: PathBuf,
     entry_id: QueueEntryId,
@@ -387,6 +431,7 @@ pub struct Playback {
     click: Arc<AtomicBool>,
     click_spec: Arc<Mutex<Option<SinkSpec>>>,
     upcoming: Arc<Mutex<Option<Upcoming>>>,
+    opening: Option<(u64, BookOpening)>,
     cancel: Option<Cancel>,
     pending_start: Option<PendingStart>,
     sink_released: bool,
@@ -561,6 +606,7 @@ impl Playback {
             click,
             click_spec,
             upcoming,
+            opening: None,
             cancel: None,
             pending_start: None,
             sink_released: true,
@@ -661,7 +707,10 @@ impl Playback {
         dsp.volume = 100;
         let (reply, opened) = sync_channel(1);
         let deadline = Instant::now() + open_deadline(&spec);
+        let opening = track.is_audiobookshelf().then(BookOpening::default);
+        self.opening = opening.clone().map(|state| (generation, state));
         let job = Box::new(Job {
+            opening,
             track,
             music_root,
             entry_id,
@@ -861,6 +910,11 @@ impl Playback {
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "audio shutdown deadline exceeded".into())
     }
+    pub(crate) fn book_opening(&self, generation: u64) -> Option<&'static str> {
+        let (current, state) = self.opening.as_ref()?;
+        (*current == generation).then(|| state.label())
+    }
+
     pub fn audio_state(&self) -> serde_json::Value {
         let mut value = self
             .state

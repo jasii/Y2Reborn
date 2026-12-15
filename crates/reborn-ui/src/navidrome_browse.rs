@@ -19,18 +19,22 @@ pub fn cover_address(cover: &str) -> (u64, String) {
     (reborn_core::logo_key(&address), address)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct NdArtist {
     pub id: String,
     pub name: String,
     pub albums: u32,
+    #[serde(default)]
+    pub cover: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct NdAlbum {
     pub id: String,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
     pub year: Option<i32>,
     pub songs: u32,
     pub cover: Option<String>,
@@ -48,7 +52,7 @@ pub struct NdPlaylist {
 }
 
 /// An album's or a playlist's songs with what its header shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NdSongs {
     pub artist: String,
     pub year: Option<i32>,
@@ -105,6 +109,7 @@ pub enum Load<T> {
 /// One of the album lists: the batches so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NdAlbumList {
+    by_artist: HashMap<String, usize>,
     pub albums: Vec<NdAlbum>,
     /// The first batch has arrived.
     pub loaded: bool,
@@ -135,7 +140,8 @@ pub struct SyncedItem {
 /// What is on the player from Navidrome, and what the sync is doing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NdSync {
-    pub items: Vec<SyncedItem>,
+    pub(crate) items: Vec<SyncedItem>,
+    keys: std::collections::HashSet<String>,
     /// "Syncing 3 of 12 \u{b7} Night Drive", "Waiting for Wi-Fi", why it stopped; `None` when idle.
     pub line: Option<String>,
     /// A job runs or waits (Cancel Sync is offered).
@@ -143,8 +149,14 @@ pub struct NdSync {
 }
 
 impl NdSync {
+    /// Rebuild on manifest changes, never once per drawn album.
+    pub fn set_items(&mut self, items: Vec<SyncedItem>) {
+        self.keys = items.iter().map(|i| i.key.clone()).collect();
+        self.items = items;
+    }
+
     pub fn has(&self, key: &str) -> bool {
-        self.items.iter().any(|i| i.key == key)
+        self.keys.contains(key)
     }
     pub fn album(&self, id: &str) -> bool {
         self.has(&format!("album:{id}"))
@@ -167,6 +179,10 @@ const KEPT: usize = 24;
 
 #[derive(Clone, Debug, Default)]
 pub struct NdBrowse {
+    artist_index: crate::pages::window::Letters,
+    album_index: crate::pages::window::Letters,
+    album_seconds: HashMap<String, u32>,
+    playlist_seconds: HashMap<String, u32>,
     artists: Option<Load<Vec<NdArtist>>>,
     artist: HashMap<String, Load<Vec<NdAlbum>>>,
     album: HashMap<String, Load<NdSongs>>,
@@ -204,9 +220,48 @@ impl NdBrowse {
         };
     }
 
+    pub fn set_starred(&mut self, song: &str, starred: bool) {
+        let update = |songs: &mut [NdSong]| {
+            for row in songs.iter_mut().filter(|row| row.id == song) {
+                row.links.starred = starred;
+            }
+        };
+        for state in self.album.values_mut().chain(self.playlist.values_mut()) {
+            if let Load::Ready(page) = state {
+                update(&mut page.songs);
+            }
+        }
+        for state in self.search.values_mut() {
+            if let Load::Ready(page) = state {
+                update(&mut page.songs);
+            }
+        }
+        if !starred {
+            if let Some(Load::Ready(page)) = self.playlist.get_mut("") {
+                page.songs.retain(|row| row.id != song);
+            }
+        }
+    }
+
+    /// Forget only cached catalog pages. Playlists, search and downloads are separate.
+    pub fn clear_catalog(&mut self) {
+        self.artist_index = Default::default();
+        self.album_index = Default::default();
+        self.artists = None;
+        self.artist.clear();
+        self.album_seconds.clear();
+        self.album.clear();
+        self.lists.remove(&AlbumKind::AlphabeticalByName);
+    }
+
     /// A request goes out: show Loading where nothing is shown yet.
     pub fn asking(&mut self, browse: &Browse) {
         match browse {
+            Browse::Favorites => {
+                if let Some(state) = waiting(self.playlist.get("")) {
+                    put(&mut self.playlist, "", state);
+                }
+            }
             Browse::Artists => {
                 if let Some(state) = waiting(self.artists.as_ref()) {
                     self.artists = Some(state);
@@ -245,13 +300,47 @@ impl NdBrowse {
         }
     }
 
+    pub(crate) fn seconds(&self, id: &str, playlist: bool) -> u32 {
+        let totals = if playlist {
+            &self.playlist_seconds
+        } else {
+            &self.album_seconds
+        };
+        totals.get(id).copied().unwrap_or_default()
+    }
+
     pub fn apply(&mut self, delivered: Delivered) {
         match delivered {
-            Delivered::Artists(artists) => self.artists = Some(Load::Ready(artists)),
+            Delivered::Artists(artists) => {
+                self.artist_index.extend(
+                    0,
+                    Screen::Artists,
+                    artists.iter().map(|a| a.name.as_str()),
+                );
+                self.artists = Some(Load::Ready(artists));
+            }
             Delivered::Playlists(lists) => self.playlists = Some(Load::Ready(lists)),
             Delivered::Artist { id, albums } => put(&mut self.artist, &id, Load::Ready(albums)),
-            Delivered::Album { id, page } => put(&mut self.album, &id, Load::Ready(page)),
-            Delivered::Playlist { id, page } => put(&mut self.playlist, &id, Load::Ready(page)),
+            Delivered::Album { id, page } => {
+                let seconds = page
+                    .songs
+                    .iter()
+                    .fold(0u32, |s, song| s.saturating_add(song.seconds));
+                put(&mut self.album, &id, Load::Ready(page));
+                self.album_seconds
+                    .retain(|key, _| self.album.contains_key(key));
+                self.album_seconds.insert(id, seconds);
+            }
+            Delivered::Playlist { id, page } => {
+                let seconds = page
+                    .songs
+                    .iter()
+                    .fold(0u32, |s, song| s.saturating_add(song.seconds));
+                put(&mut self.playlist, &id, Load::Ready(page));
+                self.playlist_seconds
+                    .retain(|key, _| self.playlist.contains_key(key));
+                self.playlist_seconds.insert(id, seconds);
+            }
             Delivered::Search { query, found } => put(&mut self.search, &query, Load::Ready(found)),
             Delivered::AlbumList {
                 kind,
@@ -262,12 +351,29 @@ impl NdBrowse {
                 let list = self.lists.entry(kind).or_default();
                 if offset == 0 {
                     list.albums.clear();
+                    list.by_artist.clear();
                 }
                 list.next = offset + albums.len() as u32;
-                for album in albums {
-                    if !list.albums.iter().any(|a| a.id == album.id) {
-                        list.albums.push(album);
+                // A refreshed prefix can span many pages. Avoid scanning the
+                // growing list for every row of that replacement.
+                let mut seen: std::collections::HashSet<_> =
+                    list.albums.iter().map(|a| a.id.clone()).collect();
+                let start = list.albums.len();
+                list.albums
+                    .extend(albums.into_iter().filter(|a| seen.insert(a.id.clone())));
+                for (i, album) in list.albums.iter().enumerate().skip(start) {
+                    if let Some(id) = album.artist_id.as_ref().filter(|id| !id.is_empty()) {
+                        if album.cover.as_ref().is_some_and(|c| !c.is_empty()) {
+                            list.by_artist.entry(id.clone()).or_insert(i);
+                        }
                     }
+                }
+                if kind == AlbumKind::AlphabeticalByName {
+                    self.album_index.extend(
+                        start,
+                        Screen::Albums,
+                        list.albums[start..].iter().map(|a| a.title.as_str()),
+                    );
                 }
                 list.loaded = true;
                 list.asking = false;
@@ -280,6 +386,7 @@ impl NdBrowse {
     /// A request failed: the page shows `why`.
     pub fn fail(&mut self, browse: &Browse, why: String) {
         match browse {
+            Browse::Favorites => put(&mut self.playlist, "", Load::Failed(why)),
             Browse::Artists => self.artists = Some(Load::Failed(why)),
             Browse::Playlists => self.playlists = Some(Load::Failed(why)),
             Browse::Artist(id) => put(&mut self.artist, id, Load::Failed(why)),
@@ -335,6 +442,26 @@ impl NdBrowse {
             .find(|a| a.id == id)
     }
 
+    /// Resolve visible rows by index. Never scan the full library for each tile.
+    pub(crate) fn artist_cover(&self, artist: &NdArtist) -> Option<&str> {
+        if let Some(Load::Ready(albums)) = self.artist_albums(&artist.id) {
+            if let Some(id) = albums
+                .first()
+                .and_then(|a| a.cover.as_deref())
+                .filter(|c| !c.is_empty())
+            {
+                return Some(id);
+            }
+        }
+        AlbumKind::ALL.iter().find_map(|kind| {
+            let list = self.lists.get(kind)?;
+            list.albums
+                .get(*list.by_artist.get(&artist.id)?)?
+                .cover
+                .as_deref()
+        })
+    }
+
     pub fn find_artist(&self, id: &str) -> Option<&NdArtist> {
         let listed = match &self.artists {
             Some(Load::Ready(artists)) => artists.iter(),
@@ -361,7 +488,7 @@ pub fn named(id: &str, name: &str) -> String {
 }
 
 /// The id and the name of a [`named`] filter.
-pub(crate) fn id_and_name(filter: &str) -> (&str, &str) {
+pub fn id_and_name(filter: &str) -> (&str, &str) {
     filter.split_once('\u{1f}').unwrap_or((filter, ""))
 }
 
@@ -388,7 +515,7 @@ pub(crate) fn clock(seconds: u32) -> String {
 
 impl Ui {
     /// The read that fills the current Navidrome page.
-    fn navidrome_read(&self, m: &AppModel) -> Option<Browse> {
+    pub fn navidrome_read(&self, m: &AppModel) -> Option<Browse> {
         let filter = m.navigation.filter.as_str();
         let (id, _) = id_and_name(filter);
         Some(match m.screen {
@@ -400,10 +527,99 @@ impl Ui {
                 offset: 0,
             },
             Screen::NavidromePlaylists => Browse::Playlists,
+            Screen::NavidromePlaylist if id.is_empty() => Browse::Favorites,
             Screen::NavidromePlaylist => Browse::Playlist(id.to_owned()),
             Screen::NavidromeSearch => Browse::Search(filter.to_owned()),
             _ => return None,
         })
+    }
+
+    /// Reopen a missing page or retry a visible offline failure once Wi-Fi is ready.
+    /// Check by reference on each tick, allocating a request only when needed.
+    pub fn nd_resume_online(&mut self, m: &AppModel) -> Option<Browse> {
+        fn due<T>(page: Option<&Load<T>>, online: bool) -> bool {
+            match page {
+                None => true,
+                Some(Load::Failed(why)) => online && why == OFFLINE,
+                Some(Load::Ready(_) | Load::Loading) => false,
+            }
+        }
+
+        if !self.navidrome.signed_in {
+            return None;
+        }
+        let online = self.online();
+        let filter = &m.navigation.filter;
+        let should_read = match m.screen {
+            Screen::NavidromeArtists => due(self.nd.artists(), online),
+            Screen::NavidromeArtist => due(self.nd.artist_albums(id_and_name(filter).0), online),
+            Screen::NavidromeAlbum => due(self.nd.album(id_and_name(filter).0), online),
+            Screen::NavidromePlaylists => due(self.nd.playlists(), online),
+            // Favorites uses the empty playlist ID.
+            Screen::NavidromePlaylist => due(self.nd.playlist(id_and_name(filter).0), online),
+            Screen::NavidromeSearch => due(self.nd.found(filter), online),
+            Screen::NavidromeAlbumList => {
+                let kind = AlbumKind::from_key(filter)?;
+                let offset = match self.nd.list(kind) {
+                    None => 0,
+                    Some(list) if online && list.error.as_deref() == Some(OFFLINE) => list.next,
+                    _ => return None,
+                };
+                let request = Browse::AlbumList { kind, offset };
+                self.nd.asking(&request);
+                return Some(request);
+            }
+            _ => false,
+        };
+        if !should_read {
+            return None;
+        }
+        let read = self.navidrome_read(m)?;
+        self.nd.asking(&read);
+        Some(read)
+    }
+
+    /// Follow the selected item through insertions, removals and resorting.
+    pub fn nd_deliver(&mut self, m: &mut AppModel, page: Delivered) {
+        let focus = m.navigation.focus;
+        let anchor = match (&page, self.navidrome_read(m)) {
+            (Delivered::Artists(new), Some(Browse::Artists)) => match self.nd.artists() {
+                Some(Load::Ready(old)) => Some(nd_anchor(old, new, focus, |row| &row.id)),
+                _ => None,
+            },
+            (
+                Delivered::AlbumList {
+                    kind,
+                    offset: 0,
+                    albums,
+                    ..
+                },
+                Some(Browse::AlbumList { kind: open, .. }),
+            ) if *kind == open => self
+                .nd
+                .list(open)
+                .map(|old| nd_anchor(&old.albums, albums, focus, |row| &row.id)),
+            (Delivered::Artist { id, albums }, Some(Browse::Artist(open))) if id == &open => {
+                match self.nd.artist_albums(id) {
+                    Some(Load::Ready(old)) => Some(nd_anchor(old, albums, focus, |row| &row.id)),
+                    _ => None,
+                }
+            }
+            (Delivered::Album { id, page }, Some(Browse::Album(open))) if id == &open => {
+                match self.nd.album(id) {
+                    Some(Load::Ready(old)) => {
+                        Some(nd_anchor(&old.songs, &page.songs, focus, |row| &row.id))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.nd.apply(page);
+        if let Some(index) = anchor {
+            m.navigation.focus = index;
+            m.navigation.scroll = index.saturating_sub(focus.saturating_sub(m.navigation.scroll));
+        }
     }
 
     /// Ask for a read and note that the page waits for it.
@@ -426,9 +642,70 @@ impl Ui {
         }
     }
 
+    /// Follow the queue entry even if its original browse page has been evicted.
+    pub(crate) fn navidrome_related(
+        &mut self,
+        m: &mut AppModel,
+        index: usize,
+        album: bool,
+    ) -> Effect {
+        let Some(track) = m.queue.get(index) else {
+            return Effect::None;
+        };
+        let links = track.navidrome_links.as_deref();
+        let (screen, id, name) = if album {
+            (
+                Screen::NavidromeAlbum,
+                links.and_then(|l| l.album.as_deref()),
+                &track.album,
+            )
+        } else {
+            (
+                Screen::NavidromeArtist,
+                links.and_then(|l| l.artist.as_deref()),
+                &track.artist,
+            )
+        };
+        if let Some(id) = id.filter(|id| !id.is_empty()) {
+            let filter = named(id, name);
+            return self.navidrome_open(m, screen, filter);
+        }
+        // Older saved queues and some Subsonic servers only supply display names.
+        if !name.trim().is_empty() {
+            let query = name.clone();
+            return self.navidrome_search(m, query);
+        }
+        self.flash("No Navidrome details for this song");
+        Effect::None
+    }
+
     /// Select on a Navidrome screen. A song plays its page from that song.
     pub(crate) fn navidrome_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
+        if m.screen == Screen::NavidromePlaylists {
+            if let Some(song) = m.navigation.filter.strip_prefix("add:") {
+                if key == "nd_create" {
+                    self.keyboard = Some(keyboard::Keyboard::new(
+                        keyboard::Purpose::NavidromeCreate(song.to_owned()),
+                        String::new(),
+                    ));
+                    return Effect::None;
+                }
+                if let Some(playlist) = key.strip_prefix("nd_add_to:") {
+                    let song = song.to_owned();
+                    Self::back(m);
+                    return Effect::Navidrome(NavidromeRequest::Edit(
+                        reborn_core::NavidromeEdit::Add {
+                            song,
+                            playlist: playlist.to_owned(),
+                        },
+                    ));
+                }
+            }
+        }
         match key {
+            "nd_favorites" => {
+                return self.navidrome_open(m, Screen::NavidromePlaylist, named("", "Favorites"))
+            }
             "nd_artists" => return self.navidrome_open(m, Screen::NavidromeArtists, ""),
             "nd_albums" => Self::go(m, Screen::NavidromeAlbums, ""),
             "nd_playlists" => return self.navidrome_open(m, Screen::NavidromePlaylists, ""),
@@ -498,7 +775,7 @@ impl Ui {
     }
 
     /// The songs the page on screen lists, in order.
-    fn navidrome_page_songs(&self, m: &AppModel) -> Vec<NdSong> {
+    fn navidrome_page_songs(&self, m: &AppModel) -> &[NdSong] {
         let (id, _) = id_and_name(&m.navigation.filter);
         let page = match m.screen {
             Screen::NavidromeAlbum => self.nd.album(id),
@@ -506,15 +783,15 @@ impl Ui {
             Screen::NavidromeSearch | Screen::Search => {
                 let query = crate::catalog::search_parts(&m.navigation.filter).0;
                 return match self.nd.found(query) {
-                    Some(Load::Ready(found)) => found.songs.clone(),
-                    _ => Vec::new(),
+                    Some(Load::Ready(found)) => &found.songs,
+                    _ => &[],
                 };
             }
             _ => None,
         };
         match page {
-            Some(Load::Ready(page)) => page.songs.clone(),
-            _ => Vec::new(),
+            Some(Load::Ready(page)) => &page.songs,
+            _ => &[],
         }
     }
 
@@ -546,12 +823,12 @@ impl Ui {
     ) -> Effect {
         let id = key.strip_prefix("nd_song:").unwrap_or(key);
         let songs = self.navidrome_page_songs(m);
-        let Some(at) = songs.iter().position(|s| s.id == id) else {
+        let Some(at) = self.nd_song_index(m, id) else {
             return Effect::None;
         };
         let label = self.navidrome_page_label(m);
         let (songs, start) = match how {
-            QueueHow::Replace => (songs, at),
+            QueueHow::Replace => (songs.to_vec(), at),
             QueueHow::Next | QueueHow::Last => (vec![songs[at].clone()], 0),
         };
         Effect::Navidrome(NavidromeRequest::Play(NavidromePlay {
@@ -560,6 +837,79 @@ impl Ui {
             shuffle,
             label,
         }))
+    }
+
+    fn nd_song_index(&self, m: &AppModel, id: &str) -> Option<usize> {
+        let songs = self.navidrome_page_songs(m);
+        let at = m.navigation.context_target.unwrap_or(m.navigation.focus);
+        if songs.get(at).is_some_and(|s| s.id == id) {
+            return Some(at);
+        }
+        songs.iter().position(|song| song.id == id)
+    }
+
+    pub(crate) fn nd_edit_rows(starred: bool) -> [Item; 2] {
+        [
+            Item::new(
+                if starred {
+                    "Remove from Favorites"
+                } else {
+                    "Add to Favorites"
+                },
+                "nd_favorite",
+            ),
+            Item::new("Add to Playlist…", "nd_add"),
+        ]
+    }
+
+    pub(crate) fn nd_edit_song(&mut self, m: &mut AppModel, key: &str, action: &str) -> Effect {
+        use reborn_core::NavidromeEdit;
+        let selected = if m.screen == Screen::NowPlaying {
+            m.current()
+        } else if m.screen == Screen::Queue {
+            self.queue_target(m, Some(key)).and_then(|i| m.queue.get(i))
+        } else {
+            None
+        };
+        let (song, starred, index) =
+            if let Some(track) = selected.filter(|track| track.is_navidrome()) {
+                (
+                    track.path.to_string_lossy().into_owned(),
+                    track.navidrome_links.as_ref().is_some_and(|l| l.starred),
+                    None,
+                )
+            } else if let Some(id) = key.strip_prefix("nd_song:") {
+                let Some(index) = self.nd_song_index(m, id) else {
+                    return Effect::None;
+                };
+                (
+                    id.to_owned(),
+                    self.navidrome_page_songs(m)[index].links.starred,
+                    Some(index),
+                )
+            } else {
+                return Effect::None;
+            };
+        Self::close_modal(m);
+        let playlist = id_and_name(&m.navigation.filter).0;
+        match action {
+            "nd_favorite" => Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Favorite {
+                song,
+                starred: !starred,
+            })),
+            "nd_add" => self.navidrome_open(m, Screen::NavidromePlaylists, format!("add:{song}")),
+            "nd_remove" if m.screen == Screen::NavidromePlaylist && !playlist.is_empty() => {
+                let Some(index) = index else {
+                    return Effect::None;
+                };
+                Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Remove {
+                    playlist: playlist.to_owned(),
+                    song,
+                    index,
+                }))
+            }
+            _ => Effect::None,
+        }
     }
 
     /// The menu of a Navidrome row: songs, and albums and playlists as a whole.
@@ -579,15 +929,30 @@ impl Ui {
             }
             rows
         };
-        if key.starts_with("nd_song:") {
+        if let Some(song_id) = key.strip_prefix("nd_song:") {
             let in_list = matches!(m.screen, Screen::NavidromeAlbum | Screen::NavidromePlaylist);
-            return with_sync(
+            let mut rows = with_sync(
                 whole(in_list),
                 self.sync_subject(m, key).filter(|_| in_list),
             );
+            if let Some(index) = self.nd_song_index(m, song_id) {
+                rows.extend(Self::nd_edit_rows(
+                    self.navidrome_page_songs(m)[index].links.starred,
+                ));
+                if m.screen == Screen::NavidromePlaylist
+                    && !id_and_name(&m.navigation.filter).0.is_empty()
+                {
+                    rows.push(Item::new("Remove from Playlist", "nd_remove"));
+                }
+            }
+            return rows;
         }
         if key.starts_with("nd_album:") || key.starts_with("nd_playlist:") {
-            return with_sync(whole(true), self.sync_subject(m, key));
+            let mut rows = with_sync(whole(true), self.sync_subject(m, key));
+            if key.starts_with("nd_playlist:") {
+                rows.push(Item::new("Rename Playlist…", "nd_rename"));
+            }
+            return rows;
         }
         if let Some(id) = key.strip_prefix("nd_artist:") {
             let name = self.nd.find_artist(id).map(|a| a.name.clone());
@@ -640,7 +1005,9 @@ impl Ui {
         let (id, name) = id_and_name(&m.navigation.filter);
         match m.screen {
             Screen::NavidromeAlbum => Some(item(false, id, Some(name.to_owned()))),
-            Screen::NavidromePlaylist => Some(item(true, id, Some(name.to_owned()))),
+            Screen::NavidromePlaylist if !id.is_empty() => {
+                Some(item(true, id, Some(name.to_owned())))
+            }
             _ => None,
         }
     }
@@ -677,6 +1044,19 @@ impl Ui {
         key: &str,
         choice: &str,
     ) -> Effect {
+        if choice == "nd_rename" {
+            Self::close_modal(m);
+            if let Some(list) = key
+                .strip_prefix("nd_playlist:")
+                .and_then(|id| self.nd.find_playlist(id))
+            {
+                self.keyboard = Some(keyboard::Keyboard::new(
+                    keyboard::Purpose::NavidromeRename(list.id.clone()),
+                    list.name.clone(),
+                ));
+            }
+            return Effect::None;
+        }
         let (how, shuffle) = match choice {
             "nd_sync" => return self.navidrome_sync_action(m, key, false),
             "nd_unsync" => return self.navidrome_sync_action(m, key, true),
@@ -718,6 +1098,35 @@ impl Ui {
         self.navidrome_open(m, Screen::NavidromeSearch, query)
     }
 
+    /// Only the two alphabetically ordered views support letter jumps.
+    pub(crate) fn nd_lettered(m: &AppModel) -> bool {
+        m.screen == Screen::NavidromeArtists
+            || (m.screen == Screen::NavidromeAlbumList
+                && m.settings.fast_scroll.album_views
+                && AlbumKind::from_key(&m.navigation.filter) == Some(AlbumKind::AlphabeticalByName))
+    }
+
+    fn nd_index(&self, m: &AppModel) -> Option<&crate::pages::window::Letters> {
+        if !Self::nd_lettered(m) {
+            return None;
+        }
+        match m.screen {
+            Screen::NavidromeArtists if matches!(self.nd.artists(), Some(Load::Ready(_))) => {
+                Some(&self.nd.artist_index)
+            }
+            Screen::NavidromeAlbumList => Some(&self.nd.album_index),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn nd_letter(&self, m: &AppModel, index: usize) -> Option<char> {
+        self.nd_index(m)?.letter(index)
+    }
+
+    pub(crate) fn nd_letter_step(&self, m: &AppModel, forward: bool) -> Option<usize> {
+        self.nd_index(m)?.step(m.navigation.focus, forward)
+    }
+
     /// The next batch of the album list on screen, if one is due.
     fn navidrome_paging_read(&self, m: &AppModel) -> Option<Browse> {
         if m.screen != Screen::NavidromeAlbumList {
@@ -738,10 +1147,27 @@ impl Ui {
             return None;
         };
         let list = self.nd.list(*kind)?;
-        let near_end = m.navigation.focus + 10 >= list.albums.len();
+        // A letter jump can consume most of a batch at once. Keep one batch
+        // ahead while spinning, and retain the normal threshold at walking pace.
+        let lookahead = if Self::nd_lettered(m)
+            && self
+                .fast_scroll_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            reborn_core::NAVIDROME_BATCH as usize
+        } else {
+            10
+        };
+        let near_end = m.navigation.focus + lookahead >= list.albums.len();
         if !list.more || list.asking || list.error.is_some() || !near_end {
             return None;
         }
         Some(self.navidrome_ask(read))
     }
+}
+
+fn nd_anchor<T>(old: &[T], new: &[T], focus: usize, id: impl Fn(&T) -> &str) -> usize {
+    old.get(focus)
+        .and_then(|current| new.iter().position(|row| id(row) == id(current)))
+        .unwrap_or_else(|| focus.min(new.len().saturating_sub(1)))
 }

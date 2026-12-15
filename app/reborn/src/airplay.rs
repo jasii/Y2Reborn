@@ -66,6 +66,7 @@ struct Session {
     device: CastDevice,
     target: Receiver,
     stream: Option<Arc<Stream>>,
+    retries: std::collections::VecDeque<Instant>,
     /// The player's own volume, back when the cast ends.
     local_volume: u8,
     /// The output the music was on before the receiver.
@@ -114,6 +115,20 @@ impl Default for Link {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// At most three restarts in a rolling minute, never a tight restart loop.
+fn allow_restart(retries: &mut std::collections::VecDeque<Instant>, now: Instant) -> bool {
+    retries.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+    if retries.len() >= 3
+        || retries
+            .back()
+            .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(5))
+    {
+        return false;
+    }
+    retries.push_back(now);
+    true
 }
 
 impl Link {
@@ -177,6 +192,7 @@ impl Link {
             device,
             target,
             stream: None,
+            retries: Default::default(),
             local_volume,
             before,
         });
@@ -231,6 +247,25 @@ impl Link {
     pub(crate) fn lost(&self) -> Option<String> {
         let session = locked(&self.session);
         session.as_ref()?.stream.as_ref()?.lost()
+    }
+
+    // Keep the selected receiver and volume, but never reuse the failed
+    // control connection. Bound repeated losses on an unstable link.
+    fn prepare_retry(&self) -> bool {
+        let mut guard = locked(&self.session);
+        let Some(session) = guard.as_mut() else {
+            return false;
+        };
+        if !session
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.retryable_loss())
+            || !allow_restart(&mut session.retries, Instant::now())
+        {
+            return false;
+        }
+        session.stream = None;
+        true
     }
 
     /// Tell the receiver where the song is.
@@ -510,6 +545,24 @@ impl Runtime {
             return;
         }
         if let Some(why) = self.airplay.lost() {
+            self.airplay_network_summary();
+            if self.model.playback == PlaybackState::Playing
+                && self.pending_reconfiguration.is_none()
+                && self.seek_until.is_none()
+                && !self.casting()
+                && !self.video_cast.has_target()
+                && matches!(&self.model.output, AudioOutput::AirPlay(out) if *out == id)
+                && self.airplay.prepare_retry()
+            {
+                self.pause();
+                self.release_hold();
+                self.airplay_progress = None;
+                self.cast_network_event("airplay_restart");
+                self.ui.flash("Reconnecting to AirPlay…");
+                if self.with_model_action(|runtime| runtime.load()).is_ok() {
+                    return;
+                }
+            }
             self.airplay_lost(&why);
             return;
         }
@@ -523,6 +576,30 @@ impl Runtime {
                     .progress(self.model.position_ms, track.duration_ms);
             }
             self.airplay_progress = Some(Instant::now());
+        }
+    }
+
+    fn airplay_network_summary(&self) {
+        let counts = locked(&self.airplay.session).as_ref().and_then(|session| {
+            session
+                .stream
+                .as_ref()
+                .map(|stream| (stream.network_counts(), stream.recovery_details()))
+        });
+        if let Some(((errors, requested, resent, truncated), (missing, operation, control_ms))) =
+            counts
+        {
+            self.log.emit(
+                Level::Warn,
+                "cast",
+                "airplay_network",
+                "AirPlay packet counts at connection loss",
+                None,
+                json!({"send_errors":errors, "requested":requested, "resent":resent,
+                       "truncated":truncated, "missing":missing, "operation":operation,
+                       "control_ms":control_ms, "network":self.cast_network_snapshot(),
+                       "screen_off":self.model.screen_off}),
+            );
         }
     }
 
@@ -695,6 +772,26 @@ mod tests {
         assert_eq!(spec.format, PcmFormat::S16LE);
         assert_eq!(spec.channels, 2);
         assert_eq!(spec.output, AudioOutput::AirPlay("aabbccddeeff".into()));
+    }
+
+    #[test]
+    fn restarts_are_spaced_and_expire_individually() {
+        let mut retries = Default::default();
+        let start = Instant::now();
+        for (second, allowed) in [
+            (0, true),
+            (1, false),
+            (5, true),
+            (20, true),
+            (59, false),
+            (60, true),
+            (61, false),
+        ] {
+            assert_eq!(
+                allow_restart(&mut retries, start + Duration::from_secs(second)),
+                allowed
+            );
+        }
     }
 
     #[test]

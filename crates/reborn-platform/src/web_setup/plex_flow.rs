@@ -29,6 +29,7 @@ pub(super) struct PlexFlow {
     account_token: String,
     servers: Vec<account::Server>,
     chosen: Option<account::Server>,
+    selected: Vec<String>,
     users: Vec<PlexHomeUser>,
     last_start: Option<Instant>,
     last_choose: Option<Instant>,
@@ -176,6 +177,8 @@ fn choose_server(req: &Request, shared: &Shared) -> (u16, String) {
     #[derive(Deserialize)]
     struct Body {
         machine_id: String,
+        #[serde(default)]
+        additional: Vec<String>,
     }
     let Ok(body) = serde_json::from_slice::<Body>(&req.body) else {
         return json_error(400, "Invalid request");
@@ -195,6 +198,17 @@ fn choose_server(req: &Request, shared: &Shared) -> (u16, String) {
         return json_error(400, "Sign in with Plex first");
     };
     let account_token = flow.account_token.clone();
+    let mut selected = vec![body.machine_id];
+    for id in body.additional {
+        if !valid_machine_id(&id)
+            || selected.contains(&id)
+            || !flow.servers.iter().any(|s| s.machine_id == id)
+        {
+            return json_error(400, "Invalid server selection");
+        }
+        selected.push(id);
+    }
+    flow.selected = selected;
     flow.chosen = Some(server);
     drop(flow);
     // An account without a Plex Home has no users to choose: the page then just saves.
@@ -256,6 +270,7 @@ fn choose_user(
     if too_soon(&mut flow.last_choose, CHOOSE_GAP, now) {
         return json_error(429, "Wait a few seconds before trying again");
     }
+    let selection = flow.selected.clone();
     let pending = flow.chosen.clone().map(|server| {
         let user = flow.users.iter().find(|u| u.uuid == uuid).cloned();
         (server, flow.account_token.clone(), user)
@@ -280,10 +295,18 @@ fn choose_user(
             None => return json_error(400, "Sign in with Plex first"),
         },
     };
-    let creds = match result {
+    let mut creds = match result {
         Ok(creds) => creds,
         Err(e) => return plex_error(&e),
     };
+    if !selection.is_empty() {
+        creds.selected_servers = selection;
+    }
+    // A Plex account token alone says nothing about reachability from this Y2.
+    let verified = plex::probe(&creds, curl);
+    if let Some((base, _)) = &verified {
+        creds.url.clone_from(base);
+    }
     if plex::save_credentials(&shared.state_root, &creds).is_err() {
         return json_error(500, "Could not save the sign-in");
     }
@@ -300,7 +323,10 @@ fn choose_user(
     } else {
         creds.user_title.as_str()
     };
-    ok(serde_json::json!({ "ok": true, "server": creds.server_name, "user": user }))
+    ok(serde_json::json!({
+        "ok": true, "server": creds.server_name, "user": user,
+        "reachable": verified.is_some(), "selected": creds.selected_servers.len()
+    }))
 }
 
 #[cfg(test)]
@@ -331,7 +357,8 @@ mod tests {
                 "servers",
                 r#"[{"name":"Casa","clientIdentifier":"m1","provides":"server",
                 "accessToken":"srv","connections":[{"uri":"https://a.plex.direct:32400",
-                "local":true}]}]"#
+                "local":true},{"uri":"https://remote.example:32400"}]},
+                {"name":"Films","clientIdentifier":"m2","provides":"server"}]"#
                     .to_owned(),
             ),
             (
@@ -353,6 +380,8 @@ case "$cfg" in
   *switch*) cat "$d/switch" ;;
   *home/users*) cat "$d/users" ;;
   *resources*) cat "$d/servers" ;;
+  *a.plex.direct*) exit 28 ;;
+  *remote.example*) printf '{{"MediaContainer":{{"machineIdentifier":"m1"}}}}' ;;
 esac
 printf '\n200'"#,
             d = dir.display()
@@ -413,7 +442,19 @@ printf '\n200'"#,
             "no token: {body}"
         );
 
-        let pick = req("POST", "/plex/server", true, r#"{"machine_id":"m1"}"#);
+        let bad = req(
+            "POST",
+            "/plex/server",
+            true,
+            r#"{"machine_id":"m1","additional":["unknown"]}"#,
+        );
+        assert_eq!(run(&bad, &shared, t0).0, 400);
+        let pick = req(
+            "POST",
+            "/plex/server",
+            true,
+            r#"{"machine_id":"m1","additional":["m2"]}"#,
+        );
         let (code, body, _) = run(&pick, &shared, t0);
         assert_eq!(code, 200);
         assert!(
@@ -429,7 +470,9 @@ printf '\n200'"#,
         assert_eq!(saved.account_token, "acct");
         assert_eq!(saved.user_uuid, "k-2");
         assert_eq!(saved.machine_id, "m1");
-        assert_eq!(saved.connections.len(), 1);
+        assert_eq!(saved.connections.len(), 2);
+        assert_eq!(saved.selected_servers, ["m1", "m2"]);
+        assert_eq!(saved.url, "https://remote.example:32400");
         let file = std::fs::read_to_string(shared.state_root.join(plex::STATE_FILE)).expect("file");
         assert!(!file.contains("1234"), "the PIN is never stored");
 

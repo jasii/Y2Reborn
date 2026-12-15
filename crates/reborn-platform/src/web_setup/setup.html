@@ -35,10 +35,10 @@ h2{font-size:1.05rem;margin:0}
 .fld{margin:14px 0 0}
 label{display:block;font-size:.9rem;font-weight:600;margin:0 0 6px}
 label .opt{font-weight:400;color:var(--mut)}
-input,textarea{width:100%;min-height:48px;padding:12px;border-radius:10px;border:1px solid var(--edge);background:var(--bg);color:#fff;font:inherit;font-size:1rem}
+input,textarea,select{width:100%;min-height:48px;padding:12px;border-radius:10px;border:1px solid var(--edge);background:var(--bg);color:#fff;font:inherit;font-size:1rem}
 textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:1rem;min-height:104px;resize:vertical;line-height:1.35}
 input::placeholder,textarea::placeholder{color:#8e8e93}
-input:focus-visible,textarea:focus-visible{outline:2px solid var(--link);outline-offset:1px;border-color:var(--link)}
+input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--link);outline-offset:1px;border-color:var(--link)}
 .pw{position:relative}
 .pw input{padding-right:76px}
 .pw .tog{position:absolute;right:4px;top:4px;bottom:4px;min-height:0;width:68px;padding:0;border-radius:8px;background:none;border:none;color:var(--link);font-weight:600;font-size:.9rem;cursor:pointer}
@@ -249,7 +249,7 @@ function setStatusBox(c,kind,url,ver,err){
   else if(kind==='backup')title='Connected to backup address';
   else if(c.connected&&!err)title='Connected';
   c.statusTitle.textContent=title+(ver?' (v'+ver+')':'');
-  c.statusDetail.textContent=err||(url||(c.connected?'No requests sent yet. Tap Test connection to check.':''));
+  c.statusDetail.textContent=err||(url||(c.connected?'No requests sent yet. Tap Test address only to check reachability.':''));
 }
 function applyNet(s,c,net){
   if(!net||c.dirtyNet)return;
@@ -280,7 +280,7 @@ function buildNetUI(s,c,credFields){
   c.statusTitle=h('strong',{},'Not connected');
   c.statusDetail=h('span',{},'');
   c.statusBox=h('div',{class:'statusbox',hidden:true},c.statusTitle,c.statusDetail);
-  c.testBtn=h('button',{type:'button',class:'btn sec',hidden:true,onclick:()=>testNet(s)},'Test connection');
+  c.testBtn=h('button',{type:'button',class:'btn sec',hidden:true,onclick:()=>testNet(s)},s.id==='plex'?'Test server connection':'Test address only');
 
   c.autoSw=h('input',{id:swid,type:'checkbox',checked:true});
   c.autoSw.addEventListener('change',()=>{c.dirtyNet=true;});
@@ -333,13 +333,21 @@ function buildCard(s){
   c.head.insertAdjacentHTML('beforeend',CHEV);
   c.msg=h('div',{class:'msg',role:'status','aria-live':'polite'});
   c.saveBtn=h('button',{type:'button',class:'btn',onclick:()=>save(s),disabled:true},s.ssh?'Save key':'Save '+s.name);
+  if(!s.ssh){
+    c.checkBtn=h('button',{type:'button',class:'btn sec',disabled:true,onclick:()=>checkLogin(s)},'Test Connection');
+    c.checkMsg=h('div',{class:'msg',role:'status','aria-live':'polite'});
+  }
+  const actions=[c.checkBtn?h('div',{class:'row'},c.checkBtn):null,c.checkMsg,
+    h('div',{class:'row'},c.saveBtn),c.msg];
   c.validate=()=>{
     const credsOk=s.fields.every(f=>{
       const v=c.inp[f.k].value.trim();
       if(s.ssh)return SSH_RE.test(v);
       return !f.req||v;});
     const priOk=!s.net||s.netAfter||!!c.primary.value.trim();
-    c.saveBtn.disabled=!(credsOk&&priOk);
+    const disabled=!(credsOk&&priOk)||c.checking||c.saving;
+    c.saveBtn.disabled=!!disabled;
+    if(c.checkBtn)c.checkBtn.disabled=!!disabled;
   };
   c.saveBtn.setAttribute('aria-label',(s.ssh?'Save SSH key':'Save '+s.name));
   const fields=s.fields.map(f=>fieldEl(s,f,c));
@@ -355,18 +363,26 @@ function buildCard(s){
   if(s.net&&s.netAfter){
     const ui=buildNetUI(s,c,[]);
     c.netWrap=h('div',{hidden:true},...ui.conn,...ui.local);
-    const form=[...fields,h('div',{class:'row'},c.saveBtn),c.msg];
+    const form=[...fields,...actions];
     inner=[c.note,c.dis,plexUI(c),c.netWrap,h('details',{},h('summary',{},'Enter server and token manually'),form)];
   }else if(s.net){
     const ui=buildNetUI(s,c,fields);
-    inner=[c.note,c.dis,...ui.conn,...ui.local,h('div',{class:'row'},c.saveBtn),c.msg];
+    inner=[c.note,c.dis,...ui.conn,...ui.local,...actions];
   }else{
     const form=[...fields,
       s.ssh?h('p',{class:'warn'},'Anyone with the matching private key can log in to this Y2.'):null,
-      h('div',{class:'row'},c.saveBtn),c.msg];
+      ...actions];
     inner=[c.note,c.dis,...form];
   }
   c.body=h('div',{class:'body',id:hid,hidden:true},inner);
+  if(c.checkMsg){
+    const invalidate=()=>{c.revision=(c.revision||0)+1;say(c.checkMsg,'','');};
+    c.body.addEventListener('input',invalidate);
+    c.body.addEventListener('change',e=>{if(e.target.type==='checkbox')invalidate();});
+    c.body.addEventListener('click',e=>{
+      if(e.target.closest('.items button,.ssid button'))invalidate();
+    });
+  }
   c.el=h('section',{class:'card','aria-label':s.name},h('h2',{},c.head),c.body);
   return c.el;
 }
@@ -382,9 +398,12 @@ function toggle(id){
 }
 
 /* ---- save / test / disconnect ---- */
-async function save(s){
+function servicePayload(s){
   const c=C[s.id],body={};
-  for(const f of s.fields){const v=c.inp[f.k].value.trim();if(v)body[f.k]=v;}
+  for(const f of s.fields){
+    const raw=c.inp[f.k].value,v=f.k==='password'?raw:raw.trim();
+    if(v)body[f.k]=v;
+  }
   if(s.net&&!s.netAfter){
     const np=netPayload(c);
     body.url=np.external[0]||'';
@@ -397,15 +416,38 @@ async function save(s){
       if(Object.keys(hm).length)body.headers=hm;
     }
   }
+  return body;
+}
+async function checkLogin(s){
+  const c=C[s.id],revision=c.revision;
+  await busy(c.checkBtn,'Testing…',async()=>{
+    c.checking=true;c.validate();
+    say(c.checkMsg,'Checking from the Y2…','info');
+    const r=await api('/check/'+s.id,'POST',servicePayload(s));
+    if(c.revision===revision){
+      const ok=r.ok&&r.d.ok;
+      say(c.checkMsg,ok?r.d.message:errText(r,'Could not verify access.'),ok?'ok':'err');
+    }
+    c.checking=false;
+  });
+  c.validate();
+}
+async function save(s){
+  const c=C[s.id],body=servicePayload(s);
   say(c.msg,'','');
+  if(c.checkMsg)say(c.checkMsg,'','');
   await busy(c.saveBtn,'Saving…',async()=>{
+    c.saving=true;c.validate();
     const r=await api('/save/'+s.id,'POST',body);
     if(r.ok){
       say(c.msg,s.ssh?'Key saved.':'Saved. The Y2 is importing it now.','ok');
+      c.importId=r.d.id;
+      if(s.id==='audiobookshelf'){c.badge.textContent='Connecting…';c.badge.className='badge';}
       c.pending='save';c.dirtyNet=false;c.lastTest=false;
       for(const f of s.fields)if(f.secret){c.inp[f.k].value='';if(c.inp[f.k]._reset)c.inp[f.k]._reset();}
       for(const ms of [800,2500,6000])setTimeout(refresh,ms);
     }else say(c.msg,errText(r,'Could not save. Check the details and try again.'),'err');
+    c.saving=false;
   });
   c.validate();
 }
@@ -430,7 +472,8 @@ async function testNet(s){
     c.lastTest=true;
     if(r.d.ok){
       setStatusBox(c,r.d.kind,r.d.address,r.d.version,null);
-      say(c.netMsg,'Connection succeeded.','ok');
+      if(r.d.route)c.statusTitle.textContent='Plex server verified ('+r.d.route+')';
+      say(c.netMsg,r.d.route?'Server identity and access verified.':'Address responded. Credentials were not tested.','ok');
     }else{
       setStatusBox(c,null,null,null,r.d.error||'Could not connect');
       say(c.netMsg,r.d.error||'Could not connect.','err');
@@ -470,7 +513,7 @@ async function refresh(){
   for(const s of SVCS){
     const c=C[s.id],on=!!st[s.id];if(on)n++;
     c.connected=on;
-    c.badge.textContent=on?'Connected':'Not set';c.badge.className='badge'+(on?' on':'');
+    c.badge.textContent=on?(s.id==='plex'?'Signed in':'Connected'):'Not set';c.badge.className='badge'+(on?' on':'');
     c.note.hidden=!on;c.dis.hidden=!on;
     if(s.net){
       c.statusBox.hidden=!on;c.testBtn.hidden=!on;c.netSaveBtn.hidden=!on;
@@ -483,7 +526,15 @@ async function refresh(){
     }
     c.validate();
     if(c.users)c.users.hidden=!on;
-    if(c.pending==='save'&&on){c.pending=null;say(c.msg,s.ssh?'Key installed.':'Connected.','ok');}
+    if(c.pending==='save'&&s.id==='audiobookshelf'){
+      const result=st.abs_import;
+      if(result&&result[0]===c.importId){
+        c.pending=null;
+        say(c.msg,result[1]?'Connected.':'Import failed. Check Wi-Fi and use Test Connection to verify your login.',result[1]?'ok':'err');
+      }else{
+        c.badge.textContent='Connecting…';c.badge.className='badge';
+      }
+    }else if(c.pending==='save'&&on){c.pending=null;say(c.msg,s.ssh?'Key installed.':'Connected.','ok');}
     if(c.pending==='forget'&&!on){c.pending=null;say(c.msg,'Disconnected.','ok');}
   }
   const lf=$('lastfm_badge');lf.textContent=st.lastfm?'Connected':'Not set';lf.className='badge'+(st.lastfm?' on':'');
@@ -526,8 +577,29 @@ function plexBack(){
 }
 function showServers(){
   plexReset();P.view='servers';
-  pList('Choose a server',P.servers.map(s=>({label:s.name,tag:s.owned?'':'Shared',go:()=>plexServer(s.id)})));
-  pMsg(P.servers.length?'Choose a server.':'This Plex account has no servers.',P.servers.length?'info':'err');
+  const next=h('button',{type:'button',class:'btn',disabled:true},'Continue');
+  const select=h('select',{'aria-label':'Default server'});
+  function update(){
+    const current=select.value;
+    select.textContent='';
+    for(const s of P.servers)if(P.selected.has(s.id)){
+      select.append(h('option',{value:s.id},s.name));
+    }
+    if(P.selected.has(current))select.value=current;
+    select.disabled=P.selected.size<2;next.disabled=!P.selected.size;
+  }
+  P.list.textContent='';P.title.textContent='Choose servers';P.cancel.textContent='Cancel';
+  for(const s of P.servers){
+    const box=h('input',{type:'checkbox',checked:P.selected.has(s.id),onchange:()=>{
+      if(box.checked)P.selected.add(s.id);else P.selected.delete(s.id);
+      update();
+    }});
+    P.list.append(h('label',{class:'switch'},box,s.name+(s.owned?'':' (shared)')));
+  }
+  next.addEventListener('click',()=>busy(next,'Connecting…',()=>plexServer(select.value)));
+  P.list.append(h('label',{class:'fld'},'Default server',select),h('div',{class:'row'},next));
+  update();P.listWrap.hidden=false;
+  pMsg(P.servers.length?'The default opens in Plex. Find other selected servers under Plex → Servers.':'This Plex account has no servers.',P.servers.length?'info':'err');
 }
 function pList(title,items,backLabel){
   P.list.textContent='';P.title.textContent=title;P.cancel.textContent=backLabel||'Cancel';
@@ -561,13 +633,13 @@ async function plexPoll(){
     plexReset();pMsg(d.state==='expired'?'Sign-in timed out. Start again.':'','err');return;
   }
   if(d.state!=='done')return;
-  P.servers=d.servers;showServers();
+  P.servers=d.servers;P.selected=new Set();showServers();
 }
 async function plexServer(id){
   pMsg('Reading Plex Home…');
-  const r=await api('/plex/server','POST',{machine_id:id});
+  const r=await api('/plex/server','POST',{machine_id:id,additional:[...P.selected].filter(v=>v!==id)});
   if(!r.ok){pMsg(errText(r,'Could not read that server.'),'err');return;}
-  if(!r.d.users.length){P.uuid='';plexChoose('');return;}
+  if(!r.d.users.length){P.uuid='';await plexChoose('');return;}
   showUsers(r.d.users);
 }
 function showUsers(users){
@@ -590,11 +662,14 @@ function plexUser(uuid,prot){
 }
 function plexPinGo(){const v=P.pinv.value;P.pinv.value='';plexChoose(v);}
 async function plexChoose(pin){
-  pMsg('Signing in…');
+  pMsg('Signing in and checking server addresses…');
   const r=await api('/plex/user','POST',{uuid:P.uuid,pin});
   if(!r.ok){pMsg(errText(r,'Plex sign-in failed.'),'err');return;}
   plexReset();
-  pMsg('Signed in to '+(r.d.server||'Plex')+' as '+r.d.user+'.','ok');
+  C.plex.dirtyNet=false;C.plex.lastTest=false;
+  const who='Signed in as '+r.d.user+'. ';
+  const more=r.d.selected>1?' Other selected servers appear under Plex → Servers if this profile has access.':'';
+  pMsg(who+(r.d.reachable?'Verified '+r.d.server+'.':'The Y2 could not verify '+r.d.server+'. Check the server address below.')+more,r.d.reachable?'ok':'err');
   for(const ms of [800,2500,6000])setTimeout(refresh,ms);
 }
 document.addEventListener('visibilitychange',()=>{

@@ -99,6 +99,7 @@ impl Remote for ClientRemote {
             .as_ref()
             .filter(|s| s.quality.transcode() == self.format.transcode())?;
         let id = navidrome_stream::Song {
+            cover_art: song.cover_art.clone(),
             id: song.id.clone(),
             suffix: song.suffix.clone().unwrap_or_default(),
         };
@@ -210,11 +211,12 @@ impl Worker {
             while let Ok(command) = self.inbox.try_recv() {
                 self.apply(command);
             }
+            self.update_active();
             let step = match self.engine.as_mut() {
                 Some(engine) if engine.busy() => engine.step(),
                 _ => Step::Idle,
             };
-            self.flush();
+            self.update_active();
             match step {
                 Step::Worked => {}
                 Step::Waiting => match self.inbox.recv_timeout(WAIT) {
@@ -227,7 +229,7 @@ impl Worker {
                     Err(_) => return,
                 },
             }
-            self.flush();
+            self.update_active();
         }
     }
 
@@ -246,6 +248,7 @@ impl Worker {
                         &config.manifest,
                         Box::new(|| navidrome_stream::network() == Network::Online),
                         Arc::clone(&self.cancel),
+                        self.outbox.clone(),
                     )
                 });
             }
@@ -267,13 +270,8 @@ impl Worker {
         }
     }
 
-    fn flush(&mut self) {
+    fn update_active(&self) {
         let busy = self.engine.as_ref().is_some_and(Engine::busy);
         self.active.store(busy, Ordering::Relaxed);
-        if let Some(engine) = self.engine.as_mut() {
-            for event in engine.events.drain(..) {
-                let _ = self.outbox.send(event);
-            }
-        }
     }
 }

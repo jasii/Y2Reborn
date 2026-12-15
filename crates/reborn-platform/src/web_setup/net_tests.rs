@@ -227,3 +227,106 @@ fn every_service_can_say_its_version() {
         );
     }
 }
+
+#[test]
+fn unsaved_audiobookshelf_login_checks_library_access_without_importing() {
+    let dir = sandbox("setup-login");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audiobookshelf");
+    let curl = fake_curl(
+        &dir,
+        &format!(
+            r#"
+cfg=$(cat)
+case "$cfg" in *X-Check*secret-header*) ;; *) exit 7;; esac
+case "$cfg" in
+  */status*) reply=status ;;
+  */login*correct-secret*) reply=login ;;
+  */login*) printf 'bad-secret\n401'; exit 0 ;;
+  */api/libraries*eyJaccess*) reply=libraries ;;
+  *) exit 7 ;;
+esac
+cat '{}/'$reply.json
+printf '\n200'
+"#,
+            fixtures.display()
+        ),
+    );
+    let request = |password: &str| {
+        req(
+            "/check/audiobookshelf",
+            &json!({
+                "url":"https://abs.example", "user":"reader","password":password,
+                "headers":{"X-Check":"secret-header"}
+            })
+            .to_string(),
+        )
+    };
+    for (password, expected) in [("correct-secret", 200), ("bad-secret", 400)] {
+        let server = shared(&dir, &curl);
+        let (code, reply, events) = run(&server, &request(password));
+        assert_eq!(code, expected, "{reply}");
+        if code == 400 {
+            assert!(reply["error"].as_str().unwrap().contains("username"));
+        }
+        assert!(events.is_empty());
+        assert!(!dir.join("state").exists());
+        assert!(!reply.to_string().contains("secret"));
+        assert!(!reply.to_string().contains("eyJaccess"));
+        assert_eq!(run(&server, &request(password)).0, 429);
+    }
+}
+
+#[test]
+fn check_requires_a_complete_form_and_json() {
+    let server = Shared::default();
+    let mut r = req(
+        "/check/audiobookshelf",
+        r#"{"url":"https://abs.example","user":"reader"}"#,
+    );
+    r.content_type = None;
+    assert_eq!(run(&server, &r).0, 415);
+    r.content_type = Some("application/json".into());
+    let (code, reply, events) = run(&server, &r);
+    assert_eq!(code, 400);
+    assert!(reply["error"].as_str().unwrap().contains("password"));
+    assert!(events.is_empty());
+}
+
+#[test]
+fn saved_plex_probe_checks_fallback_identity_but_never_sends_tokens_to_edits() {
+    let dir = sandbox("setup-plex-addresses");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let raw = r#"{"url":"https://bridge.example","token":"secret-token","machine_id":"m1",
+        "connections":[{"uri":"https://bridge.example","local":true},
+                       {"uri":"https://remote.example"}]}"#;
+    fs::write(dir.join("state/plex.json"), raw).unwrap();
+    let curl = fake_curl(
+        &dir,
+        r#"cfg=$(cat)
+case "$cfg" in
+  *bridge.example*) exit 28 ;;
+  *remote.example*secret-token*) printf '{"MediaContainer":{"machineIdentifier":"m1"}}\n200' ;;
+  *edited.example*secret-token*) exit 7 ;;
+  *edited.example*) printf '{"MediaContainer":{"version":"1.4"}}\n200' ;;
+  *) exit 7 ;;
+esac"#,
+    );
+    let request = |url: &str| {
+        req(
+            "/test/plex",
+            &json!({"external":[url],"auto_switch":true}).to_string(),
+        )
+    };
+    let (_, result, events) = run(&shared(&dir, &curl), &request("https://bridge.example"));
+    assert_eq!(result["address"], "https://remote.example", "{result}");
+    assert_eq!(result["route"], "Remote");
+    assert!(events.is_empty());
+    assert!(!result.to_string().contains("secret-token"));
+    let (_, edited, _) = run(&shared(&dir, &curl), &request("https://edited.example"));
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert!(edited.get("route").is_none());
+    assert_eq!(
+        fs::read_to_string(dir.join("state/plex.json")).unwrap(),
+        raw
+    );
+}

@@ -66,7 +66,7 @@ enum Reply {
 }
 
 pub(crate) struct Jellyfin {
-    creds: Option<Credentials>,
+    poster_scope: u64,
     client: Option<Client>,
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
@@ -82,7 +82,10 @@ impl Jellyfin {
     }
 
     pub(crate) fn load(root: &Path) -> Self {
-        let creds = jellyfin::load_credentials(root);
+        Self::start(jellyfin::load_credentials(root))
+    }
+
+    fn start(creds: Option<Credentials>) -> Self {
         let client = creds
             .as_ref()
             .and_then(|c| Client::from_credentials(c).ok());
@@ -92,7 +95,9 @@ impl Jellyfin {
             .name("jellyfin".into())
             .spawn(move || worker_loop(jobs_rx, replies_tx));
         Self {
-            creds,
+            poster_scope: creds.as_ref().map_or(0, |c| {
+                reborn_core::logo_key(&format!("jf:{}\u{1f}{}", c.url, c.user_id))
+            }),
             client,
             jobs: jobs_tx,
             replies,
@@ -236,46 +241,41 @@ fn library_page(client: &Client, library: &str, start: usize) -> PageResult {
 
 impl Runtime {
     pub(crate) fn jellyfin_init_ui(&mut self) {
+        self.ui.jf.poster_scope = self.jellyfin.poster_scope;
         self.ui.jf.signed_in = self.jellyfin.client.is_some();
     }
 
     pub(crate) fn jellyfin_import(&mut self, root: &Path) {
-        match jellyfin::import_if_present(root, &self.root, "curl") {
-            Ok(Some(creds)) => {
-                self.jellyfin.client = Client::from_credentials(&creds).ok();
-                self.jellyfin.creds = Some(creds);
-                self.ui.jf.signed_in = self.jellyfin.client.is_some();
-                self.ui.flash("Signed in to Jellyfin");
-                self.dirty.mark_both();
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.ui.flash(format!(
-                    "Jellyfin sign-in failed: {}",
-                    redact(&e.to_string())
-                ));
-                self.dirty.mark_render();
-            }
-        }
+        self.queue_service_import(
+            reborn_core::NetService::Jellyfin,
+            jellyfin::find_import_file(root),
+        );
     }
 
-    /// Web Setup changed the addresses or headers: read them back, keep everything else.
+    /// Reopen the service after Web Setup changes the connection or account.
     pub(crate) fn jellyfin_reload_net(&mut self) {
-        let creds = jellyfin::load_credentials(&self.root);
-        self.jellyfin.client = creds
-            .as_ref()
-            .and_then(|c| Client::from_credentials(c).ok());
-        self.jellyfin.creds = creds;
-        self.ui.jf.signed_in = self.jellyfin.client.is_some();
+        // Swap the reply queue together with the account. Replies still
+        // travelling from the previous server must never fill the new list.
+        self.jellyfin = Jellyfin::load(&self.root);
+        self.ui.jf = Default::default();
+        self.ui
+            .media_info
+            .details
+            .retain(|k, _| !k.starts_with("jf:"));
+        self.jellyfin_init_ui();
     }
 
     pub(crate) fn jellyfin_request(&mut self, req: JellyfinRequest) -> Result<(), String> {
         match req {
             JellyfinRequest::Forget => {
+                self.cancel_service_import(reborn_core::NetService::Jellyfin);
                 jellyfin::delete_credentials(&self.root);
-                self.jellyfin.creds = None;
-                self.jellyfin.client = None;
-                self.ui.jf.signed_in = false;
+                self.jellyfin = Jellyfin::start(None);
+                self.ui.jf = Default::default();
+                self.ui
+                    .media_info
+                    .details
+                    .retain(|k, _| !k.starts_with("jf:"));
                 self.dirty.mark_both();
                 return Ok(());
             }
@@ -291,13 +291,13 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
-                self.stop_other_casts_for(crate::video_cast::CastOwner::Jellyfin, Some(&target_id));
                 if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
                     let service = reborn_core::video_player::VideoService::Jellyfin;
                     let start_ms = start_ticks / 10_000;
                     self.video_cast_start(service, &target_id, &item_id, start_ms);
                     return Ok(());
                 }
+                self.stop_other_casts_for(crate::video_cast::CastOwner::Jellyfin, Some(&target_id));
                 let _ = self.jellyfin.jobs.send(Job::Cast {
                     client,
                     item_id,

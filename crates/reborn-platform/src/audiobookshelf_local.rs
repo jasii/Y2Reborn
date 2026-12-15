@@ -6,10 +6,10 @@
 //! The session being listened to is written along with the finished ones, so a power cut loses
 //! at most the last minute; a session found open at start is closed as it was.
 
-use crate::audiobookshelf::{DeviceInfo, LocalSession};
+use crate::audiobookshelf::{DeviceInfo, LocalSession, LocalSessionResult};
 use crate::audiobookshelf_sync::load_or_set_aside;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// File name under the player's root.
@@ -20,6 +20,23 @@ const KEEP: usize = 200;
 
 /// `LocalSession::play_method` of a book played from the player's own files.
 const LOCAL_PLAY: u8 = 3;
+
+/// The server stores playback session ids as UUIDs. Generate once, then reuse on retry.
+pub fn session_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = crate::lastfm::hex(&bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
 
 /// A listening session as the player recorded it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +157,9 @@ impl Local {
         let Some(open) = self.open.as_mut() else {
             return false;
         };
+        if heard <= 0. && at == open.current {
+            return false;
+        }
         open.listened += heard.max(0.);
         open.current = at;
         open.updated_ms = now_ms;
@@ -162,7 +182,18 @@ impl Local {
         true
     }
 
-    /// The server has these sessions (or refused them for good): forget them.
+    /// Discard only confirmed uploads from this batch. A missing or rejected id needs backoff.
+    pub fn acknowledge(&mut self, ids: &[String], results: &[LocalSessionResult]) -> bool {
+        let accepted: Vec<_> = ids
+            .iter()
+            .filter(|id| results.iter().any(|r| r.success && r.id == **id))
+            .cloned()
+            .collect();
+        self.sent(&accepted);
+        accepted.len() == ids.len()
+    }
+
+    /// Forget sessions the server accepted.
     pub fn sent(&mut self, ids: &[String]) {
         self.pending.retain(|s| !ids.contains(&s.id));
     }
@@ -234,6 +265,42 @@ mod tests {
         assert_eq!(session.library_item_id, "li_1");
         assert_eq!(session.episode_id.as_deref(), Some("ep_5"));
         assert_eq!(session.media_type, "podcast");
+    }
+
+    #[test]
+    fn paused_ticks_do_not_make_an_old_position_newer() {
+        let mut local = Local::default();
+        open(&mut local, "one");
+        local.heard(5., 105., 6000);
+        assert!(!local.heard(0., 105., 99999));
+        local.close();
+        assert_eq!(local.pending()[0].updated_ms, 6000);
+    }
+
+    #[test]
+    fn partial_upload_keeps_rejected_and_missing_sessions() {
+        let mut local = Local::default();
+        for id in ["one", "two", "three", "later"] {
+            open(&mut local, id);
+            local.heard(5., 105., 6000);
+            local.close();
+        }
+        let results = [("one", true), ("two", false), ("later", true)].map(|(id, success)| {
+            LocalSessionResult {
+                id: id.into(),
+                success,
+                ..Default::default()
+            }
+        });
+        assert!(!local.acknowledge(&["one".into(), "two".into(), "three".into()], &results));
+        assert_eq!(
+            local
+                .pending()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "three", "later"]
+        );
     }
 
     #[test]

@@ -286,7 +286,18 @@ impl Client {
             .iter()
             .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
             .collect();
-        let reply = post(&self.curl, &self.endpoint, body.join("&").as_bytes())?;
+        let body = body.join("&");
+        let send = || self.send(body.as_bytes());
+        if method.starts_with("auth.") {
+            return crate::connection_retry::run(send, |result| {
+                matches!(result, Err(Error::Unavailable))
+            });
+        }
+        send()
+    }
+
+    fn send(&self, body: &[u8]) -> Result<Value, Error> {
+        let reply = post(&self.curl, &self.endpoint, body)?;
         let value: Value = serde_json::from_slice(&reply)
             .map_err(|_| Error::Offline("unreadable reply".into()))?;
         if let Some(code) = value.get("error").and_then(Value::as_i64) {
@@ -429,6 +440,9 @@ fn post(curl: &str, url: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let status = child.wait().map_err(|e| Error::Offline(e.to_string()))?;
     // Last.fm answers errors with a JSON body and HTTP 4xx; curl still exits 0.
+    if status.code().is_some_and(crate::connection_retry::curl) {
+        return Err(Error::Unavailable);
+    }
     if !status.success() && reply.is_empty() {
         return Err(Error::Offline(format!(
             "curl {}",

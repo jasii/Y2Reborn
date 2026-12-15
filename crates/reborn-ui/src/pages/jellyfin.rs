@@ -98,7 +98,7 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     }
 }
 
-fn media_row(item: &MediaItem, series_ctx: Option<&str>) -> Item {
+pub(super) fn media_row(item: &MediaItem, series_ctx: Option<&str>) -> Item {
     let row_key = media_key(item, series_ctx);
     let detail = if item.resume_ticks > 0 {
         format!("{} · {}", item.subtitle, item.resume_clock())

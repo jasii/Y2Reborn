@@ -241,3 +241,43 @@ fn cover_view_is_off_for_plain_lists() {
         "Plex's switch is its own"
     );
 }
+
+#[test]
+fn virtual_library_preserves_selection_letters_and_page_boundaries() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    let first = JellyfinRead::Library("1".into());
+    let mut page = movies(0, 100);
+    page[99].title = "Jazz".into();
+    ui.jf.apply_page(&first, Ok((page, Some(200))));
+    assert_eq!(ui.letter_step(&m, &[], true), Some(99));
+    assert_eq!(ui.row_letter(&m, &[], 100), None);
+    assert_eq!(ui.visible_rows(&m, &[], 97, 8), ui.rows(&m, &[])[97..]);
+    let _ = ui.model_action(&mut m, Action::WheelClockwise(3));
+    let next = ui.jf.next_page(&m).expect("fast spin reads ahead");
+    assert!(ui.jf.next_page(&m).is_none());
+    let mut tail = movies(100, 100);
+    for row in &mut tail {
+        row.title = "Zulu".into();
+    }
+    ui.jf.apply_page(&next, Ok((tail, Some(200))));
+    m.navigation.focus = 99;
+    assert_eq!(ui.letter_step(&m, &[], true), Some(100));
+    m.navigation.focus = 150;
+    assert_eq!(ui.letter_step(&m, &[], false), Some(100));
+    assert_eq!(ui.row_at(&m, &[], 150), Some(ui.rows(&m, &[])[150].clone()));
+    ui.jf.apply_page(&first, Ok((movies(0, 1), Some(1))));
+    assert_eq!(ui.row_letter(&m, &[], 100), None);
+}
+
+#[test]
+fn different_servers_can_share_an_item_id_without_sharing_posters() {
+    let (mut ui, _) = signed_in();
+    let thumb = crate::views_jellyfin::thumb_address("42", false);
+    ui.jf.poster_scope = 10;
+    let a = ui.scoped_poster(thumb.clone());
+    ui.jf.poster_scope = 20;
+    let b = ui.scoped_poster(thumb);
+    assert_ne!(a.0, b.0);
+    assert_eq!(a.1, b.1);
+}

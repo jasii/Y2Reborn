@@ -11,6 +11,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct JellyfinState {
     pub signed_in: bool,
+    pub poster_scope: u64,
     pub target: Option<CastTarget>,
     pub targets: Load<Vec<CastTarget>>,
     pub remote: RemoteState,
@@ -106,8 +107,8 @@ impl JellyfinState {
             JellyfinRead::LibraryPage { start, .. } => *start,
             _ => 0,
         };
-        let lists = (&mut self.entries, &mut self.items);
-        self.pages.apply(lists, read_key(read), start, result);
+        self.pages
+            .apply(&mut self.entries, read_key(read), start, result);
     }
 
     /// The next library page to ask for: the list on screen has more on the server and

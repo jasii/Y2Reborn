@@ -21,7 +21,7 @@ pub fn cover_address(what: &str) -> (u64, String) {
 }
 
 /// How far the listener is in a book or an episode.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsProgress {
     /// The server's id of this progress (what Remove from Continue Listening names).
     pub id: String,
@@ -37,8 +37,12 @@ pub struct AbsProgress {
 }
 
 /// A book (or podcast) as a row shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsBook {
+    /// For a collapsed Books row the title and ID belong to the series.
+    /// Absent in earlier SQLite catalogs and in ordinary book records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_count: Option<u32>,
     pub id: String,
     pub title: String,
     pub author: String,
@@ -103,7 +107,7 @@ impl AbsBookPage {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsAuthor {
     pub id: String,
     pub name: String,
@@ -194,6 +198,24 @@ pub enum AbsData {
     Found(AbsFound),
 }
 
+impl AbsData {
+    fn visit_books(&mut self, visit: &mut impl FnMut(&mut AbsBook)) {
+        match self {
+            AbsData::Books(books) => books
+                .iter_mut()
+                .filter(|b| b.series_count.is_none())
+                .for_each(&mut *visit),
+            AbsData::Author(page) => page.books.iter_mut().for_each(&mut *visit),
+            AbsData::Book(page) => visit(&mut page.book),
+            AbsData::Found(found) => {
+                found.books.iter_mut().for_each(&mut *visit);
+                found.podcasts.iter_mut().for_each(&mut *visit);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// An answer from the server, ready to be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbsDelivered {
@@ -216,9 +238,13 @@ pub struct AbsLibrary {
 /// One page: what is shown, or why not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsEntry {
+    /// First index and initial of each consecutive run in display order.
+    pub(crate) letters: Vec<(usize, char)>,
     pub data: Option<AbsData>,
     /// Why the last request failed.
     pub error: Option<String>,
+    /// The exact batch blocked by missing Wi-Fi, including a first page over cached data.
+    offline_offset: Option<u32>,
     /// A further batch is on the way.
     pub asking: bool,
     /// The server may hold more after the items here.
@@ -229,11 +255,95 @@ pub struct AbsEntry {
     stamp: u64,
 }
 
+/// Only the alphabetical Books list moves articles. Keep the original title
+/// on the record for detail pages, playback and series navigation.
+pub(crate) fn filed_title(title: &str) -> std::borrow::Cow<'_, str> {
+    let title = title.trim();
+    if let Some((article, rest)) = title.split_once(char::is_whitespace) {
+        if ["A", "An", "The"]
+            .iter()
+            .any(|a| article.eq_ignore_ascii_case(a))
+        {
+            return format!("{}, {article}", rest.trim_start()).into();
+        }
+    }
+    title.into()
+}
+
+impl AbsEntry {
+    fn index_letters(&mut self, read: &AbsRead, start: usize) {
+        use reborn_core::sort::{fold, sort_initial};
+        use reborn_core::AbsSort;
+        // Libraries differ on whether they ignore articles. Merge in display
+        // order on delivery, never during scrolling or drawing.
+        let by_title = matches!(
+            read,
+            AbsRead::Books {
+                sort: AbsSort::Title,
+                ..
+            }
+        );
+        let start = if by_title {
+            if let Some(AbsData::Books(books)) = &mut self.data {
+                books
+                    .sort_by_cached_key(|b| reborn_core::sort::natural_key(&filed_title(&b.title)));
+            }
+            0
+        } else {
+            start
+        };
+        if start == 0 {
+            self.letters.clear();
+        }
+        let mut record = |i, label: &str| {
+            let letter = sort_initial(&fold(label));
+            if self.letters.last().is_none_or(|(_, last)| *last != letter) {
+                self.letters.push((i, letter));
+            }
+        };
+        match (read, &self.data) {
+            (_, Some(AbsData::Books(books))) if by_title => {
+                for (i, b) in books.iter().enumerate() {
+                    record(i, &filed_title(&b.title));
+                }
+            }
+            (AbsRead::Podcasts { .. }, Some(AbsData::Books(books))) => {
+                for (i, b) in books.iter().enumerate().skip(start) {
+                    record(i, &b.title);
+                }
+            }
+            (_, Some(AbsData::Authors(rows))) => {
+                for (i, r) in rows.iter().enumerate() {
+                    record(i, &r.name);
+                }
+            }
+            (_, Some(AbsData::Narrators(rows))) => {
+                for (i, r) in rows.iter().enumerate() {
+                    record(i, &r.name);
+                }
+            }
+            (_, Some(AbsData::Series(rows))) => {
+                for (i, r) in rows.iter().enumerate() {
+                    record(i, &r.name);
+                }
+            }
+            (_, Some(AbsData::Groups(rows))) => {
+                for (i, r) in rows.iter().enumerate() {
+                    record(i, &r.name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The most pages kept; a longer browse drops the ones touched longest ago.
 const KEPT: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 pub struct AbsBrowse {
+    /// Startup or timeout of the current server book, shown on Now Playing.
+    pub opening: Option<&'static str>,
     libraries: Vec<AbsLibrary>,
     chosen: Option<String>,
     entries: HashMap<String, AbsEntry>,
@@ -293,7 +403,9 @@ impl AbsBrowse {
         let page = self.book_page(id).map(|p| &p.book);
         page.or_else(|| {
             self.entries.values().find_map(|e| match e.data.as_ref()? {
-                AbsData::Books(books) => books.iter().find(|b| b.id == id),
+                AbsData::Books(books) => books
+                    .iter()
+                    .find(|b| b.series_count.is_none() && b.id == id),
                 AbsData::Author(page) => page.books.iter().find(|b| b.id == id),
                 AbsData::Found(found) => found.books.iter().find(|b| b.id == id),
                 _ => None,
@@ -357,6 +469,7 @@ impl AbsBrowse {
     pub fn asking(&mut self, read: &AbsRead) {
         let entry = self.touch(&read.key());
         entry.error = None;
+        entry.offline_offset = None;
         entry.asking = read.offset() > 0;
     }
 
@@ -368,22 +481,36 @@ impl AbsBrowse {
             next,
         } = delivered;
         let offset = read.offset();
+        let mut data = data;
+        let mut mark = |book: &mut AbsBook| book.downloaded = self.downloads.ids.contains(&book.id);
+        data.visit_books(&mut mark);
         let entry = self.touch(&read.key());
         entry.asking = false;
         entry.error = None;
+        entry.offline_offset = None;
         entry.more = more;
         entry.next = next;
+        let mut start = 0;
         match (data, entry.data.as_mut()) {
             (AbsData::Books(new), Some(AbsData::Books(old))) if offset > 0 => {
-                for book in new {
-                    if !old.iter().any(|b| b.id == book.id) {
-                        old.push(book);
-                    }
-                }
+                start = old.len();
+                let mut seen: HashSet<_> = old
+                    .iter()
+                    .map(|b| (b.series_count.is_some(), b.id.as_str()))
+                    .collect();
+                let keep: Vec<_> = new
+                    .iter()
+                    .map(|b| seen.insert((b.series_count.is_some(), b.id.as_str())))
+                    .collect();
+                old.extend(
+                    new.into_iter()
+                        .zip(keep)
+                        .filter_map(|(book, fresh)| fresh.then_some(book)),
+                );
             }
             (data, _) => entry.data = Some(data),
         }
-        self.mark_downloaded();
+        entry.index_letters(&read, start);
     }
 
     /// The downloads changed: the pages say which books are on the player. Whether it changed.
@@ -391,8 +518,11 @@ impl AbsBrowse {
         if downloads == self.downloads {
             return false;
         }
+        let changed = self.downloads.ids != downloads.ids;
         self.downloads = downloads;
-        self.mark_downloaded();
+        if changed {
+            self.mark_downloaded();
+        }
         true
     }
 
@@ -405,7 +535,17 @@ impl AbsBrowse {
     pub fn fail(&mut self, read: &AbsRead, why: String) {
         let entry = self.touch(&read.key());
         entry.asking = false;
+        entry.offline_offset = (why == OFFLINE).then(|| read.offset());
         entry.error = Some(why);
+    }
+
+    /// Only resume the visible page. Asking clears its offline marker before dispatch.
+    pub(crate) fn resume(&mut self, read: AbsRead) -> Option<(String, AbsRead)> {
+        let offset = self.entry(&read.key())?.offline_offset?;
+        let library = self.library()?.id.clone();
+        let read = read.at(offset);
+        self.asking(&read);
+        Some((library, read))
     }
 
     /// Change every book `is` picks, wherever the pages hold it.
@@ -416,15 +556,8 @@ impl AbsBrowse {
             }
         };
         for entry in self.entries.values_mut() {
-            match entry.data.as_mut() {
-                Some(AbsData::Books(books)) => books.iter_mut().for_each(&mut visit),
-                Some(AbsData::Author(page)) => page.books.iter_mut().for_each(&mut visit),
-                Some(AbsData::Book(page)) => visit(&mut page.book),
-                Some(AbsData::Found(found)) => {
-                    found.books.iter_mut().for_each(&mut visit);
-                    found.podcasts.iter_mut().for_each(&mut visit);
-                }
-                _ => {}
+            if let Some(data) = &mut entry.data {
+                data.visit_books(&mut visit);
             }
         }
     }

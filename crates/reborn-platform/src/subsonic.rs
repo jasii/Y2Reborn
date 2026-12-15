@@ -8,6 +8,8 @@
 //! reads the JSON and manages downloads. Nothing here logs or returns the
 //! token: every error text goes through [`redact`].
 
+mod library;
+
 use crate::endpoints::{Endpoints, Net};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -375,6 +377,7 @@ pub struct Album {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Song {
+    pub starred: Option<String>,
     pub id: String,
     pub title: String,
     pub album: String,
@@ -475,7 +478,7 @@ impl Default for SearchLimits {
     }
 }
 
-/// Transcoding and start offset of a `stream` request; all `None` streams the original.
+/// Transcoding and start offset of a `stream` request; all `None` uses server defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamOptions {
     /// "opus", "mp3", ... ("raw" for the original).
@@ -685,8 +688,20 @@ impl Client {
         self.net.current().unwrap_or_else(|| self.net.first())
     }
 
-    /// Run curl through another program (tests).
-    #[cfg(test)]
+    pub(crate) fn for_setup(
+        ep: Endpoints,
+        user: &str,
+        password: &str,
+        curl: &str,
+    ) -> Result<Client, Error> {
+        let salt = random_salt()?;
+        let token = derive_token(password, &salt);
+        let mut client = Self::with_endpoints(ep.clone(), user, &salt, &token)?;
+        client.net = Net::new(ep);
+        Ok(client.with_curl(curl))
+    }
+
+    /// Select the curl program for a new client.
     pub(crate) fn with_curl(mut self, program: &str) -> Client {
         self.curl = program.to_string();
         self
@@ -769,6 +784,22 @@ impl Client {
         endpoint: &str,
         params: &[(&str, String)],
     ) -> Result<T, Error> {
+        let send = || self.call_once(endpoint, params);
+        if endpoint == "ping" || endpoint.starts_with("get") || endpoint.starts_with("search") {
+            return crate::connection_retry::run(send, |result| {
+                result
+                    .as_ref()
+                    .is_err_and(crate::connection_retry::temporary)
+            });
+        }
+        send()
+    }
+
+    fn call_once<T: for<'de> Deserialize<'de>>(
+        &self,
+        endpoint: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, Error> {
         let headers = self.net.headers();
         let mut unreachable = None;
         for base in self.net.bases() {
@@ -813,7 +844,12 @@ impl Client {
     }
 
     pub fn artists(&self) -> Result<Artists, Error> {
-        Ok(self.call::<ArtistsBody>("getArtists", &[])?.artists)
+        // Navidrome reports 70 for an empty artist index. Keep 70 as NotFound for item requests.
+        match self.call::<ArtistsBody>("getArtists", &[]) {
+            Ok(body) => Ok(body.artists),
+            Err(Error::NotFound) => Ok(Artists::default()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn artist(&self, id: &str) -> Result<ArtistDetail, Error> {
@@ -833,7 +869,7 @@ impl Client {
     pub fn album_list(&self, kind: AlbumList, size: u32, offset: u32) -> Result<Vec<Album>, Error> {
         let params = [
             ("type", kind.as_str().to_string()),
-            ("size", size.to_string()),
+            ("size", size.min(500).to_string()),
             ("offset", offset.to_string()),
         ];
         Ok(self
@@ -898,7 +934,8 @@ impl Client {
 
     /// `download` URL: the original file, never transcoded.
     pub fn download_url(&self, id: &str) -> String {
-        self.url("download", &[("id", id.into())])
+        // Otherwise Navidrome's AutoTranscodeDownload can silently change the file format.
+        self.url("download", &[("id", id.into()), ("format", "raw".into())])
     }
 
     /// `getCoverArt` URL, scaled to at most `size` pixels when given.
@@ -1096,7 +1133,7 @@ pub(crate) fn config_line(key: &str, value: &str) -> String {
 /// The curl config for `url` and the custom `headers` (`Name: value` lines): the address
 /// carries the sign-in and a header is a secret, so they go to curl on stdin (`--config -`),
 /// never on the command line where any local process could read them.
-fn url_config(url: &str, headers: &[String]) -> String {
+pub(crate) fn url_config(url: &str, headers: &[String]) -> String {
     let mut config = config_line("url", url);
     for header in headers {
         config.push_str(&config_line("header", header));

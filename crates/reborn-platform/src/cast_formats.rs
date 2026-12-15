@@ -1,9 +1,9 @@
 //! What a Chromecast can play, and how a song is described to it.
 //!
 //! A Chromecast decodes MP3, AAC, FLAC, Vorbis, Opus and WAV (PCM). It cannot play ALAC, APE,
-//! WavPack, AIFF or the Windows formats. A local song in one of those is refused (the player
-//! says so and moves on); a Navidrome song in one is asked from the server as a 320 kbit/s MP3
-//! instead. The decision is made from the codec the library scan recorded (FFmpeg's name) and
+//! WavPack, AIFF or the Windows formats. Reborn can serve local and Audiobookshelf files
+//! as decoded PCM when direct play fails this check. Navidrome can convert on the server.
+//! The decision is made from the codec the library scan recorded (FFmpeg's name) and
 //! the file's extension, which the receiver also reads its container from.
 use crate::navidrome::StreamQuality;
 use std::path::Path;
@@ -163,6 +163,13 @@ pub fn navidrome(
         } else {
             "audio/ogg"
         };
+        // Navidrome returns the original for a matching format within the bitrate cap.
+        // Request it explicitly so the proxy uses byte ranges instead of timeOffset.
+        if suffix.eq_ignore_ascii_case(format)
+            && (1..=u64::from(kbps) * 1000).contains(&bitrate_bps)
+        {
+            return StreamPlan::Original { content_type };
+        }
         return StreamPlan::Convert {
             format,
             kbps,
@@ -301,6 +308,16 @@ mod tests {
                 content_type: "audio/mp4"
             }
         );
+        assert_eq!(
+            plan("MP3", 128, StreamQuality::Mp3128),
+            StreamPlan::Original {
+                content_type: "audio/mpeg"
+            }
+        );
+        assert!(matches!(
+            plan("mp3", 320, StreamQuality::Mp3128),
+            StreamPlan::Convert { .. }
+        ));
         assert_eq!(
             plan("flac", 900, StreamQuality::Mp3128),
             StreamPlan::Convert {
