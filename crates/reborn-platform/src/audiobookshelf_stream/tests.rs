@@ -1,7 +1,6 @@
 use super::*;
+use crate::curl_exchange::test_support::fake_curl;
 use crate::navidrome_stream::{set_network, Network, TEST_TURN};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 fn turn() -> std::sync::MutexGuard<'static, ()> {
@@ -15,37 +14,19 @@ fn sandbox(name: &str) -> PathBuf {
     dir
 }
 
-/// A stand-in for curl that writes `body` to the file it was asked for, as the server's file.
-fn fake_curl(dir: &Path, body: &str) -> String {
-    let path = dir.join("curl");
-    let temp = dir.join(".curl.tmp");
+fn setup_in(dir: &Path, body: &str) -> Setup {
     let script = format!(
-        "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n\
-         while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
+        "while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
          if [ -z \"$out\" ]; then printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{body}\\n200'; exit; fi\n\
          printf '{body}' >> \"$out\"\nprintf 'audio/mpeg\\n200'\n"
     );
-    let mut file = fs::File::create(&temp).expect("script");
-    file.write_all(script.as_bytes()).expect("script");
-    file.sync_all().expect("sync");
-    drop(file);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
-    fs::rename(&temp, &path).expect("rename");
-    for _ in 0..200 {
-        match std::process::Command::new(&path).arg("--probe").status() {
-            Err(e) if e.raw_os_error() == Some(26) => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            _ => break,
-        }
-    }
-    path.to_string_lossy().into_owned()
+    setup_with_script(dir, &script)
 }
 
-fn setup_in(dir: &Path, body: &str) -> Setup {
+fn setup_with_script(dir: &Path, script: &str) -> Setup {
     let cache_dir = dir.join("cache");
     fs::create_dir_all(&cache_dir).expect("cache");
-    let program = fake_curl(dir, body);
+    let program = fake_curl(dir, script);
     let mut credentials = Client::new("https://abs.example", None)
         .expect("client")
         .credentials();
@@ -164,8 +145,9 @@ fn resume_seeks_by_range_without_downloading_the_book() {
     use std::io::{Read, Seek as _, SeekFrom};
     let _turn = turn();
     let dir = sandbox("range");
-    let setup = setup_in(&dir, "unused");
-    fs::write(dir.join("curl"), r#"#!/bin/sh
+    let setup = setup_with_script(
+        &dir,
+        r#"
 config=$(cat)
 echo "$config" >> "$0.log"
 case "$config" in
@@ -177,7 +159,8 @@ case "$config" in
     printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 262144-262146/262147\r\n\r\nend\n206' ;;
   *) printf 'HTTP/1.1 403 Forbidden\r\n\r\n\n403' ;;
 esac
-"#).expect("script");
+"#,
+    );
     set_network(Network::Online);
     let mut book = file(8, "m4b");
     book.address = format!("https://abs.example{}", book.address);
@@ -209,12 +192,10 @@ esac
 fn failed_range_does_not_start_a_whole_book_transfer() {
     let _turn = turn();
     let dir = sandbox("range-failure");
-    let setup = setup_in(&dir, "unused");
-    fs::write(
-        dir.join("curl"),
-        "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n\\n403'\n",
-    )
-    .expect("script");
+    let setup = setup_with_script(
+        &dir,
+        "cat >/dev/null\nprintf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n\\n403'\n",
+    );
     set_network(Network::Online);
     let result = setup.open(None, &file(9, "mp3"), 42000, &never);
     assert_eq!(
@@ -227,12 +208,7 @@ fn failed_range_does_not_start_a_whole_book_transfer() {
 fn ignoring_a_range_on_a_large_book_prompts_for_download() {
     let _turn = turn();
     let dir = sandbox("ignored-range");
-    let setup = setup_in(&dir, "unused");
-    fs::write(
-        dir.join("curl"),
-        "#!/bin/sh\ncat >/dev/null\nhead -c 400000 /dev/zero\n",
-    )
-    .expect("script");
+    let setup = setup_with_script(&dir, "cat >/dev/null\nhead -c 400000 /dev/zero\n");
     set_network(Network::Online);
     let result = setup.open(None, &file(10, "m4b"), 5000, &never);
     assert!(result
