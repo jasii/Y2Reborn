@@ -111,6 +111,8 @@ pub struct Session {
     status_pending: Option<Instant>,
     load_waiting: Option<Load>,
     media_session: Option<i64>,
+    /// A replaced LOAD may report INTERRUPTED after its successor starts.
+    retired: VecDeque<i64>,
     /// What the receiver plays, the current song first.
     queue: VecDeque<Item>,
     item_entries: HashMap<i64, u64>,
@@ -162,6 +164,7 @@ impl Session {
             status_pending: Some(Instant::now()),
             load_waiting: None,
             media_session: None,
+            retired: VecDeque::new(),
             queue: VecDeque::new(),
             item_entries: HashMap::new(),
             current_item: None,
@@ -209,22 +212,45 @@ impl Session {
 
     // ------------------------------------------------------------ commands
 
-    /// Play `load.current` (and preload `load.next`), launching the app first if needed.
-    pub fn load(&mut self, load: Load) -> Result<(), Loss> {
+    /// Keep the app, TLS connection, heartbeat and request sequence on the same TV.
+    pub(super) fn handoff(&mut self, address: SocketAddr, id: &str) -> bool {
+        if id.is_empty() || self.receiver_id != id || self.address != address {
+            return false;
+        }
+        self.clear_media();
+        self.seek_modes.clear();
+        true
+    }
+
+    fn clear_media(&mut self) {
+        if let Some(id) = self.media_session.take() {
+            self.retired.push_back(id);
+            if self.retired.len() > 8 {
+                self.retired.pop_front();
+            }
+        }
         self.queue.clear();
         self.pending_next = None;
         self.queue_edit = None;
         self.offset = None;
-        self.queue.push_back(load.current.clone());
-        self.queue.extend(load.next.clone());
-        let entries: Vec<u64> = self.queue.iter().map(|item| item.entry).collect();
-        self.seek_modes.retain(|entry, _| entries.contains(entry));
         self.item_entries.clear();
         self.current_item = None;
         self.want_playing = None;
         self.want_seek = None;
         self.idle_since = None;
         self.ended = false;
+        self.load_sent = None;
+        self.load_waiting = None;
+        self.load_in_flight = false;
+        self.seen = None;
+    }
+
+    pub fn load(&mut self, load: Load) -> Result<(), Loss> {
+        self.clear_media();
+        self.queue.push_back(load.current.clone());
+        self.queue.extend(load.next.clone());
+        self.seek_modes
+            .retain(|entry, _| self.queue.iter().any(|item| item.entry == *entry));
         self.seen = Some(Seen {
             state: if load.autoplay {
                 PlayerState::Buffering
@@ -542,7 +568,8 @@ impl Session {
             // a closed app or a volume changed by someone else.
             let request = self.next_request();
             self.send(msg::NS_RECEIVER, msg::RECEIVER, msg::get_status(request))?;
-            if self.media_session.is_some() {
+            // A LOAD reply may be lost even while heartbeats keep arriving.
+            if self.media_session.is_some() || self.load_in_flight {
                 let request = self.next_request();
                 self.send_app(msg::NS_MEDIA, msg::get_status(request))?;
             }
@@ -616,7 +643,14 @@ impl Session {
                 }
             }
             msg::NS_RECEIVER => self.receiver_message(&header, &text, events),
-            msg::NS_MEDIA => self.media_message(&header, &text, events),
+            msg::NS_MEDIA
+                if self
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| app.transport == message.source) =>
+            {
+                self.media_message(&header, &text, events)
+            }
             _ => Ok(()),
         }
     }
@@ -721,6 +755,29 @@ impl Session {
         request_id: u64,
         events: &mut Vec<Event>,
     ) -> Result<(), Loss> {
+        // An unsolicited status can precede our LOAD or trail a queue advance.
+        // Apply these checks before IDLE can end playback or signal a takeover.
+        if self.queue.is_empty() || (request_id != 0 && request_id < self.load_request) {
+            return Ok(());
+        }
+        if let Some(active) = self.media_session {
+            if active != status.media_session_id {
+                if self.retired.contains(&status.media_session_id) || status.player_state == "IDLE"
+                {
+                    return Ok(());
+                }
+                return Err(Loss::TakenOver);
+            }
+            if status
+                .current_item_id
+                .and_then(|id| self.item_entries.get(&id))
+                .is_some_and(|entry| !self.queue.iter().any(|item| item.entry == *entry))
+            {
+                return Ok(());
+            }
+        } else if !self.load_in_flight {
+            return Ok(());
+        }
         let state = match status.player_state.as_str() {
             "PLAYING" => PlayerState::Playing,
             "PAUSED" => PlayerState::Paused,
@@ -740,6 +797,7 @@ impl Session {
         self.load_sent = None;
         self.idle_since = None;
         self.ended = false;
+        self.retired.retain(|id| *id != status.media_session_id);
         self.media_session = Some(status.media_session_id);
         let Some(entry) = self.entry_of(&status, events) else {
             return Ok(());
@@ -776,6 +834,10 @@ impl Session {
     fn answers_load(&self, status: &MediaStatus, request_id: u64) -> bool {
         if request_id != 0 && request_id == self.load_request {
             return true;
+        }
+        // A reload or offset seek can use the same content ID twice.
+        if self.retired.contains(&status.media_session_id) {
+            return false;
         }
         let named = status
             .media
