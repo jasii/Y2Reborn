@@ -456,6 +456,7 @@ pub(crate) fn book_record(
         .unwrap_or_default();
     AbsBook {
         series_count: None,
+        first_book: None,
         id: item.id.clone(),
         title: item.title().to_owned(),
         author: item.author(),
@@ -514,11 +515,20 @@ pub(crate) fn in_series_order(books: &mut [AbsBook]) {
     });
 }
 
+// Audiobookshelf returns series members in sequence order.
+fn first_book(items: &[LibraryItem]) -> Option<Box<str>> {
+    items
+        .iter()
+        .find(|item| !item.id.is_empty())
+        .map(|item| item.id.as_str().into())
+}
+
 fn series_record(series: &Series) -> AbsSeries {
     AbsSeries {
         id: series.id.clone(),
         name: series.name.clone(),
         books: series.books.len() as u32,
+        first_book: first_book(&series.books),
         seconds: whole(series.total_duration),
     }
 }
@@ -552,6 +562,15 @@ fn catalog_books(items: &[LibraryItem], progress: &Progresses, read: &AbsRead) -
                     id: series.id.clone(),
                     title: series.name.clone(),
                     series_count: Some(count),
+                    first_book: Some(
+                        series
+                            .library_item_ids
+                            .iter()
+                            .find(|id| !id.is_empty())
+                            .unwrap_or(&item.id)
+                            .as_str()
+                            .into(),
+                    ),
                     ..Default::default()
                 };
             }
@@ -744,6 +763,7 @@ fn author_page(client: &Client, id: &str) -> Result<AbsData, Error> {
                 id: s.id.clone(),
                 name: s.name.clone(),
                 books: s.items.len() as u32,
+                first_book: first_book(&s.items),
                 seconds: whole(s.items.iter().map(LibraryItem::duration).sum()),
             })
             .collect(),
@@ -1226,7 +1246,8 @@ mod tests {
                 requests.push((paging.limit, paging.page));
                 let reply = match paging.page {
                     Some(0) => {
-                        r#"{"results":[{"id":"a","name":"Alpha","books":[{},{}]},
+                        r#"{"results":[{"id":"a","name":"Alpha",
+                    "books":[{"id":"first"},{"id":"second"}]},
                     {"id":"b","name":"Bravo"}],"total":3,"limit":"2","page":"0"}"#
                     }
                     Some(1) => {
@@ -1243,6 +1264,8 @@ mod tests {
         assert_eq!(requests, [(Some(2), Some(0)), (Some(2), Some(1))]);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].books, 2);
+        assert_eq!(rows[0].first_book.as_deref(), Some("first"));
+        assert_eq!(rows[1].first_book, None);
         assert_eq!(rows[2].name, "Cradle");
     }
 

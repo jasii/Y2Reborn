@@ -84,14 +84,15 @@ fn store(db: &mut Connection, key: &str, page: &AbsDelivered) -> rusqlite::Resul
 /// Assemble consecutive cached batches on the worker, leaving the UI with one
 /// ordered list. The single SQLite owner never publishes a scan during this read.
 fn lookup(db: &Connection, key: &str, read: &AbsRead) -> Option<(AbsDelivered, bool)> {
-    let (mut page, stale) = batch(db, key, read)?;
+    let (mut page, mut stale) = batch(db, key, read)?;
     while let Some(next) = prefetch(&page) {
-        let Some((tail, _)) = batch(db, key, &next) else {
+        let Some((tail, tail_stale)) = batch(db, key, &next) else {
             break;
         };
         let (AbsData::Books(books), AbsData::Books(more)) = (&mut page.data, tail.data) else {
             break;
         };
+        stale |= tail_stale;
         books.extend(more);
         page.next = tail.next;
         page.more = tail.more;
@@ -120,12 +121,21 @@ fn batch(db: &Connection, key: &str, read: &AbsRead) -> Option<(AbsDelivered, bo
         AbsRead::Authors => AbsData::Authors(serde_json::from_slice(&body).ok()?),
         _ => return None,
     };
+    // Keep older catalogs usable offline and refresh missing cover IDs on reconnect.
+    let missing_covers = match &data {
+        AbsData::Series(rows) => rows.iter().any(|s| s.books > 0 && s.first_book.is_none()),
+        AbsData::Books(rows) => rows
+            .iter()
+            .any(|b| b.series_count.is_some() && b.first_book.is_none()),
+        _ => false,
+    };
     let mut page = whole_page(read, data);
     page.more = more;
     page.next += read.offset();
     Some((
         page,
         staging
+            || missing_covers
             || now()
                 .checked_sub(saved)
                 .is_none_or(|age| age >= REFRESH_SECONDS),
@@ -288,7 +298,8 @@ mod tests {
     fn collapsed_series_uses_its_own_id_count_and_cache() {
         let items: Vec<LibraryItem> = serde_json::from_value(serde_json::json!([
             {"id":"b1","media":{"metadata":{"title":"Dune"}}},
-            {"id":"b2","collapsedSeries":{"id":"s1","name":"The Saga","numBooks":3},
+            {"id":"b2","collapsedSeries":{"id":"s1","name":"The Saga","numBooks":3,
+             "libraryItemIds":["first","b2","last"]},
              "media":{"metadata":{"title":"Volume One"}}}
         ]))
         .unwrap();
@@ -309,11 +320,25 @@ mod tests {
         assert_eq!(rows[0].series_count, None);
         assert_eq!(rows[1].series_count, Some(3));
         assert_eq!(rows[1].id, "s1");
+        assert_eq!(rows[1].first_book.as_deref(), Some("first"));
         assert_eq!(rows[1].title, "The Saga");
         let mut db = open(Path::new(":memory:")).unwrap();
         let page = whole_page(&grouped, AbsData::Books(rows));
         store(&mut db, &key, &page).unwrap();
-        assert_eq!(lookup(&db, &key, &grouped).unwrap().0, page);
+        assert_eq!(lookup(&db, &key, &grouped), Some((page, false)));
+        let mut fallback = items.clone();
+        fallback[1]
+            .collapsed_series
+            .as_mut()
+            .unwrap()
+            .library_item_ids
+            .clear();
+        let mut old = catalog_books(&fallback, &Progresses::new(), &grouped);
+        assert_eq!(old[1].first_book.take().as_deref(), Some("b2"));
+        // A missing field matches the original catalog format.
+        let legacy = whole_page(&grouped, AbsData::Books(old));
+        store(&mut db, &key, &legacy).unwrap();
+        assert_eq!(lookup(&db, &key, &grouped), Some((legacy, true)));
         let rows = catalog_books(&items, &Progresses::new(), &plain);
         assert_eq!(rows[1].id, "b2");
         assert_eq!(rows[1].series_count, None);
@@ -386,6 +411,7 @@ mod tests {
         let series = whole_page(
             &AbsRead::SeriesList,
             AbsData::Series(vec![AbsSeries {
+                first_book: Some("book".into()),
                 id: "s".into(),
                 name: "Cradle".into(),
                 books: 1,
