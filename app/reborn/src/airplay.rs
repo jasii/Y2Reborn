@@ -297,6 +297,9 @@ impl Link {
     /// A sink on the receiver, connecting first when there is no connection yet. Runs on the
     /// sink thread: connecting takes a second or two.
     pub(crate) fn open(&self) -> Result<AirPlaySink, String> {
+        // A seek may reopen the sink before the UI observes a broken link.
+        // Retire it under the same restart budget as the normal recovery path.
+        self.prepare_retry();
         let (id, generation, target, existing) = {
             let session = locked(&self.session);
             let session = session.as_ref().ok_or("AirPlay is not the output")?;
@@ -582,17 +585,26 @@ impl Runtime {
         }
         if let Some(why) = self.airplay.lost() {
             self.airplay_network_summary();
-            if self.model.playback == PlaybackState::Playing
-                && self.pending_reconfiguration.is_none()
-                && self.seek_until.is_none()
-                && !self.casting()
+            if matches!(
+                self.model.playback,
+                PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused
+            ) && !self.casting()
                 && !self.video_cast.has_target()
                 && matches!(&self.model.output, AudioOutput::AirPlay(out) if *out == id)
                 && self.airplay.prepare_retry()
             {
+                self.airplay_progress = None;
+                // The settled seek (or an opening sink) already owns the next
+                // load. A paused track should only reconnect on explicit Play.
+                if self.seek_until.is_some() || self.pending_reconfiguration.is_some() {
+                    return;
+                }
+                if self.model.playback == PlaybackState::Paused {
+                    self.release_hold();
+                    return;
+                }
                 self.pause();
                 self.release_hold();
-                self.airplay_progress = None;
                 self.cast_network_event("airplay_restart");
                 self.ui.flash("Reconnecting to AirPlay…");
                 if self.with_model_action(|runtime| runtime.load()).is_ok() {

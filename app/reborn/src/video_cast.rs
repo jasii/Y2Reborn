@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod recovery_tests;
+mod seeking;
+use seeking::Timeline;
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const AIRPLAY_POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -234,8 +236,7 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
     let mut credentials = None;
     let mut missed = 0u8;
     let mut expected_duration = 0;
-    let mut paused = false;
-    let mut position_ms = 0u64;
+    let mut timeline = Timeline::new(0);
     let mut startup_polls = 0u8;
     let mut previous_duration = None;
     while let Ok(job) = jobs.recv() {
@@ -280,10 +281,9 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     }
                     Ok(mut client) => match client.play(&url, start_ms, duration_ms) {
                         Ok(()) => {
-                            paused = false;
+                            timeline = Timeline::new(start_ms);
                             startup_polls = 6;
                             previous_duration = replaced_duration;
-                            position_ms = start_ms;
                             credentials = pairing;
                             expected_duration = duration_ms;
                             missed = 0;
@@ -358,6 +358,13 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                 let Some((epoch, client)) = active.as_mut() else {
                     continue;
                 };
+                if timeline.request(&cmd, expected_duration) {
+                    if missed == 0 && !timeline.in_flight() && timeline.send(client).is_err() {
+                        missed = 1;
+                        let _ = replies.send(AirPlayReply::PollMissed { epoch: *epoch });
+                    }
+                    continue;
+                }
                 if missed > 0 && !photo_session {
                     let _ = replies.send(AirPlayReply::Failed {
                         epoch: *epoch,
@@ -367,18 +374,9 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     continue;
                 }
                 let res = match cmd {
-                    TransportCommand::PlayPause => {
-                        paused = !paused;
-                        client.set_rate(!paused)
-                    }
-                    TransportCommand::Play => {
-                        paused = false;
-                        client.set_rate(true)
-                    }
-                    TransportCommand::Pause => {
-                        paused = true;
-                        client.set_rate(false)
-                    }
+                    TransportCommand::PlayPause => timeline.set_paused(client, !timeline.paused),
+                    TransportCommand::Play => timeline.set_paused(client, false),
+                    TransportCommand::Pause => timeline.set_paused(client, true),
                     TransportCommand::Stop => {
                         let _ = client.stop();
                         let ep = *epoch;
@@ -386,17 +384,9 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                         let _ = replies.send(AirPlayReply::Stopped { epoch: ep });
                         continue;
                     }
-                    TransportCommand::SeekTicks(ticks) => {
-                        position_ms = ticks / TICKS_PER_MS;
-                        client.scrub(position_ms)
-                    }
-                    TransportCommand::SkipSeconds(delta) => {
-                        position_ms = (i64::try_from(position_ms).unwrap_or(0)
-                            + i64::from(delta) * 1000)
-                            .max(0) as u64;
-                        client.scrub(position_ms)
-                    }
-                    TransportCommand::SetVolume(_)
+                    TransportCommand::SeekTicks(_)
+                    | TransportCommand::SkipSeconds(_)
+                    | TransportCommand::SetVolume(_)
                     | TransportCommand::Next
                     | TransportCommand::Previous => Ok(()),
                 };
@@ -422,6 +412,9 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     client.refresh_playback_info(credentials.as_ref())
                 };
                 match info {
+                    Ok(info) if !info.active && timeline.buffering() => {
+                        let _ = replies.send(AirPlayReply::Preparing(epoch));
+                    }
                     // A TV may report no playable item, or keep reporting the
                     // previous film, while the new URL buffers. The control
                     // connection is healthy. Leave it open and poll again.
@@ -440,7 +433,8 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                     }
                     Ok(info)
                         if info.active
-                            && (missed == 0
+                            && ((missed == 0
+                                && (!timeline.pending() || info.duration_ms == 0))
                                 || compatible_duration(expected_duration, info.duration_ms)) =>
                     {
                         missed = 0;
@@ -448,9 +442,23 @@ fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlayReply>) {
                         if info.duration_ms > 0 {
                             expected_duration = info.duration_ms;
                         }
-                        position_ms = info.position_ms;
-                        paused = info.paused;
-                        let _ = replies.send(AirPlayReply::Info { epoch, info });
+                        match timeline.observe(client, info) {
+                            Ok(Some(info)) => {
+                                let _ = replies.send(AirPlayReply::Info { epoch, info });
+                            }
+                            Ok(None) => {
+                                let _ = replies.send(AirPlayReply::Preparing(epoch));
+                            }
+                            Err(why) => {
+                                missed = 1;
+                                let _ = replies.send(AirPlayReply::PollMissed { epoch });
+                                let _ = replies.send(AirPlayReply::Failed {
+                                    epoch,
+                                    why,
+                                    fatal: false,
+                                });
+                            }
+                        }
                     }
                     Ok(info) if info.active && info.duration_ms > 0 => {
                         active = None;
