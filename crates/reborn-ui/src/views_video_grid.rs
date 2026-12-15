@@ -116,7 +116,7 @@ fn poster(
 ) {
     let (x, y, w, h) = rect;
     if let Some(item) = item {
-        let (key, address) = thumb(&item.id, false);
+        let (key, address) = ui.scoped_poster(thumb(&item.id, false));
         if ui.thumb_resident(key) {
             c.draw.push(reborn_graphics::Quad {
                 tex: reborn_graphics::Tex::Thumb(key),

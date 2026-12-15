@@ -14,6 +14,7 @@ const TICKS_PER_MS: u64 = 10_000;
 #[derive(Default)]
 pub struct PlexState {
     pub signed_in: bool,
+    pub poster_scope: u64,
     pub target: Option<CastTarget>,
     pub targets: Load<Vec<CastTarget>>,
     pub remote: RemoteState,

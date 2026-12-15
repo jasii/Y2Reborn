@@ -11,6 +11,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct JellyfinState {
     pub signed_in: bool,
+    pub poster_scope: u64,
     pub target: Option<CastTarget>,
     pub targets: Load<Vec<CastTarget>>,
     pub remote: RemoteState,
