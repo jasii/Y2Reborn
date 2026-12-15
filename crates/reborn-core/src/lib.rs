@@ -2448,6 +2448,7 @@ pub enum Effect {
     SetSleepTimer(SleepChoice),
     /// Quick Menu > Cast: send the music to this target (and remember a receiver).
     SetCastTarget(CastTarget),
+    RefreshCast,
     SetShuffle(ShuffleMode),
     /// How a playlist's page orders its songs (its file's path).
     SetPlaylistSort(std::path::PathBuf, PlaylistSort),

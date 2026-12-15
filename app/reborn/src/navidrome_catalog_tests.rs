@@ -32,7 +32,7 @@ fn page(offset: u32, id: &str, more: bool) -> Delivered {
 }
 
 #[test]
-fn cached_artist_order_matches_the_wheel_even_with_lowercase_the() {
+fn cached_artist_order_matches_the_wheel_and_skips_only_the() {
     let mut db = open(Path::new(":memory:")).unwrap();
     let names = [
         "The Beatles",
@@ -40,6 +40,8 @@ fn cached_artist_order_matches_the_wheel_even_with_lowercase_the() {
         "Queen",
         "Radiohead",
         "Sade",
+        "La Sera",
+        "A Setting Sun",
         "Tennis",
         "the bird and the bee",
         "Theodore Shapiro",
@@ -69,9 +71,24 @@ fn cached_artist_order_matches_the_wheel_even_with_lowercase_the() {
     let Delivered::Artists(rows) = cached else {
         panic!()
     };
-    assert_eq!(rows[1].name, "the bird and the bee");
-    let ids: Vec<_> = rows.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(ids, ["0", "6", "1", "2", "3", "4", "5", "7", "8", "9"]);
+    let ordered: Vec<_> = rows.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        ordered,
+        [
+            "A Setting Sun",
+            "The Beatles",
+            "the bird and the bee",
+            "Blondie",
+            "La Sera",
+            "Queen",
+            "Radiohead",
+            "Sade",
+            "Tennis",
+            "Theodore Shapiro",
+            "U2",
+            "Van Halen",
+        ]
+    );
 }
 
 #[test]

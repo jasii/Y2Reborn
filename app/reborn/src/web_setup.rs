@@ -50,6 +50,7 @@ fn wifi_snapshot(s: &wifi::Status) -> WifiSnapshot {
             ssid: j.ssid.clone(),
             outcome: match j.outcome {
                 JoinOutcome::Checking => "checking",
+                JoinOutcome::JoinedUnsaved => "joined_unsaved",
                 JoinOutcome::Joined => "joined",
                 JoinOutcome::WrongPassword => "wrong_password",
                 JoinOutcome::NotFound => "not_found",

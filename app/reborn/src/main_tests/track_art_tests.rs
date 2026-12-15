@@ -48,6 +48,67 @@ fn a_downloaded_book_waits_for_its_library_record_before_loading_art() {
 }
 
 #[test]
+fn streamed_covers_restore_before_play_and_keep_the_right_owner() {
+    for (source, path) in [
+        (reborn_core::NAVIDROME_SOURCE, "song-123"),
+        (
+            reborn_core::audiobookshelf_play::ABS_SOURCE,
+            "/api/items/book/file/1",
+        ),
+    ] {
+        let mut model = restored();
+        let track = &mut model.queue[0];
+        track.source_id = source.into();
+        track.path = path.into();
+        track.navidrome_cover = Some("cover-id".into());
+        let mut asked = None;
+        let job = ask(&model, false, &mut asked).unwrap();
+        assert!(matches!(job.art, artwork::Art::Stream(_)));
+        assert!(ask(&model, false, &mut asked).is_none());
+        let (_, owner) = restored_picture(&model, false, job.thumb, Some(vec![42])).unwrap();
+        assert_eq!(Some(owner), art_owner_of(&model));
+        // Identical album text must not cause another track to accept this reply.
+        model.queue[0].path = "other".into();
+        assert!(restored_picture(&model, false, job.thumb, Some(vec![42])).is_none());
+    }
+}
+
+#[test]
+fn stream_cache_miss_waits_for_browse_art_and_stops_on_play() {
+    let mut model = restored();
+    model.queue[0].source_id = reborn_core::NAVIDROME_SOURCE.into();
+    model.queue[0].path = "song".into();
+    model.queue[0].navidrome_cover = Some("album".into());
+    let mut asked = None;
+    let job = ask(&model, false, &mut asked).unwrap();
+    let mut state = StreamFallback::default();
+    state.started(&job);
+    state.finished(true);
+    let cache = Path::new("/cache");
+    assert!(state.next(&model, asked, cache, false, |_| None).is_none());
+    assert!(state
+        .next(&model, asked, cache, false, |_| panic!(
+            "retried each frame"
+        ))
+        .is_none());
+    let fallback = state
+        .next(&model, asked, cache, true, |t| {
+            assert_eq!(t.navidrome_cover.as_deref(), Some("album"));
+            Some(cache.join("cover"))
+        })
+        .unwrap();
+    assert_eq!(fallback.thumb, job.thumb);
+    state.finished(true);
+    assert!(matches!(state, StreamFallback::Idle));
+    state.started(&job);
+    state.finished(true);
+    model.generation = 1;
+    assert!(state
+        .next(&model, asked, cache, true, |_| panic!("already playing"))
+        .is_none());
+}
+
+#[test]
 fn the_restored_song_asks_for_its_picture_once() {
     let model = restored();
     let mut asked = None;
