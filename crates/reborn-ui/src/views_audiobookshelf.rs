@@ -22,7 +22,7 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
             m,
             tracks,
             rows.len(),
-            |i| Some((rows.get(i)?, rows.series_count(i))),
+            |i| Some((rows.get(i)?, rows.series_count(i), rows.first_book(i))),
             interactive,
         );
     }
@@ -41,7 +41,7 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
             m,
             tracks,
             page.rows.len(),
-            |i| Some((page.rows.get(i)?.clone(), None)),
+            |i| Some((page.rows.get(i)?.clone(), None, None)),
             interactive,
         ),
         _ => views_system::page(c, ui, m, tracks, interactive),
@@ -115,13 +115,13 @@ fn opens(row: &Item) -> bool {
 
 /// One row each, 38 px tile and two lines. A row marked as on the player (or the chapter being
 /// listened to) carries a check.
-fn list(
+fn list<'a>(
     c: &mut Canvas,
     ui: &Ui,
     m: &AppModel,
     tracks: &[Track],
     count: usize,
-    get: impl Fn(usize) -> Option<(Item, Option<u32>)>,
+    get: impl Fn(usize) -> Option<(Item, Option<u32>, Option<&'a str>)>,
     interactive: bool,
 ) {
     let accent = ui.accent();
@@ -131,7 +131,7 @@ fn list(
     let (from, shown) = components::scroll_rows(ui, first, ROWS, count);
     let rows_start = c.draw.len();
     for i in from..from + shown {
-        let Some((row, series_count)) = get(i) else {
+        let Some((row, series_count, first_book)) = get(i) else {
             continue;
         };
         let y = 38. + (i as f32 - first as f32) * ROW_H;
@@ -144,24 +144,38 @@ fn list(
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        if let Some(count) = series_count {
+        if let Some(id) = first_book {
+            cover(
+                c,
+                ui,
+                Some(&format!("item:{id}")),
+                &row.label,
+                20.,
+                y + 7.,
+                38.,
+            );
+        } else {
+            tile(c, ui, &row, 20., y + 7.);
+        }
+        let width = if let Some(count) = series_count {
             let label = if count > 999 {
                 "999+".to_owned()
             } else {
                 count.to_string()
             };
-            c.rrect(20., y + 9., 38., 34., 10., accent);
-            c.text_mid_center(39., y + 26., &label, Face::R13, color::BG);
+            c.rrect(WIDTH - 94., y + 15., 40., 22., 10., accent);
+            c.text_mid_center(WIDTH - 74., y + 26., &label, Face::R13, color::BG);
+            WIDTH - 176.
         } else {
-            tile(c, ui, &row, 20., y + 7.);
-        }
+            320.
+        };
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
-            c.text_mid(72., y + ROW_H / 2., 320., &row.label, face, tint);
+            c.text_mid(72., y + ROW_H / 2., width, &row.label, face, tint);
         } else {
-            c.text_mid(72., y + 18., 320., &row.label, face, tint);
-            c.text_mid(72., y + 36., 320., &row.secondary, Face::R11, color::MUTED);
+            c.text_mid(72., y + 18., width, &row.label, face, tint);
+            c.text_mid(72., y + 36., width, &row.secondary, Face::R11, color::MUTED);
         }
         if matches!(row.kind, crate::RowKind::Check(true)) {
             c.icon(Icon::Check, WIDTH - 60., y + ROW_H / 2., 16., accent);
