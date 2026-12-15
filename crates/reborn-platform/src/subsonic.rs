@@ -685,8 +685,20 @@ impl Client {
         self.net.current().unwrap_or_else(|| self.net.first())
     }
 
-    /// Run curl through another program (tests).
-    #[cfg(test)]
+    pub(crate) fn for_setup(
+        ep: Endpoints,
+        user: &str,
+        password: &str,
+        curl: &str,
+    ) -> Result<Client, Error> {
+        let salt = random_salt()?;
+        let token = derive_token(password, &salt);
+        let mut client = Self::with_endpoints(ep.clone(), user, &salt, &token)?;
+        client.net = Net::new(ep);
+        Ok(client.with_curl(curl))
+    }
+
+    /// Select the curl program for a new client.
     pub(crate) fn with_curl(mut self, program: &str) -> Client {
         self.curl = program.to_string();
         self
@@ -765,6 +777,22 @@ impl Client {
     /// A call that returns JSON. A server that cannot be reached (dns, connect, timeout, tls)
     /// hands the call to the next address; any answer, an error too, ends it.
     fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        endpoint: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, Error> {
+        let send = || self.call_once(endpoint, params);
+        if endpoint == "ping" || endpoint.starts_with("get") || endpoint.starts_with("search") {
+            return crate::connection_retry::run(send, |result| {
+                result
+                    .as_ref()
+                    .is_err_and(crate::connection_retry::temporary)
+            });
+        }
+        send()
+    }
+
+    fn call_once<T: for<'de> Deserialize<'de>>(
         &self,
         endpoint: &str,
         params: &[(&str, String)],

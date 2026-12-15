@@ -82,6 +82,9 @@ pub struct Credentials {
     /// Every connection plex.tv lists for the server.
     #[serde(default)]
     pub connections: Vec<Connection>,
+    /// Servers selected in Web Setup, default first. Legacy accounts show every server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_servers: Vec<String>,
     #[serde(default)]
     pub server_name: String,
     /// The active Plex Home user (empty: the account itself).
@@ -263,12 +266,19 @@ impl Client {
         let mut headers = self.net.headers();
         headers.extend_from_slice(extra);
         let mut last_err = Error::Network("no server URL".into());
-        for base in &self.bases {
+        for (index, base) in self.bases.iter().enumerate() {
             let url = format!("{base}{path}");
-            match self.send_url(method, &url, Some(&self.token), &headers) {
+            let check = method == "GET" && path == "/";
+            let last = index + 1 == self.bases.len();
+            match self.send_url(method, &url, Some(&self.token), &headers, check && last) {
                 Ok(bytes) => {
                     self.net.good(base);
                     return Ok((base, bytes));
+                }
+                Err(Error::Http(code))
+                    if check && !last && crate::connection_retry::status(code) =>
+                {
+                    continue
                 }
                 Err(e @ Error::SignInRequired) | Err(e @ Error::Http(_)) => return Err(e),
                 Err(e) => last_err = e,
@@ -286,6 +296,7 @@ impl Client {
         url: &str,
         token: Option<&str>,
         custom: &[String],
+        retry: bool,
     ) -> Result<Vec<u8>, Error> {
         let mut headers = Vec::new();
         if let Some(token) = token {
@@ -296,7 +307,12 @@ impl Client {
         }
         headers.push(format!("X-Plex-Client-Identifier: {CLIENT_ID}"));
         headers.extend(custom.iter().cloned());
-        let (http, body) = curl_exchange::request(
+        let exchange = if retry {
+            curl_exchange::check
+        } else {
+            curl_exchange::request
+        };
+        let (http, body) = exchange(
             &self.curl,
             method,
             url,
@@ -469,7 +485,7 @@ impl Client {
             format!("X-Plex-Target-Client-Identifier: {}", client.machine_id),
             "Accept: application/xml".to_owned(),
         ];
-        self.send_url("GET", url, None, &headers)
+        self.send_url("GET", url, None, &headers, false)
     }
 
     /// Create a server playQueue and send `/player/playback/playMedia` to the target client.
@@ -910,6 +926,7 @@ pub fn sign_in_manual(
         account_token: String::new(),
         user_token: String::new(),
         connections: Vec::new(),
+        selected_servers: Vec::new(),
         server_name: String::new(),
         user_uuid: String::new(),
         user_title: String::new(),
@@ -928,15 +945,23 @@ pub fn import_if_present(
         return Ok(None);
     };
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
+    let creds = credentials_from_import(&bytes, curl)?;
+    save_credentials(state, &creds)?;
+    let _ = fs::remove_file(&file);
+    Ok(Some(creds))
+}
+
+/// Check a setup file on the network worker. The caller saves the result
+/// only if this is still the current import.
+pub fn credentials_from_import(bytes: &[u8], curl: &str) -> Result<Credentials, Error> {
     let spec: ImportSpec =
-        serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
     let net = spec
         .net
         .checked(&spec.url, spec.alt_url.as_deref())
         .map_err(Error::BadResponse)?;
     let (url, alt_url) = net.legacy_pair();
-    let machine_id =
-        Client::fetch_machine_id_with(&url, &spec.token, &net, curl).unwrap_or_default();
+    let machine_id = Client::fetch_machine_id_with(&url, &spec.token, &net, curl)?;
     let creds = Credentials {
         url,
         alt_url,
@@ -945,12 +970,10 @@ pub fn import_if_present(
         machine_id,
         ..Credentials::default()
     };
-    save_credentials(state, &creds)?;
-    let _ = fs::remove_file(&file);
-    Ok(Some(creds))
+    Ok(creds)
 }
 
-fn find_import_file(root: &Path) -> Option<PathBuf> {
+pub fn find_import_file(root: &Path) -> Option<PathBuf> {
     let exact = root.join(IMPORT_FILE);
     if exact.is_file() {
         return Some(exact);
@@ -989,7 +1012,7 @@ pub fn split_scoped(id: &str) -> (Option<&str>, &str) {
 fn library_page_path(section_id: &str, start: usize, size: usize) -> String {
     format!(
         "/library/sections/{}/all?X-Plex-Container-Start={start}\
-&X-Plex-Container-Size={size}&excludeElements={LIST_EXCLUDED_ELEMENTS}\
+&X-Plex-Container-Size={size}&sort=titleSort%3Aasc&excludeElements={LIST_EXCLUDED_ELEMENTS}\
 &excludeFields=summary,tagline",
         encode_component(section_id)
     )

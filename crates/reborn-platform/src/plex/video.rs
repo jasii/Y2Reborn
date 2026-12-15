@@ -103,7 +103,7 @@ impl Client {
         let (base, token) = self.receiver_token()?;
         let stream = self.receiver_stream(base, &token, rating_key, options);
         let decision = stream.media.0.replacen("/start.m3u8?", "/decision?", 1);
-        let raw = self.send_url("GET", &decision, None, &self.net.headers())?;
+        let raw = self.send_url("GET", &decision, None, &self.net.headers(), false)?;
         check_decision(&raw)?;
         Ok(stream)
     }
