@@ -238,7 +238,7 @@ pub struct AbsLibrary {
 /// One page: what is shown, or why not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsEntry {
-    /// First index and initial of each consecutive run in server order.
+    /// First index and initial of each consecutive run in display order.
     pub(crate) letters: Vec<(usize, char)>,
     pub data: Option<AbsData>,
     /// Why the last request failed.
@@ -255,15 +255,46 @@ pub struct AbsEntry {
     stamp: u64,
 }
 
+/// Only the alphabetical Books list moves articles. Keep the original title
+/// on the record for detail pages, playback and series navigation.
+pub(crate) fn filed_title(title: &str) -> std::borrow::Cow<'_, str> {
+    let title = title.trim();
+    if let Some((article, rest)) = title.split_once(char::is_whitespace) {
+        if ["A", "An", "The"]
+            .iter()
+            .any(|a| article.eq_ignore_ascii_case(a))
+        {
+            return format!("{}, {article}", rest.trim_start()).into();
+        }
+    }
+    title.into()
+}
+
 impl AbsEntry {
     fn index_letters(&mut self, read: &AbsRead, start: usize) {
         use reborn_core::sort::{fold, sort_initial};
         use reborn_core::AbsSort;
+        // Libraries differ on whether they ignore articles. Merge in display
+        // order on delivery, never during scrolling or drawing.
+        let by_title = matches!(
+            read,
+            AbsRead::Books {
+                sort: AbsSort::Title,
+                ..
+            }
+        );
+        let start = if by_title {
+            if let Some(AbsData::Books(books)) = &mut self.data {
+                books
+                    .sort_by_cached_key(|b| reborn_core::sort::natural_key(&filed_title(&b.title)));
+            }
+            0
+        } else {
+            start
+        };
         if start == 0 {
             self.letters.clear();
         }
-        // These lists use full titles and names in server order. Stripping
-        // articles here would put a U jump inside A for "An Unfortunate …".
         let mut record = |i, label: &str| {
             let letter = sort_initial(&fold(label));
             if self.letters.last().is_none_or(|(_, last)| *last != letter) {
@@ -271,14 +302,12 @@ impl AbsEntry {
             }
         };
         match (read, &self.data) {
-            (
-                AbsRead::Books {
-                    sort: AbsSort::Title,
-                    ..
+            (_, Some(AbsData::Books(books))) if by_title => {
+                for (i, b) in books.iter().enumerate() {
+                    record(i, &filed_title(&b.title));
                 }
-                | AbsRead::Podcasts { .. },
-                Some(AbsData::Books(books)),
-            ) => {
+            }
+            (AbsRead::Podcasts { .. }, Some(AbsData::Books(books))) => {
                 for (i, b) in books.iter().enumerate().skip(start) {
                     record(i, &b.title);
                 }
