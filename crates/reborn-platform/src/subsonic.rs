@@ -1144,10 +1144,19 @@ pub(crate) fn url_config(url: &str, headers: &[String]) -> String {
 /// Start `command` with `config` (lines from [`config_line`]) on stdin: the address, headers
 /// and body that hold a secret stay off the command line.
 pub(crate) fn spawn_with_config(command: &mut Command, config: &str) -> io::Result<Child> {
-    let mut child = command
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .spawn()?;
+    command.args(["--config", "-"]).stdin(Stdio::piped());
+    // A program written a moment ago can still be open for writing in a thread that forked at that
+    // instant: exec says "Text file busy" (ETXTBSY) until that child execs. Try again shortly.
+    let mut tries = 0;
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => break other?,
+        }
+    };
     if let Some(mut stdin) = child.stdin.take() {
         // A curl that exits early closes the pipe; its exit status tells the story.
         let _ = stdin.write_all(config.as_bytes());
