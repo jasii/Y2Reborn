@@ -149,13 +149,43 @@ fn needs_pin(error: Error) -> Error {
     }
 }
 
-fn authenticate(client: &mut Client, info: &Info, pairing: Option<&Pairing>) -> Result<(), Error> {
+fn authenticate(
+    client: &mut Client,
+    info: &Info,
+    pairing: Option<&Pairing>,
+) -> Result<Keys, Error> {
     let secret = match pairing {
         Some(kept) => pairing::verify(client, kept)?,
         None if info.transient() => pairing::setup_transient(client).map_err(needs_pin)?,
         None => return Err(Error::PinNeeded),
     };
-    secure(client, &secret)
+    secure(client, &secret)?;
+    Keys::events(&secret).map_err(Error::Protocol)
+}
+
+/// Some receivers advertise the port just before they begin listening.
+/// A missing port is optional. A port explicitly requested must work.
+fn open_events(
+    client: &mut Client,
+    address: Ipv4Addr,
+    port: u16,
+    keys: &Keys,
+) -> Result<(), Error> {
+    let address = SocketAddr::new(IpAddr::V4(address), port);
+    for attempt in 0..5 {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+            Ok(tcp) => {
+                let halves = channel::halves(tcp.try_clone()?, tcp.try_clone()?, keys);
+                client.listen_for_events(tcp, halves)?;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(Error::Io(format!("event connection: {e}"))),
+        }
+    }
+    Ok(())
 }
 
 /// A request with a property list body, and the property list that answers.
@@ -233,13 +263,48 @@ fn first_setup(
     call_plist(&mut conn.client, "SETUP", uri, &Value::dict(entries))
 }
 
+/// Bounds are in sample frames. Keep the advertised range when a bound is absent.
+fn stream_latency(stream: &Value) -> Result<u32, Error> {
+    let frames = |key| {
+        stream
+            .get(key)
+            .and_then(Value::as_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    let min = frames("latencyMin")
+        .unwrap_or(SAMPLE_RATE / 4)
+        .max(SAMPLE_RATE / 4);
+    let max = frames("latencyMax")
+        .unwrap_or(SAMPLE_RATE * 2)
+        .min(SAMPLE_RATE * 2);
+    if min > max {
+        return Err(Error::Protocol("incompatible stream latency".into()));
+    }
+    Ok(LATENCY.clamp(min, max))
+}
+
+#[test]
+fn latency_obeys_both_limits_and_rejects_inverted_ranges() {
+    let bounds = |min, max| {
+        Value::dict(vec![
+            ("latencyMin", Value::Int(min)),
+            ("latencyMax", Value::Int(max)),
+        ])
+    };
+    assert_eq!(stream_latency(&bounds(80000, 88000)), Ok(80000));
+    assert_eq!(stream_latency(&bounds(12000, 22050)), Ok(22050));
+    assert_eq!(stream_latency(&bounds(0, 0)), Ok(LATENCY));
+    assert!(stream_latency(&bounds(50000, 40000)).is_err());
+}
+
 /// The second `SETUP`: the stream. The receiver answers with where to send audio and control.
 fn stream_setup(
     client: &mut Client,
     uri: &str,
     control_port: u16,
     key: &[u8; 32],
-) -> Result<(u16, u16), Error> {
+) -> Result<(u16, u16, u32), Error> {
     let stream = Value::dict(vec![
         ("audioFormat", Value::Int(AUDIO_FORMAT)),
         ("audioMode", Value::text("default")),
@@ -266,60 +331,114 @@ fn stream_setup(
         .ok_or_else(|| Error::Protocol("the receiver named no audio port".into()))?;
     let control = port_of(first, "controlPort")
         .ok_or_else(|| Error::Protocol("the receiver named no control port".into()))?;
-    Ok((data, control))
+    Ok((data, control, stream_latency(first)?))
+}
+
+/// Identify a failing operation without including a request, URL or pairing data.
+fn stage(label: &str, error: Error) -> Error {
+    match error {
+        Error::Refused { status, .. } => Error::Refused {
+            method: label.into(),
+            status,
+        },
+        Error::Io(why) => Error::Io(format!("{label}: {why}")),
+        Error::Protocol(why) => Error::Protocol(format!("{label}: {why}")),
+        other => other,
+    }
+}
+
+type TimingOwner = std::sync::Arc<std::sync::Mutex<stream::Timing>>;
+
+fn start_session(
+    conn: &mut Conn,
+    address: Ipv4Addr,
+    timing: Timing,
+    keys: &Keys,
+    uri: &str,
+) -> Result<Option<TimingOwner>, Error> {
+    let (ntp, port) = match timing {
+        Timing::Ntp => {
+            let socket = UdpSocket::bind((conn.local, 0))?;
+            let port = socket.local_addr()?.port();
+            (Some(stream::start_timing(socket)?), port)
+        }
+        Timing::Ptp => (None, 0),
+    };
+    // The sender answers clock probes. The receiver need not advertise a return port.
+    let answer = match first_setup(conn, uri, timing, port) {
+        Err(Error::Refused {
+            status: 400 | 415 | 461 | 501 | 551,
+            ..
+        }) if timing == Timing::Ntp => {
+            return Err(Error::TimingUnsupported("NTP timing was refused".into()))
+        }
+        result => result.map_err(|e| stage("session setup", e))?,
+    };
+    if timing == Timing::Ntp
+        && answer
+            .get("timingProtocol")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("PTP"))
+    {
+        return Err(Error::TimingUnsupported("receiver requires PTP".into()));
+    }
+    if let Some(port) = port_of(&answer, "eventPort") {
+        open_events(&mut conn.client, address, port, keys)?;
+    }
+    Ok(ntp)
+}
+
+fn record(
+    client: &mut Client,
+    uri: &str,
+    headers: Vec<(&'static str, String)>,
+) -> Result<(), Error> {
+    ok(
+        "RECORD",
+        client.call(Request {
+            method: "RECORD",
+            uri,
+            headers,
+            body: None,
+        })?,
+    )?;
+    Ok(())
 }
 
 /// One try at a session with the timing `timing`.
 fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result<Stream, Error> {
-    let mut conn = open(target)?;
+    let mut conn = open(target).map_err(|e| stage("connect", e))?;
     let info = read_info(&mut conn.client)?;
-    authenticate(&mut conn.client, &info, pairing)?;
+    let event_keys =
+        authenticate(&mut conn.client, &info, pairing).map_err(|e| stage("authentication", e))?;
 
     let local = conn.local;
     let control = UdpSocket::bind((local, 0))?;
-    let timing_socket = UdpSocket::bind((local, 0))?;
     let control_port = control.local_addr()?.port();
-    let timing_port = timing_socket.local_addr()?.port();
-
     let uri = format!("rtsp://{local}/{}", random_u32()?);
-    match (timing, first_setup(&mut conn, &uri, timing, timing_port)) {
-        // A receiver that takes only PTP says so by refusing, or by naming no timing port.
-        (Timing::Ntp, Err(Error::Refused { .. })) => {
-            return Err(Error::TimingUnsupported("NTP timing was refused".into()))
-        }
-        (Timing::Ntp, Ok(answer)) if port_of(&answer, "timingPort").is_none() => {
-            return Err(Error::TimingUnsupported("no NTP timing port".into()))
-        }
-        (_, other) => {
-            other?;
-        }
-    }
-
+    let ntp = start_session(&mut conn, target.address, timing, &event_keys, &uri)?;
     let clock = match timing {
         Timing::Ntp => Clock::Ntp,
-        Timing::Ptp => {
-            let master = Master::start(local, target.address)?;
-            call_peers(&mut conn.client, &uri, local)?;
-            Clock::Ptp(master)
-        }
+        Timing::Ptp => Clock::Ptp(Master::start(local, target.address)?),
     };
 
-    let key = crypto::random_array::<32>().map_err(Error::Protocol)?;
-    let (data_port, control_to) = stream_setup(&mut conn.client, &uri, control_port, &key)?;
+    // Some TVs accept both orderings but play silently if the stream is set up first.
     let seq = random_u32()? as u16;
     let timestamp = random_u32()?;
-    ok(
-        "RECORD",
-        conn.client.call(Request {
-            method: "RECORD",
-            uri: &uri,
-            headers: vec![
-                ("Range", "npt=0-".into()),
-                ("RTP-Info", format!("seq={seq};rtptime={timestamp}")),
-            ],
-            body: None,
-        })?,
+    record(
+        &mut conn.client,
+        &uri,
+        vec![
+            ("Range", "npt=0-".into()),
+            ("RTP-Info", format!("seq={seq};rtptime={timestamp}")),
+        ],
     )?;
+    if timing == Timing::Ptp {
+        call_peers(&mut conn.client, &uri, local, target.address)?;
+    }
+    let key = crypto::random_array::<32>().map_err(Error::Protocol)?;
+    let (data_port, control_to, latency) = stream_setup(&mut conn.client, &uri, control_port, &key)
+        .map_err(|e| stage("stream setup", e))?;
     let level = format!("volume: {:.6}\r\n", volume_db(target.volume));
     ok(
         "SET_PARAMETER",
@@ -334,12 +453,12 @@ fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result
     let wire = Wire {
         audio: UdpSocket::bind((local, 0))?,
         control,
-        timing: matches!(timing, Timing::Ntp).then_some(timing_socket),
+        timing: ntp,
         audio_to: SocketAddr::new(IpAddr::V4(target.address), data_port),
         control_to: SocketAddr::new(IpAddr::V4(target.address), control_to),
     };
     let setup = Setup {
-        latency: LATENCY,
+        latency,
         cipher: Cipher::Chacha(key),
         clock,
         ssrc: random_u32()?,
@@ -356,9 +475,17 @@ fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result
     .map_err(Error::Io)
 }
 
-/// `SETPEERS`: the clocks the receiver is to follow, ours.
-fn call_peers(client: &mut Client, uri: &str, local: Ipv4Addr) -> Result<(), Error> {
-    let list = Value::Array(vec![Value::text(&local.to_string())]);
+/// The PTP peer list includes the receiver and sender addresses.
+fn call_peers(
+    client: &mut Client,
+    uri: &str,
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+) -> Result<(), Error> {
+    let list = Value::Array(vec![
+        Value::text(&peer.to_string()),
+        Value::text(&local.to_string()),
+    ]);
     ok(
         "SETPEERS",
         client.call(Request {
@@ -371,27 +498,88 @@ fn call_peers(client: &mut Client, uri: &str, local: Ipv4Addr) -> Result<(), Err
     Ok(())
 }
 
-/// Make a session with `target` and start its threads; the stream is silent until a pipe is
-/// written to. `pairing` is what a PIN pairing left (without it the receiver must take transient
-/// pairing, or the answer is [`Error::PinNeeded`]). The receiver's clock is NTP if it accepts,
-/// else PTP with us the master.
-/// Open an authenticated, encrypted AirPlay 2 control connection (used for AirPlay 2 video).
+/// Keep clock and event sockets alive for the lifetime of URL playback.
+/// Photos and status-only reconnections use the authenticated channel alone.
+pub(crate) struct VideoControl {
+    conn: Conn,
+    keys: Keys,
+    address: Ipv4Addr,
+    ntp: Option<TimingOwner>,
+    recovery: Option<Client>,
+    pub(crate) id: String,
+}
+
+impl VideoControl {
+    pub(crate) fn client(&mut self) -> &mut Client {
+        self.recovery.as_mut().unwrap_or(&mut self.conn.client)
+    }
+
+    pub(crate) fn begin(&mut self) -> Result<(), Error> {
+        let uri = format!("rtsp://{}/{}", self.conn.local, random_u32()?);
+        self.ntp = start_session(&mut self.conn, self.address, Timing::Ntp, &self.keys, &uri)?;
+        self.feedback()?;
+        record(self.client(), &uri, Vec::new())
+    }
+
+    pub(crate) fn reconnect(&mut self, port: u16, pairing: Option<&Pairing>) -> Result<(), Error> {
+        // The original connection owns the event socket. Closing it can end playback.
+        // Keep at most one additional control connection, without repeating RECORD or /play.
+        self.recovery = Some(open_control(self.address, port, pairing)?);
+        Ok(())
+    }
+
+    pub(crate) fn feedback(&mut self) -> Result<(), Error> {
+        let answer = self.client().call(Request {
+            method: "POST",
+            uri: "/feedback",
+            headers: Vec::new(),
+            body: None,
+        })?;
+        // Some TVs do not implement feedback. Their control stream remains usable.
+        if !matches!(answer.status, 404 | 405 | 501) {
+            ok("feedback", answer)?;
+        }
+        Ok(())
+    }
+}
+
+/// Open an authenticated, encrypted AirPlay 2 control connection.
 pub fn open_control(
     address: Ipv4Addr,
     port: u16,
     pairing: Option<&Pairing>,
 ) -> Result<Client, Error> {
+    Ok(video_control(address, port, pairing)?.conn.client)
+}
+
+pub(crate) fn video_control(
+    address: Ipv4Addr,
+    port: u16,
+    pairing: Option<&Pairing>,
+) -> Result<VideoControl, Error> {
     let target = Target {
         address,
         port,
         volume: 0,
     };
-    let mut conn = open(&target)?;
+    let mut conn = open(&target).map_err(|e| stage("connect", e))?;
     let info = read_info(&mut conn.client)?;
-    authenticate(&mut conn.client, &info, pairing)?;
-    Ok(conn.client)
+    let keys =
+        authenticate(&mut conn.client, &info, pairing).map_err(|e| stage("authentication", e))?;
+    Ok(VideoControl {
+        conn,
+        keys,
+        address,
+        ntp: None,
+        recovery: None,
+        id: pairing::uuid()?,
+    })
 }
 
+/// Make a session with `target` and start its threads; the stream is silent until a pipe is
+/// written to. `pairing` is what a PIN pairing left (without it the receiver must take transient
+/// pairing, or the answer is [`Error::PinNeeded`]). The receiver's clock is NTP if it accepts,
+/// else PTP with us the master.
 pub fn connect(target: &Target, pairing: Option<&Pairing>) -> Result<Stream, Error> {
     match attempt(target, pairing, Timing::Ntp) {
         Err(Error::TimingUnsupported(_)) => attempt(target, pairing, Timing::Ptp),
@@ -408,7 +596,7 @@ pub struct PinSession {
 impl PinSession {
     /// Ask the receiver to show a code.
     pub fn start(target: &Target) -> Result<PinSession, Error> {
-        let mut conn = open(target)?;
+        let mut conn = open(target).map_err(|e| stage("connect", e))?;
         ok(
             "POST /pair-pin-start",
             conn.client.call(Request {
