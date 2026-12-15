@@ -77,8 +77,9 @@ when you pause, change chapter or stop. When you open a book, the newer of the s
 the player's place wins, so pausing on the player and opening the web player picks up at the same
 spot.
 
-Downloaded books work offline too: what you listen to is kept on the player and sent to the server
-the next time Wi-Fi is up. Bookmarks do the same. Hold Select on Now Playing to add one (named after
+Downloaded books also report your position about every 15 seconds while connected. Listening time
+is saved separately and uploaded when you pause, switch books or finish. Offline sessions and
+bookmarks wait for Wi-Fi. Hold Select on Now Playing to add a bookmark (named after
 the chapter and time, and editable); the book page lists them for jumping, renaming and deleting.
 Bookmarks made on the server or in the web player show up on the player, and the other way round.
 
