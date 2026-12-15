@@ -3,8 +3,8 @@
 //! are told.
 use crate::*;
 use reborn_core::{
-    AlbumKind, Browse, NavidromePlay, NavidromeRequest, NavidromeSong, NavidromeSyncItem,
-    NavidromeWhat, QueueHow, Track, NAVIDROME_BATCH,
+    AlbumKind, Browse, NavidromeEdit, NavidromePlay, NavidromeRequest, NavidromeSong,
+    NavidromeSyncItem, NavidromeWhat, QueueHow, Track, NAVIDROME_BATCH,
 };
 use reborn_platform::navidrome::{self as account, Imported, State, StreamQuality, SyncFormat};
 use reborn_platform::navidrome_stream::{self, Network, Prefetch, Setup};
@@ -19,6 +19,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[path = "navidrome_catalog.rs"]
+mod catalog;
+
+enum Work {
+    Request(Box<Job>),
+    Check(Box<Job>, u32),
+    Network(bool),
+    Reset { clear: bool },
+}
+
 /// The size covers are asked for: the biggest tile is the album page's, 104 px.
 const COVER_SIZE: u32 = 256;
 
@@ -30,6 +40,7 @@ const COVER_DIR: &str = "navidrome-covers";
 pub enum Call {
     Ping,
     Browse(Browse),
+    Edit(NavidromeEdit),
     /// Read the songs of an album or playlist a Play asked for.
     Songs(NavidromePlay),
     /// Read an artist's albums to sync them.
@@ -45,6 +56,8 @@ pub enum Call {
 /// What a call asks about: a newer call about the same thing makes an older answer stale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
+    Refresh,
+    Edit,
     Ping,
     Browse(Browse),
     Cover(u64),
@@ -56,6 +69,7 @@ pub enum Key {
 impl Call {
     fn key(&self) -> Key {
         match self {
+            Call::Edit(_) => Key::Edit,
             Call::Ping => Key::Ping,
             Call::Browse(browse) => Key::Browse(browse.clone()),
             Call::Cover { key, .. } => Key::Cover(*key),
@@ -67,6 +81,9 @@ impl Call {
 
 /// What a finished call returns, one variant per [`Call`].
 pub enum Answer {
+    Offline,
+    Removed(Browse),
+    Edited(NavidromeEdit),
     Pong(ServerInfo),
     Browsed(Delivered),
     /// The Play with its songs read.
@@ -94,6 +111,7 @@ pub struct Reply {
 /// The newest request about each thing; an answer is used only if it is that one.
 #[derive(Default)]
 struct Pending {
+    catalog_after: u64,
     last: u64,
     newest: HashMap<Key, u64>,
 }
@@ -107,6 +125,9 @@ impl Pending {
     }
     /// Whether an answer is the newest about its key; it is then used up.
     fn accept(&mut self, key: &Key, sequence: u64) -> bool {
+        if *key == Key::Refresh {
+            return sequence > self.catalog_after;
+        }
         if self.newest.get(key) == Some(&sequence) {
             self.newest.remove(key);
             true
@@ -117,20 +138,65 @@ impl Pending {
     /// Every answer still on the way is stale (sign out, another account).
     fn forget(&mut self) {
         self.newest.clear();
+        self.catalog_after = self.last;
     }
 }
 
 /// Runs the calls one after the other on its own thread, so the screen never waits for the
 /// network.
 struct Worker {
-    jobs: Receiver<Job>,
+    jobs: Receiver<Work>,
+    catalog: catalog::Catalog,
     replies: Sender<Reply>,
 }
 
 impl Worker {
-    fn run(self) {
-        while let Ok(job) = self.jobs.recv() {
-            let result = Worker::call(&job);
+    fn run(mut self) {
+        let mut online = false;
+        loop {
+            let work = if online && self.catalog.busy() {
+                match self.jobs.recv_timeout(Duration::from_millis(120)) {
+                    Ok(work) => work,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(_) => {
+                        if let Some(reply) = self.catalog.step() {
+                            if self.replies.send(reply).is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Ok(work) = self.jobs.recv() else { break };
+                work
+            };
+            let job = match work {
+                Work::Network(connected) => {
+                    online = connected;
+                    continue;
+                }
+                Work::Reset { clear } => {
+                    self.catalog.reset(clear);
+                    continue;
+                }
+                Work::Check(job, through) => {
+                    self.catalog.check(&job, through);
+                    continue;
+                }
+                Work::Request(job) => job,
+            };
+            let result = match &job.call {
+                Call::Browse(browse) if catalog::supported(browse) => {
+                    self.catalog.browse(&job, browse, online)
+                }
+                _ => Worker::call(&job),
+            };
+            if let Ok(Answer::Edited(NavidromeEdit::Favorite { song, starred })) = &result {
+                let _ = self
+                    .catalog
+                    .favorite_changed(&job.credentials, song, *starred);
+            }
             let reply = Reply {
                 sequence: job.sequence,
                 key: job.call.key(),
@@ -145,6 +211,7 @@ impl Worker {
     fn call(job: &Job) -> Result<Answer, Error> {
         let client = Client::from_credentials(&job.credentials)?;
         match &job.call {
+            Call::Edit(edit) => client.edit(edit).map(|()| Answer::Edited(edit.clone())),
             Call::Ping => client.ping().map(Answer::Pong),
             Call::Browse(browse) => read(&client, browse).map(Answer::Browsed),
             Call::Songs(play) => songs_of(&client, play).map(Answer::Songs),
@@ -195,6 +262,11 @@ fn album(a: &subsonic::Album) -> NdAlbum {
 
 fn song(s: &subsonic::Song) -> NdSong {
     NdSong {
+        links: reborn_core::NavidromeLinks {
+            starred: s.starred.is_some(),
+            album: s.album_id.clone(),
+            artist: s.artist_id.clone(),
+        },
         cover_art: s.cover_art.clone().filter(|id| !id.is_empty()),
         id: s.id.clone(),
         title: s.title.clone(),
@@ -285,6 +357,21 @@ fn read(client: &Client, browse: &Browse) -> Result<Delivered, Error> {
                 })
                 .collect(),
         ),
+        Browse::Favorites => Delivered::Playlist {
+            id: String::new(),
+            page: NdSongs {
+                songs: client
+                    .favorites()?
+                    .iter()
+                    .map(|entry| {
+                        let mut row = song(entry);
+                        row.links.starred = true;
+                        row
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        },
         Browse::Playlist(id) => {
             let p = client.playlist(id)?;
             Delivered::Playlist {
@@ -322,7 +409,11 @@ enum Check {
 pub struct Navidrome {
     pub(crate) state: State,
     path: PathBuf,
-    jobs: Option<Sender<Job>>,
+    jobs: Option<Sender<Work>>,
+    covers: Option<Sender<Job>>,
+    catalog_online: bool,
+    catalog_check: Instant,
+    catalog_home: bool,
     pub(crate) replies: Receiver<Reply>,
     pending: Pending,
     check: Check,
@@ -356,6 +447,27 @@ struct Configured {
 }
 
 impl Navidrome {
+    fn set_online(&mut self, online: bool) {
+        if self.catalog_online != online {
+            self.catalog_online = online;
+            self.catalog_check = Instant::now();
+            if let Some(jobs) = &self.jobs {
+                let _ = jobs.send(Work::Network(online));
+            }
+        }
+    }
+
+    fn reset_catalog(&mut self, clear: bool) {
+        self.catalog_home = false;
+        self.pending.catalog_after = self.pending.last;
+        self.pending
+            .newest
+            .retain(|key, _| !matches!(key,Key::Browse(b) if catalog::supported(b)));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Work::Reset { clear });
+        }
+    }
+
     /// Queue a call; whether the worker took it.
     fn send(&mut self, credentials: Credentials, call: Call) -> bool {
         let sequence = self.pending.issue(call.key());
@@ -364,9 +476,14 @@ impl Navidrome {
             credentials,
             call,
         };
+        if matches!(job.call, Call::Cover { .. }) {
+            if let Some(covers) = &self.covers {
+                return covers.send(job).is_ok();
+            }
+        }
         self.jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok())
+            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok())
     }
 
     /// A cover that does not decode is not asked for again.
@@ -378,12 +495,16 @@ impl Navidrome {
     /// from the server first when it is not on disk. `None` until it is (the screen asks
     /// again) and for a cover that cannot be had.
     pub fn cover(&mut self, cache: &Path, online: bool, thumb: u64, id: &str) -> Option<PathBuf> {
-        let file = cache.join(COVER_DIR).join(format!("{thumb:016x}.img"));
+        let owner = catalog::scope(self.state.credentials.as_ref()?, None);
+        let file = cache.join(COVER_DIR).join(format!(
+            "{:016x}-{thumb:016x}.img",
+            reborn_core::logo_key(&owner)
+        ));
         if file.exists() {
             return Some(file);
         }
         if self.settled.contains(&thumb)
-            || self.fetching.len() >= 8
+            || self.fetching.len() >= 3
             || self.fetching.contains(&thumb)
         {
             return None;
@@ -404,9 +525,30 @@ impl Navidrome {
 
     pub fn load(root: &Path) -> Navidrome {
         let path = root.join(account::STATE_FILE);
-        let (jobs, queue) = channel::<Job>();
+        let (jobs, queue) = channel::<Work>();
         let (replies_tx, replies) = channel();
+        // Limit the queue of obsolete images and keep artwork off the
+        // worker that serves cached lists and controls playback.
+        let (covers, images) = channel::<Job>();
+        let finished = replies_tx.clone();
+        let covers = std::thread::Builder::new()
+            .name("navidrome-covers".into())
+            .spawn(move || {
+                for job in images {
+                    let reply = Reply {
+                        sequence: job.sequence,
+                        key: job.call.key(),
+                        result: Worker::call(&job),
+                    };
+                    if finished.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()
+            .map(|_| covers);
         let worker = Worker {
+            catalog: catalog::Catalog::new(root.join("cache/navidrome.sqlite")),
             jobs: queue,
             replies: replies_tx,
         };
@@ -419,6 +561,10 @@ impl Navidrome {
             state: State::load(&path),
             path,
             jobs,
+            covers,
+            catalog_online: false,
+            catalog_check: Instant::now(),
+            catalog_home: false,
             replies,
             pending: Pending::default(),
             check: Check::Untested,
@@ -560,6 +706,7 @@ impl Runtime {
     /// Answers from the worker; those to an older request than the newest about the same
     /// thing are dropped.
     pub(crate) fn navidrome_tick(&mut self) {
+        self.navidrome.set_online(self.ui.online());
         let replies: Vec<Reply> = self.navidrome.replies.try_iter().collect();
         for reply in replies {
             if let Key::Cover(thumb) = &reply.key {
@@ -569,6 +716,14 @@ impl Runtime {
                 continue;
             }
             match (reply.key, reply.result) {
+                (Key::Edit, result) => {
+                    match result {
+                        Ok(Answer::Edited(edit)) => self.navidrome_edited(edit),
+                        Err(error) => self.ui.flash(error.to_string()),
+                        _ => continue,
+                    }
+                    self.dirty.mark_render();
+                }
                 (Key::Ping, result) => {
                     let said = match result {
                         Ok(Answer::Pong(info)) => said_ok(&info),
@@ -579,8 +734,17 @@ impl Runtime {
                     self.navidrome.check = Check::Said(said);
                     self.navidrome_view();
                 }
-                (Key::Browse(_), Ok(Answer::Browsed(delivered))) => {
-                    self.ui.nd.apply(delivered);
+                (Key::Browse(_) | Key::Refresh, Ok(Answer::Browsed(delivered))) => {
+                    self.ui.nd_deliver(&mut self.model, delivered);
+                    self.dirty.mark_render();
+                }
+                (Key::Refresh, Ok(Answer::Removed(browse))) => {
+                    self.ui.nd.fail(&browse, Error::NotFound.to_string());
+                    self.dirty.mark_render();
+                }
+                (Key::Refresh, _) => {}
+                (Key::Browse(browse), Ok(Answer::Offline)) => {
+                    self.ui.nd.fail(&browse, nd::OFFLINE.into());
                     self.dirty.mark_render();
                 }
                 (Key::Browse(browse), Err(error)) => {
@@ -617,6 +781,11 @@ impl Runtime {
                 (Key::SyncArtist, Ok(_)) | (Key::Songs, Ok(_)) | (Key::Browse(_), Ok(_)) => {}
             }
         }
+        if let Some(browse) = self.ui.nd_resume_online(&self.model) {
+            self.navidrome_browse(browse);
+            self.dirty.mark_render();
+        }
+        self.navidrome_check_visible();
         self.navidrome_follow();
     }
 
@@ -761,7 +930,10 @@ impl Runtime {
                     self.navidrome.sync_status = status;
                 }
                 sync::Event::Index(list) => {
-                    self.ui.nd.sync.items = list.into_iter().map(synced_item).collect();
+                    self.ui
+                        .nd
+                        .sync
+                        .set_items(list.into_iter().map(synced_item).collect());
                 }
                 sync::Event::Changed => self.navidrome.rescan_wanted = true,
                 sync::Event::Notice(text) => self.ui.flash(text),
@@ -970,12 +1142,118 @@ impl Runtime {
     }
 
     /// A library page asks for a read.
+    fn navidrome_edit(&mut self, edit: NavidromeEdit) -> Result<(), String> {
+        if self.navidrome.pending.newest.contains_key(&Key::Edit) {
+            return Err("Wait for the previous change".into());
+        }
+        let credentials = self
+            .navidrome
+            .state
+            .credentials
+            .clone()
+            .ok_or("Sign in first")?;
+        if self.ui.wifi.status == WifiStatus::Disconnected {
+            return Err(nd::OFFLINE.into());
+        }
+        if !self.navidrome.send(credentials, Call::Edit(edit)) {
+            self.navidrome.pending.newest.remove(&Key::Edit);
+            return Err("Navidrome worker unavailable".into());
+        }
+        self.ui.flash("Saving to Navidrome…");
+        Ok(())
+    }
+
+    fn navidrome_edited(&mut self, edit: NavidromeEdit) {
+        match edit {
+            NavidromeEdit::Favorite { song, starred } => {
+                for track in &mut self.model.queue {
+                    if track.is_navidrome() && track.path.to_str() == Some(song.as_str()) {
+                        track
+                            .navidrome_links
+                            .get_or_insert_with(Default::default)
+                            .starred = starred;
+                    }
+                }
+                self.ui.nd.set_starred(&song, starred);
+                self.dirty.mark_persistence();
+                self.ui.flash(if starred {
+                    "Added to Favorites"
+                } else {
+                    "Removed from Favorites"
+                });
+                if self.model.screen == Screen::NavidromePlaylist
+                    && nd::id_and_name(&self.model.navigation.filter).0.is_empty()
+                {
+                    self.navidrome_browse(Browse::Favorites);
+                }
+            }
+            NavidromeEdit::Add { playlist, .. } | NavidromeEdit::Remove { playlist, .. } => {
+                self.ui.flash("Playlist updated");
+                self.navidrome_browse(Browse::Playlist(playlist));
+                self.navidrome_browse(Browse::Playlists);
+            }
+            NavidromeEdit::Rename { .. } => {
+                self.ui.flash("Playlist renamed");
+                self.navidrome_browse(Browse::Playlists);
+            }
+            NavidromeEdit::Create { .. } => {
+                self.ui.flash("Playlist created");
+                self.navidrome_browse(Browse::Playlists);
+            }
+        }
+    }
+
+    fn navidrome_check_visible(&mut self) {
+        let home = self.model.screen == Screen::NavidromeRoot;
+        let n = &mut self.navidrome;
+        let entered = home && !n.catalog_home;
+        n.catalog_home = home;
+        let now = Instant::now();
+        // set_online makes the check due immediately on a Wi-Fi reconnect.
+        if !n.catalog_online || (!entered && now < n.catalog_check) {
+            return;
+        }
+        n.catalog_check = now + Duration::from_secs(60);
+        if home {
+            for browse in catalog::home_lists() {
+                self.navidrome_check_page(browse);
+            }
+        } else if let Some(browse) = self
+            .ui
+            .navidrome_read(&self.model)
+            .filter(catalog::supported)
+        {
+            self.navidrome_check_page(browse);
+        }
+    }
+
+    fn navidrome_check_page(&mut self, browse: Browse) {
+        let n = &mut self.navidrome;
+        let through = if let Browse::AlbumList { kind, .. } = &browse {
+            self.ui.nd.list(*kind).map_or(0, |list| {
+                list.next.saturating_sub(1) / NAVIDROME_BATCH * NAVIDROME_BATCH
+            })
+        } else {
+            0
+        };
+        if let (Some(jobs), Some(credentials)) = (&n.jobs, &n.state.credentials) {
+            n.pending.last += 1;
+            let job = Job {
+                sequence: n.pending.last,
+                credentials: credentials.clone(),
+                call: Call::Browse(browse),
+            };
+            let _ = jobs.send(Work::Check(Box::new(job), through));
+        }
+    }
+
     fn navidrome_browse(&mut self, browse: Browse) {
         let Some(credentials) = self.navidrome.state.credentials.clone() else {
             self.ui.nd.fail(&browse, "Sign in first".into());
             return;
         };
-        if self.ui.wifi.status == WifiStatus::Disconnected {
+        self.navidrome.set_online(self.ui.online());
+        if !self.ui.online() && !catalog::supported(&browse) {
             self.ui.nd.fail(&browse, nd::OFFLINE.into());
             return;
         }
@@ -1013,6 +1291,7 @@ impl Runtime {
     fn navidrome_forget(&mut self) {
         let n = &mut self.navidrome;
         n.pending.forget();
+        n.reset_catalog(n.state.credentials.is_none());
         n.fetching.clear();
         n.settled.clear();
         self.ui.nd.clear();
@@ -1050,6 +1329,7 @@ impl Runtime {
                     return Err(e.to_string());
                 }
                 reborn_platform::endpoints::forget_address(reborn_platform::subsonic::SERVICE);
+                self.navidrome_forget();
                 self.navidrome_saved("Couldn't save the server")?;
                 self.navidrome_test();
             }
@@ -1083,6 +1363,7 @@ impl Runtime {
                 self.navidrome_saved("Couldn't save the setting")?;
             }
             NavidromeRequest::ClearCache => self.navidrome_clear_cache()?,
+            NavidromeRequest::Edit(edit) => self.navidrome_edit(edit)?,
             NavidromeRequest::Browse(browse) => self.navidrome_browse(browse),
             NavidromeRequest::Play(play) => self.navidrome_play(play)?,
             NavidromeRequest::Sync(items) => self.navidrome_sync_request(items)?,
@@ -1135,15 +1416,17 @@ impl Runtime {
     }
 
     fn navidrome_clear_cache(&mut self) -> Result<(), String> {
+        self.navidrome.reset_catalog(true);
+        self.ui.nd.clear_catalog();
         let dir = self.model.settings.music_directory.join(account::CACHE_DIR);
         if !dir.exists() {
-            self.ui.flash("Cache is empty");
+            self.ui.flash("Catalog cache reset");
             return Ok(());
         }
         // The song playing and the one arriving stay.
         let freed = navidrome_stream::clear(&dir);
         self.ui.flash(if freed == 0 {
-            "Cache is empty".to_owned()
+            "Catalog cache reset".to_owned()
         } else {
             format!("Cache cleared ({} MB)", freed.div_ceil(1_000_000))
         });
@@ -1178,8 +1461,12 @@ impl Runtime {
     pub(crate) fn navidrome_reload_net(&mut self) {
         let saved = State::load(&self.navidrome.path).credentials;
         if let (Some(now), Some(saved)) = (self.navidrome.state.credentials.as_mut(), saved) {
+            let changed = now.url != saved.url;
             now.url = saved.url;
             now.net = saved.net;
+            if changed {
+                self.navidrome_forget();
+            }
         }
     }
 
@@ -1254,6 +1541,17 @@ mod tests {
         let sequence = pending.issue(Key::Ping);
         pending.forget();
         assert!(!pending.accept(&Key::Ping, sequence));
+    }
+
+    #[test]
+    fn refresh_from_an_old_library_cannot_replace_the_new_one() {
+        let mut pending = Pending::default();
+        let old = pending.issue(Key::Browse(Browse::Artists));
+        pending.forget();
+        let new = pending.issue(Key::Browse(Browse::Artists));
+        assert!(!pending.accept(&Key::Refresh, old));
+        assert!(pending.accept(&Key::Browse(Browse::Artists), new));
+        assert!(pending.accept(&Key::Refresh, new));
     }
 
     #[test]

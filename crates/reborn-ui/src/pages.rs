@@ -11,6 +11,7 @@ mod navidrome;
 pub(crate) mod plex;
 mod plezy;
 mod radio;
+pub(crate) mod window;
 use crate::{
     components::output_label, BluetoothDeviceView, CastPhase, Item, NetworkView, RowKind, Ui,
     WifiStatus,

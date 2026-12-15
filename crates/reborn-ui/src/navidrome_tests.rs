@@ -161,6 +161,7 @@ fn home_opens_navidrome_and_the_root_leads_on_when_signed_in() {
             "nd_artists",
             "nd_albums",
             "nd_playlists",
+            "nd_favorites",
             "nd_search",
             "nd_synced"
         ]
@@ -277,9 +278,8 @@ fn a_failed_page_says_why_and_tries_again() {
     assert_eq!(browse(effect), Browse::Playlists);
     assert_eq!(hero(&ui, &m).as_deref(), Some("Loading…"));
 
-    // Offline: the way on is Wi-Fi, not another try.
     ui.nd.fail(&Browse::Playlists, OFFLINE.into());
-    assert_eq!(keys(&ui, &m), ["nd_wifi"]);
+    assert_eq!(keys(&ui, &m), ["nd_retry", "nd_wifi"]);
     select(&mut ui, &mut m, "nd_wifi");
     assert_eq!(m.screen, Screen::Wifi);
 }
@@ -539,7 +539,9 @@ fn a_songs_menu_plays_or_queues_it_and_an_album_page_adds_shuffle() {
             "Shuffle",
             "Play Next",
             "Add to Queue",
-            "Sync to Player"
+            "Sync to Player",
+            "Add to Favorites",
+            "Add to Playlist…"
         ]
     );
     let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_next") else {
@@ -644,7 +646,9 @@ fn sync_to_player_is_on_album_and_playlist_menus_and_remove_replaces_it_once_syn
     );
     assert!(m.navigation.modal.is_none(), "the menu closed");
 
-    ui.nd.sync.items = vec![on_player(false, "al1", "Album 1", "Northark", true)];
+    ui.nd
+        .sync
+        .set_items(vec![on_player(false, "al1", "Album 1", "Northark", true)]);
     let labels = menu(&mut ui, &mut m, &first);
     assert_eq!(
         labels.last().map(String::as_str),
@@ -705,10 +709,10 @@ fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
             name: "Northark".into(),
         })
     );
-    ui.nd.sync.items = vec![
+    ui.nd.sync.set_items(vec![
         on_player(false, "al1", "Album 1", "Northark", true),
         on_player(false, "al9", "Other", "Vela", true),
-    ];
+    ]);
     assert_eq!(
         menu(&mut ui, &mut m, "nd_artist:ar1"),
         ["Sync to Player", "Remove from Player"]
@@ -725,11 +729,11 @@ fn the_root_shows_what_is_on_the_player_and_the_sync_progress() {
     let mut m = at(Screen::NavidromeRoot, "");
     let on_player_row = |ui: &Ui| rows(ui, &m).into_iter().find(|r| r.key == "nd_synced");
     assert_eq!(on_player_row(&ui).map(|r| r.secondary), Some(String::new()));
-    ui.nd.sync.items = vec![
+    ui.nd.sync.set_items(vec![
         on_player(false, "al1", "Album 1", "Northark", true),
         on_player(false, "al2", "Album 2", "Northark", true),
         on_player(true, "pl1", "Morning Run", "", true),
-    ];
+    ]);
     assert_eq!(
         on_player_row(&ui).map(|r| (r.label, r.secondary)),
         Some(("On This Player".into(), "2 albums, 1 playlist".into()))
@@ -754,10 +758,10 @@ fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeSynced, "");
     assert_eq!(hero(&ui, &m).as_deref(), Some("Nothing Synced"));
-    ui.nd.sync.items = vec![
+    ui.nd.sync.set_items(vec![
         on_player(false, "al1", "Album 1", "Northark", true),
         on_player(true, "pl1", "Morning Run", "", false),
-    ];
+    ]);
     let all = rows(&ui, &m);
     assert_eq!(all[0].secondary, "Northark \u{b7} 10 songs");
     assert_eq!(
@@ -802,7 +806,416 @@ fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
 #[test]
 fn what_is_on_the_player_survives_clearing_the_pages() {
     let mut ui = signed_in();
-    ui.nd.sync.items = vec![on_player(false, "al1", "Album 1", "Northark", true)];
+    ui.nd
+        .sync
+        .set_items(vec![on_player(false, "al1", "Album 1", "Northark", true)]);
     ui.nd.clear();
     assert_eq!(ui.nd.sync.items.len(), 1);
+}
+
+#[test]
+fn now_playing_uses_server_ids_and_up_next_uses_the_selected_entry() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NowPlaying, "");
+    let mut first = song(1);
+    first.album = "Shared name".into();
+    first.links.album = Some("album-one".into());
+    first.links.artist = Some("artist-one".into());
+    let mut next = first.clone();
+    next.id = "s2".into();
+    next.links.album = Some("album-two".into());
+    m.replace_queue(vec![Track::navidrome(&first), Track::navidrome(&next)], 0)
+        .unwrap();
+    for (key, screen, read) in [
+        (
+            "go_album",
+            Screen::NavidromeAlbum,
+            Browse::Album("album-one".into()),
+        ),
+        (
+            "go_artist",
+            Screen::NavidromeArtist,
+            Browse::Artist("artist-one".into()),
+        ),
+    ] {
+        ui.model_action(&mut m, Action::ContextMenu);
+        let rows = ui.context_rows(&m, &[]);
+        assert!(rows.iter().any(|row| row.key == key));
+        assert!(!rows
+            .iter()
+            .any(|row| matches!(row.key.as_str(), "fav_toggle" | "add_playlist")));
+        assert_eq!(
+            ui.context_action(&mut m, &[], key),
+            Effect::Navidrome(NavidromeRequest::Browse(read))
+        );
+        assert_eq!(m.screen, screen);
+        ui.model_action(&mut m, Action::Back);
+        assert_eq!(m.screen, Screen::NowPlaying);
+    }
+    m.screen = Screen::Queue;
+    m.navigation.context_key = Some(format!("queue:{}", m.queue_entry_ids[1].0));
+    assert_eq!(
+        ui.context_action(&mut m, &[], "go_album"),
+        Effect::Navidrome(NavidromeRequest::Browse(Browse::Album("album-two".into())))
+    );
+    assert_eq!(m.queue_position, 0);
+}
+
+#[test]
+fn restored_songs_without_links_search_the_server() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NowPlaying, "");
+    let mut track = Track::navidrome(&song(1));
+    track.navidrome_links = None;
+    m.replace_queue(vec![track], 0).unwrap();
+    assert_eq!(
+        ui.context_action(&mut m, &[], "go_artist"),
+        Effect::Navidrome(NavidromeRequest::Browse(Browse::Search("Northark".into())))
+    );
+}
+
+#[test]
+fn streamed_song_actions_keep_the_selected_id_and_return_to_the_song() {
+    use reborn_core::NavidromeEdit;
+    let mut ui = signed_in();
+    let mut m = at(Screen::NowPlaying, "");
+    m.replace_queue(
+        vec![Track::navidrome(&song(4)), Track::navidrome(&song(5))],
+        0,
+    )
+    .unwrap();
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_favorite"),
+        Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Favorite {
+            song: "s4".into(),
+            starred: true
+        }))
+    );
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_add"),
+        Effect::Navidrome(NavidromeRequest::Browse(Browse::Playlists))
+    );
+    m.queue_position = 1;
+    ui.nd.apply(Delivered::Playlists(vec![NdPlaylist {
+        id: "p1".into(),
+        name: "Trips".into(),
+        songs: 2,
+        seconds: 320,
+    }]));
+    assert_eq!(keys(&ui, &m), ["nd_create", "nd_add_to:p1"]);
+    assert_eq!(
+        select(&mut ui, &mut m, "nd_add_to:p1"),
+        Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Add {
+            playlist: "p1".into(),
+            song: "s4".into()
+        }))
+    );
+    assert_eq!(m.screen, Screen::NowPlaying);
+    ui.model_action(&mut m, Action::ContextMenu);
+    choose(&mut ui, &mut m, "lyrics");
+    assert_eq!(m.screen, Screen::Lyrics);
+}
+
+#[test]
+fn duplicate_playlist_rows_remove_the_selected_occurrence() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromePlaylist, &named("p1", "Trips"));
+    ui.nd.apply(Delivered::Playlist {
+        id: "p1".into(),
+        page: NdSongs {
+            songs: vec![song(1), song(2), song(1)],
+            ..Default::default()
+        },
+    });
+    m.navigation.focus = 2;
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_remove"),
+        Effect::Navidrome(NavidromeRequest::Edit(reborn_core::NavidromeEdit::Remove {
+            playlist: "p1".into(),
+            song: "s1".into(),
+            index: 2
+        }))
+    );
+}
+
+#[test]
+fn favorites_use_the_server_list_without_playlist_mutations() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeRoot, "");
+    assert_eq!(
+        select(&mut ui, &mut m, "nd_favorites"),
+        Effect::Navidrome(NavidromeRequest::Browse(Browse::Favorites))
+    );
+    ui.nd.apply(Delivered::Playlist {
+        id: String::new(),
+        page: NdSongs {
+            songs: vec![song(1)],
+            ..Default::default()
+        },
+    });
+    ui.nd.set_starred("s1", true);
+    let labels = menu(&mut ui, &mut m, "nd_song:s1");
+    assert!(labels.iter().any(|label| label == "Remove from Favorites"));
+    assert!(!labels
+        .iter()
+        .any(|label| label == "Remove from Playlist" || label == "Sync to Player"));
+    ui.nd.set_starred("s1", false);
+    assert!(keys(&ui, &m).is_empty());
+}
+
+#[test]
+fn create_and_rename_keep_the_server_ids() {
+    use reborn_core::NavidromeEdit;
+    let mut ui = signed_in();
+    let mut m = album_page(&mut ui);
+    menu(&mut ui, &mut m, "nd_song:s2");
+    choose(&mut ui, &mut m, "nd_add");
+    ui.nd.apply(Delivered::Playlists(vec![]));
+    select(&mut ui, &mut m, "nd_create");
+    ui.keyboard.as_mut().unwrap().text = "  Jazz  ".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Create {
+            song: "s2".into(),
+            name: "Jazz".into()
+        }))
+    );
+    assert_eq!(m.screen, Screen::NavidromeAlbum);
+    let mut m = at(Screen::NavidromePlaylists, "");
+    ui.nd.apply(Delivered::Playlists(vec![NdPlaylist {
+        id: "pl1".into(),
+        name: "Jazz".into(),
+        songs: 1,
+        seconds: 120,
+    }]));
+    menu(&mut ui, &mut m, "nd_playlist:pl1");
+    choose(&mut ui, &mut m, "nd_rename");
+    assert_eq!(ui.keyboard.as_ref().unwrap().text, "Jazz");
+    ui.keyboard.as_mut().unwrap().text = "Night".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Navidrome(NavidromeRequest::Edit(NavidromeEdit::Rename {
+            playlist: "pl1".into(),
+            name: "Night".into()
+        }))
+    );
+}
+
+#[test]
+fn fast_artist_scroll_jumps_both_ways_and_ignores_the_article() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeArtists, "");
+    let artists = (0..60)
+        .map(|n| NdArtist {
+            id: n.to_string(),
+            name: format!("The {} {n}", ["Alpha", "Bravo", "Charlie"][n / 20]),
+            albums: 1,
+        })
+        .collect();
+    ui.nd.apply(Delivered::Artists(artists));
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(m.navigation.focus, 1);
+    assert!(ui.fast_scroll_until.is_none());
+    ui.model_action(&mut m, Action::WheelClockwise(3));
+    assert!(ui.fast_scroll_until.is_some());
+    assert_eq!(ui.row_letter(&m, &[], m.navigation.focus), Some('A'));
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(m.navigation.focus, 20);
+    assert_eq!(ui.row_letter(&m, &[], 20), Some('B'));
+    ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+    assert_eq!(m.navigation.focus, 0);
+}
+
+#[test]
+fn alphabetical_album_spin_prefetches_once_and_crosses_a_batch() {
+    let mut ui = signed_in();
+    let kind = AlbumKind::AlphabeticalByName;
+    let mut m = at(Screen::NavidromeAlbumList, kind.key());
+    ui.nd.apply(Delivered::AlbumList {
+        kind,
+        offset: 0,
+        albums: (0..100).map(album).collect(),
+        more: true,
+    });
+    let effect = ui.model_action(&mut m, Action::WheelClockwise(3));
+    assert_eq!(browse(effect), Browse::AlbumList { kind, offset: 100 });
+    assert!(ui.navidrome_paging(&m).is_none());
+    assert_eq!(ui.row_letter(&m, &[], 100), None);
+    assert_eq!(ui.letter_step(&m, &[], true), Some(99));
+    let mut b = album(101);
+    b.title = "Bravo".into();
+    ui.nd.apply(Delivered::AlbumList {
+        kind,
+        offset: 100,
+        albums: vec![album(100), b],
+        more: false,
+    });
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(m.navigation.focus, 101);
+    assert_eq!(ui.row_letter(&m, &[], 101), Some('B'));
+    m.settings.fast_scroll.album_views = false;
+    assert!(!Ui::lettered(&m));
+    m.settings.fast_scroll.album_views = true;
+    for kind in [AlbumKind::Newest, AlbumKind::Frequent, AlbumKind::Random] {
+        m.navigation.filter = kind.key().into();
+        assert!(!Ui::lettered(&m));
+    }
+}
+
+#[test]
+fn refreshed_catalog_keeps_selection_by_id_and_clamps_after_removal() {
+    let mut ui = signed_in();
+    let kind = AlbumKind::AlphabeticalByName;
+    let mut m = at(Screen::NavidromeAlbumList, kind.key());
+    let page = |ids: Vec<u32>| Delivered::AlbumList {
+        kind,
+        offset: 0,
+        more: false,
+        albums: ids.into_iter().map(album).collect(),
+    };
+    ui.nd.apply(page(vec![1, 2, 3]));
+    m.navigation.focus = 1;
+    ui.nd_deliver(&mut m, page(vec![0, 1, 2, 3]));
+    assert_eq!(m.navigation.focus, 2);
+    ui.nd_deliver(&mut m, page(vec![1]));
+    assert_eq!(m.navigation.focus, 0);
+    assert_eq!(keys(&ui, &m), ["nd_album:al1"]);
+    m.screen = Screen::NavidromeArtists;
+    m.navigation.focus = 3;
+    ui.nd_deliver(&mut m, page(vec![]));
+    assert_eq!(m.navigation.focus, 3);
+}
+
+#[test]
+fn reconnect_retries_the_missing_catalog_batch_only_once() {
+    let mut ui = signed_in();
+    let kind = AlbumKind::AlphabeticalByName;
+    let m = at(Screen::NavidromeAlbumList, kind.key());
+    ui.nd.apply(Delivered::AlbumList {
+        kind,
+        offset: 0,
+        albums: vec![album(1)],
+        more: true,
+    });
+    let next = Browse::AlbumList { kind, offset: 1 };
+    ui.nd.fail(&next, OFFLINE.into());
+    assert!(ui.nd_resume_online(&m).is_none());
+    ui.wifi.status = WifiStatus::NoInternet("LAN".into());
+    assert_eq!(ui.nd_resume_online(&m), Some(next.clone()));
+    assert!(ui.nd_resume_online(&m).is_none());
+    ui.nd.fail(&next, "Not authorized".into());
+    assert!(ui.nd_resume_online(&m).is_none());
+}
+
+#[test]
+fn resetting_the_catalog_reopens_a_visible_page_once() {
+    let mut ui = signed_in();
+    let m = at(Screen::NavidromeArtists, "");
+    ui.nd.apply(Delivered::Artists(vec![]));
+    ui.nd.clear_catalog();
+    assert_eq!(ui.nd_resume_online(&m), Some(Browse::Artists));
+    assert!(ui.nd_resume_online(&m).is_none());
+    ui.nd.clear_catalog();
+    ui.navidrome.signed_in = false;
+    assert!(ui.nd_resume_online(&m).is_none());
+}
+
+#[test]
+fn artists_after_wake_offer_retry_and_reload_once_on_connection() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeArtists, "");
+    ui.wifi.status = WifiStatus::Connecting("home".into());
+    ui.nd.fail(&Browse::Artists, OFFLINE.into());
+    assert_eq!(
+        rows(&ui, &m)
+            .into_iter()
+            .map(|r| r.label)
+            .collect::<Vec<_>>(),
+        ["Try Again", "Connect to Wi-Fi"]
+    );
+    assert!(ui.nd_resume_online(&m).is_none());
+    assert_eq!(browse(select(&mut ui, &mut m, "nd_retry")), Browse::Artists);
+    ui.nd.fail(&Browse::Artists, OFFLINE.into());
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    assert_eq!(ui.nd_resume_online(&m), Some(Browse::Artists));
+    assert_eq!(hero(&ui, &m).as_deref(), Some("Loading…"));
+    assert!(ui.nd_resume_online(&m).is_none());
+    ui.nd_deliver(
+        &mut m,
+        Delivered::Artists(vec![NdArtist {
+            id: "id".into(),
+            name: "Artist".into(),
+            albums: 1,
+        }]),
+    );
+    assert_eq!(keys(&ui, &m), ["nd_artist:id"]);
+    assert!(ui.nd_resume_online(&m).is_none());
+}
+
+#[test]
+fn live_pages_retry_only_visible_offline_reads() {
+    for (screen, filter, read) in [
+        (Screen::NavidromePlaylists, String::new(), Browse::Playlists),
+        (
+            Screen::NavidromePlaylist,
+            named("", "Favorites"),
+            Browse::Favorites,
+        ),
+        (
+            Screen::NavidromePlaylist,
+            named("id", "My playlist"),
+            Browse::Playlist("id".into()),
+        ),
+        (
+            Screen::NavidromeSearch,
+            "jazz".into(),
+            Browse::Search("jazz".into()),
+        ),
+    ] {
+        let mut ui = signed_in();
+        let m = at(screen, &filter);
+        ui.nd.fail(&read, OFFLINE.into());
+        assert!(ui.nd_resume_online(&m).is_none());
+        ui.wifi.status = WifiStatus::NoInternet("home".into());
+        assert!(ui.nd_resume_online(&at(Screen::Wifi, "")).is_none());
+        assert_eq!(ui.nd_resume_online(&m), Some(read.clone()));
+        assert!(ui.nd_resume_online(&m).is_none());
+        ui.nd.fail(&read, "Not authorized".into());
+        assert!(ui.nd_resume_online(&m).is_none());
+    }
+}
+
+#[test]
+fn virtual_album_and_playlist_windows_match_the_menu_including_the_tail() {
+    let mut ui = signed_in();
+    let kind = AlbumKind::AlphabeticalByName;
+    let m = at(Screen::NavidromeAlbumList, kind.key());
+    ui.nd.apply(Delivered::AlbumList {
+        kind,
+        offset: 0,
+        albums: (0..5000).map(album).collect(),
+        more: true,
+    });
+    let next = Browse::AlbumList { kind, offset: 5000 };
+    ui.nd.asking(&next);
+    assert_eq!(ui.window(&m).unwrap().selectable(), 5000);
+    assert_eq!(ui.visible_rows(&m, &[], 4997, 6), rows(&ui, &m)[4997..]);
+    ui.nd.fail(&next, OFFLINE.into());
+    assert_eq!(ui.window(&m).unwrap().selectable(), 5001);
+    assert_eq!(ui.row_at(&m, &[], 5000).unwrap().key, "nd_more_retry");
+    let songs: Vec<_> = (0..500).map(song).collect();
+    let seconds = songs.iter().map(|s| s.seconds).sum::<u32>();
+    ui.nd.apply(Delivered::Playlist {
+        id: "p".into(),
+        page: NdSongs {
+            songs,
+            ..Default::default()
+        },
+    });
+    let m = at(Screen::NavidromePlaylist, &named("p", "Mix"));
+    assert_eq!(ui.nd.seconds("p", true), seconds);
+    assert_eq!(ui.visible_rows(&m, &[], 494, 6), rows(&ui, &m)[494..]);
 }

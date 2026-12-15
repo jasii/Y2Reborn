@@ -133,6 +133,17 @@ fn load(job: &Job, revision: &AtomicU64) -> State {
 }
 
 fn read(job: &Job, revision: &AtomicU64) -> Result<Option<lyrics::Lyrics>, String> {
+    if job.track.is_navidrome() {
+        let setup = reborn_platform::navidrome_stream::setup().ok_or("Sign in to Navidrome")?;
+        return setup
+            .client
+            .song_lyrics(
+                &job.track.path.to_string_lossy(),
+                &job.track.artist,
+                &job.track.title,
+            )
+            .map_err(|error| error.to_string());
+    }
     let source = reborn_platform::storage::pin_track(&job.track, &job.music)?;
     if !source.matches_revision(job.track.size, job.track.mtime) {
         return Err("The song changed; reopen Lyrics after the library refreshes".into());

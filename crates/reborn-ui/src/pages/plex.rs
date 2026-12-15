@@ -178,7 +178,7 @@ fn users(ui: &Ui) -> Page {
     }
 }
 
-fn media_row(item: &MediaItem) -> Item {
+pub(super) fn media_row(item: &MediaItem) -> Item {
     let row_key = media_key(item);
     let detail = if item.resume_ticks > 0 {
         format!("{} · {}", item.subtitle, item.resume_clock())

@@ -1,9 +1,14 @@
 # Synchronized lyrics
 
-Open the Now Playing options menu (hold Select) and select **Lyrics**. Reborn shows the lyrics of
-the song playing: from a `.lrc` file beside it, or, without one, from the song's own tags. While
-lyrics are shown and the music plays, the screen stays on, as it does for a film; paused, it turns
-off after the usual time.
+Open the Now Playing options menu and select **Lyrics**. While lyrics are shown and music plays,
+the screen stays on. When paused, it turns off after the usual interval.
+
+For a song playing from Navidrome, the Y2 asks your server for lyrics by song ID. It prefers
+synchronized lyrics. If the server has no lyrics by ID or lacks that feature, the player tries
+an artist and title lookup on the same server. Plain lyrics scroll with the wheel. This lookup
+requires a connection even when the audio is cached.
+
+Songs opened from the local library use local files and tags, including songs synced from Navidrome.
 
 Place a UTF-8 `.lrc` file beside the local song, with the same base name:
 
@@ -15,8 +20,7 @@ Music/Homeward.lrc
 The reader checks `.lrc`, then `.LRC`, in that directory on Internal Storage or an available
 SD-card source. Without a `.lrc` file it reads the lyrics stored in the song's tags (MP3 USLT, FLAC
 and Ogg `LYRICS` or `UNSYNCEDLYRICS`, M4A lyrics). Tag lyrics with LRC timestamps follow the music
-like a `.lrc` file; plain tag lyrics show as text you scroll with the wheel. It never searches the
-internet. Radio retains its existing menu. This example uses original demonstration lyrics:
+like a `.lrc` file; plain tag lyrics show as text you scroll with the wheel. The local reader works offline. Radio retains its existing menu. This example uses original demonstration lyrics:
 
 ```lrc
 [ar:Reborn original examples]

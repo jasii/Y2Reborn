@@ -181,7 +181,9 @@ pub fn now_playing(
         }
         // Favorites' heart for the song playing.
         let index = ui.current_index(m, tracks);
-        if index.is_some_and(|i| ui.is_favorite_track(m, tracks, i)) {
+        if t.navidrome_links.as_ref().is_some_and(|l| l.starred)
+            || index.is_some_and(|i| ui.is_favorite_track(m, tracks, i))
+        {
             c.icon(Icon::HeartOn, x + 9., info_cy, 17., 0xFF5A7AFF);
         }
         // Where in the queue, as skins show it (Y2Reborn #188).

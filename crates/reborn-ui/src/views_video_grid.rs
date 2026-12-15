@@ -5,7 +5,6 @@
 use crate::{
     canvas::Canvas,
     components::{self, initials_tile},
-    pages,
     screens::screen_title,
     text::Face,
     theme::color,
@@ -149,37 +148,39 @@ pub(crate) fn grid(
     (items, g): (&[MediaItem], GridLayout),
     thumb: ThumbAddress,
 ) {
-    let page = pages::page(ui, m, tracks);
-    let rows = &page.rows;
+    let Some(rows) = ui.window(m) else { return };
     let accent = ui.accent();
     components::status_bar(c, ui, m, &screen_title(m), true);
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
     let first = g.first_line(focus, rows.len());
     let from = first * g.cols;
-    // One row ahead is asked for (not drawn) so scrolling finds it ready.
-    let ahead = (first + g.rows) * g.cols;
-    for (i, item) in items.iter().enumerate().skip(ahead).take(g.cols) {
-        let (key, address) = thumb(&item.id, false);
-        if !ui.thumb_resident(key) && rows.get(i).is_some() {
-            ui.want_logo(key, &address);
-        }
-    }
     let mut chosen = None;
-    for (i, row) in rows.iter().enumerate().skip(from).take(g.rows * g.cols) {
+    for (i, row) in rows.range(from, g.rows * g.cols) {
         let rect = g.rect(i, first);
         if interactive && i == focus {
             chosen = Some(rect);
         }
-        poster(c, ui, items.get(i), row, rect, thumb);
-        labels(c, g, row, rect, interactive && i == focus);
+        poster(c, ui, items.get(i), &row, rect, thumb);
+        labels(c, g, &row, rect, interactive && i == focus);
     }
     if let Some((x, y, w, h)) = chosen {
         c.rrect_outline(x - 3., y - 3., w + 6., h + 6., 8., 3., accent);
     }
     if g.labels == 0 {
         if let Some(row) = rows.get(focus) {
-            caption(c, row);
+            caption(c, &row);
         }
+    }
+    // One row ahead is asked for (not drawn) so scrolling finds it ready.
+    let ahead = (first + g.rows) * g.cols;
+    for item in items.iter().skip(ahead).take(g.cols) {
+        let (key, address) = ui.scoped_poster(thumb(&item.id, false));
+        if !ui.thumb_resident(key) {
+            ui.want_logo(key, &address);
+        }
+    }
+    if Ui::lettered(m) {
+        crate::views_library::letter_bubble(c, ui, m, tracks, focus);
     }
     let lines = g.lines(rows.len());
     if lines > g.rows {

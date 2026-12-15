@@ -423,30 +423,72 @@ pub(crate) fn group_page(
         // They reach down to the hint under them, or the screen's edge.
         let bottom = HEIGHT - 6. - hint_height(page);
         let visible = (((bottom - y) / 50.).floor() as usize).max(1);
-        let start = ui.group_window(m, focus, visible, page.rows.len());
-        let end = (start + visible).min(page.rows.len());
-        let rows_at = c.draw.len();
-        group(c, ui, &page.rows[start..end], start, focus, interactive, y);
-        c.mark_moving(Moving::List {
-            start: rows_at,
-            end: c.draw.len(),
-            top: y,
-            bottom: y + visible as f32 * 50. + 4.,
-            row_h: 50.,
-            first: start,
-        });
-        let count = page.rows.len();
-        components::scroll_rail(
+        draw_group_window(
             c,
-            y + 4.,
-            visible as f32 * 50. - 4.,
-            start,
-            count,
-            visible,
-            ui.accent(),
+            ui,
+            m,
+            focus,
+            (visible, page.rows.len(), y),
+            |c, start, end| {
+                group(c, ui, &page.rows[start..end], start, focus, interactive, y);
+            },
         );
     }
     hint(c, page);
+}
+
+pub(crate) fn group_window_rows(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    rows: &crate::pages::window::Window<'_>,
+    focus: usize,
+    interactive: bool,
+) {
+    let y = 38.;
+    let visible = ((HEIGHT - 6. - y) / 50.).floor() as usize;
+    draw_group_window(
+        c,
+        ui,
+        m,
+        focus,
+        (visible, rows.len(), y),
+        |c, start, end| {
+            let shown: Vec<_> = rows.range(start, end - start).map(|(_, r)| r).collect();
+            group(c, ui, &shown, start, focus, interactive, y);
+        },
+    );
+}
+
+fn draw_group_window(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    focus: usize,
+    (visible, count, y): (usize, usize, f32),
+    draw: impl FnOnce(&mut Canvas, usize, usize),
+) {
+    let start = ui.group_window(m, focus, visible, count);
+    let end = (start + visible).min(count);
+    let rows_at = c.draw.len();
+    draw(c, start, end);
+    c.mark_moving(Moving::List {
+        start: rows_at,
+        end: c.draw.len(),
+        top: y,
+        bottom: y + visible as f32 * 50. + 4.,
+        row_h: 50.,
+        first: start,
+    });
+    components::scroll_rail(
+        c,
+        y + 4.,
+        visible as f32 * 50. - 4.,
+        start,
+        count,
+        visible,
+        ui.accent(),
+    );
 }
 
 /// The mark of a page's empty or info state: the screen's own icon.

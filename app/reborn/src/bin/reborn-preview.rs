@@ -2282,11 +2282,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fn nd_with_synced(ui: &mut Ui, m: &mut AppModel) {
         nd_on(ui, m);
-        ui.nd.sync.items = vec![
+        ui.nd.sync.set_items(vec![
             nd_synced_item(false, "al1", "Night Drive", "Northark", 6, true),
             nd_synced_item(false, "al3", "Low Tide", "Quiet Harbour", 9, true),
             nd_synced_item(true, "pl1", "Morning Run", "", 24, false),
-        ];
+        ]);
     }
     case!(
         "99a-navidrome-sync-progress",
