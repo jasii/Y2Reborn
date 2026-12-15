@@ -32,6 +32,49 @@ fn page(offset: u32, id: &str, more: bool) -> Delivered {
 }
 
 #[test]
+fn cached_artist_order_matches_the_wheel_even_with_lowercase_the() {
+    let mut db = open(Path::new(":memory:")).unwrap();
+    let names = [
+        "The Beatles",
+        "Blondie",
+        "Queen",
+        "Radiohead",
+        "Sade",
+        "Tennis",
+        "the bird and the bee",
+        "Theodore Shapiro",
+        "U2",
+        "Van Halen",
+    ];
+    let artists = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| NdArtist {
+            id: i.to_string(),
+            name: (*name).into(),
+            albums: 1,
+            cover: None,
+        })
+        .collect::<Vec<_>>();
+    // Simulate a catalog saved in the original server order.
+    store(
+        &mut db,
+        "u",
+        &Browse::Artists,
+        &Delivered::Artists(artists.clone()),
+    )
+    .unwrap();
+    let (cached, _) = lookup(&db, "u", &Browse::Artists).unwrap();
+    assert_eq!(cached, artist_list(artists));
+    let Delivered::Artists(rows) = cached else {
+        panic!()
+    };
+    assert_eq!(rows[1].name, "the bird and the bee");
+    let ids: Vec<_> = rows.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["0", "6", "1", "2", "3", "4", "5", "7", "8", "9"]);
+}
+
+#[test]
 fn combined_catalog_is_distinct_from_each_folder_user_and_server() {
     let mut db = open(Path::new(":memory:")).unwrap();
     let mut account = credentials("https://host/nav/", "user");

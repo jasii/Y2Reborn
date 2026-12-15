@@ -98,7 +98,7 @@ fn lookup(db: &Connection, owner: &str, browse: &Browse) -> Option<(Delivered, b
         )
         .ok()?;
     let page = match browse {
-        Browse::Artists => Delivered::Artists(serde_json::from_slice(&bytes).ok()?),
+        Browse::Artists => artist_list(serde_json::from_slice(&bytes).ok()?),
         Browse::Artist(id) => Delivered::Artist {
             id: id.clone(),
             albums: serde_json::from_slice(&bytes).ok()?,
