@@ -90,6 +90,7 @@ struct Fake {
 #[derive(Default)]
 struct State {
     app: bool,
+    media_id: i64,
     queue: Vec<(i64, String)>,
     at: usize,
     next_id: i64,
@@ -181,7 +182,7 @@ fn media_status(state: &State, player: &str, with_media: bool, request: u64) -> 
     let (item, content) = state.queue.get(state.at).cloned().unwrap_or_default();
     let player = if state.finished { "IDLE" } else { player };
     let mut status = json!({
-        "mediaSessionId": 1,
+        "mediaSessionId": state.media_id,
         "playerState": player,
         "currentTime": state.position,
         "currentItemId": item,
@@ -383,6 +384,7 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 let failed = json!({"type": "LOAD_FAILED", "requestId": request});
                 return reply(stream, "web-1", ns, failed);
             }
+            state.media_id += 1;
             state.queue.clear();
             for url in urls {
                 state.queue.push((state.next_id, url));
@@ -397,6 +399,9 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 .and_then(|i| i.get("startTime"))
                 .and_then(Value::as_f64)
                 .unwrap_or_else(|| time(body));
+            if state.queue[0].1.contains("no-ack") {
+                return true;
+            }
             let buffering = media_status(state, "BUFFERING", true, request);
             reply(stream, "web-1", ns, buffering)
                 && reply(
@@ -505,7 +510,7 @@ impl Harness {
         let thread = std::thread::spawn(move || worker.run());
         requests
             .send(Request::Open {
-                receiver_id: String::new(),
+                receiver_id: "tv".into(),
                 epoch: 1,
                 address: fake.address,
             })
@@ -595,6 +600,112 @@ fn load(current: Item, next: Option<Item>, start_ms: u64) -> Request {
 
 fn is_playing(entry: u64) -> impl FnMut(&Event) -> bool {
     move |e| matches!(e, Event::Status(s) if s.entry == entry && s.state == PlayerState::Playing)
+}
+
+#[test]
+fn handoff_keeps_one_connection_across_songs_a_book_and_two_plex_videos() {
+    let h = Harness::start(Timing::default());
+    let changes = [
+        ("song", "audio/mpeg"),
+        ("book", "audio/mp4"),
+        ("plex-one", "video/mp4"),
+        ("plex-two", "video/mp4"),
+        ("another-song", "audio/mpeg"),
+    ];
+    for (index, (name, mime)) in changes.into_iter().enumerate() {
+        let epoch = index as u64 + 1;
+        if index > 0 {
+            h.send(Request::Pause);
+            h.send(Request::Open {
+                receiver_id: "tv".into(),
+                epoch,
+                address: h.fake.address,
+            });
+        }
+        let mut current = item(1, name);
+        current.media.content_type = mime.into();
+        h.send(Request::Load {
+            epoch,
+            load: Box::new(Load {
+                current,
+                next: None,
+                start_ms: 0,
+                autoplay: true,
+            }),
+        });
+        loop {
+            let reply = h.replies.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!matches!(
+                reply.event,
+                Event::Lost(_) | Event::Ended { .. } | Event::Failed { .. }
+            ));
+            if is_playing(1)(&reply.event) {
+                assert_eq!(reply.epoch, epoch);
+                break;
+            }
+        }
+        if index > 0 {
+            for (state, reason) in [
+                ("IDLE", "INTERRUPTED"),
+                ("IDLE", "FINISHED"),
+                ("IDLE", "ERROR"),
+                ("PLAYING", ""),
+            ] {
+                let stale = json!({"type":"MEDIA_STATUS","requestId":0,"status":[{
+                    "mediaSessionId": index, "playerState":state, "idleReason":reason,
+                    "currentTime": 99.0
+                }]});
+                h.fake.act(Act::Raw(CastMessage::text(
+                    "web-1",
+                    msg::SENDER,
+                    msg::NS_MEDIA,
+                    stale.to_string(),
+                )));
+            }
+            assert!(h.none_within(Duration::from_millis(140), |event| !matches!(
+                event,
+                Event::Volume(_)
+            )));
+        }
+    }
+    assert_eq!(h.fake.got("CONNECT").len(), 2); // receiver and app
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), changes.len());
+    assert!(h.fake.got("STOP").is_empty());
+    assert!(h.fake.got("CLOSE").is_empty());
+    h.fake.act(Act::Interrupt);
+    h.until(|event| matches!(event, Event::Lost(Loss::TakenOver)));
+}
+
+#[test]
+fn handoff_polls_for_a_missing_ack_and_pauses_only_the_new_session() {
+    let h = Harness::start(Timing {
+        ping_every: Duration::from_millis(180),
+        ..Timing::default()
+    });
+    h.send(load(item(1, "first"), None, 0));
+    h.until(is_playing(1));
+    h.send(load(item(2, "no-ack"), None, 0));
+    h.send(Request::Pause);
+    h.until(|event| matches!(event, Event::Status(st) if st.entry == 2 && st.state == PlayerState::Paused));
+    let pauses = h.fake.got("PAUSE");
+    assert_eq!(pauses.len(), 1);
+    assert_eq!(pauses[0].body["mediaSessionId"], json!(2));
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 2);
+}
+
+#[test]
+fn handoff_recovers_a_lost_load_ack_without_restarting_the_video() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "first"), None, 0));
+    h.until(is_playing(1));
+    h.send(load(item(2, "no-ack"), None, 0));
+    h.fake.wait_for("QUEUE_LOAD", 2);
+    h.fake.act(Act::Reconnect);
+    h.until(|e| matches!(e, Event::Reconnecting));
+    h.until(is_playing(2));
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 2);
 }
 
 #[test]

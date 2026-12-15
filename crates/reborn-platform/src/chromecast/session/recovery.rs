@@ -52,7 +52,8 @@ impl Session {
         old: SocketAddr,
         new: SocketAddr,
     ) -> Result<(), Loss> {
-        if !self.can_rejoin()
+        if self.load_in_flight
+            || !self.can_rejoin()
             || self.queue.front().is_none_or(|item| item.entry != entry)
             || self.seen.is_none_or(|seen| seen.state == PlayerState::Idle)
         {
@@ -112,9 +113,8 @@ impl Session {
 
     pub(crate) fn can_rejoin(&self) -> bool {
         self.app.is_some()
-            && self.media_session.is_some()
+            && (self.media_session.is_some() || self.load_in_flight)
             && !self.queue.is_empty()
-            && !self.load_in_flight
             && !self.ended
     }
 
@@ -122,7 +122,7 @@ impl Session {
     /// replay a failed queue edit or a control whose outcome is unknown.
     pub(crate) fn rejoin(&mut self, deadline: Instant) -> Result<Vec<Event>, Loss> {
         let app = self.app.as_ref().ok_or(Loss::AppClosed)?;
-        let media_id = self.media_session.ok_or(Loss::AppClosed)?;
+        let media_id = self.media_session;
         let mut fresh = Self::connect(self.address, self.timing, Some(deadline))
             .map_err(|_| Loss::Unreachable)?;
         let until = deadline.min(Instant::now() + STATUS_WAIT);
@@ -146,10 +146,24 @@ impl Session {
                     .into_iter()
                     .next()
                     .ok_or(Loss::AppClosed)?;
-                check_media(&self.queue, media_id, &status)?;
+                if let Some(id) = media_id {
+                    check_media(&self.queue, id, &status)?;
+                } else if !self.load_in_flight
+                    || !self.answers_load(&status, 0)
+                    || self.retired.contains(&status.media_session_id)
+                    || !matches!(
+                        status.player_state.as_str(),
+                        "PLAYING" | "BUFFERING" | "PAUSED"
+                    )
+                {
+                    // Lost LOAD acknowledgement: only adopt the requested item
+                    // in this same app session. Never replay the LOAD.
+                    return Err(Loss::TakenOver);
+                }
                 self.conn = fresh.conn;
                 self.app = fresh.app;
-                self.request = fresh.request;
+                self.request = self.request.max(fresh.request);
+                self.load_request = 0;
                 self.heard = true;
                 self.missed = 0;
                 self.last_ping = Instant::now();
