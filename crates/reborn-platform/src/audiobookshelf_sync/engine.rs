@@ -8,7 +8,7 @@ use crate::audiobookshelf::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc::Sender, Arc};
 
 /// Free space left on the player after a download.
 pub const KEEP_FREE: u64 = 200_000_000;
@@ -164,7 +164,7 @@ pub struct Engine {
     free: FreeFn,
     cancel: Arc<AtomicBool>,
     status: Status,
-    pub events: Vec<Event>,
+    outbox: Sender<Event>,
 }
 
 impl Engine {
@@ -174,6 +174,7 @@ impl Engine {
         manifest_path: &Path,
         online: Box<dyn Fn() -> bool + Send>,
         cancel: Arc<AtomicBool>,
+        outbox: Sender<Event>,
     ) -> Engine {
         let mut engine = Engine {
             remote,
@@ -184,12 +185,12 @@ impl Engine {
             free: Box::new(crate::navidrome_sync::free_bytes),
             cancel,
             status: Status::default(),
-            events: Vec::new(),
+            outbox,
         };
         let (manifest, damaged) = Manifest::load_checked(manifest_path);
         engine.manifest = manifest;
         if damaged {
-            engine.events.push(Event::Notice(
+            engine.emit(Event::Notice(
                 "The download list was damaged; kept as audiobookshelf-sync.json.bad".into(),
             ));
         }
@@ -215,7 +216,7 @@ impl Engine {
 
     fn save(&mut self) {
         if let Err(e) = self.manifest.save(&self.manifest_path) {
-            self.events.push(Event::Notice(format!(
+            self.emit(Event::Notice(format!(
                 "Couldn't save the download list: {e}"
             )));
         }
@@ -233,13 +234,17 @@ impl Engine {
             })
             .collect();
         let queue = self.manifest.queue.iter().map(|j| j.item.clone()).collect();
-        self.events.push(Event::Index(list, queue));
+        self.emit(Event::Index(list, queue));
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.outbox.send(event);
     }
 
     fn set_status(&mut self, status: Status) {
         if status != self.status {
             self.status = status.clone();
-            self.events.push(Event::Status(status));
+            self.emit(Event::Status(status));
         }
     }
 
@@ -308,7 +313,7 @@ impl Engine {
                     | Error::Tls { .. }
                     | Error::RateLimited { .. },
                 ) => self.manifest.keep.push(keep),
-                Err(error) => self.events.push(Event::Notice(error.to_string())),
+                Err(error) => self.emit(Event::Notice(error.to_string())),
             }
         }
         // Saved with the jobs (or alone when there are none).
@@ -329,7 +334,7 @@ impl Engine {
         }
         self.save();
         self.announce_index();
-        self.events.push(Event::Changed);
+        self.emit(Event::Changed);
         self.set_status(Status::default());
     }
 
@@ -356,7 +361,7 @@ impl Engine {
         self.discard(item);
         self.save();
         self.announce_index();
-        self.events.push(Event::Changed);
+        self.emit(Event::Changed);
         if self.manifest.queue.is_empty() {
             self.set_status(Status::default());
         }
@@ -381,7 +386,7 @@ impl Engine {
                 self.manifest.queue.retain(|j| j.item != job.item);
                 self.save();
                 self.announce_index();
-                self.events.push(Event::Changed);
+                self.emit(Event::Changed);
                 if self.manifest.queue.is_empty() {
                     self.set_status(Status::default());
                 }
@@ -403,8 +408,8 @@ impl Engine {
                 self.manifest.queue.clear();
                 self.save();
                 self.announce_index();
-                self.events.push(Event::Changed);
-                self.events.push(Event::Notice(why.clone()));
+                self.emit(Event::Changed);
+                self.emit(Event::Notice(why.clone()));
                 self.set_status(Status {
                     phase: Phase::Stopped(why),
                     ..Status::default()
@@ -415,7 +420,7 @@ impl Engine {
                 self.manifest.queue.retain(|j| j.item != job.item);
                 self.save();
                 self.announce_index();
-                self.events.push(Event::Notice(why));
+                self.emit(Event::Notice(why));
                 if self.manifest.queue.is_empty() {
                     self.set_status(Status::default());
                 }
@@ -512,28 +517,18 @@ impl Engine {
             total,
             queued: self.queued_after(),
         });
-        let (item, name, queued) = (job.item.clone(), job.title.clone(), self.queued_after());
-        let mut shown = self.status.clone();
-        let mut events = Vec::new();
+        // A single file can contain the entire book. Publish while curl is running.
+        let shown = &mut self.status;
+        let outbox = &self.outbox;
         let result = self
             .remote
-            .fetch(&item, &file.ino, &dest, &self.cancel, &mut |bytes| {
-                let status = Status {
-                    phase: Phase::Downloading,
-                    item: item.clone(),
-                    name: name.clone(),
-                    bytes: done + bytes,
-                    total,
-                    queued,
-                };
-                if status.percent() != shown.percent() {
-                    shown = status.clone();
-                    events.push(status);
+            .fetch(&job.item, &file.ino, &dest, &self.cancel, &mut |bytes| {
+                let previous = shown.percent();
+                shown.bytes = done.saturating_add(bytes);
+                if previous != shown.percent() {
+                    let _ = outbox.send(Event::Status(shown.clone()));
                 }
             });
-        for status in events {
-            self.set_status(status);
-        }
         match result {
             Ok(size) => Ok(size),
             Err(Error::Cancelled) => Err(Outcome::Cancelled),

@@ -399,6 +399,9 @@ fn ids_become_safe_file_names() {
     assert_eq!(file_stem("Ab-12_z"), "Ab-12_z");
     assert_eq!(file_stem("../etc"), "x2e2e2f657463");
     assert_eq!(file_stem(""), "x");
+    let long = "/api/items/".repeat(30);
+    assert!(file_stem(&long).len() <= 64);
+    assert_ne!(file_stem(&long), file_stem(&format!("{long}2")));
     assert_eq!(stem_of("abc.flac.part"), "abc");
 }
 

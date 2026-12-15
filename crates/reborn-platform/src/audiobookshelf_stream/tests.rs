@@ -22,6 +22,7 @@ fn fake_curl(dir: &Path, body: &str) -> String {
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n\
          while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=\"$2\"; shift; done\n\
+         if [ -z \"$out\" ]; then printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{body}\\n200'; exit; fi\n\
          printf '{body}' >> \"$out\"\nprintf 'audio/mpeg\\n200'\n"
     );
     let mut file = fs::File::create(&temp).expect("script");
@@ -45,7 +46,11 @@ fn setup_in(dir: &Path, body: &str) -> Setup {
     let cache_dir = dir.join("cache");
     fs::create_dir_all(&cache_dir).expect("cache");
     let program = fake_curl(dir, body);
-    let client = Client::new("https://abs.example", None)
+    let mut credentials = Client::new("https://abs.example", None)
+        .expect("client")
+        .credentials();
+    credentials.access = "test-token".into();
+    let client = Client::from_credentials(&credentials)
         .expect("client")
         .with_curl(&program);
     Setup {
@@ -152,4 +157,85 @@ fn a_start_from_the_beginning_of_a_plain_file_streams_through_a_pipe() {
     set_network(Network::Online);
     let opened = setup.open(None, &file(5, "mp3"), 0, &never);
     assert!(matches!(opened, Ok(Opened::Pipe { base_ms: 0, .. })));
+}
+
+#[test]
+fn resume_seeks_by_range_without_downloading_the_book() {
+    use std::io::{Read, Seek as _, SeekFrom};
+    let _turn = turn();
+    let dir = sandbox("range");
+    let setup = setup_in(&dir, "unused");
+    fs::write(dir.join("curl"), r#"#!/bin/sh
+config=$(cat)
+echo "$config" >> "$0.log"
+case "$config" in
+  *"bytes=0-262143"*)
+    printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-262143/262147\r\n\r\n'
+    head -c 262144 /dev/zero
+    printf '\n206' ;;
+  *"bytes=262144-262146"*)
+    printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 262144-262146/262147\r\n\r\nend\n206' ;;
+  *) printf 'HTTP/1.1 403 Forbidden\r\n\r\n\n403' ;;
+esac
+"#).expect("script");
+    set_network(Network::Online);
+    let mut book = file(8, "m4b");
+    book.address = format!("https://abs.example{}", book.address);
+    let Ok(Opened::Seekable { mut reader, .. }) = setup.open(None, &book, 30000, &never) else {
+        panic!("expected seekable audio");
+    };
+    reader.seek(SeekFrom::End(-3)).expect("seek");
+    let mut bytes = [0; 3];
+    reader.read_exact(&mut bytes).expect("read");
+    assert_eq!(&bytes, b"end");
+    let calls = fs::read_to_string(dir.join("curl.log")).expect("calls");
+    assert_eq!(calls.matches("url = ").count(), 2);
+    assert_eq!(
+        calls
+            .matches("url = \"https://abs.example/api/items/")
+            .count(),
+        2
+    );
+    assert!(!setup.is_cached(&book));
+    assert_eq!(setup.seek_policy(&book), Seek::Restart);
+    assert_eq!(setup.seek_policy(&file(9, "mp3")), Seek::Refuse);
+    assert!(matches!(
+        setup.client.fetch_range(&book.address, 2, 4),
+        Err(Error::NotAuthorized)
+    ));
+}
+
+#[test]
+fn failed_range_does_not_start_a_whole_book_transfer() {
+    let _turn = turn();
+    let dir = sandbox("range-failure");
+    let setup = setup_in(&dir, "unused");
+    fs::write(
+        dir.join("curl"),
+        "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 403 Forbidden\\r\\n\\r\\n\\n403'\n",
+    )
+    .expect("script");
+    set_network(Network::Online);
+    let result = setup.open(None, &file(9, "mp3"), 42000, &never);
+    assert_eq!(
+        result.err().map(|e| e.0),
+        Some(Error::NotAuthorized.to_string())
+    );
+}
+
+#[test]
+fn ignoring_a_range_on_a_large_book_prompts_for_download() {
+    let _turn = turn();
+    let dir = sandbox("ignored-range");
+    let setup = setup_in(&dir, "unused");
+    fs::write(
+        dir.join("curl"),
+        "#!/bin/sh\ncat >/dev/null\nhead -c 400000 /dev/zero\n",
+    )
+    .expect("script");
+    set_network(Network::Online);
+    let result = setup.open(None, &file(10, "m4b"), 5000, &never);
+    assert!(result
+        .err()
+        .is_some_and(|e| e.0.contains("Download the book")));
 }

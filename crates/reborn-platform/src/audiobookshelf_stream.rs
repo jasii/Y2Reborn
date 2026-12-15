@@ -4,8 +4,7 @@
 //! job into `<cache>/<stem>.<ext>.part`, is renamed when whole, and plays through a pipe while
 //! it arrives or as a file when it is whole. What differs is the address (a server-relative
 //! path on the signed-in server, fetched with the bearer token) and that the server sends the
-//! original: a file that is still arriving cannot be sought in, and a container that needs to
-//! seek (m4b) arrives whole before it plays.
+//! original. Resume and seek-dependent containers such as m4b use HTTP ranges when available.
 
 use crate::audiobookshelf::{Client, Error};
 use crate::navidrome_stream::{
@@ -93,11 +92,12 @@ impl Setup {
         fs::metadata(self.cache_path(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
-    /// What a seek does now: free in a whole file, refused while it is still arriving (the
-    /// server sends the original, which cannot start at an offset).
+    /// A verified range stream can reopen at a new position without a complete cache file.
     pub fn seek_policy(&self, file: &File) -> Seek {
         if self.is_cached(file) {
             Seek::Free
+        } else if self.client.is_seekable(&file.address) {
+            Seek::Restart
         } else {
             Seek::Refuse
         }
@@ -169,8 +169,7 @@ impl Setup {
     }
 
     /// Open `file` of the book `item` to play from `position_ms`. `cancelled` says the start was
-    /// replaced. A whole file opens as a file; one that has to arrive first is waited for when
-    /// the place is not its start (a pipe cannot seek); the rest plays through a pipe.
+    /// replaced. Try ranges before starting a transfer that would compete with the decoder.
     pub fn open(
         &self,
         item: Option<&str>,
@@ -188,18 +187,18 @@ impl Setup {
         if let Some(item) = item {
             self.fetch_cover(item);
         }
-        let lease = self.attach(file);
         if position_ms > 0 || file.needs_whole() {
-            if let Ok(Some(reader)) = RangeReader::open(self.client.clone(), file.address.clone()) {
+            if let Some(reader) = RangeReader::open(self.client.clone(), file.address.clone())? {
                 return Ok(Opened::Seekable {
                     hint: format!("book.{}", file.extension()),
                     reader: Box::new(reader),
                     keep,
                 });
             }
-            return stream::whole(self.cache_path(file), &lease, keep, cancelled);
+            return stream::whole(self.cache_path(file), &self.attach(file), keep, cancelled);
         }
-        let stream = stream::Stream::start(lease).map_err(|e| OpenError(e.to_string()))?;
+        let stream =
+            stream::Stream::start(self.attach(file)).map_err(|e| OpenError(e.to_string()))?;
         Ok(Opened::Pipe { stream, base_ms: 0 })
     }
 
@@ -227,12 +226,17 @@ struct RangeReader {
 impl RangeReader {
     fn open(client: Client, address: String) -> Result<Option<Self>, OpenError> {
         let first_end = RANGE_CHUNK_BYTES - 1;
-        let Some((bytes, total_len)) = client
-            .fetch_range(&address, 0, first_end)
-            .map_err(|e| OpenError(e.to_string()))?
+        let Some((bytes, total_len)) =
+            Self::range(&client, &address, 0, first_end).map_err(|e| match e {
+                Error::TooLarge => {
+                    OpenError("Server ignored audio range. Download the book first".into())
+                }
+                other => OpenError(other.to_string()),
+            })?
         else {
             return Ok(None);
         };
+        client.mark_seekable(&address);
         Ok(Some(Self {
             client,
             address,
@@ -242,6 +246,24 @@ impl RangeReader {
         }))
     }
 
+    fn range(
+        client: &Client,
+        address: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        // A range is idempotent. Retry a dropped connection at exactly the
+        // same byte before giving up the decoder's current position.
+        let range = || client.fetch_range(address, start, end);
+        range().or_else(|error| {
+            if !matches!(error, Error::Unreachable { .. } | Error::Timeout { .. }) {
+                return Err(error);
+            }
+            thread::sleep(std::time::Duration::from_millis(250));
+            range()
+        })
+    }
+
     fn chunk_at(&mut self, start: u64) -> std::io::Result<&[u8]> {
         if let Some(idx) = self.chunks.iter().position(|(s, _)| *s == start) {
             let entry = self.chunks.remove(idx);
@@ -249,17 +271,7 @@ impl RangeReader {
             return Ok(&self.chunks.last().expect("just pushed").1);
         }
         let end = (start + RANGE_CHUNK_BYTES - 1).min(self.total_len - 1);
-        // A range is idempotent. Retry a dropped connection at exactly the
-        // same byte before giving up the decoder's current position.
-        let range = || self.client.fetch_range(&self.address, start, end);
-        let (bytes, _) = range()
-            .or_else(|error| {
-                if !matches!(error, Error::Unreachable { .. } | Error::Timeout { .. }) {
-                    return Err(error);
-                }
-                thread::sleep(std::time::Duration::from_millis(250));
-                range()
-            })
+        let (bytes, _) = Self::range(&self.client, &self.address, start, end)
             .map_err(|e| std::io::Error::other(e.to_string()))?
             .ok_or_else(|| std::io::Error::other("range request unsupported"))?;
         if self.chunks.len() >= RANGE_MAX_CHUNKS {
