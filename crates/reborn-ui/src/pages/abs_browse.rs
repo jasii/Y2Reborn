@@ -46,6 +46,20 @@ fn progress_text(book: &AbsBook) -> Option<String> {
     }
 }
 
+fn listed_book(b: &AbsBook, read: &AbsRead) -> Item {
+    let mut item = book_row(b, matches!(read, AbsRead::Series(_)));
+    if matches!(
+        read,
+        AbsRead::Books {
+            sort: AbsSort::Title,
+            ..
+        }
+    ) {
+        item.label = crate::audiobookshelf_browse::filed_title(&b.title).into_owned();
+    }
+    item
+}
+
 /// A book's row: title over author, length and how far the listener is. `numbered`: the book's
 /// place in the series leads the line.
 fn book_row(b: &AbsBook, numbered: bool) -> Item {
@@ -353,7 +367,7 @@ impl FlatList<'_> {
             return self.tail.clone();
         }
         Some(match self.data {
-            AbsData::Books(b) => book_row(b.get(i)?, matches!(self.read, AbsRead::Series(_))),
+            AbsData::Books(b) => listed_book(b.get(i)?, &self.read),
             AbsData::Authors(a) => author_row(a.get(i)?),
             AbsData::Narrators(n) => name_row(n.get(i)?),
             AbsData::Series(s) => series_row(s.get(i)?),
@@ -391,11 +405,10 @@ fn list(ui: &Ui, filter: &str) -> Page {
                 if books.is_empty() {
                     return Page::hero(empty_title(&read), empty_body(&read));
                 }
-                let numbered = matches!(read, AbsRead::Series(_));
                 let mut rows: Vec<Item> = crate::audiobookshelf_lists::play_row(&read, books)
                     .into_iter()
                     .collect();
-                rows.extend(books.iter().map(|b| book_row(b, numbered)));
+                rows.extend(books.iter().map(|b| listed_book(b, &read)));
                 rows
             }
             AbsData::Authors(authors) => authors.iter().map(author_row).collect(),

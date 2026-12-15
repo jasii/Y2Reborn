@@ -596,22 +596,17 @@ fn a_finished_book_reads_finished_and_a_downloaded_one_is_marked() {
 }
 
 #[test]
-fn title_jumps_keep_leading_articles_across_batches() {
+fn title_jumps_follow_displayed_titles_across_batches() {
     let read = books_list(AbsSort::Title);
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let mut m = at(Screen::AudiobookshelfList, &read.key());
     let books = |titles: &[&str]| {
         AbsData::Books(titles.iter().map(|title| book(title, title, 0)).collect())
     };
-    let first = ["A Wizard", "Alpha"];
-    let rest = [
-        "An Unfortunate Something",
-        "Bravo",
-        "The Hobbit",
-        "Underlord",
-    ];
-    deliver(&mut ui, read.clone(), books(&first), true, 2);
-    deliver(&mut ui, read.at(2), books(&rest), false, 6);
+    let first = ["Alpha", "The Andromeda Strain", "Apple", "The Art Spirit"];
+    let rest = ["An Unfortunate Something", "Bravo", "A Wizard", "Underlord"];
+    deliver(&mut ui, read.clone(), books(&first), true, 4);
+    deliver(&mut ui, read.at(4), books(&rest), false, 8);
     for cached in [false, true] {
         if cached {
             deliver(
@@ -619,15 +614,32 @@ fn title_jumps_keep_leading_articles_across_batches() {
                 read.clone(),
                 books(&[&first[..], &rest[..]].concat()),
                 false,
-                6,
+                8,
             );
         }
+        assert_eq!(
+            labels(&ui, &m),
+            [
+                "Alpha",
+                "Andromeda Strain, The",
+                "Apple",
+                "Art Spirit, The",
+                "Bravo",
+                "Underlord",
+                "Unfortunate Something, An",
+                "Wizard, A",
+            ]
+        );
+        assert_eq!(
+            ui.abs_rows(&m).unwrap().get(1).unwrap().label,
+            "Andromeda Strain, The"
+        );
         m.navigation.focus = 0;
         assert_eq!(ui.abs_letter(&m, 2), Some('A'));
-        assert_eq!(ui.abs_letter_step(&m, true), Some(3));
-        m.navigation.focus = 3;
+        assert_eq!(ui.abs_letter_step(&m, true), Some(4));
+        m.navigation.focus = 4;
         assert_eq!(ui.abs_letter_step(&m, false), Some(0));
-        assert_eq!(ui.abs_letter(&m, 4), Some('T'));
+        assert_eq!(ui.abs_letter(&m, 4), Some('B'));
         assert_eq!(ui.abs_letter(&m, 5), Some('U'));
     }
 }
@@ -888,7 +900,7 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     );
     let group = AbsBook {
         series_count: Some(12),
-        ..book("s1", "Cradle", 0)
+        ..book("s1", "The Cradle", 0)
     };
     deliver(
         &mut ui,
@@ -907,13 +919,13 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     assert_eq!(ui.row_count(&m, &[]), 2);
     assert_eq!(ui.abs_rows(&m).unwrap().series_count(0), Some(12));
     assert_eq!(ui.abs_rows(&m).unwrap().series_count(1), None);
-    assert_eq!(labels(&ui, &m), ["Cradle", "Dune"]);
+    assert_eq!(labels(&ui, &m), ["Cradle, The", "Dune"]);
     assert_eq!(ui.abs_letter_step(&m, true), Some(1));
     assert!(ui.abs.find_book("s1").is_none());
     assert!(ui.abs.entry(&books_list(AbsSort::Title).key()).is_none());
     assert!(keys(&ui, &m)[1].starts_with("abs_book:"));
     let frame = ui.draw(&m, &[], true);
-    assert!(crate::tests::drawn_text(&frame).contains("Cradle"));
+    assert!(crate::tests::drawn_text(&frame).contains("Cradle, The"));
     let effect = ui.model_action(&mut m, Action::Select);
     assert_eq!(
         the_request(effect),
@@ -922,5 +934,5 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
             read: AbsRead::Series("s1".into())
         }
     );
-    assert_eq!(title_of(&m), "Cradle");
+    assert_eq!(title_of(&m), "The Cradle");
 }
