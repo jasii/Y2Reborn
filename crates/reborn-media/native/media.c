@@ -84,6 +84,8 @@ static void deadline(RbCancel *c) {
     atomic_store(&c->deadline, mono() + 10000);
 }
 
+#include "long_book.h"
+
 static void (*logger)(int, const char *);
 static int (*log_enabled)(int);
 static void bridge(void *ctx, int level, const char *fmt, va_list args) {
@@ -158,6 +160,7 @@ typedef struct {
   AVFormatContext *f;
   AVIOContext *io;
   FILE *file;
+  Book *book;
   /* Internet radio: a pipe from the network fetcher, never a socket. */
   int stream_fd;
   int64_t file_size;
@@ -941,7 +944,8 @@ static int decode_more(RbMedia *m) {
   for (;;) {
     if (interrupted(m->cancel))
       return AVERROR_EXIT;
-    r = av_read_frame(m->f, m->p);
+    r = m->book ? book_packet(m->book, m->file, m->p, m->stream)
+                : av_read_frame(m->f, m->p);
     if (r == AVERROR_EOF) {
       r = avcodec_send_packet(m->c, NULL);
       if (r < 0 && r != AVERROR_EOF)
@@ -1031,6 +1035,7 @@ void rb_media_close(RbMedia *m) {
     av_freep(&m->io->buffer);
     avio_context_free(&m->io);
   }
+  book_free(m->book);
   if (m->file) fclose(m->file);
   if (m->stream_fd > 0) close(m->stream_fd);
   free(m->pending);
@@ -1055,6 +1060,7 @@ static int local_read(void *opaque, uint8_t *buffer, int size) {
     if ((uint64_t)size > remaining) size = (int)remaining;
   }
   size_t n = fread(buffer, 1, (size_t)size, m->file);
+  if (m->book && n) book_header(m->book, ftello(m->file) - (int64_t)n, buffer, n);
   m->io_read += n;
   if (n) return (int)n;
   return ferror(m->file) ? AVERROR(EIO) : AVERROR_EOF;
@@ -1130,6 +1136,18 @@ static int admit_streams(RbMedia *m, const char *path) {
     film |= s->nb_frames != 1 && (rb_video_codec(s->codecpar->codec_id) ||
                                   rb_video_unplayable_codec(s->codecpar->codec_id));
   }
+  if (m->book) {
+    if (audio != 1) return AVERROR_INVALIDDATA;
+    for (unsigned i = 0; i < m->f->nb_streams; i++) {
+      AVStream *s = m->f->streams[i];
+      if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+      if (s->codecpar->codec_id != AV_CODEC_ID_AAC || s->time_base.num != 1 ||
+          s->time_base.den <= 0) return AVERROR_INVALIDDATA;
+      s->duration = m->book->duration;
+      s->nb_frames = m->book->samples;
+      m->f->duration = av_rescale_q(s->duration, s->time_base, AV_TIME_BASE_Q);
+    }
+  }
   if (film && path && !(m->video_path = strdup(path))) return AVERROR(ENOMEM);
   return 0;
 }
@@ -1161,10 +1179,29 @@ static int open_stream(RbMedia *m, int fd) {
   if (ret < 0) return ret;
   return admit_streams(m, NULL);
 }
+/* A range reader caches adjacent bytes. Read the source directly for table
+ * lookups and AAC packets. Only the MOV demuxer sees the short header view.
+ * The callback may return a short read at any HTTP chunk boundary. */
+static int range_book_read(void *opaque, int64_t pos, uint8_t *dst, int size) {
+  RbMedia *m = opaque;
+  if (m->custom_seek(m->custom_opaque, pos, SEEK_SET) != pos) return 0;
+  while (size > 0 && !interrupted(m->cancel)) {
+    int n = m->custom_read(m->custom_opaque, dst, size);
+    if (n <= 0 || n > size) return 0;
+    deadline(m->cancel);
+    dst += n;
+    size -= n;
+  }
+  return size == 0;
+}
+
 static int custom_read_cb(void *opaque, uint8_t *buffer, int size) {
   RbMedia *m = opaque;
   if (interrupted(m->cancel)) return AVERROR_EXIT;
+  int64_t pos = m->book ? m->custom_seek(m->custom_opaque, 0, SEEK_CUR) : 0;
+  if (pos < 0) return AVERROR(EIO);
   int n = m->custom_read(m->custom_opaque, buffer, size);
+  if (m->book && n > 0) book_header(m->book, pos, buffer, n);
   if (n > 0) deadline(m->cancel);
   return n == 0 ? AVERROR_EOF : n;
 }
@@ -1183,6 +1220,12 @@ static int open_custom(RbMedia *m, const char *hint, RbCancel *cancel) {
   if (!buffer) return AVERROR(ENOMEM);
   m->io = avio_alloc_context(buffer, 32768, 0, m, custom_read_cb, NULL, custom_seek_cb);
   if (!m->io) { av_free(buffer); return AVERROR(ENOMEM); }
+  const char *ext = hint ? strrchr(hint, '.') : NULL;
+  if (ext && (!strcasecmp(ext, ".m4b") || !strcasecmp(ext, ".m4a") || !strcasecmp(ext, ".bin"))) {
+    m->file_size = custom_seek_cb(m, 0, AVSEEK_SIZE);
+    m->book = book_open(-1, m->file_size, cancel, range_book_read, m);
+    if (custom_seek_cb(m, 0, SEEK_SET) != 0) return AVERROR(EIO);
+  }
   m->io->seekable = AVIO_SEEKABLE_NORMAL;
   m->f->pb = m->io;
   m->f->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -1216,7 +1259,11 @@ static int open_input(RbMedia *m, const char *path, RbCancel *cancel) {
   }
   m->file_size = info.st_size;
   rb_file_identity(&m->identity, &info);
-  m->has_identity = 1;
+  /* Audiobookshelf preserves the original extension, falling back to .bin. */
+  const char *ext = strrchr(path, '.');
+  if (ext && (!strcasecmp(ext, ".m4b") || !strcasecmp(ext, ".m4a") || !strcasecmp(ext, ".bin")))
+    m->book = book_open(fd, m->file_size, cancel, NULL, NULL);
+  m->has_identity = !m->book;
   m->file = fdopen(fd, "rb");
   if (!m->file) { int error = errno; close(fd); return AVERROR(error); }
   uint8_t *buffer = av_malloc(32768);
@@ -1360,7 +1407,7 @@ static void extract_metadata(RbMedia *m, RbMetadata *meta) {
   /* A stream and a container that name no bitrate (FLAC, Opus; any format whose headers carry
    * none): the file's size over its length, the average a player shows (Y2Linux #87: those two
    * showed nothing). Not for a station, which has no size. */
-  if (!meta->bitrate && m->file_size > 0 && meta->duration_ms > 0)
+  if ((!meta->bitrate || m->book) && m->file_size > 0 && meta->duration_ms > 0)
     meta->bitrate = (uint64_t)m->file_size * 8000 / meta->duration_ms;
   meta->skip_start = p->initial_padding > 0 ? (uint64_t)p->initial_padding : 0;
   meta->skip_end = p->trailing_padding > 0 ? (uint64_t)p->trailing_padding : 0;
@@ -1473,6 +1520,7 @@ static int finish_open(RbMedia *m, int rate, int output_format, RbMetadata *meta
     return ret;
   m->stream = ret;
   m->start_us = m->f->start_time == AV_NOPTS_VALUE ? 0 : m->f->start_time;
+  if (m->book) m->start_us = 0;
   m->c = avcodec_alloc_context3(codec);
   if (!m->c)
     return AVERROR(ENOMEM);
@@ -1506,7 +1554,7 @@ static int finish_open(RbMedia *m, int rate, int output_format, RbMetadata *meta
   if (!m->p || !m->frame)
     return AVERROR(ENOMEM);
   m->first_frame = 1;
-  m->seek_pending = 0;
+  m->seek_pending = m->book != NULL;
   m->seek_trim_remaining = 0;
   extract_metadata(m, meta);
   text(meta->decoder_sample_fmt, sizeof(meta->decoder_sample_fmt),
@@ -1657,7 +1705,9 @@ int rb_media_seek(RbMedia *m, int64_t ms) {
     m->seek_points_restored = 1;
     rb_seek_points_restore(&m->identity, m->f, m->stream);
   }
-  int r = avformat_seek_file(m->f, -1, INT64_MIN, ms * 1000 + m->start_us, ms * 1000 + m->start_us, 0);
+  int r = m->book ? book_seek(m->book, ms, m->f->streams[m->stream]->time_base)
+                  : avformat_seek_file(m->f, -1, INT64_MIN, ms * 1000 + m->start_us,
+                                       ms * 1000 + m->start_us, 0);
   if (r < 0)
     return r;
   avcodec_flush_buffers(m->c);
