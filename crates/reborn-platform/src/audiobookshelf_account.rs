@@ -68,6 +68,8 @@ pub struct Settings {
     pub auto_podcasts: bool,
     /// When a book ends, play the next one of its series, else of a playlist or collection.
     pub smart_continue: bool,
+    /// Ask the server to group series in Books, independently of the sort.
+    pub collapse_series: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +81,7 @@ impl Default for Settings {
             keep_next: 0,
             auto_podcasts: false,
             smart_continue: true,
+            collapse_series: true,
         }
     }
 }
@@ -435,6 +438,19 @@ mod tests {
         state.toggle_library("l1");
         state.toggle_library("l1");
         assert!(!state.is_hidden("l1"));
+    }
+
+    #[test]
+    fn collapse_series_defaults_on_for_existing_accounts_and_saves_off() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.collapse_series);
+        settings.collapse_series = false;
+        let saved = serde_json::to_vec(&settings).unwrap();
+        assert!(
+            !serde_json::from_slice::<Settings>(&saved)
+                .unwrap()
+                .collapse_series
+        );
     }
 
     #[test]

@@ -62,13 +62,25 @@ const ACCEPT_POLL: Duration = Duration::from_millis(25);
 /// The size of one piece of a file sent.
 const CHUNK: usize = 64 * 1024;
 
+/// Open a bounded, generated representation at a byte offset on the serving thread.
+pub type OpenRange = Arc<dyn Fn(u64, u64) -> io::Result<Box<dyn Read>> + Send + Sync>;
+
 /// Where the bytes of a served song come from.
 #[derive(Clone)]
 pub enum Source {
     /// A file of the player.
     File(PathBuf),
+    /// Keep a cache entry alive until the receiver and any in-flight GETs release it.
+    Cached {
+        path: PathBuf,
+        keep: Arc<crate::navidrome_stream::Protect>,
+    },
+    /// Decoded locally on each GET. HEAD and invalid ranges never open a decoder.
+    Generated { len: u64, open: OpenRange },
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
     Stream { client: Box<Client>, url: String },
+    /// A live station whose credentials must stay on this player.
+    Station(Box<crate::subwave::Saved>),
     /// An Audiobookshelf stream path, fetched here with the server's bearer token.
     AbsStream {
         client: Box<crate::audiobookshelf::Client>,
@@ -79,8 +91,13 @@ pub enum Source {
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Source::File(path) => f.debug_tuple("File").field(path).finish(),
-            Source::Stream { .. } | Source::AbsStream { .. } => f.write_str("Stream(<redacted>)"),
+            Source::Generated { len, .. } => f.debug_tuple("Generated").field(len).finish(),
+            Source::File(path) | Source::Cached { path, .. } => {
+                f.debug_tuple("File").field(path).finish()
+            }
+            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_) => {
+                f.write_str("Stream(<redacted>)")
+            }
         }
     }
 }
@@ -98,6 +115,18 @@ impl Served {
             source: Source::File(path),
             playable,
         }
+    }
+
+    pub fn cached(path: PathBuf, id: &str, playable: Playable) -> Option<Served> {
+        let keep = Arc::new(crate::navidrome_stream::Protect::new(id));
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            return None;
+        }
+        crate::navidrome_stream::touch(&path);
+        Some(Served {
+            source: Source::Cached { path, keep },
+            playable,
+        })
     }
 
     pub fn stream(client: Client, url: String, playable: Playable) -> Served {
@@ -128,7 +157,7 @@ impl Served {
     pub fn is_stream(&self) -> bool {
         matches!(
             self.source,
-            Source::Stream { .. } | Source::AbsStream { .. }
+            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_)
         )
     }
 
@@ -136,7 +165,11 @@ impl Served {
     /// server transcodes (`timeOffset` is for transcoded streams only).
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::AbsStream { .. } => false,
+            Source::File(_)
+            | Source::Cached { .. }
+            | Source::Generated { .. }
+            | Source::AbsStream { .. }
+            | Source::Station(_) => false,
             Source::Stream { url, .. } => transcoded(url),
         }
     }
@@ -144,7 +177,11 @@ impl Served {
     /// Whether the stream supports HTTP `Range` seeking by the Chromecast receiver.
     pub fn range_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::AbsStream { .. } => true,
+            Source::File(_)
+            | Source::Cached { .. }
+            | Source::Generated { .. }
+            | Source::AbsStream { .. } => true,
+            Source::Station(_) => false,
             Source::Stream { url, .. } => !transcoded(url),
         }
     }
@@ -179,11 +216,22 @@ pub struct Server {
 impl Server {
     /// Listen on `host` (the Wi-Fi address) and a port the system picks.
     pub fn start(host: Ipv4Addr) -> io::Result<Server> {
+        Self::listen(host, crate::share::random_hex(16)?, Arc::default())
+    }
+
+    /// Reopen on a changed Wi-Fi address, keeping the same protected paths and sources.
+    /// Bind first so a failure leaves the old listener intact.
+    pub fn rebind(&mut self, host: Ipv4Addr) -> io::Result<()> {
+        if self.address.ip() != host {
+            *self = Self::listen(host, self.token.clone(), Arc::clone(&self.files))?;
+        }
+        Ok(())
+    }
+
+    fn listen(host: Ipv4Addr, token: String, files: Files) -> io::Result<Server> {
         let listener = TcpListener::bind((host, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let token = crate::share::random_hex(16)?;
-        let files: Files = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Shared {
             token: token.clone(),
@@ -505,7 +553,16 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         return not_found(&mut stream);
     };
     match &song.source {
-        Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
+        Source::Generated { len, open } => serve_sized(
+            stream,
+            &request,
+            *len,
+            song.playable.content_type,
+            |start, count| open(start, count),
+        ),
+        Source::File(path) | Source::Cached { path, .. } => {
+            serve_file(stream, &request, path, song.playable.content_type)
+        }
         Source::Stream { client, url } => {
             if !transcoded(url) {
                 return serve_range_stream(
@@ -527,6 +584,12 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 song.playable.content_type,
             )
         }
+        Source::Station(station) => serve_stream(
+            stream,
+            &request,
+            || station.open_relay().ok(),
+            song.playable.content_type,
+        ),
         Source::AbsStream { client, address } => serve_range_stream(
             stream,
             &request,
@@ -604,6 +667,19 @@ fn serve_file(
         return not_found(&mut stream);
     };
     let len = file.metadata()?.len();
+    serve_sized(stream, request, len, content_type, |start, _| {
+        file.seek(SeekFrom::Start(start))?;
+        Ok(file)
+    })
+}
+
+fn serve_sized<R: Read>(
+    mut stream: TcpStream,
+    request: &Request,
+    len: u64,
+    content_type: &str,
+    open: impl FnOnce(u64, u64) -> io::Result<R>,
+) -> io::Result<()> {
     let (status, start, count, range) = match span(request.range.as_deref(), len) {
         Span::Whole => ("200 OK", 0, len, None),
         Span::Part { start, end } => (
@@ -630,11 +706,13 @@ fn serve_file(
         head.push_str(&format!("Content-Range: {range}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
     if request.head_only || count == 0 {
-        return Ok(());
+        return stream.write_all(head.as_bytes());
     }
-    file.seek(SeekFrom::Start(start))?;
+    let Ok(mut file) = open(start, count) else {
+        return write_head(&mut stream, "500 Internal Server Error", &[]);
+    };
+    stream.write_all(head.as_bytes())?;
     let mut left = count;
     let mut buffer = vec![0u8; CHUNK];
     while left > 0 {
@@ -688,7 +766,12 @@ fn serve_stream(
     let mut buffer = vec![0u8; CHUNK];
     let mut sent_head = false;
     loop {
-        let read = match body.read(&mut buffer) {
+        let incoming = if sent_head {
+            body.read(&mut buffer)
+        } else {
+            crate::radio::prime(&mut body, &mut buffer, 0)
+        };
+        let read = match incoming {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -766,6 +849,36 @@ mod tests {
 
     fn status(head: &str) -> &str {
         head.lines().next().unwrap_or("")
+    }
+
+    #[test]
+    fn generated_audio_opens_only_the_requested_range() {
+        let server = server();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let calls = opens.clone();
+        let open: OpenRange = Arc::new(move |start, count| {
+            assert_eq!((start, count), (5, 3));
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(io::Cursor::new(b"abcde")))
+        });
+        server.add(
+            8,
+            Served {
+                source: Source::Generated { len: 12, open },
+                playable: crate::cast_formats::playable_of("audio/wav"),
+            },
+        );
+        let url = path(&server, "8.wav");
+        let (head, body) = ask(&server, &format!("HEAD {url} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(head.contains("Content-Length: 12\r\n"));
+        assert!(body.is_empty());
+        let (head, _) = get(&server, &url, "Range: bytes=12-\r\n");
+        assert!(head.contains("416"));
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        let (head, body) = get(&server, &url, "Range: bytes=5-7\r\n");
+        assert!(head.contains("Content-Range: bytes 5-7/12\r\n"));
+        assert_eq!(body, b"abc");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -938,6 +1051,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let (head, _) = get(&server, &path(&server, "7.mp3"), "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
+    }
+
+    #[test]
+    fn rebinding_preserves_served_paths_and_files() {
+        let mut server = server();
+        let url = path(&server, "7.mp3");
+        let old = server.address();
+        server.rebind(Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(server.address(), old);
+        let host = Ipv4Addr::new(127, 0, 0, 2);
+        server.rebind(host).unwrap();
+        assert_eq!(server.address().ip(), host);
+        assert_eq!(get(&server, &url, "").1, BODY);
+    }
+
+    #[test]
+    fn private_station_is_live_and_its_password_stays_off_the_receiver() {
+        let server = server();
+        let station = crate::subwave::Saved {
+            url: "https://station.example".into(),
+            password: "secret-station-password".into(),
+            ..Default::default()
+        };
+        let playable = crate::cast_formats::playable_of("audio/mpeg");
+        let served = Served {
+            source: Source::Station(Box::new(station)),
+            playable,
+        };
+        assert!(!served.range_seekable() && !served.offset_seekable());
+        assert!(!format!("{served:?}").contains("secret-station-password"));
+        server.add(23, served);
+        let url = server.url(23, &playable);
+        assert!(!url.contains("station.example") && !url.contains("auth="));
+        let path = url
+            .strip_prefix(&format!("http://{}", server.address()))
+            .unwrap();
+        let (head, body) = ask(&server, &format!("HEAD {path} HTTP/1.1\r\n\r\n"));
+        assert!(head.contains("200 OK") && head.contains("Accept-Ranges: none"));
+        assert!(body.is_empty());
     }
 
     /// A client whose curl is a script that prints `AUDIO` and records its arguments.

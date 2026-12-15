@@ -476,7 +476,7 @@ impl Runtime {
         if waiting && retry_due && lyricist.free(now) {
             lyricist.retry_at = None;
             lyricist.asked_for = Some(clock.serial);
-            let id = lyricist.station_song.clone().or_else(|| clock.id.clone());
+            let id = clock.id.clone().or_else(|| lyricist.station_song.clone());
             if !lyricist.send(saved, Call::Lyrics(id), now) {
                 let failed = State::Failed("Couldn't ask the station".into());
                 self.ui.station_lyrics.view.publish(None, failed);

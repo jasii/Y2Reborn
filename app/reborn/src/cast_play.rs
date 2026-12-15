@@ -19,8 +19,10 @@ use reborn_platform::chromecast::{
     Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Seek, Status, Timing,
     Worker,
 };
+#[cfg(test)]
 use reborn_platform::navidrome::StreamQuality;
 use reborn_platform::navidrome_stream::{self, Song};
+#[cfg(test)]
 use reborn_platform::subsonic::Client;
 use reborn_platform::subsonic::StreamOptions;
 use std::net::{IpAddr, SocketAddr};
@@ -54,6 +56,7 @@ pub(crate) struct Remote {
     /// The last Play (true) or Pause (false) sent.
     asked: Option<(bool, Instant)>,
     volume_sent: Option<Instant>,
+    reconnecting: bool,
     /// Gives the receiver the local songs; not running without a Wi-Fi address.
     server: Option<Server>,
 }
@@ -78,7 +81,13 @@ impl Remote {
             .spawn(move || worker.run())
             .ok()?;
         let epoch = 1;
-        requests.send(Request::Open { epoch, address }).ok()?;
+        requests
+            .send(Request::Open {
+                epoch,
+                address,
+                receiver_id: device.id.clone(),
+            })
+            .ok()?;
         Some(Remote {
             requests,
             replies,
@@ -91,6 +100,7 @@ impl Remote {
             loaded: false,
             asked: None,
             volume_sent: None,
+            reconnecting: false,
             server: reborn_platform::share::own_address().and_then(|host| Server::start(host).ok()),
         })
     }
@@ -107,7 +117,32 @@ impl Remote {
         Some(status.position_ms.saturating_add(elapsed))
     }
 
+    /// A delayed status for an old entry or an unacknowledged command must
+    /// not change the position used to resume on this player.
+    fn accept_status(&mut self, status: Status) -> bool {
+        if self.current != Some(status.entry) || status.state == PlayerState::Idle {
+            return false;
+        }
+        let playing = status.state != PlayerState::Paused;
+        if self
+            .asked
+            .is_some_and(|(wanted, at)| wanted != playing && at.elapsed() < ASK_GRACE)
+        {
+            return false;
+        }
+        self.seen = Some((status, Instant::now()));
+        true
+    }
+
     fn asks(&mut self, playing: bool) {
+        if !playing {
+            if let Some(position) = self.position_ms() {
+                if let Some((status, _)) = self.seen.as_mut() {
+                    status.position_ms = position;
+                    status.state = PlayerState::Paused;
+                }
+            }
+        }
         self.asked = Some((playing, Instant::now()));
     }
 }
@@ -156,6 +191,7 @@ impl Runtime {
         device: CastDevice,
         address: SocketAddr,
         resume: Option<Resume>,
+        loading: bool,
     ) {
         let playing = resume.as_ref().map_or_else(
             || {
@@ -188,7 +224,7 @@ impl Runtime {
             None,
             json!({"name":name,"playing":playing}),
         );
-        if self.model.current().is_some() {
+        if !loading && self.model.current().is_some() {
             if let Err(error) = self.cast_load(playing) {
                 self.fail("cast", error);
             }
@@ -262,7 +298,7 @@ impl Runtime {
             "cast_lost",
             &format!("{loss:?}"),
             None,
-            json!({"name":name}),
+            json!({"name":name, "network":self.cast_network_snapshot()}),
         );
         let position = self.cast_stop().map(|resume| resume.position_ms);
         self.model.cast_target = CastTarget::ThisPlayer;
@@ -301,24 +337,48 @@ impl Runtime {
             ..Media::default()
         };
         if track.is_radio() {
-            self.cast_station(track, &mut media)?;
+            self.cast_station(track, entry, &mut media)?;
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
         } else if let Some(abs_file) = reborn_platform::audiobookshelf_stream::File::of(track) {
-            self.cast_audiobookshelf(&abs_file, entry, &mut media)?;
+            self.cast_audiobookshelf(track, &abs_file, entry, &mut media)?;
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
         Ok(Item { entry, media })
     }
 
-    fn cast_station(&self, track: &Track, media: &mut Media) -> Result<(), String> {
+    fn cast_station(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
         let url = track.path.to_string_lossy().into_owned();
         if url.starts_with("fm:") {
             return Err("Can't cast FM radio".into());
         }
-        media.content_type = cast_formats::station(&track.codec, &url).into();
-        media.url = reborn_platform::subwave::playable_url(&url);
+        let content_type = cast_formats::station(&track.codec, &url);
+        media.content_type = content_type.into();
+        media.url = match reborn_platform::subwave::saved(&url) {
+            Some(station) if station.needs_relay() => {
+                let server = self
+                    .remote
+                    .as_ref()
+                    .and_then(|remote| remote.server.as_ref())
+                    .ok_or("Connect to Wi-Fi to cast this station")?;
+                let playable = cast_formats::playable_of(content_type);
+                server.add(
+                    entry,
+                    Served {
+                        source: reborn_platform::cast_http::Source::Station(Box::new(station)),
+                        playable,
+                    },
+                );
+                server.url(entry, &playable)
+            }
+            Some(station) => format!(
+                "{}/stream.{}",
+                station.net().first(),
+                station.format.extension()
+            ),
+            None => url.clone(),
+        };
         media.live = true;
         media.duration_ms = 0;
         media.images = self
@@ -346,20 +406,13 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this song")?;
-        navidrome_media(
-            &setup.client,
-            setup.quality,
-            server,
-            track,
-            song,
-            entry,
-            media,
-        );
+        navidrome_media(&setup, server, track, song, entry, media);
         Ok(())
     }
 
     fn cast_audiobookshelf(
         &self,
+        track: &Track,
         file: &reborn_platform::audiobookshelf_stream::File,
         entry: u64,
         media: &mut Media,
@@ -371,13 +424,14 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this book")?;
-        let playable =
-            cast_formats::audiobookshelf(&file.ext).map_err(|refused| refused.message())?;
-        let served = if setup.is_cached(file) {
-            Served::file(setup.cache_path(file), playable)
-        } else {
-            Served::abs_stream(setup.client, file.address.clone(), playable)
+        let served = match cast_formats::audiobookshelf(&file.ext) {
+            Ok(playable) => Served::cached(setup.cache_path(file), &file.address, playable)
+                .unwrap_or_else(|| {
+                    Served::abs_stream(setup.client, file.address.clone(), playable)
+                }),
+            Err(_) => crate::playback::cast_wav(track, &self.model.settings.music_directory)?,
         };
+        let playable = served.playable;
         server.add(entry, served);
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
@@ -385,21 +439,22 @@ impl Runtime {
     }
 
     /// A file of the player: the receiver fetches it from `cast_http`. A format it cannot play
-    /// is refused, unless the file is a synced Navidrome song: then the server's stream is given.
+    /// is decoded here, or by Navidrome for a synced song.
     fn cast_local(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
-        let playable = match cast_formats::local(&track.codec, &track.path) {
-            Ok(playable) => playable,
-            Err(refused) => {
+        let served = match cast_formats::local(&track.codec, &track.path) {
+            Ok(playable) => Served::file(track.path.clone(), playable),
+            Err(_) => {
                 let song =
                     reborn_platform::navidrome_sync::id_of_path(&track.path).map(|id| Song {
+                        cover_art: None,
                         id,
                         suffix: track.codec.clone(),
                     });
                 // Why the server's stream cannot be had (not signed in, no Wi-Fi) is said as it is.
-                return match song {
-                    Some(song) => self.cast_navidrome(track, &song, entry, media),
-                    None => Err(refused.message()),
-                };
+                if let Some(song) = song {
+                    return self.cast_navidrome(track, &song, entry, media);
+                }
+                crate::playback::cast_wav(track, &self.model.settings.music_directory)?
             }
         };
         if !track.path.is_file() {
@@ -410,7 +465,8 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this song")?;
-        server.add(entry, Served::file(track.path.clone(), playable));
+        let playable = served.playable;
+        server.add(entry, served);
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
         Ok(())
@@ -429,8 +485,7 @@ impl Runtime {
 
     /// The song after the current one, when the receiver can have it ready.
     fn cast_next_item(&self) -> Option<Item> {
-        let (tracks, ids) = self.model.upcoming(1);
-        let (track, id) = tracks.first().zip(ids.first())?;
+        let (track, id) = self.model.next_entry()?;
         self.cast_item(track, id.0).ok()
     }
 
@@ -635,6 +690,14 @@ impl Runtime {
             CastEvent::Ended { entry } => self.cast_ended(entry),
             CastEvent::Failed { entry, message } => self.cast_failed(entry, &message),
             CastEvent::Volume(level) => self.cast_receiver_volume(level),
+            CastEvent::Reconnecting => {
+                if let Some(remote) = &mut self.remote {
+                    remote.reconnecting = true;
+                }
+                self.cast_network_event("chromecast_reconnecting");
+                self.ui.flash("Reconnecting to Chromecast…");
+                self.dirty.mark_render();
+            }
             CastEvent::Lost(loss) => self.cast_lost(loss),
         }
     }
@@ -643,22 +706,32 @@ impl Runtime {
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
-        if remote.current != Some(status.entry) {
+        if !remote.accept_status(status) {
             return;
         }
-        remote.seen = Some((status, Instant::now()));
         let state = match status.state {
             PlayerState::Playing => PlaybackState::Playing,
             PlayerState::Buffering => PlaybackState::Buffering,
             PlayerState::Paused => PlaybackState::Paused,
             PlayerState::Idle => return,
         };
-        let playing = state != PlaybackState::Paused;
-        let settling = remote
-            .asked
-            .is_some_and(|(wanted, at)| wanted != playing && at.elapsed() < ASK_GRACE);
-        if settling {
-            return;
+        if remote.reconnecting {
+            remote.reconnecting = false;
+            if let (Some(server), Some(host)) = (
+                remote.server.as_mut(),
+                reborn_platform::share::own_address(),
+            ) {
+                let old = server.address();
+                if old.ip() != host && server.rebind(host).is_ok() {
+                    let _ = remote.requests.send(Request::Rebind {
+                        epoch: remote.epoch,
+                        entry: status.entry,
+                        old,
+                        new: server.address(),
+                    });
+                }
+            }
+            self.cast_network_event("chromecast_rejoined");
         }
         if self.seek_until.is_none() {
             self.model.position_ms = status.position_ms;
@@ -791,8 +864,7 @@ impl Runtime {
 /// What the receiver is told of a Navidrome song: `server`'s addresses for the stream and the
 /// cover, which it fetches from `client`'s server on the receiver's behalf.
 fn navidrome_media(
-    client: &Client,
-    quality: StreamQuality,
+    setup: &navidrome_stream::Setup,
     server: &Server,
     track: &Track,
     song: &Song,
@@ -806,7 +878,8 @@ fn navidrome_media(
     } else {
         track.codec.as_str()
     };
-    let plan = cast_formats::navidrome(&song.suffix, codec, track.bitrate, quality);
+    let client = &setup.client;
+    let plan = cast_formats::navidrome(&song.suffix, codec, track.bitrate, setup.quality);
     let (options, content_type) = match plan {
         StreamPlan::Original { content_type } => (
             StreamOptions {
@@ -829,15 +902,33 @@ fn navidrome_media(
         ),
     };
     let playable = cast_formats::playable_of(content_type);
-    let stream = client.stream_url(&song.id, &options);
-    server.add(entry, Served::stream(client.clone(), stream, playable));
+    // A cache file is already in the selected quality. Never serve an incompatible
+    // original (e.g. ALAC) under the MIME type of a fallback transcode.
+    let compatible =
+        matches!(plan, StreamPlan::Original { .. }) || setup.quality.transcode().is_some();
+    let cached = if compatible {
+        Served::cached(setup.cache_path(song), &song.id, playable)
+    } else {
+        None
+    };
+    let served = cached.unwrap_or_else(|| {
+        let stream = client.stream_url(&song.id, &options);
+        Served::stream(client.clone(), stream, playable)
+    });
+    server.add(entry, served);
     media.url = server.url(entry, &playable);
     media.content_type = content_type.into();
-    let cover = client.cover_art_url(&song.id, Some(COVER_SIZE));
-    server.add(
-        COVER | entry,
-        Served::stream(client.clone(), cover, COVER_PLAYABLE),
-    );
+    let Some(cover_id) = &song.cover_art else {
+        return;
+    };
+    let cover = setup
+        .cover_path(song)
+        .and_then(|path| Served::cached(path, &song.id, COVER_PLAYABLE))
+        .unwrap_or_else(|| {
+            let url = client.cover_art_url(cover_id, Some(COVER_SIZE));
+            Served::stream(client.clone(), url, COVER_PLAYABLE)
+        });
+    server.add(COVER | entry, cover);
     media
         .images
         .push(server.url(COVER | entry, &COVER_PLAYABLE));
@@ -871,6 +962,7 @@ mod tests {
             loaded: true,
             asked: None,
             volume_sent: None,
+            reconnecting: false,
             server: None,
         }
     }
@@ -894,19 +986,30 @@ mod tests {
             ..Track::default()
         };
         let song = Song {
+            cover_art: Some("mf-al-1_abc".into()),
             id: "al-1".into(),
             suffix: "flac".into(),
         };
         let mut media = Media::default();
-        navidrome_media(
-            &client,
-            StreamQuality::default(),
-            &server,
-            &track,
-            &song,
-            7,
-            &mut media,
-        );
+        let setup = navidrome_stream::Setup {
+            client,
+            quality: StreamQuality::default(),
+            cache_dir: std::env::temp_dir().join(format!("nd-cast-{}", std::process::id())),
+            cap_bytes: 0,
+        };
+        navidrome_media(&setup, &server, &track, &song, 7, &mut media);
+        assert!(server.is_stream(7));
+        std::fs::create_dir_all(&setup.cache_dir).unwrap();
+        std::fs::write(setup.cache_path(&song), b"audio").unwrap();
+        let mut cached = Media::default();
+        navidrome_media(&setup, &server, &track, &song, 8, &mut cached);
+        assert!(!server.is_stream(8));
+        assert!(server.range_seekable(8));
+        setup.trim();
+        assert!(setup.cache_path(&song).is_file());
+        server.retain(&[7]);
+        setup.trim();
+        assert!(!setup.cache_path(&song).exists());
         let sent: Vec<&String> = std::iter::once(&media.url).chain(&media.images).collect();
         assert_eq!(sent.len(), 2);
         for url in sent {
@@ -936,6 +1039,18 @@ mod tests {
         assert_eq!(said(Loss::Refused("x".into())), "Can't reach Bedroom");
         assert_eq!(said(Loss::AppClosed), "Bedroom closed the player");
         assert_eq!(said(Loss::TakenOver), "Bedroom is playing something else");
+    }
+
+    #[test]
+    fn pausing_freezes_handoff_until_the_receiver_confirms_the_position() {
+        let mut remote = remote_at(Some((status(PlayerState::Playing, 5000), Instant::now())));
+        remote.asks(false);
+        let frozen = remote.position_ms();
+        assert!(!remote.accept_status(status(PlayerState::Playing, 9000)));
+        assert_eq!(remote.position_ms(), frozen);
+        assert!(remote.accept_status(status(PlayerState::Paused, 5200)));
+        assert!(!remote.accept_status(status(PlayerState::Idle, 0)));
+        assert_eq!(remote.position_ms(), Some(5200));
     }
 
     #[test]

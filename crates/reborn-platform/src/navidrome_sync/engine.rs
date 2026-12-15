@@ -143,7 +143,7 @@ pub struct Engine {
     free: FreeFn,
     cancel: Arc<AtomicBool>,
     status: Status,
-    pub events: Vec<Event>,
+    outbox: std::sync::mpsc::Sender<Event>,
 }
 
 impl Engine {
@@ -153,6 +153,7 @@ impl Engine {
         manifest_path: &Path,
         online: Box<dyn Fn() -> bool + Send>,
         cancel: Arc<AtomicBool>,
+        outbox: std::sync::mpsc::Sender<Event>,
     ) -> Engine {
         let manifest = Manifest::load(manifest_path);
         let mut engine = Engine {
@@ -164,7 +165,7 @@ impl Engine {
             free: Box::new(free_bytes),
             cancel,
             status: Status::default(),
-            events: Vec::new(),
+            outbox,
         };
         publish(&engine.manifest, &engine.dir());
         engine.announce_index();
@@ -192,8 +193,7 @@ impl Engine {
 
     fn save(&mut self) {
         if let Err(e) = self.manifest.save(&self.manifest_path) {
-            self.events
-                .push(Event::Notice(format!("Couldn't save the sync list: {e}")));
+            self.emit(Event::Notice(format!("Couldn't save the sync list: {e}")));
         }
         publish(&self.manifest, &self.dir());
     }
@@ -213,13 +213,18 @@ impl Engine {
                 complete: g.complete,
             })
             .collect();
-        self.events.push(Event::Index(list));
+        self.emit(Event::Index(list));
+    }
+
+    // Album and playlist jobs may run for minutes before step returns.
+    fn emit(&self, event: Event) {
+        let _ = self.outbox.send(event);
     }
 
     fn set_status(&mut self, status: Status) {
         if status != self.status {
             self.status = status.clone();
-            self.events.push(Event::Status(status));
+            self.emit(Event::Status(status));
         }
     }
 
@@ -271,7 +276,7 @@ impl Engine {
         }
         self.save();
         self.announce_index();
-        self.events.push(Event::Changed);
+        self.emit(Event::Changed);
         if self.manifest.queue.is_empty() {
             self.set_status(Status::default());
         }
@@ -291,7 +296,7 @@ impl Engine {
                 self.save();
                 self.announce_index();
                 if changed {
-                    self.events.push(Event::Changed);
+                    self.emit(Event::Changed);
                 }
                 if self.manifest.queue.is_empty() {
                     self.set_status(Status::default());
@@ -317,8 +322,8 @@ impl Engine {
                 self.manifest.queue.clear();
                 self.save();
                 self.announce_index();
-                self.events.push(Event::Changed);
-                self.events.push(Event::Notice(why.clone()));
+                self.emit(Event::Changed);
+                self.emit(Event::Notice(why.clone()));
                 self.set_status(Status {
                     phase: Phase::Stopped(why),
                     ..Status::default()
@@ -328,7 +333,7 @@ impl Engine {
             Outcome::Failed(why) => {
                 self.manifest.queue.retain(|t| t.key() != target.key());
                 self.save();
-                self.events.push(Event::Notice(why));
+                self.emit(Event::Notice(why));
                 if self.manifest.queue.is_empty() {
                     self.set_status(Status::default());
                 }
@@ -395,7 +400,7 @@ impl Engine {
         self.save();
         if failed > 0 {
             let words = if failed == 1 { "song" } else { "songs" };
-            self.events.push(Event::Notice(format!(
+            self.emit(Event::Notice(format!(
                 "{failed} {words} couldn't be copied"
             )));
         }

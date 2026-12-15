@@ -56,6 +56,20 @@ pub fn now_playing(
             tex: Tex::Art,
             ..Quad::rect(26., 46., 176., 176., color::TEXT)
         });
+    } else if let Some(item) = m
+        .book
+        .as_ref()
+        .and_then(|b| reborn_core::audiobookshelf_play::item_of_key(&b.key))
+    {
+        crate::views_audiobookshelf::cover(
+            c,
+            ui,
+            Some(&format!("item:{item}")),
+            &t.album,
+            26.,
+            46.,
+            176.,
+        );
     } else if radio {
         // A station without a logo (yet): its initials, as in the lists.
         components::initials_tile(c, crate::track_title(t), 26., 46., 176.);
@@ -115,10 +129,19 @@ pub fn now_playing(
             "SD card removed · reinsert it"
         } else if m.playback == PlaybackState::Error && radio {
             "Station stopped · choose it again"
+        } else if m.playback == PlaybackState::Error && t.is_audiobookshelf() {
+            m.last_error
+                .as_deref()
+                .filter(|s| s.ends_with(" timed out"))
+                .unwrap_or("Stream stopped · retry")
+        } else if m.playback == PlaybackState::Error && t.is_streamed() {
+            "Playback stopped · retry"
         } else if m.playback == PlaybackState::Error {
             "No audio output · check headphones"
         } else if radio {
             "Tuning in…"
+        } else if t.is_audiobookshelf() {
+            ui.abs.opening.unwrap_or("Opening book…")
         } else {
             "Starting…"
         };
@@ -158,7 +181,9 @@ pub fn now_playing(
         }
         // Favorites' heart for the song playing.
         let index = ui.current_index(m, tracks);
-        if index.is_some_and(|i| ui.is_favorite_track(m, tracks, i)) {
+        if t.navidrome_links.as_ref().is_some_and(|l| l.starred)
+            || index.is_some_and(|i| ui.is_favorite_track(m, tracks, i))
+        {
             c.icon(Icon::HeartOn, x + 9., info_cy, 17., 0xFF5A7AFF);
         }
         // Where in the queue, as skins show it (Y2Reborn #188).

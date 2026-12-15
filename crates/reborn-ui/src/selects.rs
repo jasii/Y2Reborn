@@ -534,6 +534,9 @@ impl Ui {
             "audiobookshelf_keep_next" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::NextKeepNext)
             }
+            "audiobookshelf_collapse_series" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleCollapseSeries)
+            }
             "audiobookshelf_smart_continue" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleSmartContinue)
             }

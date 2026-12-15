@@ -111,14 +111,25 @@ impl DecodeWorker {
             rate: job.spec.rate,
             format: processing_format,
         };
-        let mut decoder = BoundDecoder::open_at(
-            &tracks[0],
-            job.position,
-            &job.music_root,
-            output,
-            job.dsp.clone(),
-            job.cancel.clone(),
-        )?;
+        let mut decoder = if let Some(state) = &job.opening {
+            BoundDecoder::open_audiobookshelf(
+                &tracks[0],
+                job.position,
+                output,
+                job.dsp.clone(),
+                job.cancel.clone(),
+                Some(state),
+            )
+        } else {
+            BoundDecoder::open_at(
+                &tracks[0],
+                job.position,
+                &job.music_root,
+                output,
+                job.dsp.clone(),
+                job.cancel.clone(),
+            )
+        }?;
         update_media_state(
             media_state,
             &tracks[0],
@@ -138,7 +149,14 @@ impl DecodeWorker {
         // A live station has no position to return to.
         // A transcoded stream restarted at the seek already starts there.
         if job.position > 0 && !tracks[0].is_radio() && decoder.seekable() {
+            if let Some(state) = &job.opening {
+                state.stage(3);
+            }
             decoder.seek(job.position)?;
+        }
+        let mut opening = job.opening.as_ref();
+        if let Some(state) = opening {
+            state.stage(4);
         }
         let overlap_frames =
             (u64::from(job.spec.rate) * u64::from(job.dsp.crossfade_ms) / 1000) as usize;
@@ -149,6 +167,10 @@ impl DecodeWorker {
         let mut packet_count = 0u64;
         let open_next = |tracks: &[Track], start: usize| -> Option<(usize, BoundDecoder)> {
             for (candidate, track) in tracks.iter().enumerate().skip(start) {
+                // Never skip over an uncached entry. The transport opens it at the boundary.
+                if track.is_radio() || (track.is_streamed() && !stream_cached(track)) {
+                    return None;
+                }
                 match BoundDecoder::open(
                     track,
                     &job.music_root,
@@ -244,6 +266,9 @@ impl DecodeWorker {
                 }
             }
             if let Some(mut block) = read_pending_or_decoder(&mut decoder, &mut decoder_pending)? {
+                if let Some(state) = opening.take() {
+                    state.stage(5);
+                }
                 block.position_ms += decoder.base_ms;
                 let packet_delta = block.packets.saturating_sub(packet_count);
                 packet_count = packet_count.max(block.packets);
@@ -292,6 +317,16 @@ impl DecodeWorker {
                 (preopened_index, next_decoder) =
                     settle(index, &mut decoder, &tracks, &entry_ids)?.unzip();
                 continue;
+            }
+            // Prefetch may have finished while the current track played. Give a
+            // newly cached song the same gapless transition as a local file.
+            if next_decoder.is_none()
+                && (job.gapless_enabled || crossfade_enabled)
+                && tracks
+                    .get(current_index + 1)
+                    .is_some_and(Track::is_streamed)
+            {
+                (preopened_index, next_decoder) = open_next(&tracks, current_index + 1).unzip();
             }
             if next_decoder.is_none() {
                 if crossfade_enabled {

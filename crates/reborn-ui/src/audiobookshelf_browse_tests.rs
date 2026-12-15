@@ -77,7 +77,11 @@ fn deliver(ui: &mut Ui, read: AbsRead, data: AbsData, more: bool, next: u32) {
 }
 
 fn books_list(sort: AbsSort) -> AbsRead {
-    AbsRead::Books { sort, offset: 0 }
+    AbsRead::Books {
+        collapse_series: false,
+        sort,
+        offset: 0,
+    }
 }
 
 fn the_request(effect: Effect) -> Request {
@@ -242,7 +246,35 @@ fn a_failed_read_says_why_and_offers_a_retry_or_wi_fi() {
     let again = the_request(select(&mut ui, &mut m, "abs_retry"));
     assert!(matches!(again, Request::Browse { .. }));
     ui.abs.fail(&read, OFFLINE.into());
-    assert_eq!(keys(&ui, &m), ["abs_wifi"]);
+    assert_eq!(keys(&ui, &m), ["abs_retry", "abs_wifi"]);
+    assert!(ui.abs_resume_online(&m).is_none());
+    let retry = the_request(select(&mut ui, &mut m, "abs_retry"));
+    assert_eq!(retry, again);
+}
+
+#[test]
+fn offline_books_resume_once_when_visible_on_wifi() {
+    for status in [
+        WifiStatus::Connected("home".into()),
+        WifiStatus::NoInternet("home".into()),
+    ] {
+        let mut ui = signed_in(vec![library("l1", "Books", false)]);
+        let read = AbsRead::Books {
+            collapse_series: false,
+            sort: AbsSort::Title,
+            offset: 0,
+        };
+        let m = at(Screen::AudiobookshelfList, &named(&read.key(), "Books"));
+        ui.abs.fail(&read, OFFLINE.into());
+        assert!(ui.abs_resume_online(&m).is_none());
+        ui.wifi.status = status;
+        assert!(ui.abs_resume_online(&at(Screen::Wifi, "")).is_none());
+        assert_eq!(ui.abs_resume_online(&m), Some(("l1".into(), read.clone())));
+        assert!(keys(&ui, &m).is_empty());
+        assert!(ui.abs_resume_online(&m).is_none());
+        ui.abs.fail(&read, "Invalid credentials".into());
+        assert!(ui.abs_resume_online(&m).is_none());
+    }
 }
 
 #[test]
@@ -255,6 +287,7 @@ fn a_book_list_has_sorts_and_reads_in_batches_as_the_listener_nears_the_end() {
         ["Title", "Author", "Recently Added", "Longest First"]
     );
     let by_title = AbsRead::Books {
+        collapse_series: false,
         sort: AbsSort::Title,
         offset: 0,
     };
@@ -271,18 +304,25 @@ fn a_book_list_has_sorts_and_reads_in_batches_as_the_listener_nears_the_end() {
         Request::Browse {
             library: "l1".into(),
             read: AbsRead::Books {
+                collapse_series: false,
                 sort: AbsSort::Title,
                 offset: 30
             }
         }
     );
     assert!(ui.abs_paging(&m).is_none(), "one batch at a time");
+    let next = by_title.at(30);
+    ui.abs.fail(&next, OFFLINE.into());
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    assert_eq!(ui.abs_resume_online(&m), Some(("l1".into(), next)));
+    assert!(ui.abs_paging(&m).is_none());
     let rest: Vec<AbsBook> = (28..40)
         .map(|n| book(&format!("b{n}"), &format!("Book {n:02}"), 0))
         .collect();
     deliver(
         &mut ui,
         AbsRead::Books {
+            collapse_series: false,
             sort: AbsSort::Title,
             offset: 30,
         },
@@ -556,6 +596,55 @@ fn a_finished_book_reads_finished_and_a_downloaded_one_is_marked() {
 }
 
 #[test]
+fn title_jumps_follow_displayed_titles_across_batches() {
+    let read = books_list(AbsSort::Title);
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let mut m = at(Screen::AudiobookshelfList, &read.key());
+    let books = |titles: &[&str]| {
+        AbsData::Books(titles.iter().map(|title| book(title, title, 0)).collect())
+    };
+    let first = ["Alpha", "The Andromeda Strain", "Apple", "The Art Spirit"];
+    let rest = ["An Unfortunate Something", "Bravo", "A Wizard", "Underlord"];
+    deliver(&mut ui, read.clone(), books(&first), true, 4);
+    deliver(&mut ui, read.at(4), books(&rest), false, 8);
+    for cached in [false, true] {
+        if cached {
+            deliver(
+                &mut ui,
+                read.clone(),
+                books(&[&first[..], &rest[..]].concat()),
+                false,
+                8,
+            );
+        }
+        assert_eq!(
+            labels(&ui, &m),
+            [
+                "Alpha",
+                "Andromeda Strain, The",
+                "Apple",
+                "Art Spirit, The",
+                "Bravo",
+                "Underlord",
+                "Unfortunate Something, An",
+                "Wizard, A",
+            ]
+        );
+        assert_eq!(
+            ui.abs_rows(&m).unwrap().get(1).unwrap().label,
+            "Andromeda Strain, The"
+        );
+        m.navigation.focus = 0;
+        assert_eq!(ui.abs_letter(&m, 2), Some('A'));
+        assert_eq!(ui.abs_letter_step(&m, true), Some(4));
+        m.navigation.focus = 4;
+        assert_eq!(ui.abs_letter_step(&m, false), Some(0));
+        assert_eq!(ui.abs_letter(&m, 4), Some('B'));
+        assert_eq!(ui.abs_letter(&m, 5), Some('U'));
+    }
+}
+
+#[test]
 fn letters_step_through_a_long_title_list() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let read = books_list(AbsSort::Title);
@@ -747,4 +836,103 @@ fn the_row_menu_of_a_book_plays_it_too() {
         effect,
         Effect::PlayBook(ref id, BookStart::Beginning) if id == "abs:b1"
     ));
+}
+
+#[test]
+fn deep_window_and_letter_runs_follow_appends_retries_and_replacements() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let read = books_list(AbsSort::Title);
+    let mut m = at(Screen::AudiobookshelfList, &named(&read.key(), "Books"));
+    let books = (0..5000)
+        .map(|i| book(&i.to_string(), &format!("Alpha {i}"), 10))
+        .collect();
+    deliver(&mut ui, read.clone(), AbsData::Books(books), true, 5000);
+    let next = read.at(5000);
+    ui.abs.asking(&next);
+    assert_eq!(ui.row_count(&m, &[]), 5001);
+    m.navigation.focus = 4999;
+    assert_eq!(ui.abs_letter_step(&m, true), Some(4999));
+    assert_eq!(ui.abs_letter(&m, 5000), None);
+    let _ = ui.model_action(&mut m, Action::NavigateDown);
+    assert_eq!(m.navigation.focus, 4999);
+    ui.abs.fail(&next, OFFLINE.into());
+    assert_eq!(ui.row_at(&m, &[], 5000).unwrap().key, "abs_more_retry");
+    assert_eq!(ui.abs_rows(&m).unwrap().selectable(), 5001);
+    deliver(
+        &mut ui,
+        next,
+        AbsData::Books(vec![book("4999", "Alpha 4999", 0), book("z", "Zulu", 0)]),
+        false,
+        5002,
+    );
+    assert_eq!(ui.abs_letter_step(&m, true), Some(5000));
+    assert_eq!(ui.abs_letter(&m, 5000), Some('Z'));
+    assert_eq!(ui.visible_rows(&m, &[], 4995, 10), rows(&ui, &m)[4995..]);
+    assert!(ui.row_at(&m, &[], 5001).is_none());
+    deliver(
+        &mut ui,
+        read,
+        AbsData::Books(vec![book("b", "Bravo", 0)]),
+        false,
+        1,
+    );
+    assert_eq!(ui.abs_letter(&m, 0), Some('B'));
+    assert_eq!(ui.abs_letter(&m, 1), None);
+}
+
+#[test]
+fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    ui.audiobookshelf.collapse_series = true;
+    let mut m = at(Screen::AudiobookshelfList, "sorts");
+    let read = AbsRead::Books {
+        sort: AbsSort::Title,
+        offset: 0,
+        collapse_series: true,
+    };
+    let effect = ui.model_action(&mut m, Action::Select);
+    assert_eq!(
+        the_request(effect),
+        Request::Browse {
+            library: "l1".into(),
+            read: read.clone()
+        }
+    );
+    let group = AbsBook {
+        series_count: Some(12),
+        ..book("s1", "The Cradle", 0)
+    };
+    deliver(
+        &mut ui,
+        read.clone(),
+        AbsData::Books(vec![group.clone()]),
+        true,
+        1,
+    );
+    deliver(
+        &mut ui,
+        read.at(1),
+        AbsData::Books(vec![group, book("b2", "Dune", 0)]),
+        false,
+        3,
+    );
+    assert_eq!(ui.row_count(&m, &[]), 2);
+    assert_eq!(ui.abs_rows(&m).unwrap().series_count(0), Some(12));
+    assert_eq!(ui.abs_rows(&m).unwrap().series_count(1), None);
+    assert_eq!(labels(&ui, &m), ["Cradle, The", "Dune"]);
+    assert_eq!(ui.abs_letter_step(&m, true), Some(1));
+    assert!(ui.abs.find_book("s1").is_none());
+    assert!(ui.abs.entry(&books_list(AbsSort::Title).key()).is_none());
+    assert!(keys(&ui, &m)[1].starts_with("abs_book:"));
+    let frame = ui.draw(&m, &[], true);
+    assert!(crate::tests::drawn_text(&frame).contains("Cradle, The"));
+    let effect = ui.model_action(&mut m, Action::Select);
+    assert_eq!(
+        the_request(effect),
+        Request::Browse {
+            library: "l1".into(),
+            read: AbsRead::Series("s1".into())
+        }
+    );
+    assert_eq!(title_of(&m), "The Cradle");
 }

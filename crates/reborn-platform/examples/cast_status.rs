@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: cast_status <address> [port]")?
         .parse()?;
     let port: u16 = args.next().map_or(Ok(8009), |text| text.parse())?;
-    let mut connection = Connection::open(SocketAddr::new(address, port))
+    let mut connection = Connection::open(SocketAddr::new(address, port), None)
         .map_err(|e| format!("could not connect: {}", e.text()))?;
     let to = msg::RECEIVER;
     let ask =

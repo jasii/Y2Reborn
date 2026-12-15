@@ -59,6 +59,7 @@ pub enum AbsRead {
     Books {
         sort: AbsSort,
         offset: u32,
+        collapse_series: bool,
     },
     /// A batch of `ABS_BATCH` podcasts from `offset`.
     Podcasts {
@@ -92,7 +93,18 @@ impl AbsRead {
     pub fn key(&self) -> String {
         match self {
             Self::Shelf(id) => format!("shelf:{id}"),
-            Self::Books { sort, .. } => format!("books:{}", sort.key()),
+            Self::Books {
+                sort,
+                collapse_series,
+                ..
+            } => {
+                let list = if *collapse_series {
+                    "grouped_books"
+                } else {
+                    "books"
+                };
+                format!("{list}:{}", sort.key())
+            }
             Self::Podcasts { .. } => "podcasts".into(),
             Self::Authors => "authors".into(),
             Self::Narrators => "narrators".into(),
@@ -122,7 +134,8 @@ impl AbsRead {
         let id = || arg.to_owned();
         Some(match kind {
             "shelf" => Self::Shelf(id()),
-            "books" => Self::Books {
+            "books" | "grouped_books" => Self::Books {
+                collapse_series: kind == "grouped_books",
                 sort: AbsSort::from_key(arg)?,
                 offset: 0,
             },
@@ -151,7 +164,12 @@ impl AbsRead {
     /// The same read for the batch starting at `offset` (other reads are not paged).
     pub fn at(&self, offset: u32) -> AbsRead {
         match self {
-            Self::Books { sort, .. } => Self::Books {
+            Self::Books {
+                sort,
+                collapse_series,
+                ..
+            } => Self::Books {
+                collapse_series: *collapse_series,
                 sort: *sort,
                 offset,
             },
@@ -179,6 +197,7 @@ mod tests {
             AbsRead::Shelf("continue-listening".into()),
             AbsRead::Books {
                 sort: AbsSort::Added,
+                collapse_series: true,
                 offset: 0,
             },
             AbsRead::Podcasts { offset: 0 },

@@ -161,6 +161,8 @@ pub(crate) struct Cast {
     sequence: u64,
     scan: Option<Scan>,
     found: Vec<discovery::CastDevice>,
+    selected: Option<discovery::CastDevice>,
+    network: Option<String>,
     unavailable: bool,
     last: Option<CastDevice>,
 }
@@ -171,6 +173,11 @@ fn kind_of(kind: Kind) -> CastKind {
         Kind::AirPlay1 => CastKind::AirPlay1,
         Kind::AirPlay2 => CastKind::AirPlay2,
     }
+}
+
+// One AirPlay receiver can announce RAOP before its AirPlay 2 record.
+fn same_receiver(a: &discovery::CastDevice, b: &discovery::CastDevice) -> bool {
+    a.id == b.id && (a.kind == Kind::Chromecast) == (b.kind == Kind::Chromecast)
 }
 
 fn device_of(found: &discovery::CastDevice) -> CastDevice {
@@ -237,14 +244,23 @@ impl Cast {
             sequence: 0,
             scan: None,
             found: Vec::new(),
+            selected: None,
+            network: None,
             unavailable: false,
         }
     }
 
-    /// Where the Chromecast `id` answers, when the scan has seen it.
+    /// Keep the selected address while a fresh scan is still collecting answers.
+    fn receivers(&self) -> impl Iterator<Item = &discovery::CastDevice> {
+        self.found.iter().chain(
+            self.selected
+                .iter()
+                .filter(|selected| !self.found.iter().any(|d| same_receiver(d, selected))),
+        )
+    }
+
     fn address_of(&self, id: &str) -> Option<std::net::SocketAddr> {
-        self.found
-            .iter()
+        self.receivers()
             .find(|d| d.id == id && d.kind == Kind::Chromecast)
             .map(|d| crate::cast_play::socket_of(d.address, d.port))
     }
@@ -252,28 +268,55 @@ impl Cast {
     /// The AirPlay receiver (1 or 2) the scan has seen: where to send, or what to tell the
     /// listener.
     pub(crate) fn found_airplay(&self, id: &str) -> Option<&discovery::CastDevice> {
-        self.found
-            .iter()
+        self.receivers()
             .find(|d| d.id == id && matches!(d.kind, Kind::AirPlay1 | Kind::AirPlay2))
     }
 
+    pub(crate) fn receiver_for(&self, target: &str) -> Option<&discovery::CastDevice> {
+        if let Some(id) = target.strip_prefix("cc:") {
+            self.found_chromecast(id)
+        } else {
+            self.found_airplay(target.strip_prefix("ap:")?)
+        }
+    }
+
+    /// A pending video selection takes priority over a previous transport still closing.
+    /// A native Plex or Jellyfin client has no corresponding system audio output.
+    pub(crate) fn audio_receiver_for(
+        &self,
+        pending: Option<&CastDevice>,
+        active: Option<&str>,
+    ) -> Result<Option<CastDevice>, String> {
+        let receiver = if let Some(device) = pending {
+            match device.kind {
+                CastKind::Chromecast => self.found_chromecast(&device.id),
+                CastKind::AirPlay1 | CastKind::AirPlay2 => self.found_airplay(&device.id),
+            }
+        } else if let Some(id) = active.filter(|id| id.starts_with("cc:") || id.starts_with("ap:"))
+        {
+            self.receiver_for(id)
+        } else {
+            return Ok(None);
+        };
+        receiver
+            .map(|d| Some(device_of(d)))
+            .ok_or_else(|| "Receiver unavailable. Choose This Player or scan again".into())
+    }
+
     pub(crate) fn chromecasts(&self) -> Vec<discovery::CastDevice> {
-        self.found
-            .iter()
+        self.receivers()
             .filter(|d| d.kind == Kind::Chromecast)
             .cloned()
             .collect()
     }
 
     pub(crate) fn found_chromecast(&self, id: &str) -> Option<&discovery::CastDevice> {
-        self.found
-            .iter()
+        self.receivers()
             .find(|d| d.id == id && d.kind == Kind::Chromecast)
     }
 
     pub(crate) fn airplays(&self) -> Vec<discovery::CastDevice> {
-        self.found
-            .iter()
+        self.receivers()
             .filter(|d| matches!(d.kind, Kind::AirPlay1 | Kind::AirPlay2))
             .cloned()
             .collect()
@@ -332,6 +375,11 @@ impl Cast {
             changed = true;
             match reply.answer {
                 Answer::Devices(devices) => {
+                    if let Some(selected) = &mut self.selected {
+                        if let Some(updated) = devices.iter().find(|d| same_receiver(d, selected)) {
+                            *selected = updated.clone();
+                        }
+                    }
                     self.found = devices;
                     self.unavailable = false;
                 }
@@ -362,6 +410,14 @@ impl Runtime {
             self.ui.wifi.status,
             WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
         );
+        let network = self.ui.wifi.status.network().filter(|_| online);
+        if self.cast.network.as_deref() != network {
+            self.cast.follow(false);
+            self.cast.network = network.map(str::to_owned);
+            self.cast.selected = None;
+            self.cast.found.clear();
+            self.ui.video_output = None;
+        }
         let wanted = online
             && matches!(
                 self.model.screen,
@@ -392,10 +448,21 @@ impl Runtime {
         }
     }
 
-    /// Cast > a receiver or This Player: that is where the music goes now. A receiver is
-    /// remembered as the last used.
-    pub(crate) fn set_cast_target(&mut self, target: CastTarget) {
-        if let Some(device) = target.device() {
+    /// A selection lives only on this network. The saved name alone never routes audio.
+    fn select_receiver(&mut self, device: Option<&CastDevice>) {
+        let selected = device.and_then(|device| {
+            self.cast
+                .receivers()
+                .find(|d| d.id == device.id && kind_of(d.kind) == device.kind)
+                .cloned()
+        });
+        self.ui.sync_cast_target(device.filter(|_| {
+            selected
+                .as_ref()
+                .is_some_and(discovery::CastDevice::can_show_video)
+        }));
+        self.cast.selected = selected;
+        if let Some(device) = device.filter(|d| self.cast.last.as_ref() != Some(*d)) {
             if let Err(error) = self.cast.remember(device) {
                 self.log.emit(
                     Level::Warn,
@@ -407,13 +474,22 @@ impl Runtime {
                 );
             }
         }
-        // Whatever played on a receiver before ends there; the music moves with the target.
-        self.ui.sync_cast_target(target.device());
-        let next_cc = match &target {
-            CastTarget::Chromecast(device) => Some(format!("cc:{}", device.id)),
-            _ => None,
-        };
-        self.stop_other_casts_for(crate::video_cast::CastOwner::Music, next_cc.as_deref());
+    }
+
+    pub(crate) fn select_video_output(&mut self, receiver: &discovery::CastDevice) {
+        let device = device_of(receiver);
+        self.select_receiver(Some(&device));
+        self.ui.video_output = Some(device);
+    }
+
+    /// Cast > a receiver or This Player: that is where the music goes now. A receiver is
+    /// remembered as the last used.
+    pub(crate) fn set_cast_target(&mut self, target: CastTarget) {
+        self.route_audio(target, false);
+    }
+
+    /// During a handoff, load() already owns the next Chromecast LOAD.
+    pub(crate) fn route_audio(&mut self, target: CastTarget, loading: bool) {
         let chromecast = match &target {
             CastTarget::Chromecast(device) => Some(device.clone()),
             CastTarget::ThisPlayer | CastTarget::AirPlay1(_) | CastTarget::AirPlay2(_) => None,
@@ -439,6 +515,13 @@ impl Runtime {
             }
             CastTarget::ThisPlayer | CastTarget::Chromecast(_) => None,
         };
+        let next_cc = match &target {
+            CastTarget::Chromecast(device) => Some(format!("cc:{}", device.id)),
+            _ => None,
+        };
+        self.stop_other_casts_for(crate::video_cast::CastOwner::Music, next_cc.as_deref());
+        self.ui.video_output = None;
+        self.select_receiver(target.device());
         let resume = self.cast_stop();
         if let Some((device, receiver)) = airplay {
             if let Some(resume) = &resume {
@@ -468,7 +551,7 @@ impl Runtime {
         }
         self.model.cast_target = target;
         match (chromecast, address) {
-            (Some(device), Some(address)) => self.cast_start(device, address, resume),
+            (Some(device), Some(address)) => self.cast_start(device, address, resume, loading),
             _ => {
                 if let Some(resume) = resume {
                     self.cast_resume_local(resume);
@@ -570,9 +653,43 @@ mod tests {
             sequence: 0,
             scan: None,
             found: Vec::new(),
+            selected: None,
+            network: None,
             unavailable: false,
             last: None,
         }
+    }
+
+    #[test]
+    fn the_selected_receiver_survives_a_scan_and_yields_to_a_new_address() {
+        let mut cast = cast_in(Path::new("."));
+        let mut device = found("a", "Den", Kind::Chromecast);
+        cast.selected = Some(device.clone());
+        cast.follow(true);
+        assert!(cast.receiver_for("ap:a").is_none());
+        assert_eq!(cast.receiver_for("cc:a"), Some(&device));
+        device.address = Ipv4Addr::new(10, 1, 2, 3);
+        cast.found.push(device.clone());
+        assert_eq!(cast.chromecasts(), vec![device]);
+    }
+
+    #[test]
+    fn handoff_uses_the_current_selection_and_never_guesses_a_missing_receiver() {
+        let mut cast = cast_in(Path::new("."));
+        let receiver = found("a", "Den", Kind::AirPlay2);
+        let requested = remembered("a", "Den", CastKind::AirPlay1);
+        cast.selected = Some(receiver.clone());
+        assert_eq!(
+            cast.audio_receiver_for(Some(&requested), Some("cc:old")),
+            Ok(Some(device_of(&receiver)))
+        );
+        assert_eq!(
+            cast.audio_receiver_for(None, Some("native-client")),
+            Ok(None)
+        );
+        cast.selected = None;
+        assert!(cast.audio_receiver_for(Some(&requested), None).is_err());
+        assert!(cast.audio_receiver_for(None, Some("ap:a")).is_err());
     }
 
     #[test]

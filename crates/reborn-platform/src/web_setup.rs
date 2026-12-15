@@ -47,6 +47,7 @@ pub enum Service {
 pub struct ServiceStatus {
     pub navidrome: bool,
     pub audiobookshelf: bool,
+    pub abs_import: Option<(String, bool)>,
     pub subwave: bool,
     pub jellyfin: bool,
     pub plex: bool,
@@ -84,7 +85,7 @@ pub struct WifiSnapshot {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum WebSetupEvent {
-    Saved(Service),
+    Saved(Service, String),
     Forget(Service),
     WifiScan,
     /// A Plex sign-in or user switch was saved to `state/plex.json`.
@@ -102,7 +103,7 @@ pub enum WebSetupEvent {
 impl std::fmt::Debug for WebSetupEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Saved(svc) => f.debug_tuple("Saved").field(svc).finish(),
+            Self::Saved(svc, _) => f.debug_tuple("Saved").field(svc).finish(),
             Self::Forget(svc) => f.debug_tuple("Forget").field(svc).finish(),
             Self::WifiScan => f.write_str("WifiScan"),
             Self::PlexSignedIn => f.write_str("PlexSignedIn"),
@@ -375,6 +376,7 @@ fn handle_client(
         let json = serde_json::json!({
             "navidrome": st.navidrome,
             "audiobookshelf": st.audiobookshelf,
+            "abs_import": st.abs_import,
             "subwave": st.subwave,
             "jellyfin": st.jellyfin,
             "plex": st.plex,
@@ -392,8 +394,13 @@ fn handle_client(
         if let Some(svc_name) = path.strip_prefix("/save/") {
             match save_service(import_root, svc_name, body) {
                 Ok(svc) => {
-                    let _ = tx.send(WebSetupEvent::Saved(svc));
-                    write_json(stream, 200, r#"{"ok":true}"#, None);
+                    let id = random_hex(8);
+                    let reply = serde_json::json!({"ok":true, "id":id});
+                    if tx.send(WebSetupEvent::Saved(svc, id)).is_ok() {
+                        write_json(stream, 200, &reply.to_string(), None);
+                    } else {
+                        write_json(stream, 503, r#"{"error":"Setup closed"}"#, None);
+                    }
                 }
                 Err(msg) => {
                     let err = serde_json::json!({"error": msg}).to_string();
@@ -863,6 +870,7 @@ mod tests {
             "/forget/",
             "/net/",
             "/test/",
+            "/check/",
             "/wifi/join",
             "/plex/pin",
             "/plex/user",

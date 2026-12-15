@@ -18,10 +18,13 @@ use std::time::Duration;
 pub mod account;
 mod connections;
 mod info;
+mod playback;
 mod recent;
 mod video;
 pub use connections::{probe, Connection, Reach};
+pub use playback::{PlaybackReport, PlaybackState};
 pub use reborn_core::video_player::CastOptions;
+pub use video::CastStream;
 
 pub const IMPORT_FILE: &str = "Plex.json";
 pub const STATE_FILE: &str = "state/plex.json";
@@ -73,9 +76,15 @@ pub struct Credentials {
     /// The plex.tv account (admin) token: lists Plex Home users and switches between them.
     #[serde(default)]
     pub account_token: String,
+    /// The active Home profile's plex.tv token for its own list of servers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_token: String,
     /// Every connection plex.tv lists for the server.
     #[serde(default)]
     pub connections: Vec<Connection>,
+    /// Servers selected in Web Setup, default first. Legacy accounts show every server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_servers: Vec<String>,
     #[serde(default)]
     pub server_name: String,
     /// The active Plex Home user (empty: the account itself).
@@ -117,6 +126,17 @@ impl Credentials {
             &self.account_token
         }
     }
+
+    /// Older Home sign-ins only stored the server token. Never fall back to the owner.
+    pub fn resources_token(&self) -> &str {
+        if self.user_uuid.is_empty() {
+            self.account_token()
+        } else if self.user_token.is_empty() {
+            &self.token
+        } else {
+            &self.user_token
+        }
+    }
 }
 
 /// Format accepted in `Plex.json` on Internal Storage / SD card.
@@ -137,8 +157,7 @@ pub struct CompanionClient {
     pub host: String,
     pub port: u16,
     pub machine_id: String,
-    /// Listed by the signed-in server's `/clients` (its `machineIdentifier`), so the account
-    /// token may be sent. A client that only answered GDM on the LAN is unauthenticated.
+    /// Listed by the signed-in server's `/clients`, so a temporary token may be sent. A client that only answered GDM on the LAN is unauthenticated.
     pub confirmed: bool,
 }
 
@@ -226,31 +245,40 @@ impl Client {
             curl: curl.to_owned(),
             reach: Reach::Unknown,
         };
-        let raw = tmp.send_server("GET", "/identity")?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct IdentityWrap {
-            media_container: IdentityContainer,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct IdentityContainer {
-            #[serde(default)]
-            machine_identifier: String,
-        }
-        let parsed: IdentityWrap =
-            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed.media_container.machine_identifier)
+        // /identity is public. The server root also validates this sign-in.
+        let raw = tmp.send_server("GET", "/")?;
+        connections::identity_machine(&raw)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::BadResponse("missing server machine identifier".into()))
     }
 
     fn send_server(&self, method: &str, path: &str) -> Result<Vec<u8>, Error> {
+        self.server_request(method, path, &[]).map(|(_, data)| data)
+    }
+
+    /// Return the address that answered too, so a receiver uses the same server route.
+    fn server_request(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[String],
+    ) -> Result<(&str, Vec<u8>), Error> {
+        let mut headers = self.net.headers();
+        headers.extend_from_slice(extra);
         let mut last_err = Error::Network("no server URL".into());
-        for base in &self.bases {
+        for (index, base) in self.bases.iter().enumerate() {
             let url = format!("{base}{path}");
-            match self.send_url(method, &url, Some(&self.token), &self.net.headers()) {
+            let check = method == "GET" && path == "/";
+            let last = index + 1 == self.bases.len();
+            match self.send_url(method, &url, Some(&self.token), &headers, check && last) {
                 Ok(bytes) => {
                     self.net.good(base);
-                    return Ok(bytes);
+                    return Ok((base, bytes));
+                }
+                Err(Error::Http(code))
+                    if check && !last && crate::connection_retry::status(code) =>
+                {
+                    continue
                 }
                 Err(e @ Error::SignInRequired) | Err(e @ Error::Http(_)) => return Err(e),
                 Err(e) => last_err = e,
@@ -261,23 +289,30 @@ impl Client {
 
     /// One request. `token` is the account token for the server; a companion client gets
     /// `None`: it is a LAN device, not the account's server.
-    /// `custom` are the typed custom headers: only calls to the server itself pass them, never a
-    /// companion client on the LAN.
+    /// Only server calls include the configured proxy headers.
     fn send_url(
         &self,
         method: &str,
         url: &str,
         token: Option<&str>,
         custom: &[String],
+        retry: bool,
     ) -> Result<Vec<u8>, Error> {
         let mut headers = Vec::new();
         if let Some(token) = token {
             headers.push(format!("X-Plex-Token: {token}"));
         }
-        headers.push("Accept: application/json".to_owned());
+        if !custom.iter().any(|header| header.starts_with("Accept:")) {
+            headers.push("Accept: application/json".to_owned());
+        }
         headers.push(format!("X-Plex-Client-Identifier: {CLIENT_ID}"));
         headers.extend(custom.iter().cloned());
-        let (http, body) = curl_exchange::request(
+        let exchange = if retry {
+            curl_exchange::check
+        } else {
+            curl_exchange::request
+        };
+        let (http, body) = exchange(
             &self.curl,
             method,
             url,
@@ -297,33 +332,11 @@ impl Client {
     }
 
     pub fn continue_watching(&self) -> Result<Vec<MediaItem>, Error> {
-        let raw = self.send_server("GET", "/hubs/continueWatching")?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsWrap {
-            media_container: HubsContainer,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubsContainer {
-            #[serde(default)]
-            hub: Vec<HubRecord>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "PascalCase")]
-        struct HubRecord {
-            #[serde(default)]
-            metadata: Vec<MetadataRecord>,
-        }
-        let parsed: HubsWrap =
-            serde_json::from_slice(&raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        Ok(parsed
-            .media_container
-            .hub
-            .into_iter()
-            .flat_map(|h| h.metadata)
-            .map(MetadataRecord::into_media_item)
-            .collect())
+        let raw = self.send_server(
+            "GET",
+            "/hubs?identifier=home.continue%2Chome.ondeck&count=20",
+        )?;
+        continue_items(&raw)
     }
 
     pub fn libraries(&self) -> Result<Vec<MediaItem>, Error> {
@@ -412,7 +425,7 @@ impl Client {
     /// Search every library, or one section when `section` is given.
     pub fn search_in(&self, query: &str, section: Option<&str>) -> Result<Vec<MediaItem>, Error> {
         let raw = self.send_server("GET", &search_path(query, section))?;
-        parse_hubs(&raw)
+        parse_hubs(&raw, section)
     }
 
     fn fetch_metadata(&self, path: &str) -> Result<Vec<MediaItem>, Error> {
@@ -447,43 +460,15 @@ impl Client {
         Ok((items, total))
     }
 
-    /// Direct/HLS stream URL and thumbnail URL for external receivers (Chromecast / AirPlay).
-    pub fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
+    #[cfg(test)]
+    fn cast_urls(&self, rating_key: &str) -> (String, String, String) {
         self.cast_urls_with(rating_key, &CastOptions::default())
-    }
-
-    /// Ask the server for its transcode decision for a `cast_urls` stream. The server answers
-    /// `start.m3u8` with 400 Bad Request until a decision exists for that session, so this
-    /// must run before the receiver is told to load the stream.
-    pub fn prepare_cast(&self, stream_url: &str) -> Result<(), Error> {
-        let url = stream_url.replacen("/start.m3u8?", "/decision?", 1);
-        self.send_url("GET", &url, None, &self.net.headers())
-            .map(|_| ())
-    }
-
-    /// Report playback progress back to Plex (`/:/timeline`) so watch state stays in sync when
-    /// casting to Chromecast or AirPlay.
-    pub fn report_progress(
-        &self,
-        rating_key: &str,
-        time_ms: u64,
-        duration_ms: u64,
-        paused: bool,
-    ) -> Result<(), Error> {
-        let state = if paused { "paused" } else { "playing" };
-        let path = format!(
-            "/:/timeline?ratingKey={}&key={}&state={state}&time={time_ms}&duration={duration_ms}",
-            encode_component(rating_key),
-            encode_component(&format!("/library/metadata/{rating_key}")),
-        );
-        self.send_server("GET", &path)?;
-        Ok(())
     }
 
     /// Discover Plex Companion players from the server `/clients`
     /// endpoint and LAN GDM UDP broadcast (`32412`).
     ///
-    /// Only clients the server lists are `confirmed` (and get the account token). A GDM reply
+    /// Only clients the server lists are `confirmed` (and get a temporary token). A GDM reply
     /// is unauthenticated: anyone on the LAN can send one, so it never overrides the server's
     /// address for the same machine and a GDM-only client stays unconfirmed.
     pub fn discover_clients(&self) -> Result<Vec<CompanionClient>, Error> {
@@ -493,6 +478,14 @@ impl Client {
         }
         merge_gdm(&mut out, discover_gdm());
         Ok(out)
+    }
+
+    fn companion_request(&self, client: &CompanionClient, url: &str) -> Result<Vec<u8>, Error> {
+        let headers = [
+            format!("X-Plex-Target-Client-Identifier: {}", client.machine_id),
+            "Accept: application/xml".to_owned(),
+        ];
+        self.send_url("GET", url, None, &headers, false)
     }
 
     /// Create a server playQueue and send `/player/playback/playMedia` to the target client.
@@ -535,23 +528,22 @@ impl Client {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PqContainer {
-            #[serde(default, rename = "playQueueID")]
+            #[serde(rename = "playQueueID")]
             play_queue_id: u64,
         }
         let pq: PqWrap =
             serde_json::from_slice(&pq_raw).map_err(|e| Error::BadResponse(e.to_string()))?;
-        let (srv_proto, srv_host, srv_port) = parse_base(&self.bases[0]);
-        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
-        let url = format!(
-            "http://{}:{}/player/playback/playMedia?key={}&offset={start_ms}&machineIdentifier={}&protocol={srv_proto}&address={srv_host}&port={srv_port}&playQueueID={}&commandID={cmd_id}&X-Plex-Token={}",
-            client.host,
-            client.port,
-            encode_component(&format!("/library/metadata/{rating_key}")),
-            encode_component(&machine_id),
+        let (base, token) = self.receiver_token()?;
+        let url = companion_url(
+            client,
+            base,
+            &machine_id,
+            rating_key,
+            start_ms,
             pq.media_container.play_queue_id,
-            encode_component(&self.token),
+            &token,
         );
-        self.send_url("GET", &url, Some(&self.token), &[])?;
+        self.companion_request(client, &url)?;
         Ok(())
     }
 
@@ -561,35 +553,30 @@ impl Client {
         command: &TransportCommand,
         currently_paused: bool,
     ) -> Result<(), Error> {
-        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
-        let base = format!("http://{}:{}", client.host, client.port);
-        let url = match command {
-            TransportCommand::PlayPause => {
-                let verb = if currently_paused { "play" } else { "pause" };
-                format!("{base}/player/playback/{verb}?commandID={cmd_id}")
-            }
-            TransportCommand::Play => format!("{base}/player/playback/play?commandID={cmd_id}"),
-            TransportCommand::Pause => format!("{base}/player/playback/pause?commandID={cmd_id}"),
-            TransportCommand::Stop => format!("{base}/player/playback/stop?commandID={cmd_id}"),
-            TransportCommand::Next => format!("{base}/player/playback/skipNext?commandID={cmd_id}"),
-            TransportCommand::Previous => {
-                format!("{base}/player/playback/skipPrevious?commandID={cmd_id}")
-            }
-            TransportCommand::SeekTicks(ticks) => {
-                let ms = ticks / TICKS_PER_MS;
-                format!("{base}/player/playback/seekTo?offset={ms}&commandID={cmd_id}")
-            }
+        let action = match command {
+            TransportCommand::PlayPause if currently_paused => "play".to_owned(),
+            TransportCommand::PlayPause | TransportCommand::Pause => "pause".to_owned(),
+            TransportCommand::Play => "play".to_owned(),
+            TransportCommand::Stop => "stop".to_owned(),
+            TransportCommand::Next => "skipNext".to_owned(),
+            TransportCommand::Previous => "skipPrevious".to_owned(),
+            TransportCommand::SeekTicks(ticks) => format!("seekTo?offset={}", ticks / TICKS_PER_MS),
             TransportCommand::SkipSeconds(delta) => {
                 let state = self.poll_client(client)?;
-                let cur_ms = i64::try_from(state.position_ticks / TICKS_PER_MS).unwrap_or(0);
-                let next_ms = (cur_ms + i64::from(*delta) * 1000).max(0);
-                format!("{base}/player/playback/seekTo?offset={next_ms}&commandID={cmd_id}")
+                let ms = (state.position_ticks / TICKS_PER_MS)
+                    .saturating_add_signed(i64::from(*delta) * 1000);
+                format!("seekTo?offset={ms}")
             }
-            TransportCommand::SetVolume(vol) => {
-                format!("{base}/player/playback/setParameters?volume={vol}&commandID={cmd_id}")
-            }
+            TransportCommand::SetVolume(vol) => format!("setParameters?volume={vol}"),
         };
-        self.send_url("GET", &url, None, &[])?;
+        // A relative seek polls first. Its command id must be newer than the poll's.
+        let cmd_id = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
+        let sep = if action.contains('?') { '&' } else { '?' };
+        let url = format!(
+            "http://{}:{}/player/playback/{action}{sep}commandID={cmd_id}&type=video",
+            client.host, client.port
+        );
+        self.companion_request(client, &url)?;
         Ok(())
     }
 
@@ -599,10 +586,35 @@ impl Client {
             "http://{}:{}/player/timeline/poll?wait=0&commandID={cmd_id}",
             client.host, client.port
         );
-        let raw = self.send_url("GET", &url, None, &[])?;
+        let raw = self.companion_request(client, &url)?;
         let text = String::from_utf8_lossy(&raw);
         Ok(remote_state_from_poll(client, &text))
     }
+}
+
+fn companion_url(
+    client: &CompanionClient,
+    base: &str,
+    machine: &str,
+    key: &str,
+    start_ms: u64,
+    queue: u64,
+    token: &str,
+) -> String {
+    let (proto, host, port) = parse_base(base);
+    let command = COMMAND_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "http://{}:{}/player/playback/playMedia?key={}&offset={start_ms}&machineIdentifier={}\
+&protocol={proto}&address={}&port={port}&type=video&providerIdentifier=com.plexapp.plugins.library\
+&containerKey={}&commandID={command}&token={}",
+        client.host,
+        client.port,
+        encode_component(&format!("/library/metadata/{key}")),
+        encode_component(machine),
+        encode_component(host),
+        encode_component(&format!("/playQueues/{queue}?window=100&own=1")),
+        encode_component(token),
+    )
 }
 
 /// The video timeline of a poll reply as a [`RemoteState`]; no video timeline is "stopped".
@@ -635,6 +647,10 @@ struct MetadataRecord {
     media_type: String,
     #[serde(default)]
     grandparent_title: String,
+    #[serde(default)]
+    grandparent_rating_key: Option<String>,
+    #[serde(default, rename = "librarySectionID", deserialize_with = "section_id")]
+    library_section_id: Option<String>,
     #[serde(default)]
     parent_index: Option<u32>,
     #[serde(default)]
@@ -888,7 +904,7 @@ pub fn delete_credentials(root: &Path) {
     let _ = fs::remove_file(root.join(STATE_FILE));
 }
 
-/// Sign in manually with a server URL and X-Plex-Token, verifying `/identity` and saving
+/// Sign in manually with a server URL and X-Plex-Token, verifying the server root and saving
 /// `state/plex.json`.
 pub fn sign_in_manual(
     state: &Path,
@@ -908,7 +924,9 @@ pub fn sign_in_manual(
         token: token.to_owned(),
         machine_id,
         account_token: String::new(),
+        user_token: String::new(),
         connections: Vec::new(),
+        selected_servers: Vec::new(),
         server_name: String::new(),
         user_uuid: String::new(),
         user_title: String::new(),
@@ -927,15 +945,23 @@ pub fn import_if_present(
         return Ok(None);
     };
     let bytes = fs::read(&file).map_err(|e| Error::Io(e.to_string()))?;
+    let creds = credentials_from_import(&bytes, curl)?;
+    save_credentials(state, &creds)?;
+    let _ = fs::remove_file(&file);
+    Ok(Some(creds))
+}
+
+/// Check a setup file on the network worker. The caller saves the result
+/// only if this is still the current import.
+pub fn credentials_from_import(bytes: &[u8], curl: &str) -> Result<Credentials, Error> {
     let spec: ImportSpec =
-        serde_json::from_slice(&bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
+        serde_json::from_slice(bytes).map_err(|e| Error::BadResponse(e.to_string()))?;
     let net = spec
         .net
         .checked(&spec.url, spec.alt_url.as_deref())
         .map_err(Error::BadResponse)?;
     let (url, alt_url) = net.legacy_pair();
-    let machine_id =
-        Client::fetch_machine_id_with(&url, &spec.token, &net, curl).unwrap_or_default();
+    let machine_id = Client::fetch_machine_id_with(&url, &spec.token, &net, curl)?;
     let creds = Credentials {
         url,
         alt_url,
@@ -944,12 +970,10 @@ pub fn import_if_present(
         machine_id,
         ..Credentials::default()
     };
-    save_credentials(state, &creds)?;
-    let _ = fs::remove_file(&file);
-    Ok(Some(creds))
+    Ok(creds)
 }
 
-fn find_import_file(root: &Path) -> Option<PathBuf> {
+pub fn find_import_file(root: &Path) -> Option<PathBuf> {
     let exact = root.join(IMPORT_FILE);
     if exact.is_file() {
         return Some(exact);
@@ -988,7 +1012,7 @@ pub fn split_scoped(id: &str) -> (Option<&str>, &str) {
 fn library_page_path(section_id: &str, start: usize, size: usize) -> String {
     format!(
         "/library/sections/{}/all?X-Plex-Container-Start={start}\
-&X-Plex-Container-Size={size}&excludeElements={LIST_EXCLUDED_ELEMENTS}\
+&X-Plex-Container-Size={size}&sort=titleSort%3Aasc&excludeElements={LIST_EXCLUDED_ELEMENTS}\
 &excludeFields=summary,tagline",
         encode_component(section_id)
     )
@@ -1037,8 +1061,48 @@ fn search_path(query: &str, section: Option<&str>) -> String {
     )
 }
 
-/// The items of every hub a search answered with.
-fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
+fn parse_hubs(raw: &[u8], section: Option<&str>) -> Result<Vec<MediaItem>, Error> {
+    // Plex treats sectionId as a ranking hint. Enforce the library boundary here.
+    Ok(hub_records(raw, false)?
+        .into_iter()
+        .filter(|item| section.is_none_or(|id| item.library_section_id.as_deref() == Some(id)))
+        .map(MetadataRecord::into_media_item)
+        .collect())
+}
+
+/// Keep one episode per show across Continue Watching and On Deck, preferring a resume point.
+fn continue_items(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
+    let mut seen = std::collections::HashMap::new();
+    let mut items: Vec<MediaItem> = Vec::new();
+    for record in hub_records(raw, true)? {
+        let key = match record.media_type.as_str() {
+            "movie" => (false, record.rating_key.clone()),
+            "episode" => match &record.grandparent_rating_key {
+                Some(show) if !show.is_empty() => (true, show.clone()),
+                _ => (false, record.rating_key.clone()),
+            },
+            _ => continue,
+        };
+        let item = record.into_media_item();
+        let index = *seen.entry(key).or_insert(items.len());
+        if index == items.len() {
+            items.push(item);
+        } else if items[index].resume_ticks == 0 && item.resume_ticks > 0 {
+            items[index] = item;
+        }
+    }
+    Ok(items)
+}
+
+fn section_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+fn hub_records(raw: &[u8], continuing: bool) -> Result<Vec<MetadataRecord>, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct HubsWrap {
@@ -1053,6 +1117,10 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct HubRecord {
+        #[serde(default, rename = "hubIdentifier")]
+        id: String,
+        #[serde(default, rename = "librarySectionID", deserialize_with = "section_id")]
+        section: Option<String>,
         #[serde(default)]
         metadata: Vec<MetadataRecord>,
     }
@@ -1062,8 +1130,15 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
         .media_container
         .hub
         .into_iter()
-        .flat_map(|h| h.metadata)
-        .map(MetadataRecord::into_media_item)
+        .filter(|h| !continuing || matches!(h.id.as_str(), "" | "home.continue" | "home.ondeck"))
+        .flat_map(|h| {
+            h.metadata.into_iter().map(move |mut item| {
+                if item.library_section_id.is_none() {
+                    item.library_section_id.clone_from(&h.section);
+                }
+                item
+            })
+        })
         .collect())
 }
 
@@ -1071,6 +1146,22 @@ fn parse_hubs(raw: &[u8]) -> Result<Vec<MediaItem>, Error> {
 mod tests {
     use super::*;
     use crate::curl_exchange::test_support::{fake_curl, sandbox};
+
+    #[test]
+    fn server_discovery_stays_with_the_active_home_profile() {
+        let mut creds = Credentials {
+            account_token: "owner".into(),
+            token: "server".into(),
+            ..Default::default()
+        };
+        assert_eq!(creds.resources_token(), "owner");
+        creds.user_uuid = "child".into();
+        assert_eq!(creds.resources_token(), "server");
+        creds.user_token = "profile".into();
+        assert_eq!(creds.resources_token(), "profile");
+        assert_eq!(creds.account_token(), "owner");
+        assert!(!format!("{creds:?}").contains("profile"));
+    }
 
     #[test]
     fn cast_urls_carry_chromecast_identity() {
@@ -1115,6 +1206,29 @@ mod tests {
     }
 
     #[test]
+    fn continue_watching_prefers_the_in_progress_episode_and_ignores_unrelated_hubs() {
+        let raw = br#"{"MediaContainer":{"Hub":[
+            {"hubIdentifier":"home.ondeck","Metadata":[{"ratingKey":"3","grandparentRatingKey":"9","type":"episode"}]},
+            {"hubIdentifier":"home.continue","Metadata":[{"ratingKey":"2","grandparentRatingKey":"9","type":"episode","viewOffset":123}]},
+            {"hubIdentifier":"home.recent","Metadata":[{"ratingKey":"7","type":"movie"}]}
+        ]}}"#;
+        let items = continue_items(raw).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "2");
+        assert_eq!(items[0].resume_ticks, 123 * TICKS_PER_MS);
+    }
+
+    #[test]
+    fn scoped_search_checks_section_ids_on_items_and_hubs() {
+        let raw = br#"{"MediaContainer":{"Hub":[{"librarySectionID":3,"Metadata":[
+            {"ratingKey":"1"}, {"ratingKey":"2","librarySectionID":"5"}
+        ]}]}}"#;
+        assert_eq!(parse_hubs(raw, Some("3")).unwrap()[0].id, "1");
+        assert_eq!(parse_hubs(raw, Some("5")).unwrap()[0].id, "2");
+        assert!(parse_hubs(raw, Some("7")).unwrap().is_empty());
+    }
+
+    #[test]
     fn parses_search_hubs() {
         let json = br#"{"MediaContainer":{"Hub":[
             {"type":"movie","Metadata":[
@@ -1123,13 +1237,13 @@ mod tests {
                 {"ratingKey":"20","title":"Kid A","type":"album"}]},
             {"type":"actor"}
         ]}}"#;
-        let items = parse_hubs(json).expect("hubs");
+        let items = parse_hubs(json, None).expect("hubs");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "10");
         assert_eq!(items[0].subtitle, "1979");
         assert_eq!(items[0].kind, Some(MediaKind::Movie));
         assert_eq!(items[1].kind, Some(MediaKind::Series));
-        assert!(parse_hubs(b"{}").is_err());
+        assert!(parse_hubs(b"{}", None).is_err());
     }
 
     #[test]
@@ -1156,6 +1270,25 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
             machine_id: "m1".into(),
             confirmed,
         }
+    }
+
+    #[test]
+    fn companion_load_uses_a_queue_container_and_delegated_token() {
+        let url = companion_url(
+            &companion(true),
+            "https://pms:32400",
+            "m",
+            "42",
+            123,
+            8,
+            "short token",
+        );
+        assert!(url.contains("containerKey=%2FplayQueues%2F8%3Fwindow%3D100%26own%3D1"));
+        assert!(url.contains(
+            "&offset=123&machineIdentifier=m&protocol=https&address=pms&port=32400&type=video"
+        ));
+        assert!(url.ends_with("&token=short%20token"));
+        assert!(!url.contains("X-Plex-Token"));
     }
 
     #[test]
@@ -1218,6 +1351,66 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
         );
         assert!(out[0].confirmed);
         assert!(!out[1].confirmed);
+    }
+
+    #[test]
+    fn relative_seek_uses_a_newer_command_id_than_its_poll() {
+        let dir = sandbox("plex-seek");
+        let log = dir.join("requests");
+        let script = format!(
+            r#"cat >> '{}'
+printf '<Timeline type="video" state="playing" time="8000"/>\n200'"#,
+            log.display()
+        );
+        let client = Client {
+            bases: vec!["http://pms:32400".into()],
+            net: Net::fixed("http://pms:32400"),
+            token: "never-sent".into(),
+            machine_id: "srv".into(),
+            curl: fake_curl(&dir, &script),
+            reach: Reach::Unknown,
+        };
+        let target = companion(true);
+        client
+            .send_command(&target, &TransportCommand::SkipSeconds(-3), false)
+            .unwrap();
+        let requests = fs::read_to_string(log).unwrap();
+        assert!(requests.contains("/seekTo?offset=5000&"));
+        assert!(requests.contains(&format!(
+            "X-Plex-Target-Client-Identifier: {}",
+            target.machine_id
+        )));
+        assert!(!requests.contains("never-sent"));
+        let ids: Vec<u64> = requests
+            .split("commandID=")
+            .skip(1)
+            .map(|s| {
+                s.split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[1] > ids[0]);
+    }
+
+    #[test]
+    fn manual_sign_in_rejects_a_public_identity_with_an_invalid_token() {
+        let dir = sandbox("plex-public-identity");
+        let curl = fake_curl(
+            &dir,
+            r#"case "$(cat)" in
+            */identity*) printf '{"MediaContainer":{"machineIdentifier":"abc"}}\n200' ;;
+            *) printf '\n401' ;;
+        esac"#,
+        );
+        assert!(matches!(
+            sign_in_manual(&dir, "http://example", "invalid", &curl),
+            Err(Error::SignInRequired)
+        ));
+        assert!(!dir.join(STATE_FILE).exists());
     }
 
     #[test]
@@ -1316,7 +1509,8 @@ Resource-Identifier: tv-1\r\nProduct: Plex HTPC\r\n";
 
     #[test]
     fn parses_timeline_poll_xml() {
-        let xml = r#"<MediaContainer><Timeline type="video" state="playing" time="125000" duration="3600000" volume="80"/></MediaContainer>"#;
+        let xml = r#"<MediaContainer><Timeline type="video" state="playing"
+            time="125000" duration="3600000" volume="80"/></MediaContainer>"#;
         assert_eq!(xml_attr(xml, "state"), Some("playing"));
         assert_eq!(xml_attr(xml, "time"), Some("125000"));
         assert_eq!(xml_attr(xml, "volume"), Some("80"));

@@ -33,6 +33,21 @@ pub(super) struct Session {
     pub chapter: Option<usize>,
 }
 
+/// The worker resolves any outstanding sync before it sends the close.
+pub(super) struct Closing {
+    pub point: SyncPoint,
+    pending: f64,
+}
+
+impl Closing {
+    pub fn after_sync(mut self, accepted: bool) -> SyncPoint {
+        if !accepted {
+            self.point.time_listened += self.pending;
+        }
+        self.point
+    }
+}
+
 impl Session {
     pub fn new(id: String, item: String, duration: f64, listened: f64, now: Instant) -> Session {
         Session {
@@ -90,11 +105,13 @@ impl Session {
         self.owed = playing || self.failures < GIVE_UP;
     }
 
-    /// Everything not yet told, as the last report of a session that ends.
-    pub fn closing(&self) -> SyncPoint {
-        SyncPoint {
-            time_listened: self.listened + self.inflight.unwrap_or(0.),
-            current_time: self.at,
+    pub fn closing(&self) -> Closing {
+        Closing {
+            point: SyncPoint {
+                time_listened: self.listened,
+                current_time: self.at,
+            },
+            pending: self.inflight.unwrap_or(0.),
         }
     }
 }
@@ -146,7 +163,7 @@ mod tests {
         assert!(s.owed && s.inflight.is_none());
         assert!(!s.due(start + Duration::from_secs(4), false, false));
         assert!(s.due(start + Duration::from_secs(5), false, false));
-        assert_eq!(s.closing().time_listened, 18.);
+        assert_eq!(s.closing().after_sync(false).time_listened, 18.);
     }
 
     #[test]
@@ -174,13 +191,15 @@ mod tests {
     }
 
     #[test]
-    fn closing_counts_what_is_on_its_way_too() {
+    fn closing_only_repeats_an_outstanding_report_if_it_failed() {
         let mut s = session(Instant::now());
         s.listened = 4.;
         s.at = 99.;
         s.point(Instant::now());
         s.listened = 2.;
-        let last = s.closing();
+        let accepted = s.closing().after_sync(true);
+        assert_eq!((accepted.time_listened, accepted.current_time), (2., 99.));
+        let last = s.closing().after_sync(false);
         assert_eq!((last.time_listened, last.current_time), (6., 99.));
     }
 }

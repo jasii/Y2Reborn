@@ -305,6 +305,8 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
 /// The page a skin layout shows for screens built from `pages`.
 fn skin_page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Option<Page> {
     match m.screen {
+        _ if ui.window(m).is_some() => None,
+        Screen::AudiobookshelfList if ui.abs_rows(m).is_some() => None,
         Screen::NowPlaying if m.current().is_some() => None,
         Screen::Home
         | Screen::Albums
@@ -938,6 +940,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::SubWaveAccount => "SUB/WAVE".into(),
         Screen::NavidromeArtists => "Artists".into(),
         Screen::NavidromeAlbums => "Albums".into(),
+        Screen::NavidromePlaylists if filter.starts_with("add:") => "Add to Playlist".into(),
         Screen::NavidromePlaylists => "Playlists".into(),
         Screen::NavidromeSynced => "On This Player".into(),
         Screen::NavidromeArtist | Screen::NavidromeAlbum | Screen::NavidromePlaylist => {

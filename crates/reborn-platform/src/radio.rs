@@ -394,8 +394,12 @@ fn curl_command() -> Command {
     command
 }
 
-fn spawn_curl(url: &str, stream: bool) -> io::Result<Child> {
-    let mut command = curl_command();
+fn spawn_curl(url: &str, stream: bool, headers: &[String]) -> io::Result<Child> {
+    let mut command = if headers.is_empty() {
+        curl_command()
+    } else {
+        crate::subsonic::curl_command_no_redirects(&curl())
+    };
     command.args(["--show-error", "--connect-timeout", "10"]);
     if stream {
         // A live stream never ends; a stalled one is retried by the fetcher.
@@ -405,21 +409,24 @@ fn spawn_curl(url: &str, stream: bool) -> io::Result<Child> {
     } else {
         command.args(["--fail", "--max-time", "20", "--max-filesize", "4000000"]);
     }
-    command
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    if !headers.is_empty() || url.contains("?auth=") {
+        let config = crate::subsonic::url_config(url, headers);
+        return crate::subsonic::spawn_with_config(&mut command, &config);
+    }
+    command.arg("--").arg(url).stdin(Stdio::null()).spawn()
 }
 
 /// A small HTTP GET (directory queries, playlists), bounded in size and time.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    fetch_with_headers(url, &[])
+}
+
+pub(crate) fn fetch_with_headers(url: &str, headers: &[String]) -> Result<Vec<u8>, String> {
     if !http_url(url) {
         return Err("not an http(s) address".into());
     }
-    let output = spawn_curl(url, false)
+    let output = spawn_curl(url, false, headers)
         .and_then(|child| child.wait_with_output())
         .map_err(|e| format!("network tool unavailable: {e}"))?;
     if !output.status.success() {
@@ -466,13 +473,25 @@ pub fn fetch_logo(url: &str, cache: &Path, key: u64) -> Result<PathBuf, String> 
         if !http_url(url) {
             return Err("not an http(s) address".to_owned());
         }
-        let output = curl_command()
+        let headers = crate::subwave::headers_for(url);
+        let mut command = if headers.is_empty() {
+            curl_command()
+        } else {
+            crate::subsonic::curl_command_no_redirects(&curl())
+        };
+        command
             .args(["--fail", "--connect-timeout", "8", "--max-time", "15"])
-            .args(["--max-filesize", &LOGO_MAX_BYTES.to_string(), "--", url])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("network tool unavailable: {e}"))?;
+            .args(["--max-filesize", &LOGO_MAX_BYTES.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let output = if headers.is_empty() {
+            command.arg("--").arg(url).stdin(Stdio::null()).output()
+        } else {
+            let config = crate::subsonic::url_config(url, &headers);
+            crate::subsonic::spawn_with_config(&mut command, &config)
+                .and_then(|child| child.wait_with_output())
+        }
+        .map_err(|e| format!("network tool unavailable: {e}"))?;
         if !output.status.success() || output.stdout.len() > LOGO_MAX_BYTES {
             return Err("logo not available".into());
         }
@@ -695,9 +714,32 @@ enum Receive {
     PipeClosed,
 }
 
+/// Gather a small reserve from a live source before feeding the decoder or
+/// receiver. Check elapsed time between reads, and keep short final blocks.
+pub(crate) fn prime(reader: &mut impl Read, buffer: &mut [u8], kbps: u32) -> io::Result<usize> {
+    let target = if kbps == 0 {
+        16 * 1024
+    } else {
+        (kbps.min(512) as usize * 94).max(1024)
+    };
+    let target = target.min(buffer.len());
+    let start = std::time::Instant::now();
+    let mut used = 0;
+    while used < target && (used == 0 || start.elapsed() < Duration::from_millis(750)) {
+        match reader.read(&mut buffer[used..target]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if used > 0 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(used)
+}
+
 fn receive(url: &str, pipe: &mut std::fs::File, shared: &Shared) -> Receive {
     let started = Instant::now();
-    let Ok(mut child) = spawn_curl(url, true) else {
+    let Ok(mut child) = spawn_curl(url, true, &crate::subwave::headers_for(url)) else {
         return Receive::Unsupported("The network tool is missing.".into());
     };
     let Some(stdout) = child.stdout.take() else {
@@ -777,7 +819,12 @@ fn receive(url: &str, pipe: &mut std::fs::File, shared: &Shared) -> Receive {
     let mut audio = Vec::with_capacity(32768);
     let mut announced = false;
     loop {
-        let n = match reader.read(&mut buffer) {
+        let read = if announced {
+            reader.read(&mut buffer)
+        } else {
+            prime(&mut reader, &mut buffer, response.bitrate)
+        };
+        let n = match read {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
@@ -1324,6 +1371,19 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(load_favorites(&path).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn priming_keeps_short_streams_and_leaves_the_rest_in_order() {
+        let mut bytes = vec![0; 32 * 1024];
+        let mut short = &b"audio"[..];
+        assert_eq!(prime(&mut short, &mut bytes, 128).unwrap(), 5);
+        assert_eq!(&bytes[..5], b"audio");
+        let input = vec![7; 24000];
+        let mut source = input.as_slice();
+        let n = prime(&mut source, &mut bytes, 128).unwrap();
+        assert!(n > 0 && n < input.len());
+        assert_eq!(source.len() + n, input.len());
     }
 
     /// A tiny Shoutcast-like server on localhost: ICY titles every 1000

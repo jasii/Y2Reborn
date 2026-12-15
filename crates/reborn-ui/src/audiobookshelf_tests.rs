@@ -50,6 +50,7 @@ fn signed_in() -> Ui {
             keep_next: 2,
             auto_podcasts: true,
             smart_continue: true,
+            collapse_series: true,
             status: Some("OK, Audiobookshelf 2.26.0".into()),
             busy: false,
         },
@@ -142,6 +143,7 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
             "audiobookshelf_keep_next",
             "audiobookshelf_smart_continue",
             "audiobookshelf_auto_podcasts",
+            "audiobookshelf_collapse_series",
             "confirm:audiobookshelf_sign_out"
         ]
     );
@@ -162,6 +164,10 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
             Request::ToggleSmartContinue,
         ),
         ("audiobookshelf_auto_podcasts", Request::ToggleAutoPodcasts),
+        (
+            "audiobookshelf_collapse_series",
+            Request::ToggleCollapseSeries,
+        ),
     ] {
         assert_eq!(
             select(&mut ui, &mut m, key),

@@ -14,6 +14,7 @@ const TICKS_PER_MS: u64 = 10_000;
 #[derive(Default)]
 pub struct PlexState {
     pub signed_in: bool,
+    pub poster_scope: u64,
     pub target: Option<CastTarget>,
     pub targets: Load<Vec<CastTarget>>,
     pub remote: RemoteState,
@@ -106,8 +107,8 @@ impl PlexState {
             PlexRead::LibraryPage { start, .. } => *start,
             _ => 0,
         };
-        let lists = (&mut self.entries, &mut self.items);
-        self.pages.apply(lists, read_key(read), start, result);
+        self.pages
+            .apply(&mut self.entries, read_key(read), start, result);
     }
 
     /// The next library page to ask for: the list on screen has more on the server and
@@ -388,15 +389,24 @@ impl Ui {
     }
 
     pub(crate) fn px_cmd(&mut self, command: TransportCommand) -> Effect {
-        let target_id = self.plex.target.as_ref().map(|t| t.id.clone()).or_else(|| {
-            (!self.plex.remote.target_id.is_empty()).then(|| self.plex.remote.target_id.clone())
-        });
+        let remote = &self.plex.remote;
+        let target_id = if remote.active && !remote.target_id.is_empty() {
+            Some(remote.target_id.clone())
+        } else {
+            self.plex.target.as_ref().map(|t| t.id.clone())
+        };
         let Some(target_id) = target_id else {
             self.flash("No active cast target");
             return Effect::None;
         };
+        // Resolve the toggle before updating the optimistic UI. The worker otherwise
+        // sees the new state and sends the opposite command.
+        let command = match command {
+            TransportCommand::PlayPause if remote.paused => TransportCommand::Play,
+            TransportCommand::PlayPause => TransportCommand::Pause,
+            other => other,
+        };
         match &command {
-            TransportCommand::PlayPause => self.plex.remote.paused = !self.plex.remote.paused,
             TransportCommand::Pause => self.plex.remote.paused = true,
             TransportCommand::Play => self.plex.remote.paused = false,
             TransportCommand::SetVolume(v) => self.plex.remote.volume = *v,

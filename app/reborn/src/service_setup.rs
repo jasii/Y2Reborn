@@ -8,7 +8,42 @@ use reborn_platform::{immich, jellyfin, plex, subsonic};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+// The network worker may finish after another Web Setup save or sign-out.
+// Retain the input only for the duration of the request, and commit on the UI
+// thread only when the same file and request are still current.
+struct Import {
+    service: NetService,
+    file: PathBuf,
+    bytes: Vec<u8>,
+    sequence: u64,
+}
+
+enum Account {
+    Jellyfin(jellyfin::Credentials),
+    Plex(plex::Credentials),
+}
+
+impl Import {
+    fn authenticate(&self) -> Result<Account, String> {
+        match self.service {
+            NetService::Jellyfin => jellyfin::credentials_from_import(&self.bytes, "curl")
+                .map(Account::Jellyfin)
+                .map_err(|e| subsonic::redact(&e.to_string())),
+            NetService::Plex => plex::credentials_from_import(&self.bytes, "curl")
+                .map(Account::Plex)
+                .map_err(|e| subsonic::redact(&e.to_string())),
+            _ => Err("Unknown service".into()),
+        }
+    }
+
+    fn current(&self, sequence: u64) -> bool {
+        sequence == self.sequence
+            && std::fs::read(&self.file).is_ok_and(|bytes| bytes == self.bytes)
+    }
+}
+
 enum Job {
+    Import(Import),
     SignInJellyfin {
         root: PathBuf,
         url: String,
@@ -33,6 +68,7 @@ enum Job {
 }
 
 enum Reply {
+    Imported(Import, Result<Box<Account>, String>),
     SignedIn(NetService, Result<(), String>, Option<immich::ApiKeyAccess>),
     Tested(NetService, ProbeOutcome, Option<immich::ApiKeyAccess>),
 }
@@ -40,6 +76,8 @@ enum Reply {
 pub(crate) struct ServiceSetup {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
+    waiting: Vec<(NetService, PathBuf)>,
+    sequence: [u64; NetService::ALL.len()],
 }
 
 impl ServiceSetup {
@@ -52,6 +90,8 @@ impl ServiceSetup {
         Self {
             jobs: jobs_tx,
             replies,
+            waiting: Vec::new(),
+            sequence: [0; NetService::ALL.len()],
         }
     }
 }
@@ -59,6 +99,10 @@ impl ServiceSetup {
 fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
+            Job::Import(input) => {
+                let result = input.authenticate().map(Box::new);
+                Reply::Imported(input, result)
+            }
             Job::SignInJellyfin {
                 root,
                 url,
@@ -130,6 +174,76 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
 }
 
 impl Runtime {
+    pub(crate) fn cancel_service_import(&mut self, service: NetService) {
+        let setup = &mut self.service_setup;
+        setup.sequence[service.index()] += 1;
+        setup.waiting.retain(|(other, _)| *other != service);
+    }
+
+    pub(crate) fn queue_service_import(&mut self, service: NetService, file: Option<PathBuf>) {
+        self.cancel_service_import(service);
+        let Some(file) = file else { return };
+        let bytes = match std::fs::read(&file) {
+            Ok(data) => data,
+            Err(error) => {
+                self.ui
+                    .flash(format!("{} import failed: {error}", service.label()));
+                self.dirty.mark_render();
+                return;
+            }
+        };
+        if !matches!(
+            self.ui.wifi.status,
+            reborn_ui::WifiStatus::Connected(_) | reborn_ui::WifiStatus::NoInternet(_)
+        ) && (service == NetService::Plex || jellyfin::import_needs_network(&bytes))
+        {
+            self.service_setup.waiting.push((service, file));
+            return;
+        }
+        let sequence = self.service_setup.sequence[service.index()];
+        if self
+            .service_setup
+            .jobs
+            .send(Job::Import(Import {
+                service,
+                file,
+                bytes,
+                sequence,
+            }))
+            .is_err()
+        {
+            self.ui.flash("The network worker isn't running");
+            self.dirty.mark_render();
+        }
+    }
+
+    fn finish_service_import(&mut self, input: Import, account: Result<Box<Account>, String>) {
+        let service = input.service;
+        if !input.current(self.service_setup.sequence[service.index()]) {
+            return;
+        }
+        let result = account.and_then(|account| match *account {
+            Account::Jellyfin(creds) => jellyfin::save_credentials(&self.root, &creds)
+                .map_err(|e| subsonic::redact(&e.to_string())),
+            Account::Plex(creds) => plex::save_credentials(&self.root, &creds)
+                .map_err(|e| subsonic::redact(&e.to_string())),
+        });
+        match result {
+            Ok(()) => {
+                let _ = std::fs::remove_file(input.file);
+                self.reload_net_service(service);
+                self.refresh_net_views();
+                self.ui.flash(format!("Signed in to {}", service.label()));
+                self.dirty.mark_both();
+            }
+            Err(why) => {
+                self.ui
+                    .flash(format!("{} sign-in failed: {why}", service.label()));
+                self.dirty.mark_render();
+            }
+        }
+    }
+
     pub(crate) fn refresh_net_views(&mut self) {
         for service in NetService::ALL {
             let prev_status = self.ui.net_views[service.index()].test_status.clone();
@@ -192,6 +306,7 @@ impl Runtime {
                 user,
                 password,
             } => {
+                self.cancel_service_import(NetService::Jellyfin);
                 let _ = self.service_setup.jobs.send(Job::SignInJellyfin {
                     root: self.root.clone(),
                     url,
@@ -200,6 +315,7 @@ impl Runtime {
                 });
             }
             ServiceSetupRequest::SignInPlex { url, token } => {
+                self.cancel_service_import(NetService::Plex);
                 let _ = self.service_setup.jobs.send(Job::SignInPlex {
                     root: self.root.clone(),
                     url,
@@ -314,8 +430,19 @@ impl Runtime {
     }
 
     pub(crate) fn service_setup_tick(&mut self) {
+        if !self.service_setup.waiting.is_empty()
+            && matches!(
+                self.ui.wifi.status,
+                reborn_ui::WifiStatus::Connected(_) | reborn_ui::WifiStatus::NoInternet(_)
+            )
+        {
+            for (service, file) in std::mem::take(&mut self.service_setup.waiting) {
+                self.queue_service_import(service, Some(file));
+            }
+        }
         while let Ok(reply) = self.service_setup.replies.try_recv() {
             match reply {
+                Reply::Imported(input, account) => self.finish_service_import(input, account),
                 Reply::SignedIn(service, Ok(()), access) => {
                     self.reload_net_service(service);
                     self.refresh_net_views();

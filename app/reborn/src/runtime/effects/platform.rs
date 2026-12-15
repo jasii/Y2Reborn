@@ -4,6 +4,10 @@ use crate::*;
 impl Runtime {
     /// `Effect::Platform`.
     pub(crate) fn on_platform(&mut self, task: reborn_core::PlatformTask) -> Result<(), String> {
+        // A short Power press during remote playback should only blank the display.
+        if task == reborn_core::PlatformTask::SleepRequest && self.any_casting_active() {
+            return self.effect_inner(Effect::ScreenSleep);
+        }
         if task == reborn_core::PlatformTask::SleepRequest
             && !matches!(
                 self.model.playback,

@@ -243,15 +243,15 @@ Stations, Remove), `reborn_core::redact` (address redaction). The plan is `.ai/t
 
       {"url": "https://radio.example.com", "password": "secret", "name": "Late Night", "format": "mp3"}
 
-  `format` is mp3 (default), opus, aac or flac; `name` defaults to the host. The station is saved to
+  For public stations omit `password` or leave the password blank on the player.
+  The supported formats are mp3 (default), opus, aac and flac. The name defaults to the host. The station is saved to
   `<root>/state/subwave.json` (file mode 0600, written `.tmp` then renamed; up to 20 stations, the same address
   replaces its entry) and the import file is deleted only after the save. A file that can't be used stays and the
   reason is shown. An address with `user:pass@`, a query or a fragment is refused.
-- **Where the password lives:** only in `state/subwave.json`. The station in My Stations, the queue, the session,
-  favorites and Track Info carry the plain `<url>/stream.<format>`. `playback.rs` calls
-  `subwave::playable_url` when it opens the stream and gets `<url>/stream.<format>?auth=<percent-encoded password>`
-  for a saved station (every other address is unchanged). The password is in the `curl` command line of the
-  running transfer, as for any `?auth=` address; nothing is written.
+- **Station credentials** stay in `state/subwave.json`. My Stations, the queue, favorites and Track Info use
+  the plain `<url>/stream.<format>`. The player supplies the encoded password as `?auth=` when it opens a
+  private stream and as `x-station-auth` for lyrics. The stream URL and custom headers reach curl through
+  standard input. A Chromecast receives a temporary URL on the player for a protected stream.
 - **Remove:** My Stations > hold Select on the station > Remove deletes the saved station, its password and its
   favorite entry. A station that is playing keeps playing until stopped (the stream already has its address).
 - **Now Playing:** while a saved station plays, Wi-Fi is up and the stream is playing, a worker thread asks
@@ -272,8 +272,6 @@ Stations, Remove), `reborn_core::redact` (address redaction). The plan is `.ai/t
   A hand-written station that keeps its password in the address therefore does not resume after a restart (the
   session holds `?auth=[redacted]`; start it again from My Stations). Favorites keep the address as written, so
   that a favorite plays.
-- **Not done:** the diagnostic bundle and logs are tested with canaries, but the `curl` argument list of a running
-  transfer is visible to other processes on the player (as before for `?auth=` stations).
 
 Previews: `target-previews/subwave/{native,classic}/98s..98v` (Now Playing with a song and with the DJ, My
 Stations, a station's menu with Remove).
@@ -327,8 +325,8 @@ Stations, a station's menu with Remove).
   characters, empty sends none), saved as `requester` in `state/subwave.json` (`State::set_requester`; written only
   when set, so an older file loads and an older build ignores it). It is sent as `name` with every request.
 - **Sending and following:** `app/reborn/src/subwave_request.rs` (`Requests`, own thread, `move || worker.run()`, sequence
-  number, stale answers dropped, nothing on the main loop). `POST /request` gives a receipt; then
-  `GET /request/<id>` is asked every 3 s for up to 2 min (`due`), also while the page is not on screen. It stops
+  number, stale answers dropped, nothing on the main loop). A successful `POST /request` without an ID ends
+  the request immediately. With an ID the player polls `GET /request/<id>` every 3 s for up to 2 min (`due`), also while the page is not on screen. It stops
   on a final status (`resolved`, `failed`), on `404` (`unknown`), and at 2 min (the page then says "Still waiting").
   A poll that cannot connect is asked again; `429` on a poll waits the station's time (at most 30 s); any other
   refusal ends the asking. A newer request replaces the one being followed; a station change forgets it.
@@ -416,8 +414,8 @@ play), `app/reborn/src/cast_play.rs` (the player side).
   loop keeps its normal pace so the heartbeat runs.
 - **What the receiver is given:** a Navidrome song, the stream address for the quality setting (`raw` for
   Original); ALAC, APE, WavPack, AIFF and unknown originals come as MP3 320 (`cast_formats::navidrome`; an `.m4a`
-  above 400 kbit/s counts as ALAC). A station, its address through `subwave::playable_url` (so a saved SUB/WAVE
-  station gets its `?auth=`), with its logo; FM is refused. A song the receiver cannot play is said ("Can't cast
+  above 400 kbit/s counts as ALAC). Public radio streams play directly. The player relays SUB/WAVE streams
+  that need a password or custom headers. FM cannot be cast. A song the receiver cannot play is said ("Can't cast
   ALAC files") and skipped, at most once round the queue. Local files: see the next section.
 - **TLS / OpenSSL:** the system OpenSSL through the `openssl` crate (0.10.82, `=` pinned; default features, not
   `vendored`; with openssl-sys 0.9.118, openssl-macros 0.1.1, foreign-types 0.3.2, foreign-types-shared 0.1.1),

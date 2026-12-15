@@ -570,6 +570,12 @@ pub struct Track {
     /// stored in the library. None: `album_artist` is the song's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_album_artist: Option<String>,
+    /// Opaque Subsonic coverArt identifier, retained when restoring a streamed queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navidrome_cover: Option<String>,
+    /// Opaque browse targets, kept off the inline track for local libraries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navidrome_links: Option<Box<NavidromeLinks>>,
 }
 
 /// The largest left/right balance in dB (Settings > Sound > Balance).
@@ -592,6 +598,8 @@ impl Track {
         Self {
             id: -(((hash >> 1) | 2) as i64),
             source_id: NAVIDROME_SOURCE.into(),
+            navidrome_cover: song.cover_art.clone(),
+            navidrome_links: Some(Box::new(song.links.clone())),
             path: PathBuf::from(&song.id),
             filename: format!("{}.{}", song.id, song.suffix),
             size: song.size.max(1),
@@ -781,6 +789,8 @@ pub enum AudiobookshelfRequest {
     },
     /// Continue to the next book when one ends: on or off.
     ToggleSmartContinue,
+    /// Group series in Audiobookshelf Books.
+    ToggleCollapseSeries,
     ClearCache,
     /// A browse page asks for a read of one library.
     Browse {
@@ -860,6 +870,7 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::NextKeepNext => f.write_str("NextKeepNext"),
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
             Self::FollowPodcast { follow, .. } => write!(f, "FollowPodcast({follow})"),
+            Self::ToggleCollapseSeries => f.write_str("ToggleCollapseSeries"),
             Self::ToggleSmartContinue => f.write_str("ToggleSmartContinue"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
@@ -902,6 +913,7 @@ pub enum NavidromeRequest {
     ClearCache,
     /// Read a page of the library from the server.
     Browse(Browse),
+    Edit(NavidromeEdit),
     /// Play songs, or put them in the queue.
     Play(NavidromePlay),
     /// Copy albums and playlists to Internal Storage.
@@ -971,9 +983,20 @@ pub struct NavidromePlay {
     pub label: String,
 }
 
+/// Server identifiers for the album and performing artist of a streamed song.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavidromeLinks {
+    #[serde(default)]
+    pub starred: bool,
+    pub album: Option<String>,
+    pub artist: Option<String>,
+}
+
 /// One Navidrome song as the pages know it: enough to make a queue entry (`Track::navidrome`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavidromeSong {
+    pub links: NavidromeLinks,
+    pub cover_art: Option<String>,
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -1032,6 +1055,7 @@ impl AlbumKind {
 /// application drops an answer once the same read was asked for again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Browse {
+    Favorites,
     Artists,
     Artist(String),
     Album(String),
@@ -1043,6 +1067,32 @@ pub enum Browse {
     Playlists,
     Playlist(String),
     Search(String),
+}
+
+/// One explicit server edit. Removing a playlist occurrence also checks its song id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavidromeEdit {
+    Rename {
+        playlist: String,
+        name: String,
+    },
+    Favorite {
+        song: String,
+        starred: bool,
+    },
+    Add {
+        playlist: String,
+        song: String,
+    },
+    Remove {
+        playlist: String,
+        song: String,
+        index: usize,
+    },
+    Create {
+        name: String,
+        song: String,
+    },
 }
 
 /// Albums asked for at a time as the listener scrolls an album list.
@@ -1061,6 +1111,7 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::NextCacheSize => f.write_str("NextCacheSize"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse(browse) => write!(f, "Browse({browse:?})"),
+            Self::Edit(_) => f.write_str("Edit(..)"),
             Self::Play(play) => write!(f, "Play({:?}, {:?})", play.how, play.label),
             Self::Sync(items) => write!(f, "Sync({} items)", items.len()),
             Self::SyncArtist { name, .. } => write!(f, "SyncArtist({name:?})"),
@@ -3007,6 +3058,12 @@ mod tests {
     }
     fn nd_song(id: &str) -> NavidromeSong {
         NavidromeSong {
+            links: NavidromeLinks {
+                starred: true,
+                album: Some("album-1".into()),
+                artist: Some("artist-1".into()),
+            },
+            cover_art: Some(format!("mf-{id}_123")),
             id: id.into(),
             title: format!("Song {id}"),
             artist: "Northark".into(),
@@ -3116,6 +3173,7 @@ mod tests {
             .map(|t| (t.id, &t.path, &t.title, &t.album))
             .collect();
         assert_eq!(kept, sent);
+        assert_eq!(restored.queue[0].navidrome_links, tracks[0].navidrome_links);
         assert_eq!(restored.queue[0].duration_ms, 215_000);
         assert_eq!(restored.queue[0].codec, "flac");
         assert_eq!(restored.queue_position, 1);

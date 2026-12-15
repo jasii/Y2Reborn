@@ -147,11 +147,14 @@ impl Scene<'_> {
             Flag::HasClock => self.ui.clock(m).is_some(),
             Flag::Live => m.current().is_some_and(Track::is_radio),
             // The song playing is in Favorites (Reborn's own Now Playing heart).
-            Flag::Favorite => m
-                .current()
-                .filter(|t| !t.is_radio())
-                .and_then(|_| self.ui.current_index(m, self.tracks))
-                .is_some_and(|i| self.ui.is_favorite_track(m, self.tracks, i)),
+            Flag::Favorite => {
+                m.current()
+                    .is_some_and(|t| t.navidrome_links.as_ref().is_some_and(|l| l.starred))
+                    || m.current()
+                        .filter(|t| !t.is_radio())
+                        .and_then(|_| self.ui.current_index(m, self.tracks))
+                        .is_some_and(|i| self.ui.is_favorite_track(m, self.tracks, i))
+            }
             Flag::HasBody => !self.text(Var::PageBody, None).is_empty(),
             Flag::HasTitle => !screen_title(m).is_empty(),
             Flag::HasAction => self.empty_copy().2.is_some(),

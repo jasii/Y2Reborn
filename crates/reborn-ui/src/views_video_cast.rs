@@ -19,6 +19,22 @@ use reborn_graphics::{Quad, Tex};
 /// What the app fetches a poster by: `vposter:plex:<id>` or `vposter:jf:<id>`.
 pub const POSTER_PREFIX: &str = "vposter:";
 
+impl Ui {
+    /// Scope both the in-memory texture and disk filename. Leave the fetch
+    /// address untouched so server-local item IDs remain valid.
+    pub(crate) fn scoped_poster(&self, (key, address): (u64, String)) -> (u64, String) {
+        let scope = match address
+            .strip_prefix(POSTER_PREFIX)
+            .and_then(|s| s.split_once(':'))
+        {
+            Some(("plex" | "plexs" | "plexw", _)) => self.plex.poster_scope,
+            Some(("jf" | "jfs" | "jfw", _)) => self.jf.poster_scope,
+            _ => 0,
+        };
+        (key ^ scope.rotate_left(17), address)
+    }
+}
+
 /// The cache key and address of an item's poster.
 pub fn poster_address(service: VideoService, item_id: &str) -> (u64, String) {
     let service = match service {
@@ -59,7 +75,7 @@ pub fn picture_address(url: &str) -> (u64, String) {
 }
 
 pub(crate) fn poster(c: &mut Canvas, ui: &Ui, v: &VideoPlayer, x: f32, y: f32, w: f32, h: f32) {
-    let (key, address) = poster_address(v.service, &v.item_id);
+    let (key, address) = ui.scoped_poster(poster_address(v.service, &v.item_id));
     if ui.thumb_resident(key) {
         c.draw.push(Quad {
             tex: Tex::Thumb(key),

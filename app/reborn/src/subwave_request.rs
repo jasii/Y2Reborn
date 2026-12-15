@@ -119,7 +119,21 @@ pub(crate) fn after_submit(view: RequestView, result: Result<RequestAck, Error>)
                 wait: None,
             }
         }
-        Ok(_) => refused(view, "The station gave no receipt for the request.".into()),
+        Ok(ack) if ack.success => {
+            let mut view = view;
+            view.phase = RequestPhase::Accepted;
+            view.message = ack.message.unwrap_or_default();
+            Next {
+                view,
+                follow: None,
+                wait: None,
+            }
+        }
+        Ok(ack) => refused(
+            view,
+            ack.message
+                .unwrap_or_else(|| "The station gave no receipt for the request.".into()),
+        ),
         Err(error) => refused(view, say(&error)),
     }
 }

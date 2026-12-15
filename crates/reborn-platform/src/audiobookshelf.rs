@@ -444,6 +444,8 @@ struct Inner {
     session: Mutex<Session>,
     /// Serialises token refreshes: a second caller finds the new token already in place.
     refresh_lock: Mutex<()>,
+    /// Last file whose initial range the playback decoder opened successfully.
+    seekable_file: Mutex<Option<String>>,
     /// No calls before this moment (after a `429`).
     blocked_until: Mutex<Option<Instant>>,
     curl: String,
@@ -607,14 +609,24 @@ impl Client {
     /// [`new`](Self::new) for settings with a local address and custom headers. Every address
     /// is checked here, before the network is.
     pub fn with_endpoints(endpoints: Endpoints) -> Result<Client, Error> {
-        let mut endpoints = endpoints;
+        Self::build(endpoints, |ep| Net::for_service("audiobookshelf", ep))
+    }
+
+    pub(crate) fn for_setup(endpoints: Endpoints, curl: &str) -> Result<Client, Error> {
+        Ok(Self::build(endpoints, Net::new)?.with_curl(curl))
+    }
+
+    fn build(
+        mut endpoints: Endpoints,
+        network: impl FnOnce(Endpoints) -> Net,
+    ) -> Result<Client, Error> {
         for url in endpoints.external.iter_mut() {
             *url = clean_base(url)?;
         }
         if let Some(local) = endpoints.local.as_mut() {
             local.url = clean_base(&local.url)?;
         }
-        let net = Net::for_service("audiobookshelf", endpoints);
+        let net = network(endpoints);
         if net.is_empty() {
             return Err(Error::InvalidUrl);
         }
@@ -628,6 +640,7 @@ impl Client {
                     refresh: String::new(),
                 }),
                 refresh_lock: Mutex::new(()),
+                seekable_file: Mutex::new(None),
                 blocked_until: Mutex::new(None),
                 curl: subsonic::curl(),
             }),
@@ -647,8 +660,7 @@ impl Client {
         Ok(client)
     }
 
-    /// Run curl through another program (tests).
-    #[cfg(test)]
+    /// Select the curl program for a new client.
     pub(crate) fn with_curl(mut self, program: &str) -> Client {
         // A new client is not shared yet, so this always finds the inner state.
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
@@ -681,6 +693,18 @@ impl Client {
             access: session.access.clone(),
             refresh: session.refresh.clone(),
         }
+    }
+
+    /// A worker can finish after another call has already rotated the account tokens.
+    /// Return only real changes, together with the token they replace.
+    pub fn refreshed_since(&self, mut previous: Credentials) -> Option<(String, Credentials)> {
+        let session = lock(&self.inner.session);
+        if previous.access == session.access && previous.refresh == session.refresh {
+            return None;
+        }
+        let before = std::mem::replace(&mut previous.access, session.access.clone());
+        previous.refresh.clone_from(&session.refresh);
+        Some((before, previous))
     }
 
     pub fn user_id(&self) -> String {
@@ -812,6 +836,25 @@ impl Client {
 
     /// One call, with the alternate address tried when the main one cannot be reached.
     fn attempt(&self, request: &Request, access: &str) -> Result<Reply, Error> {
+        // Retry an individual setup step, so a failed library read never
+        // repeats an already successful login. Keep range and session writes
+        // on their own retry paths. Try alternate addresses before waiting.
+        let send = || self.attempt_once(request, access);
+        if !matches!(
+            request.path.as_str(),
+            "/status" | "/login" | "/api/authorize" | "/api/me" | "/api/libraries"
+        ) {
+            return send();
+        }
+        crate::connection_retry::run(send, |result| match result {
+            Ok(reply) => crate::connection_retry::status(reply.status),
+            Err(Error::Unreachable { .. } | Error::Timeout { .. }) => true,
+            Err(Error::Curl { code, .. }) => crate::connection_retry::curl(*code),
+            _ => false,
+        })
+    }
+
+    fn attempt_once(&self, request: &Request, access: &str) -> Result<Reply, Error> {
         let bases = self.inner.net.bases();
         let mut failure: Option<Error> = None;
         for (step, base) in bases.iter().enumerate() {
@@ -1388,6 +1431,14 @@ impl Client {
         Ok(self.send(&request)?.body)
     }
 
+    pub(crate) fn mark_seekable(&self, path: &str) {
+        *lock(&self.inner.seekable_file) = Some(path.to_owned());
+    }
+
+    pub(crate) fn is_seekable(&self, path: &str) -> bool {
+        lock(&self.inner.seekable_file).as_deref() == Some(path)
+    }
+
     /// Fetch a byte range (`bytes=start-end_inclusive`). Returns `Ok(Some((bytes, total_len)))`
     /// when the server answers `206 Partial Content` with a `Content-Range` total length, or
     /// `Ok(None)` when the server does not support range requests.
@@ -1397,7 +1448,21 @@ impl Client {
         start: u64,
         end_inclusive: u64,
     ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-        let mut request = Request::new("GET", path.to_owned());
+        // Use the selected endpoint once, even for absolute same-server track URLs.
+        let url = self.absolute(path)?;
+        let relative = if path.starts_with('/') {
+            path
+        } else {
+            self.inner
+                .net
+                .all()
+                .iter()
+                .filter_map(|base| url.strip_prefix(base.as_str()))
+                .filter(|rest| rest.starts_with('/'))
+                .min_by_key(|rest| rest.len())
+                .ok_or(Error::InvalidUrl)?
+        };
+        let mut request = Request::new("GET", relative.to_owned());
         request
             .headers
             .push(("Range", format!("bytes={start}-{end_inclusive}")));
@@ -1407,16 +1472,20 @@ impl Client {
             .unwrap_or(1024 * 1024)
             .saturating_add(32 * 1024);
         let reply = self.send(&request)?;
-        if reply.status != 206 {
+        if reply.status == 200 {
             return Ok(None);
         }
-        let Some(total) = reply
-            .content_range
-            .as_deref()
-            .and_then(parse_content_range_total)
-        else {
-            return Ok(None);
-        };
+        let header = reply.content_range.as_deref().unwrap_or_default();
+        let invalid = || Error::BadResponse("Invalid audio byte range".into());
+        let total = parse_content_range_total(header).ok_or_else(invalid)?;
+        let end = end_inclusive.min(total - 1);
+        if reply.status != 206
+            || start > end
+            || !header.eq_ignore_ascii_case(&format!("bytes {start}-{end}/{total}"))
+            || reply.body.len() as u64 != end - start + 1
+        {
+            return Err(invalid());
+        }
         Ok(Some((reply.body, total)))
     }
 

@@ -52,7 +52,12 @@ fn call(curl: &str, method: &str, url: &str, token: Option<&str>) -> Result<Vec<
     if let Some(token) = token {
         headers.push(format!("X-Plex-Token: {token}"));
     }
-    let (http, body) = curl_exchange::request(
+    let exchange = if method == "GET" {
+        curl_exchange::check
+    } else {
+        curl_exchange::request
+    };
+    let (http, body) = exchange(
         curl,
         method,
         url,
@@ -289,7 +294,9 @@ pub fn credentials_for(
         token,
         machine_id: server.machine_id.clone(),
         account_token: account_token.to_owned(),
+        user_token: String::new(),
         connections: server.connections.clone(),
+        selected_servers: Vec::new(),
         server_name: server.name.clone(),
         user_uuid: user.map(|u| u.uuid.clone()).unwrap_or_default(),
         user_title: user.map(|u| u.title.clone()).unwrap_or_default(),
@@ -313,8 +320,9 @@ pub fn sign_in_as(
         .ok_or_else(|| Error::BadResponse("this user cannot use the server".into()))?;
     let mut creds = credentials_for(&server, account_token, Some(user));
     if server.access_token.is_empty() {
-        creds.token = user_token;
+        creds.token = user_token.clone();
     }
+    creds.user_token = user_token;
     Ok(creds)
 }
 
@@ -333,6 +341,7 @@ pub fn switch_user(
     let mut next = sign_in_as(curl, &account, &creds.machine_id, &user, pin)?;
     // The typed addresses and headers belong to the server, not to the user signed in on it.
     next.net = creds.net.clone();
+    next.selected_servers = creds.selected_servers.clone();
     if next.connections.is_empty() {
         next.url = trim_slash(&creds.url);
         next.alt_url = creds.alt_url.clone();
@@ -460,6 +469,7 @@ printf '\n200'"#,
         };
         let next = switch_user(&old, "k-2", Some("1234"), &curl).expect("switch");
         assert_eq!(next.token, "kid-srv");
+        assert_eq!(next.resources_token(), "kid-user");
         assert_eq!(next.account_token, "acct");
         assert_eq!(next.user_uuid, "k-2");
         assert_eq!(next.user_title, "Kid");

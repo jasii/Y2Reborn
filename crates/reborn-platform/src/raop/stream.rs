@@ -17,7 +17,7 @@ use super::airplay2::{crypto as ap2_crypto, ptp::Master};
 use super::{alac, crypto::StreamKey, rtp, rtsp, FRAMES, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -60,7 +60,7 @@ const RETAIN_FRAMES: u64 = SAMPLE_RATE as u64 / 2;
 const BURST: usize = 64;
 
 /// A resend request is served up to this many packets.
-const RESEND_LIMIT: u16 = 64;
+const RESEND_LIMIT: u16 = 128;
 
 /// The most that stays in the history at once.
 const HISTORY_LIMIT: usize = 700;
@@ -444,6 +444,14 @@ pub(super) struct Inner {
     wire: Wire,
     setup: Setup,
     lost: Mutex<Option<String>>,
+    retryable: AtomicBool,
+    send_errors: AtomicU32,
+    requested: AtomicU32,
+    resent: AtomicU32,
+    truncated: AtomicU32,
+    missing: AtomicU32,
+    control_ms: AtomicU32,
+    operation: Mutex<&'static str>,
     stopped: AtomicBool,
     timing: Mutex<Timing>,
 }
@@ -493,10 +501,13 @@ impl Inner {
     }
 
     fn send(&self, out: &Out) {
-        let _ = match out {
+        let result = match out {
             Out::Audio(packet) => self.wire.audio.send_to(packet, self.wire.audio_to),
             Out::Control(packet) => self.wire.control.send_to(packet, self.wire.control_to),
         };
+        if result.is_err() {
+            self.send_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -538,6 +549,14 @@ impl Stream {
             wire,
             setup,
             lost: Mutex::new(None),
+            retryable: AtomicBool::new(false),
+            send_errors: AtomicU32::new(0),
+            requested: AtomicU32::new(0),
+            resent: AtomicU32::new(0),
+            truncated: AtomicU32::new(0),
+            missing: AtomicU32::new(0),
+            control_ms: AtomicU32::new(0),
+            operation: Mutex::new("connect"),
             stopped: AtomicBool::new(false),
             timing: Mutex::new(Timing {
                 started: now,
@@ -589,6 +608,32 @@ impl Stream {
     /// Why the stream is gone, once it is.
     pub fn lost(&self) -> Option<String> {
         locked(&self.inner.lost).clone()
+    }
+
+    /// Network, address and timing timeouts can be transient. A deliberate close is final.
+    pub fn retryable_loss(&self) -> bool {
+        self.inner.retryable.load(Ordering::Acquire)
+    }
+
+    /// UDP send errors and packet counts for the session's diagnostic log.
+    pub fn network_counts(&self) -> (u32, u32, u32, u32) {
+        let inner = &self.inner;
+        (
+            inner.send_errors.load(Ordering::Relaxed),
+            inner.requested.load(Ordering::Relaxed),
+            inner.resent.load(Ordering::Relaxed),
+            inner.truncated.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Missing history entries and the most recent timed control exchange.
+    pub fn recovery_details(&self) -> (u32, &'static str, u32) {
+        let inner = &self.inner;
+        (
+            inner.missing.load(Ordering::Relaxed),
+            *locked(&inner.operation),
+            inner.control_ms.load(Ordering::Relaxed),
+        )
     }
 
     /// The receiver's buffer, in milliseconds.
@@ -773,6 +818,14 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
         };
         // Only a request resets the wait: a quiet turn of the loop must not.
         let idle = command.is_none() && asked.elapsed() < keepalive;
+        let started = Instant::now();
+        let operation = match &command {
+            Some(Command::Close) => "close",
+            Some(Command::Volume(_)) => "volume",
+            Some(Command::Progress(_)) => "progress",
+            Some(Command::Flush { .. }) => "flush",
+            None => "keepalive",
+        };
         let result = match command {
             Some(Command::Close) => {
                 let _ = client.call(rtsp::Request {
@@ -827,9 +880,26 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
             None => Ok(()),
         };
         if !idle {
+            *locked(&inner.operation) = operation;
+            inner.control_ms.store(
+                started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                Ordering::Relaxed,
+            );
             asked = Instant::now();
         }
         if let Err(error) = result {
+            use std::io::ErrorKind::*;
+            if matches!(
+                error.kind(),
+                TimedOut
+                    | WouldBlock
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | NetworkDown
+                    | AddrNotAvailable
+            ) {
+                inner.retryable.store(true, Ordering::Release);
+            }
             inner.lose(format!("the receiver stopped answering: {error}"));
             client.shutdown();
             return;
@@ -841,6 +911,9 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
         }
         let listening = matches!(inner.setup.clock, Clock::Ntp);
         if listening && timing_gone(&locked(&inner.timing), Instant::now()) {
+            inner.control_ms.store(0, Ordering::Relaxed);
+            *locked(&inner.operation) = "timing";
+            inner.retryable.store(true, Ordering::Release);
             inner.lose("the receiver stopped asking for the time".into());
             client.shutdown();
             return;
@@ -873,6 +946,32 @@ fn timing_gone(timing: &Timing, now: Instant) -> bool {
     }
 }
 
+// The common case is contiguous even across u16 wrap. A pause can leave holes,
+// so fall back to one bounded scan if the sequence span no longer fits.
+fn resend_packets(history: &VecDeque<Sent>, request: rtp::Resend, seq: [u8; 2]) -> Vec<Vec<u8>> {
+    let count = request.count.min(RESEND_LIMIT);
+    let Some(first) = history.front() else {
+        return Vec::new();
+    };
+    if history
+        .back()
+        .is_some_and(|last| usize::from(last.seq.wrapping_sub(first.seq)) + 1 == history.len())
+    {
+        return (0..count)
+            .filter_map(|offset| {
+                let wanted = request.first.wrapping_add(offset);
+                let sent = history.get(usize::from(wanted.wrapping_sub(first.seq)))?;
+                (sent.seq == wanted).then(|| rtp::resent(seq, &sent.packet))
+            })
+            .collect();
+    }
+    history
+        .iter()
+        .filter(|sent| sent.seq.wrapping_sub(request.first) < count)
+        .map(|sent| rtp::resent(seq, &sent.packet))
+        .collect()
+}
+
 /// The control socket's thread: resend requests are answered from the history.
 fn answer_resends(inner: &Inner) {
     let socket = &inner.wire.control;
@@ -885,19 +984,28 @@ fn answer_resends(inner: &Inner) {
         let Some(request) = rtp::parse_resend(&buffer[..length]) else {
             continue;
         };
-        // The answers are made under the lock and sent after it.
-        let answers: Vec<Vec<u8>> = {
-            let core = inner.core();
-            (0..request.count.min(RESEND_LIMIT))
-                .filter_map(|step| {
-                    let seq = request.first.wrapping_add(step);
-                    let sent = core.history.iter().find(|sent| sent.seq == seq)?;
-                    Some(rtp::resent([buffer[2], buffer[3]], &sent.packet))
-                })
-                .collect()
-        };
-        for answer in &answers {
-            let _ = socket.send_to(answer, from);
+        if from.ip() != inner.wire.control_to.ip() {
+            continue;
+        }
+        inner
+            .requested
+            .fetch_add(u32::from(request.count), Ordering::Relaxed);
+        inner.truncated.fetch_add(
+            u32::from(request.count.saturating_sub(RESEND_LIMIT)),
+            Ordering::Relaxed,
+        );
+        let answers = resend_packets(&inner.core().history, request, [buffer[2], buffer[3]]);
+        let missing = usize::from(request.count.min(RESEND_LIMIT)).saturating_sub(answers.len());
+        inner.missing.fetch_add(missing as u32, Ordering::Relaxed);
+        for (index, answer) in answers.iter().enumerate() {
+            if index > 0 && index % 16 == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if socket.send_to(answer, from).is_ok() {
+                inner.resent.fetch_add(1, Ordering::Relaxed);
+            } else {
+                inner.send_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1134,6 +1242,37 @@ mod tests {
                 .filter(|o| matches!(o, Out::Control(_)))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn resends_cross_sequence_wrap_and_skip_flushed_packets() {
+        let mut core = core_with(FRAMES * 200);
+        core.next_seq = u16::MAX - 1;
+        run(&mut core, Instant::now(), Duration::from_millis(1100));
+        let across = rtp::Resend {
+            first: u16::MAX - 2,
+            count: 5,
+        };
+        let answers = resend_packets(&core.history, across, [4, 5]);
+        assert_eq!(answers.len(), 4);
+        assert_eq!(&answers[2][4..], core.history[2].packet.as_slice());
+        core.history.remove(1);
+        let request = rtp::Resend {
+            first: u16::MAX - 1,
+            count: 4,
+        };
+        let answers = resend_packets(&core.history, request, [4, 5]);
+        assert_eq!(answers.len(), 3);
+        assert_eq!(&answers[1][4..], core.history[1].packet.as_slice());
+        assert_eq!(core.history[1].seq, 0);
+        let large = rtp::Resend {
+            count: u16::MAX,
+            ..request
+        };
+        assert_eq!(
+            resend_packets(&core.history, large, [0, 1]).len(),
+            usize::from(RESEND_LIMIT) - 1
         );
     }
 

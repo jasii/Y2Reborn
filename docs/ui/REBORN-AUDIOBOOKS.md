@@ -132,41 +132,36 @@ Not testable by injection: held seek (the button driver reports the key released
 injected press). Not done: in-file seek without a reopen (a chapter jump in a very long single
 file costs ≈2–3 s); heard by ear: speed quality, the sleep fade.
 
-## Open: very long single files (Y2Linux #84, finding F62, 2026-11-01)
+## Very long single files (Y2Linux #84, finding F62)
 
-Reported: a 3.1-GB, 118-h, 206-chapter M4B on the SD card is missing from the library (9.2.13,
-error report e7842b6a): `STSZ atom truncated`, `contradictionary STSC and STCO`,
-`error reading header`, scanner `file_failed`. The same saga as separate books works.
+A 118-hour, 206-chapter book previously exceeded the scanner's 32 MiB header
+budget. Shorter books could scan successfully yet return EOF on their first
+read when MOV's per-frame index exceeded the 128 MiB allocation ceiling.
+The old advice to split books at roughly 30 hours was a workaround.
 
-Two limits in `crates/reborn-media/native/media.c`, both counted per AAC frame (1024 samples):
+Downloaded, local and range-backed AAC books now use `crates/reborn-media/native/long_book.h`
+when the audio track has at least one million samples (AAC packets) locally
+or 65,536 packets over HTTP. For
+`.m4b`, `.m4a` and Audiobookshelf's fallback `.bin`, the reader looks for one
+non-fragmented mp4a track with a single sample description, standard stsz,
+stsc, stts and stco/co64 tables, and at most one normal-speed edit. It
+accepts up to 16,384 runs per timing or chunk table. Other layouts keep
+the ordinary MOV path and can still hit its limits. HTTP range streaming
+reads these tables through the same bounded cache as the audio. Short
+reads across cache boundaries are completed before delivering each packet.
 
-1. `local_read`: the 32 MiB read budget per open covers `avformat_open_input`. The `stsz`
-   table is 4 B/frame, so beyond ≈8.4 M frames (≈54 h at 44.1 kHz, ≈108 h at 22.05 kHz) the
-   read comes up short and FFmpeg refuses the file. Playback opens the same way, so it would
-   not play either.
-2. `av_max_alloc(128 MiB)`: FFmpeg's mov index is 24 B/frame in one allocation; beyond
-   ≈5.6 M frames (≈36 h at 44.1 kHz) the realloc fails silently. The file scans, but the first
-   read is end of file and seeking fails: **listed but silent** (nobody has reported it yet).
+The AVIO header view presents a short audio prefix to FFmpeg while keeping
+the original tags, cover and chapter tracks. The reader keeps compact timing
+and chunk runs, reads sizes in 16 KiB pages and passes the original AAC packets
+to the existing decoder. Seeking starts at the containing chunk, adds up
+sizes up to the requested packet and decodes a short lead-in for AAC overlap.
+A file with one giant chunk may still require reading many size entries.
+Neither the file nor the memory limits change. Rebuild the library once if
+an older scan cached the book as unreadable.
 
-Host repro (synthetic AAC-LC 44.1 kHz mono, `ffmpeg -stream_loop` + `-c copy`, then
-`cargo run -p reborn-media --example book_probe`): 20 h ok; 50 h scans, first read EOF, seek
-EPERM; 118 h fails with exactly the report's three messages.
-
-Raising the caps is not the fix: the 118-h index alone is ≈440 MB (+ ≈146 MB sample sizes)
-on a player with 948 MB RAM.
-
-Options (owner decision owed):
-
-- **B, small:** detect it at scan time (sample count from `stsz`/`mdhd` before the open, or an
-  open that ends with no index entries) and refuse the file with a readable reason (*too long
-  for one file — split it into parts of up to about 30 hours*). Also ends the silent case.
-- **A, larger:** an own MP4/M4B sample-table reader for AAC: sample sizes as u16 (≈2 B/frame,
-  ≈37 MB at 118 h, or chunk-level only), chunk offsets as stored, packets fed straight to the
-  AAC decoder with the `esds` config; chapters still from FFmpeg's header. Touches playback
-  and seeking.
-
-Suggested: B first, A as an audiobook feature later. The reporter was told (comment
-6563558979) to keep the separate books or split into parts of up to ≈30 h.
+The media test `long_m4b_seeks_across_four_gibibytes_and_back` uses a sparse
+chaptered fixture. Run `cargo run -p reborn-media --example book_probe -- FILE`
+to check inspection, first audio and a seek to 90% on another file.
 
 ## Series (Y2Linux #144, Y2Reborn #185, 2026-11-26)
 

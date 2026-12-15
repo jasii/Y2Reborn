@@ -15,6 +15,17 @@ use crate::{
 use reborn_core::{AbsRead, AppModel, Screen, Track};
 
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+    if let Some(rows) = ui.abs_rows(m) {
+        return list(
+            c,
+            ui,
+            m,
+            tracks,
+            rows.len(),
+            |i| Some((rows.get(i)?, rows.series_count(i))),
+            interactive,
+        );
+    }
     let page = pages::page(ui, m, tracks);
     if page.hero.is_some() || is_plain(m) {
         views_system::page(c, ui, m, tracks, interactive);
@@ -24,7 +35,15 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
         Screen::AudiobookshelfBook => book(c, ui, m, &page.rows, interactive),
         Screen::AudiobookshelfList
         | Screen::AudiobookshelfChapters
-        | Screen::AudiobookshelfSearch => list(c, ui, m, tracks, &page.rows, interactive),
+        | Screen::AudiobookshelfSearch => list(
+            c,
+            ui,
+            m,
+            tracks,
+            page.rows.len(),
+            |i| Some((page.rows.get(i)?.clone(), None)),
+            interactive,
+        ),
         _ => views_system::page(c, ui, m, tracks, interactive),
     }
 }
@@ -38,7 +57,15 @@ fn is_plain(m: &AppModel) -> bool {
 
 /// A cover from the server (`what`: `item:ID` or `author:ID`), or a tile with the name's initials
 /// until (or unless) it arrives.
-fn cover(c: &mut Canvas, ui: &Ui, what: Option<&str>, name: &str, x: f32, y: f32, size: f32) {
+pub(crate) fn cover(
+    c: &mut Canvas,
+    ui: &Ui,
+    what: Option<&str>,
+    name: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+) {
     if let Some(what) = what {
         let (key, address) = cover_address(what);
         if ui.thumb_resident(key) {
@@ -88,14 +115,25 @@ fn opens(row: &Item) -> bool {
 
 /// One row each, 38 px tile and two lines. A row marked as on the player (or the chapter being
 /// listened to) carries a check.
-fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], rows: &[Item], interactive: bool) {
+fn list(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    tracks: &[Track],
+    count: usize,
+    get: impl Fn(usize) -> Option<(Item, Option<u32>)>,
+    interactive: bool,
+) {
     let accent = ui.accent();
     components::status_bar(c, ui, m, &screen_title(m), true);
-    let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
+    let focus = m.navigation.focus.min(count.saturating_sub(1));
     let first = components::list_window(m, focus, ROWS);
-    let (from, shown) = components::scroll_rows(ui, first, ROWS, rows.len());
+    let (from, shown) = components::scroll_rows(ui, first, ROWS, count);
     let rows_start = c.draw.len();
-    for (i, row) in rows.iter().enumerate().skip(from).take(shown) {
+    for i in from..from + shown {
+        let Some((row, series_count)) = get(i) else {
+            continue;
+        };
         let y = 38. + (i as f32 - first as f32) * ROW_H;
         let selected = interactive && i == focus;
         if row.key.starts_with("abs_head:") {
@@ -106,7 +144,17 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], rows: &[Item], 
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        tile(c, ui, row, 20., y + 7.);
+        if let Some(count) = series_count {
+            let label = if count > 999 {
+                "999+".to_owned()
+            } else {
+                count.to_string()
+            };
+            c.rrect(20., y + 9., 38., 34., 10., accent);
+            c.text_mid_center(39., y + 26., &label, Face::R13, color::BG);
+        } else {
+            tile(c, ui, &row, 20., y + 7.);
+        }
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
@@ -118,7 +166,7 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], rows: &[Item], 
         if matches!(row.kind, crate::RowKind::Check(true)) {
             c.icon(Icon::Check, WIDTH - 60., y + ROW_H / 2., 16., accent);
         }
-        if opens(row) {
+        if opens(&row) {
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
         }
     }
@@ -130,8 +178,8 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], rows: &[Item], 
         row_h: ROW_H,
         first,
     });
-    if rows.len() > ROWS {
-        components::scroll_rail(c, 44., 286., first, rows.len(), ROWS, accent);
+    if count > ROWS {
+        components::scroll_rail(c, 44., 286., first, count, ROWS, accent);
     }
     if Ui::abs_lettered(m) {
         crate::views_library::letter_bubble(c, ui, m, tracks, focus);

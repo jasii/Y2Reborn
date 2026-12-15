@@ -16,6 +16,7 @@ mod background;
 mod books;
 mod buttons;
 mod cast;
+mod cast_network;
 mod cast_play;
 mod dark;
 mod diagnostics;
@@ -351,6 +352,7 @@ struct Runtime {
     wifi: Option<wifi::Wifi>,
     bluetooth: Option<bluetooth::Bluetooth>,
     wifi_state: wifi::Status,
+    cast_network: cast_network::Summary,
     bt_state: bluetooth::Status,
     bt_volume: BtVolume,
     graphics: Option<Renderer>,

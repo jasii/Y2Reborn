@@ -130,6 +130,21 @@ impl Ui {
     /// Hold Select on a movie, show or episode: its Info screen, the details asked for unless
     /// this session has them. `None`: the focused row is not one.
     pub(crate) fn open_media_info(&mut self, m: &mut AppModel, row_key: &str) -> Option<Effect> {
+        // Library pages keep a single copy of each row. Remember just the
+        // selected item for Info, resume and casting once we leave the list.
+        if Self::video_library(m) {
+            let key = m.navigation.filter.split('\u{1f}').next()?;
+            let (entries, items) = if m.screen == Screen::PlexList {
+                (&self.plex.entries, &mut self.plex.items)
+            } else {
+                (&self.jf.entries, &mut self.jf.items)
+            };
+            let Load::Ready(list) = entries.get(key)? else {
+                return None;
+            };
+            let item = list.get(m.navigation.focus)?;
+            items.insert(item.id.clone(), Load::Ready(item.clone()));
+        }
         let target = target_of(self, row_key)?;
         Self::go(m, Screen::MediaInfo, target.filter());
         let key = target.cache_key();
@@ -362,7 +377,8 @@ pub(crate) fn first_line(focus: usize, actions: usize) -> usize {
 
 fn poster(c: &mut Canvas, ui: &Ui, t: &Target) {
     let (x, y, w, h) = POSTER;
-    let (key, address) = crate::views_video_cast::poster_address(t.service, &t.id);
+    let (key, address) =
+        ui.scoped_poster(crate::views_video_cast::poster_address(t.service, &t.id));
     if ui.thumb_resident(key) {
         c.draw.push(reborn_graphics::Quad {
             tex: reborn_graphics::Tex::Thumb(key),

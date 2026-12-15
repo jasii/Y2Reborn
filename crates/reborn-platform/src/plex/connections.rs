@@ -1,5 +1,5 @@
 //! Which of a Plex server's connections to use: local first, then remote, then relay, each
-//! probed with `GET /identity` and the server token.
+//! probed with authenticated `GET /` and the server token.
 
 use super::{trim_slash, Credentials};
 use crate::curl_exchange;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 const LOCAL_TIMEOUT_SECONDS: u32 = 2;
 /// Seconds a remote or relay address has to answer.
 const REMOTE_TIMEOUT_SECONDS: u32 = 6;
-/// Largest `/identity` reply read.
+/// Largest server root reply read.
 const IDENTITY_MAX_BYTES: usize = 64 * 1024;
 
 /// One way to reach a server, as plex.tv's resources list gives it.
@@ -126,7 +126,7 @@ pub(crate) fn first_uri(connections: &[Connection]) -> String {
         .unwrap_or_default()
 }
 
-/// The first address that answers `/identity` as this server, in [`candidates`] order.
+/// The first address that answers the authenticated root as this server, in [`candidates`] order.
 /// Every address is tried at once, so a server that lists many unreachable addresses
 /// (Docker bridges, old LANs) costs one timeout, not one per address.
 /// Blocking: run it on the Plex worker, never the UI thread.
@@ -169,7 +169,7 @@ fn answers(base: &str, reach: Reach, creds: &Credentials, curl: &str) -> bool {
     .into_iter()
     .chain(creds.endpoints().header_lines())
     .collect::<Vec<_>>();
-    let url = format!("{base}/identity");
+    let url = format!("{base}/");
     let Ok((http, body)) = curl_exchange::request(
         curl,
         "GET",
@@ -184,11 +184,12 @@ fn answers(base: &str, reach: Reach, creds: &Credentials, curl: &str) -> bool {
     if !(200..300).contains(&http) {
         return false;
     }
-    creds.machine_id.is_empty() || identity_machine(&body).as_deref() == Some(&creds.machine_id)
+    identity_machine(&body)
+        .is_some_and(|id| !id.is_empty() && (creds.machine_id.is_empty() || id == creds.machine_id))
 }
 
-/// The `machineIdentifier` of an `/identity` reply.
-fn identity_machine(raw: &[u8]) -> Option<String> {
+/// The `machineIdentifier` of a server root reply.
+pub(super) fn identity_machine(raw: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Wrap {
@@ -313,7 +314,10 @@ esac"#;
     fn the_probe_sends_the_custom_headers() {
         let dir = sandbox("plex-probe-headers");
         let seen = dir.join("seen");
-        let script = format!("cat > '{}'\nprintf '{{}}\\n200'", seen.display());
+        let script = format!(
+            "cat > '{}'\nprintf '{{\"MediaContainer\":{{\"machineIdentifier\":\"abc\"}}}}\\n200'",
+            seen.display()
+        );
         let curl = fake_curl(&dir, &script);
         let mut creds = creds();
         creds.machine_id = String::new();
