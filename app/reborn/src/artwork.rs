@@ -107,12 +107,11 @@ impl Key {
 /// What supplies a picture: a track's cover or a downloaded station logo.
 pub enum Art {
     Track(Key),
-    // The benchmark build shares this file and decodes covers only.
-    #[allow(dead_code)]
+    /// A restored service track has a server ID or API path, never a local path.
+    Stream(Box<Track>),
     Logo(PathBuf),
     /// A picture cropped from its centre to `aspect` (width, height) and filling the whole
     /// square texture, so drawn into a box of that aspect it is undistorted (posters).
-    #[allow(dead_code)]
     Fill(PathBuf, (u16, u16)),
 }
 impl From<Key> for Art {
@@ -125,6 +124,7 @@ impl Art {
     fn load(&self, side: usize, cancel: &Cancel) -> Option<Vec<u8>> {
         match self {
             Self::Track(key) => key.load_cover(side, cancel),
+            Self::Stream(track) => stream_art(track, side, cancel),
             Self::Logo(path) => {
                 let _cpu_hint = reborn_platform::workload::CpuWorkloadLease::acquire_workload_hint(
                     reborn_platform::workload::Class::ArtworkDecode,
@@ -146,13 +146,14 @@ impl Art {
     fn folder_revision(&self) -> u64 {
         match self {
             Self::Track(key) => key.folder_revision(),
-            Self::Logo(_) | Self::Fill(..) => 0,
+            Self::Stream(_) | Self::Logo(_) | Self::Fill(..) => 0,
         }
     }
     /// Size and modification time of the source, part of a cache file's name.
     fn revision(&self) -> (u64, i64) {
         match self {
             Self::Track(key) => key.revision(),
+            Self::Stream(_) => (0, 0),
             // The aspect is part of a filled picture's revision, so a tile cut to another
             // shape (or an old logo tile of the same file) is never reused.
             Self::Fill(path, (aw, ah)) => {
@@ -177,6 +178,53 @@ impl Art {
     }
 }
 
+/// Follow the decoder's preference for service covers, then embedded art.
+fn stream_art(track: &Track, side: usize, cancel: &Cancel) -> Option<Vec<u8>> {
+    use reborn_platform::{audiobookshelf_stream as abs, navidrome_stream as nd};
+    let (cover, file) = if let Some(song) = nd::Song::of(track) {
+        let setup = nd::setup()?;
+        (
+            setup.cover_path(&song),
+            setup
+                .synced_file(&song)
+                .unwrap_or_else(|| setup.cache_path(&song)),
+        )
+    } else {
+        let file = abs::File::of(track)?;
+        let setup = abs::setup()?;
+        (
+            track
+                .audiobookshelf_item()
+                .and_then(|item| setup.cover_path(item)),
+            setup.cache_path(&file),
+        )
+    };
+    cached_stream_art(cover.as_deref(), &file, side, cancel)
+}
+
+fn cached_stream_art(
+    cover: Option<&Path>,
+    file: &Path,
+    side: usize,
+    cancel: &Cancel,
+) -> Option<Vec<u8>> {
+    let _cpu_hint = reborn_platform::workload::CpuWorkloadLease::acquire_workload_hint(
+        reborn_platform::workload::Class::ArtworkDecode,
+    );
+    if let Some(rgba) = cover.and_then(|path| external_artwork(path, side as u32).ok()) {
+        return Some(rgba);
+    }
+    if cancel.is_cancelled()
+        || !std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return None;
+    }
+    MediaFile::open(file, cancel.clone())
+        .ok()?
+        .artwork(side as u32)
+        .ok()
+}
+
 /// A thumbnail wanted by the UI: the opaque id the renderer uses, what
 /// supplies the picture and the directory of the on-disk cache.
 pub struct Job {
@@ -187,7 +235,6 @@ pub struct Job {
 pub struct Reply {
     pub thumb: u64,
     /// A full-resolution (`ART_SIZE`) cover for Cover Flow's centre, not a thumbnail.
-    #[allow(dead_code)]
     pub full: bool,
     /// `THUMB_SIZE` RGBA, square (the look shapes it), or `None` when the track has no cover.
     pub rgba: Option<Vec<u8>>,
@@ -199,6 +246,8 @@ struct Shared {
     queue: VecDeque<Job>,
     /// Cover Flow's centre cover at full resolution; the latest request wins.
     cover: Option<Job>,
+    /// Cover Flow can replace its own request without losing the single boot request.
+    restored: Option<Job>,
     current: Option<u64>,
     stop: bool,
     /// Replies sent and not yet taken by the player, by cover and whether it
@@ -259,8 +308,15 @@ impl Worker {
             wake.notify_one();
         }
     }
+    pub fn want_restored(&mut self, job: Job) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut shared) = lock.lock() {
+            shared.restored = Some(job);
+            wake.notify_one();
+        }
+    }
+
     /// Decode one cover at full resolution before any queued thumbnail.
-    #[allow(dead_code)]
     pub fn want_cover(&mut self, job: Job) {
         let (lock, wake) = &*self.shared;
         let Ok(mut shared) = lock.lock() else {
@@ -272,7 +328,6 @@ impl Worker {
         }
     }
     /// The next reply, if one is waiting; its cover may be asked for again.
-    #[allow(dead_code)]
     pub fn try_reply(&self) -> Option<Reply> {
         let reply = self.replies.try_recv().ok()?;
         self.taken(&reply);
@@ -297,14 +352,11 @@ impl Worker {
             }
         }
     }
-    // Used by the player; the benchmark build shares this file without them.
-    #[allow(dead_code)]
     pub fn record_failure(&mut self, thumb: u64) {
         if self.failed.len() < 4096 {
             self.failed.insert(thumb);
         }
     }
-    #[allow(dead_code)]
     pub fn forget_failures(&mut self) {
         self.failed.clear();
     }
@@ -314,6 +366,7 @@ impl Worker {
         lock.lock().is_ok_and(|mut shared| {
             shared.queue.clear();
             shared.cover = None;
+            shared.restored = None;
             shared.current.is_none()
         })
     }
@@ -459,7 +512,7 @@ fn run(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Reply>) {
                 if guard.stop {
                     return;
                 }
-                if let Some(job) = guard.cover.take() {
+                if let Some(job) = guard.restored.take().or_else(|| guard.cover.take()) {
                     guard.current = Some(job.thumb);
                     break (job, true);
                 }
@@ -829,6 +882,25 @@ mod tests {
         assert_eq!(
             key.load_cover(ART_SIZE, &Cancel::new().unwrap()).unwrap(),
             embedded
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paused_stream_prefers_the_cached_cover_and_falls_back_to_embedded_art() {
+        let root = std::env::temp_dir().join(format!("reborn-stream-art-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cover = root.join("album.cover");
+        std::fs::write(&cover, RED).unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fixtures/artwork.flac");
+        let cancel = Cancel::new().unwrap();
+        let server = cached_stream_art(Some(&cover), &file, ART_SIZE, &cancel).unwrap();
+        assert_eq!(server, external_artwork(&cover, ART_SIZE as u32).unwrap());
+        let embedded = cached_stream_art(None, &file, ART_SIZE, &cancel).unwrap();
+        assert_ne!(embedded, server);
+        assert_eq!(
+            cached_stream_art(Some(&cover), &root.join("missing"), ART_SIZE, &cancel),
+            Some(server)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
