@@ -405,30 +405,44 @@ impl AppModel {
         self.queue_queued.clear();
     }
 
-    /// The next `n` entries in play order, as the decoder pre-opens them.
-    /// With Repeat All the start follows the end, without the queued songs
-    /// that will have played by then. Nothing follows a station, and
-    /// Repeat One repeats the song playing.
+    /// The decoder, receiver and menus all follow the same play order. Books run
+    /// through their parts once, regardless of the music repeat setting.
+    fn upcoming_entries(&self) -> impl Iterator<Item = (&Track, QueueEntryId)> {
+        let repeat = if self.settings.repeat != RepeatMode::Off && self.book_part().is_some() {
+            RepeatMode::Off
+        } else {
+            self.settings.repeat
+        };
+        let start = self.queue_position.saturating_add(1);
+        let play = repeat != RepeatMode::Track && self.current().is_some_and(|t| !t.is_radio());
+        let wrap = if play && repeat == RepeatMode::All {
+            start.min(self.queue.len())
+        } else {
+            0
+        };
+        let only_queued = self.queue_queued.len() == self.queue_entry_ids.len();
+        let end = if play { self.queue.len() } else { 0 };
+        (start..end)
+            .chain((0..wrap).filter(move |&i| {
+                only_queued
+                    || self
+                        .queue_entry_ids
+                        .get(i)
+                        .is_some_and(|id| !self.is_queued(*id))
+            }))
+            .filter_map(|i| Some((&self.queue[i], *self.queue_entry_ids.get(i)?)))
+    }
+
+    /// Inspect the next song without copying its tags or allocating a decoder schedule.
+    pub fn next_entry(&self) -> Option<(&Track, QueueEntryId)> {
+        self.upcoming_entries().next()
+    }
+
     pub fn upcoming(&self, n: usize) -> (Vec<Track>, Vec<QueueEntryId>) {
-        if self.settings.repeat == RepeatMode::Track || self.current().is_some_and(Track::is_radio)
-        {
-            return (vec![], vec![]);
-        }
-        let mut indices: Vec<usize> = (self.queue_position + 1..self.queue.len())
+        self.upcoming_entries()
             .take(n)
-            .collect();
-        if self.settings.repeat == RepeatMode::All && indices.len() < n {
-            let only_queued = self.queue_entry_ids.iter().all(|id| self.is_queued(*id));
-            indices.extend(
-                (0..=self.queue_position.min(self.queue.len().saturating_sub(1)))
-                    .filter(|&i| only_queued || !self.is_queued(self.queue_entry_ids[i]))
-                    .take(n - indices.len()),
-            );
-        }
-        (
-            indices.iter().map(|&i| self.queue[i].clone()).collect(),
-            indices.iter().map(|&i| self.queue_entry_ids[i]).collect(),
-        )
+            .map(|(track, id)| (track.clone(), id))
+            .unzip()
     }
 
     /// Name the source and its own order: `natural` lists queue indices in
@@ -683,6 +697,27 @@ mod tests {
         m.set_source("Album", None);
         m
     }
+    #[test]
+    fn empty_repeat_all_and_books_have_no_phantom_next_entry() {
+        let mut m = AppModel::default();
+        m.settings.repeat = RepeatMode::All;
+        assert!(m.next_entry().is_none());
+        assert!(m.upcoming(3).0.is_empty());
+        let mut m = album(2);
+        m.settings.repeat = RepeatMode::All;
+        m.queue_position = 1;
+        assert_eq!(m.next_entry().unwrap().1, m.queue_entry_ids[0]);
+        m.book = Some(crate::books::Listening {
+            parts: m.queue.iter().map(|track| track.path.clone()).collect(),
+            ..Default::default()
+        });
+        assert!(m.next_entry().is_none());
+        m.queue_position = 0;
+        m.settings.repeat = RepeatMode::Track;
+        assert_eq!(m.next_entry().unwrap().1, m.queue_entry_ids[1]);
+        assert_eq!(m.upcoming(3).1, [m.queue_entry_ids[1]]);
+    }
+
     fn titles(m: &AppModel) -> Vec<String> {
         m.queue.iter().map(|t| t.title.clone()).collect()
     }

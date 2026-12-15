@@ -70,6 +70,11 @@ pub type OpenRange = Arc<dyn Fn(u64, u64) -> io::Result<Box<dyn Read>> + Send + 
 pub enum Source {
     /// A file of the player.
     File(PathBuf),
+    /// Keep a cache entry alive until the receiver and any in-flight GETs release it.
+    Cached {
+        path: PathBuf,
+        keep: Arc<crate::navidrome_stream::Protect>,
+    },
     /// Decoded locally on each GET. HEAD and invalid ranges never open a decoder.
     Generated { len: u64, open: OpenRange },
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
@@ -87,7 +92,9 @@ impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Source::Generated { len, .. } => f.debug_tuple("Generated").field(len).finish(),
-            Source::File(path) => f.debug_tuple("File").field(path).finish(),
+            Source::File(path) | Source::Cached { path, .. } => {
+                f.debug_tuple("File").field(path).finish()
+            }
             Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_) => {
                 f.write_str("Stream(<redacted>)")
             }
@@ -108,6 +115,18 @@ impl Served {
             source: Source::File(path),
             playable,
         }
+    }
+
+    pub fn cached(path: PathBuf, id: &str, playable: Playable) -> Option<Served> {
+        let keep = Arc::new(crate::navidrome_stream::Protect::new(id));
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            return None;
+        }
+        crate::navidrome_stream::touch(&path);
+        Some(Served {
+            source: Source::Cached { path, keep },
+            playable,
+        })
     }
 
     pub fn stream(client: Client, url: String, playable: Playable) -> Served {
@@ -147,6 +166,7 @@ impl Served {
     pub fn offset_seekable(&self) -> bool {
         match &self.source {
             Source::File(_)
+            | Source::Cached { .. }
             | Source::Generated { .. }
             | Source::AbsStream { .. }
             | Source::Station(_) => false,
@@ -157,7 +177,10 @@ impl Served {
     /// Whether the stream supports HTTP `Range` seeking by the Chromecast receiver.
     pub fn range_seekable(&self) -> bool {
         match &self.source {
-            Source::File(_) | Source::Generated { .. } | Source::AbsStream { .. } => true,
+            Source::File(_)
+            | Source::Cached { .. }
+            | Source::Generated { .. }
+            | Source::AbsStream { .. } => true,
             Source::Station(_) => false,
             Source::Stream { url, .. } => !transcoded(url),
         }
@@ -537,7 +560,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             song.playable.content_type,
             |start, count| open(start, count),
         ),
-        Source::File(path) => serve_file(stream, &request, path, song.playable.content_type),
+        Source::File(path) | Source::Cached { path, .. } => {
+            serve_file(stream, &request, path, song.playable.content_type)
+        }
         Source::Stream { client, url } => {
             if !transcoded(url) {
                 return serve_range_stream(

@@ -294,18 +294,18 @@ impl Runtime {
             return;
         }
         use reborn_platform::radio::StreamState;
-        let song = match reborn_platform::radio::live() {
-            Some((StreamState::Playing, Some(title))) => Some(title),
+        let live = reborn_platform::radio::live();
+        let song = match &live {
+            Some((StreamState::Playing, Some(title))) => Some(title.as_str()),
             _ => None,
         };
         if self.ui.radio.song.is_some() != song.is_some()
-            || song
-                .as_deref()
-                .is_some_and(|t| self.radio_live.as_deref() != Some(t))
+            || song.is_some_and(|t| self.radio_live.as_deref() != Some(t))
         {
-            self.ui.radio.set_song(song.as_deref());
+            self.ui.radio.set_song(song);
         }
-        let line = match reborn_platform::radio::live() {
+        let failed = matches!(live, Some((StreamState::Failed(_), _)));
+        let line = match live {
             Some((StreamState::Connecting, _)) => "Connecting…".to_owned(),
             Some((StreamState::Reconnecting { attempt }, _)) => {
                 format!("Reconnecting… (try {attempt})")
@@ -316,14 +316,14 @@ impl Runtime {
             None => return,
         };
         if self.radio_live.as_deref() != Some(line.as_str()) {
-            if let Some((StreamState::Failed(reason), _)) = reborn_platform::radio::live() {
+            if failed {
                 // Only the Now Playing line showed why a station failed (F19).
                 let (status, content_type) = reborn_platform::radio::last_reply().unzip();
                 self.log.emit(
                     Level::Warn,
                     "radio",
                     "station_failed",
-                    &reason,
+                    &line,
                     None,
                     json!({"http_status":status,"content_type":content_type,
                         "directory":self.radio_current.as_ref().map(|s| !s.uuid.is_empty())}),

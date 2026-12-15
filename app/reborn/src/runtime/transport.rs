@@ -215,7 +215,7 @@ impl Runtime {
             return;
         };
         let casting = self.casting();
-        if casting && self.model.current().is_some_and(Track::is_radio) {
+        if self.model.current().is_some_and(Track::is_radio) {
             return;
         }
         if !casting && (self.navidrome_seek_refused() || self.abs_seek_refused()) {

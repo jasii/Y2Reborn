@@ -43,6 +43,7 @@ struct Fake {
     /// Interrupt (set the cancel flag) when this many files have been fetched.
     interrupt_after: Arc<Mutex<Option<usize>>>,
     covers: Arc<Mutex<usize>>,
+    halfway: Option<Arc<Mutex<Receiver<Event>>>>,
 }
 
 impl Fake {
@@ -90,6 +91,18 @@ impl Remote for Fake {
         fetched.push(format!("{item}/{ino}"));
         fs::write(dest, vec![7u8; size as usize]).expect("file");
         progress(size / 2);
+        if let Some(events) = &self.halfway {
+            let values: Vec<_> = events
+                .lock()
+                .expect("lock")
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::Status(s) if s.phase == Phase::Downloading => Some(s.percent()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(values, [0, 50]);
+        }
         progress(size);
         Ok(size)
     }
@@ -118,11 +131,16 @@ struct Rig {
     fake: Fake,
     cancel: Arc<AtomicBool>,
     online: Arc<AtomicBool>,
+    outbox: Sender<Event>,
+    events: Arc<Mutex<Receiver<Event>>>,
 }
 
 impl Rig {
     fn new(name: &str) -> Rig {
+        let (outbox, events) = channel();
         Rig {
+            outbox,
+            events: Arc::new(Mutex::new(events)),
             _turn: TURN.lock().unwrap_or_else(|e| e.into_inner()),
             root: sandbox(name),
             fake: Fake::default(),
@@ -144,6 +162,7 @@ impl Rig {
             &self.manifest_file(),
             Box::new(move || online.load(Ordering::Relaxed)),
             Arc::clone(&self.cancel),
+            self.outbox.clone(),
         )
         .with_free(Box::new(|_| Some(u64::MAX)))
     }
@@ -283,9 +302,11 @@ fn a_full_card_stops_the_download_with_a_message() {
     engine.enqueue(vec![job("li_1", "Dune")]);
     assert_eq!(engine.step(), Step::Worked);
     assert!(!engine.busy());
-    let said = engine
+    let said = rig
         .events
-        .iter()
+        .lock()
+        .expect("lock")
+        .try_iter()
         .any(|e| matches!(e, Event::Notice(text) if text == STORAGE_FULL));
     assert!(said);
     assert!(rig.fake.fetched.lock().expect("lock").is_empty());
@@ -429,10 +450,14 @@ fn a_damaged_manifest_is_kept_as_bad_and_said() {
     let rig = Rig::new("damaged");
     fs::create_dir_all(rig.manifest_file().parent().expect("dir")).expect("dir");
     fs::write(rig.manifest_file(), b"{not json").expect("file");
-    let mut engine = rig.engine();
+    let engine = rig.engine();
     assert!(engine.manifest().books.is_empty());
-    assert!(engine.events.iter().any(|e| matches!(e, Event::Notice(_))));
-    engine.events.clear();
+    assert!(rig
+        .events
+        .lock()
+        .expect("lock")
+        .try_iter()
+        .any(|e| matches!(e, Event::Notice(_))));
     let bad = format!("{}.bad", rig.manifest_file().display());
     assert_eq!(fs::read(bad).expect("kept"), b"{not json");
 }
@@ -459,4 +484,15 @@ fn a_keep_next_asked_offline_waits_and_is_made_when_the_server_can_be_reached() 
     assert_eq!(engine.step(), Step::Worked);
     assert!(!engine.keep_waiting());
     assert_eq!(engine.manifest().queue.len(), 1);
+}
+
+#[test]
+fn one_file_reports_progress_before_the_fetch_returns() {
+    let mut rig = Rig::new("progress");
+    rig.fake = Fake::default().with("li_1", book("Dune", "Frank Herbert", &TWO[..1]));
+    rig.fake.halfway = Some(Arc::clone(&rig.events));
+    let mut engine = rig.engine();
+    engine.enqueue(vec![job("li_1", "Dune")]);
+    run_all(&mut engine);
+    assert_eq!(rig.fake.fetched.lock().expect("lock").len(), 1);
 }

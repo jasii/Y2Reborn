@@ -436,6 +436,7 @@ impl Runtime {
                 self.pause();
                 Ok(())
             }
+            PlaybackAction::Resume if self.casting() => self.cast_play(),
             PlaybackAction::Resume => {
                 if self.resume_in_place() {
                     Ok(())
@@ -444,6 +445,13 @@ impl Runtime {
                 }
             }
             PlaybackAction::Stop => {
+                if self.casting() {
+                    self.cast_stop();
+                    self.model.cast_target = reborn_core::CastTarget::ThisPlayer;
+                    self.cap_wired_volume();
+                    self.playback.set_volume(self.sink_volume());
+                }
+                self.seek_until = None;
                 // A start still opening its sink: without this it stays
                 // pending for good and every action answers "Audio output
                 // is still starting".
@@ -458,7 +466,11 @@ impl Runtime {
             }
             PlaybackAction::Next => self.effect(Effect::NextTrack),
             PlaybackAction::Previous => self.effect(Effect::PreviousTrack),
-            PlaybackAction::Seek(_) if self.navidrome_seek_refused() || self.abs_seek_refused() => {
+            PlaybackAction::Seek(_) if self.model.current().is_none_or(Track::is_radio) => Ok(()),
+            PlaybackAction::Seek(_)
+                if !self.casting()
+                    && (self.navidrome_seek_refused() || self.abs_seek_refused()) =>
+            {
                 Ok(())
             }
             PlaybackAction::Seek(ms) => {
@@ -469,7 +481,14 @@ impl Runtime {
                         .unwrap_or(0),
                 );
                 self.dirty.mark_both();
-                if self.model.playback == PlaybackState::Playing {
+                self.seek_until = None;
+                if self.casting() {
+                    self.cast_seek();
+                    Ok(())
+                } else if matches!(
+                    self.model.playback,
+                    PlaybackState::Playing | PlaybackState::Buffering
+                ) {
                     self.load()
                 } else {
                     self.release_hold();
@@ -478,6 +497,11 @@ impl Runtime {
             }
             PlaybackAction::Wired => self.switch(AudioOutput::Wired),
             PlaybackAction::Bluetooth(s) => self.switch(AudioOutput::Bluetooth(s)),
+            PlaybackAction::Volume(v) if self.casting() => {
+                let delta = v.min(100) as i8 - self.model.settings.volume.min(100) as i8;
+                self.cast_volume(delta);
+                Ok(())
+            }
             PlaybackAction::Volume(v) => {
                 // No one to ask here: never above the agreed wired level.
                 let limit = if self.wired_sink() {

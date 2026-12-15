@@ -124,7 +124,14 @@ pub(crate) fn file_stem(id: &str) -> String {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if plain {
+    // Hex doubles the length. Leave room for a cover hash, extension and .part
+    // under the filesystem's 255-byte component limit, including long book URLs.
+    if id.len() > 100 {
+        format!(
+            "long_{}",
+            crate::lastfm::hex(&crate::lastfm::md5(id.as_bytes()))
+        )
+    } else if plain {
         id.to_owned()
     } else {
         let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();

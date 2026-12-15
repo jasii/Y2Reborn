@@ -104,11 +104,16 @@ struct Rig {
     fake: Fake,
     cancel: Arc<AtomicBool>,
     online: Arc<AtomicBool>,
+    outbox: Sender<Event>,
+    events: Receiver<Event>,
 }
 
 impl Rig {
     fn new(name: &str) -> Rig {
+        let (outbox, events) = channel();
         Rig {
+            outbox,
+            events,
             _turn: TURN.lock().unwrap_or_else(|e| e.into_inner()),
             root: sandbox(name),
             fake: Fake::default(),
@@ -127,6 +132,7 @@ impl Rig {
             &self.root.join("state/navidrome-sync.json"),
             Box::new(move || online.load(Ordering::Relaxed)),
             Arc::clone(&self.cancel),
+            self.outbox.clone(),
         )
         .with_free(Box::new(|_| Some(10_000_000_000)))
     }
@@ -156,10 +162,9 @@ fn run_all(engine: &mut Engine) {
     }
 }
 
-fn changed(engine: &mut Engine) -> usize {
-    engine
-        .events
-        .drain(..)
+fn changed(rig: &Rig) -> usize {
+    rig.events
+        .try_iter()
         .filter(|e| matches!(e, Event::Changed))
         .count()
 }
@@ -362,8 +367,8 @@ fn a_full_storage_stops_the_sync_with_a_message() {
         !folder.join("02 Outro.flac").exists(),
         "stopped before the second"
     );
-    let notices: Vec<String> = engine
-        .events
+    let events: Vec<_> = rig.events.try_iter().collect();
+    let notices: Vec<String> = events
         .iter()
         .filter_map(|e| match e {
             Event::Notice(text) => Some(text.clone()),
@@ -374,7 +379,7 @@ fn a_full_storage_stops_the_sync_with_a_message() {
     assert!(engine.manifest().queue.is_empty(), "the rest is dropped");
     assert!(!engine.busy());
     assert_eq!(STORAGE_FULL, "Storage is full. Sync stopped");
-    let last = engine.events.iter().rev().find_map(|e| match e {
+    let last = events.iter().rev().find_map(|e| match e {
         Event::Status(status) => Some(status.clone()),
         _ => None,
     });
@@ -439,7 +444,8 @@ fn a_job_waits_for_wi_fi_and_goes_on_when_it_is_back() {
     engine.enqueue(vec![target]);
     assert_eq!(engine.step(), Step::Waiting);
     assert!(engine.busy(), "Wi-Fi stays wanted");
-    let line = engine.events.iter().rev().find_map(|e| match e {
+    let events: Vec<_> = rig.events.try_iter().collect();
+    let line = events.iter().rev().find_map(|e| match e {
         Event::Status(status) => status.line(),
         _ => None,
     });
@@ -545,13 +551,13 @@ fn the_library_is_told_to_rescan_after_a_job_and_after_a_removal() {
     let mut engine = rig.engine();
     engine.enqueue(vec![target.clone()]);
     run_all(&mut engine);
-    assert_eq!(changed(&mut engine), 1, "once, when the job ended");
+    assert_eq!(changed(&rig), 1, "once, when the job ended");
     // Nothing new to copy: nothing to look at again.
     engine.enqueue(vec![target]);
     run_all(&mut engine);
-    assert_eq!(changed(&mut engine), 0);
+    assert_eq!(changed(&rig), 0);
     engine.remove("album:al1");
-    assert_eq!(changed(&mut engine), 1);
+    assert_eq!(changed(&rig), 1);
 }
 
 #[test]
