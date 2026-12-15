@@ -170,6 +170,7 @@ impl Session {
                 self.queue_edit = None;
                 self.pending_next = None;
                 self.want_seek = None;
+                self.pending_seek = None;
                 self.want_playing = None;
                 self.media_status(status, 0, &mut events)?;
                 return Ok(events);

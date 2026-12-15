@@ -678,6 +678,22 @@ impl Runtime {
             CastEvent::Status(status) => self.cast_status(status),
             CastEvent::Advanced { entry } => self.cast_advanced(entry),
             CastEvent::Ended { entry } => self.cast_ended(entry),
+            CastEvent::SeekFailed { entry, position_ms } => {
+                if let Some(remote) = self.remote.as_mut().filter(|r| r.current == Some(entry)) {
+                    remote.loaded = false;
+                    remote.seen = None;
+                    remote.next = None;
+                    if self.seek_until.is_none() {
+                        self.model.position_ms = position_ms;
+                    }
+                    self.seek_until = None;
+                    self.model.playback = PlaybackState::Paused;
+                    self.paused_at = Some(Instant::now());
+                    self.checkpoint();
+                    self.ui.flash("Seek failed. Press Play to retry.");
+                    self.dirty.mark_both();
+                }
+            }
             CastEvent::Failed { entry, message } => self.cast_failed(entry, &message),
             CastEvent::Volume(level) => self.cast_receiver_volume(level),
             CastEvent::Reconnecting => {

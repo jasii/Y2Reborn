@@ -380,7 +380,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             if urls.iter().any(|u| u.contains("mute")) {
                 return true;
             }
-            if urls.iter().any(|u| u.contains("bad")) {
+            if urls
+                .iter()
+                .any(|u| u.contains("bad") || (state.media_id > 0 && u.contains("fail-reload")))
+            {
                 let failed = json!({"type": "LOAD_FAILED", "requestId": request});
                 return reply(stream, "web-1", ns, failed);
             }
@@ -391,7 +394,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 state.next_id += 1;
             }
             state.at = 0;
-            state.playing = true;
+            state.playing = body["autoplay"]
+                .as_bool()
+                .or_else(|| body["items"][0]["autoplay"].as_bool())
+                .unwrap_or(true);
             state.finished = false;
             state.position = body
                 .get("items")
@@ -408,7 +414,7 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                     stream,
                     "web-1",
                     ns,
-                    media_status(state, "PLAYING", true, request),
+                    media_status(state, state_name(state), true, request),
                 )
         }
         (msg::NS_MEDIA, "QUEUE_INSERT") => {
@@ -452,6 +458,24 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             )
         }
         (msg::NS_MEDIA, "SEEK") => {
+            let url = &state.queue[state.at].1;
+            if url.contains("reject-seek") {
+                let error = json!({"type":"INVALID_PLAYER_STATE", "requestId":request});
+                return reply(stream, "web-1", ns, error);
+            }
+            if url.contains("fail-seek") {
+                let mut buffering = media_status(state, "BUFFERING", false, request);
+                buffering["status"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("currentTime");
+                let mut idle = media_status(state, "IDLE", false, 0);
+                idle["status"][0]["idleReason"] = json!("ERROR");
+                return reply(stream, "web-1", ns, buffering) && reply(stream, "web-1", ns, idle);
+            }
+            if url.contains("hold-seek") {
+                return true;
+            }
             state.position = time(body);
             reply(
                 stream,
@@ -670,7 +694,8 @@ fn handoff_keeps_one_connection_across_songs_a_book_and_two_plex_videos() {
     }
     assert_eq!(h.fake.got("CONNECT").len(), 2); // receiver and app
     assert_eq!(h.fake.got("LAUNCH").len(), 1);
-    assert_eq!(h.fake.got("QUEUE_LOAD").len(), changes.len());
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 3);
+    assert_eq!(h.fake.got("LOAD").len(), 2);
     assert!(h.fake.got("STOP").is_empty());
     assert!(h.fake.got("CLOSE").is_empty());
     h.fake.act(Act::Interrupt);
@@ -1046,6 +1071,187 @@ fn a_status_of_the_old_media_does_not_answer_a_load_in_flight() {
     assert!(quiet, "the old media's status was taken for the answer");
     let event = h.until(|e| matches!(e, Event::Failed { .. }));
     assert!(matches!(event, Event::Failed { entry: 3, .. }), "{event:?}");
+}
+
+#[test]
+fn audio_seek_recovery_keeps_the_queue_and_the_pause_state() {
+    for (mime, mode) in [
+        ("audio/mp4", "fail-seek"),
+        ("audio/mpeg", "reject-seek"),
+        ("audio/wav", "fail-seek"),
+    ] {
+        let h = Harness::start(Timing::default());
+        let mut current = item(1, mode);
+        current.media.content_type = mime.into();
+        h.send(load(current, Some(item(2, "next")), 0));
+        h.until(is_playing(1));
+        h.send(Request::Pause);
+        h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+        h.send(Request::Seek(32_500));
+        h.until(|e| {
+            matches!(e, Event::Status(s)
+            if s.entry == 1 && s.state == PlayerState::Paused && s.position_ms == 32_500)
+        });
+        let loads = h.fake.got("QUEUE_LOAD");
+        assert_eq!(loads.len(), 2);
+        assert_eq!(items_of(&loads[0].body), items_of(&loads[1].body));
+        h.send(Request::Play);
+        h.until(is_playing(1));
+        h.fake.act(Act::Advance);
+        h.until(is_playing(2));
+        assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    }
+}
+
+#[test]
+fn a_failed_audio_seek_reload_keeps_the_requested_book_position_for_play() {
+    for mode in [Seek::Receiver, Seek::Offset] {
+        let h = Harness::start(Timing::default());
+        let mut book = item(1, "fail-seek-fail-reload");
+        book.media.content_type = "audio/mp4".into();
+        book.media.duration_ms = 144_000_000;
+        h.send(load(book, Some(item(2, "next")), 0));
+        h.until(is_playing(1));
+        h.send(Request::SeekMode { entry: 1, mode });
+        h.send(Request::Seek(112_345_678));
+        h.until(|e| {
+            assert!(!matches!(
+                e,
+                Event::Failed { .. } | Event::Advanced { .. } | Event::Ended { .. }
+            ));
+            matches!(
+                e,
+                Event::SeekFailed {
+                    entry: 1,
+                    position_ms: 112_345_678
+                }
+            )
+        });
+        assert_eq!(h.fake.got("QUEUE_LOAD").len(), 2);
+        h.send(load(item(1, "retry"), Some(item(2, "next")), 10_000));
+        h.until(is_playing(1));
+        assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    }
+}
+
+fn plex_movie(mode: &str) -> Item {
+    let mut movie = item(1, "movie");
+    movie.media.content_type = "application/x-mpegURL".into();
+    movie.media.url = format!("http://plex/video/:/transcode/universal/start.m3u8?session={mode}");
+    movie
+}
+
+#[test]
+fn plex_skip_forward_back_and_chapter_seek_keep_the_session() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("normal"), None, 60_000));
+    h.until(is_playing(1));
+    h.send(Request::SkipSeconds(30));
+    h.until(|e| matches!(e, Event::Status(s) if (90_000..92_000).contains(&s.position_ms)));
+    h.send(Request::SkipSeconds(-15));
+    h.until(|e| matches!(e, Event::Status(s) if (75_000..77_000).contains(&s.position_ms)));
+    h.send(Request::Seek(12_000));
+    h.until(|e| matches!(e, Event::Status(s) if s.position_ms == 12_000));
+    h.send(Request::SkipSeconds(-15));
+    h.until(|e| matches!(e, Event::Status(s) if s.position_ms == 0));
+    h.send(Request::Seek(170_000));
+    h.until(|e| matches!(e, Event::Status(s) if s.position_ms == 170_000));
+    h.send(Request::SkipSeconds(30));
+    h.until(|e| matches!(e, Event::Status(s) if s.position_ms == 179_000));
+    assert_eq!(h.fake.got("LOAD").len(), 1);
+    assert_eq!(h.fake.got("SEEK").len(), 6);
+    assert!(h.fake.got("STOP").is_empty());
+}
+
+#[test]
+fn a_failed_plex_seek_reloads_once_on_the_same_receiver_and_preserves_pause() {
+    for mode in ["reject-seek", "fail-seek"] {
+        let h = Harness::start(Timing::default());
+        h.send(load(plex_movie(mode), None, 60_000));
+        h.until(is_playing(1));
+        h.send(Request::Pause);
+        h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+        h.send(Request::SkipSeconds(30));
+        h.until(|e| {
+            assert!(!matches!(e, Event::Lost(_) | Event::Ended { .. } | Event::Failed { .. }));
+            matches!(e, Event::Status(s) if s.state == PlayerState::Paused && s.position_ms == 90_000)
+        });
+        let loads = h.fake.got("LOAD");
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[1].body["media"], loads[0].body["media"]);
+        assert_eq!(loads[1].body["autoplay"], false);
+        assert_eq!(h.fake.got("LAUNCH").len(), 1);
+        assert!(h.fake.got("STOP").is_empty());
+        h.send(Request::Play);
+        h.until(is_playing(1));
+        assert_eq!(h.fake.got("PLAY")[0].body["mediaSessionId"], 2);
+    }
+}
+
+#[test]
+fn a_playing_plex_movie_continues_after_a_seek_error() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("fail-seek"), None, 60_000));
+    h.until(is_playing(1));
+    h.send(Request::SkipSeconds(30));
+    h.until(|event| {
+        assert!(!matches!(
+            event,
+            Event::Failed { .. } | Event::Lost(_) | Event::Ended { .. }
+        ));
+        matches!(event, Event::Status(s)
+            if s.state == PlayerState::Playing && (90_000..92_000).contains(&s.position_ms))
+    });
+    assert_eq!(h.fake.got("LOAD").len(), 2);
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    h.send(Request::Pause);
+    h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+    assert_eq!(h.fake.got("PAUSE")[0].body["mediaSessionId"], 2);
+}
+
+#[test]
+fn a_failed_seek_reload_reports_failure_once_and_allows_another_movie() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("fail-seek-fail-reload"), None, 60_000));
+    h.until(is_playing(1));
+    h.send(Request::SkipSeconds(30));
+    h.until(|e| matches!(e, Event::Failed { entry: 1, .. }));
+    h.send(load(plex_movie("replacement"), None, 0));
+    h.until(|event| {
+        assert!(!matches!(
+            event,
+            Event::Failed { .. } | Event::Lost(_) | Event::Ended { .. }
+        ));
+        is_playing(1)(event)
+    });
+    assert_eq!(h.fake.got("LOAD").len(), 3);
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+}
+
+#[test]
+fn rapid_plex_skips_combine_while_the_first_seek_is_pending() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("hold-seek"), None, 10_000));
+    h.until(is_playing(1));
+    h.send(Request::Pause);
+    h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+    h.send(Request::SkipSeconds(30));
+    h.send(Request::SkipSeconds(30));
+    h.send(Request::SkipSeconds(30));
+    // The volume reply proves the worker has consumed all three button presses.
+    h.send(Request::Volume(0.43));
+    h.until(|e| matches!(e, Event::Volume(v) if (*v - 0.43).abs() < 0.001));
+    let first = h.fake.wait_for("SEEK", 1);
+    let status = json!({"type":"MEDIA_STATUS", "requestId":first[0].body["requestId"],
+        "status":[{"mediaSessionId":1, "playerState":"PAUSED", "currentTime":40.0}]});
+    h.fake.act(Act::Raw(CastMessage::text(
+        "web-1",
+        msg::SENDER,
+        msg::NS_MEDIA,
+        status.to_string(),
+    )));
+    let seeks = h.fake.wait_for("SEEK", 2);
+    assert_eq!(seeks[1].body["currentTime"], 100.0);
 }
 
 #[test]

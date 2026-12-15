@@ -945,10 +945,7 @@ impl Runtime {
                     .send(Request::Seek(ticks / TICKS_PER_MS));
             }
             TransportCommand::SkipSeconds(delta) => {
-                let next = (i64::try_from(self.video_cast.position_ms).unwrap_or(0)
-                    + i64::from(*delta) * 1000)
-                    .max(0) as u64;
-                let _ = self.video_cast.requests.send(Request::Seek(next));
+                let _ = self.video_cast.requests.send(Request::SkipSeconds(*delta));
             }
             TransportCommand::SetVolume(vol) => {
                 let _ = self
@@ -1164,7 +1161,7 @@ impl Runtime {
                     self.ui.flash(format!("Cast failed: {message}"));
                     changed = true;
                 }
-                Event::Advanced { .. } => {}
+                Event::Advanced { .. } | Event::SeekFailed { .. } => {}
             }
         }
         while let Ok(ap_reply) = self.video_cast.ap_replies.try_recv() {

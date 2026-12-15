@@ -34,6 +34,16 @@ pub struct Media {
 }
 
 impl Media {
+    pub(super) fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+            || self
+                .content_type
+                .eq_ignore_ascii_case("application/x-mpegurl")
+            || self
+                .content_type
+                .eq_ignore_ascii_case("application/vnd.apple.mpegurl")
+    }
+
     /// The `media` object of LOAD and of a queue item: `GenericMediaMetadata` (type 0) for video,
     /// `MusicTrackMediaMetadata` (type 3) for audio, `PhotoMediaMetadata` (type 4) for a picture.
     pub fn json(&self) -> Value {
@@ -50,11 +60,7 @@ impl Media {
                 },
             });
         }
-        let is_video = self.content_type.starts_with("video/")
-            || self
-                .content_type
-                .eq_ignore_ascii_case("application/x-mpegurl");
-        let mut metadata = if is_video {
+        let mut metadata = if self.is_video() {
             json!({
                 "metadataType": 0,
                 "title": self.title,
