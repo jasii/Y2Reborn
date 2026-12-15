@@ -67,7 +67,7 @@ pub struct WifiNetwork {
     pub needs_password: bool,
 }
 
-/// The owner's last join and how it ended (`checking`, `joined`, `wrong_password`,
+/// The owner's last join and how it ended (`checking`, `joined`, `joined_unsaved`, `wrong_password`,
 /// `not_found`, `failed`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WifiJoinState {

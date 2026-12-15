@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod persistence;
 use reborn_core::{
     atomic_write,
     platform::{NetworkSecurity, UnsupportedSecurity},
@@ -109,6 +110,7 @@ pub struct Join {
 pub enum JoinOutcome {
     Checking,
     Joined,
+    JoinedUnsaved,
     WrongPassword,
     NotFound,
     Failed,
@@ -765,8 +767,10 @@ impl PendingJoin {
                     }
                 }
             }
+            let preferred = persistence::prefer(&c, self.id);
             c.request("ENABLE_NETWORK all")?;
-            c.request("SAVE_CONFIG")?;
+            persistence::save(paths, &c)?;
+            preferred?;
         } else {
             if self.added {
                 c.request(&format!("REMOVE_NETWORK {}", self.id))?;
@@ -1090,6 +1094,10 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
     let mut inventory_refresh = refresh;
     let mut publish = true;
     let mut join: Option<PendingJoin> = None;
+    let mut recover = persistence::prepare(&paths).unwrap_or_else(|_| {
+        operation_error = Some("Could not prepare Wi-Fi settings".into());
+        false
+    });
     let mut attempts = 0u64;
     loop {
         let wait = if scan.is_some() || join.is_some() || publish {
@@ -1116,6 +1124,12 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             if let Some(pending) = join.take() {
                 let _ = pending.finish(&paths, JoinOutcome::Failed);
                 current.join = None;
+            }
+        }
+        if recover && paths.power() == Some(true) && paths.interface().is_some() {
+            recover = false;
+            if let Err(e) = persistence::recover(&paths) {
+                operation_error = Some(e);
             }
         }
         let result = match command {
@@ -1199,7 +1213,7 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             }
             Command::Forget(id) => Control::at(&paths).and_then(|c| {
                 c.request(&format!("REMOVE_NETWORK {id}"))?;
-                c.request("SAVE_CONFIG").map(|_| ())
+                persistence::save(&paths, &c)
             }),
         };
         if let Err(e) = result {
@@ -1278,6 +1292,12 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
         if let Some(pending) = join.as_mut() {
             if let Some(outcome) = pending.step(&paths, Instant::now()) {
                 let finished = pending.finish(&paths, outcome);
+                let outcome = if outcome == JoinOutcome::Joined && finished.is_err() {
+                    operation_error = Some("Wi-Fi settings could not be saved".into());
+                    JoinOutcome::JoinedUnsaved
+                } else {
+                    outcome
+                };
                 log.emit(
                     if outcome == JoinOutcome::Joined {
                         Level::Info
@@ -1645,7 +1665,10 @@ mod tests {
             let listed = saved.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let ending = stop.clone();
+            let config = root.join("wpa_supplicant.conf");
             let worker = thread::spawn(move || {
+                let mut writable = false;
+                let mut priorities = std::collections::HashMap::<String, i32>::new();
                 while !ending.load(Ordering::Relaxed) {
                     for socket in [&global, &iface] {
                         let mut buf = [0; 4096];
@@ -1683,6 +1706,46 @@ mod tests {
                                 listed.lock().unwrap()
                             ),
                             "ADD_NETWORK" => "3\n",
+                            "SET update_config 1" => {
+                                writable = true;
+                                "OK\n"
+                            }
+                            "SAVE_CONFIG" if writable => {
+                                let mut data = String::from("update_config=1\n");
+                                for row in listed.lock().unwrap().lines() {
+                                    let mut fields = row.split('\t');
+                                    let id = fields.next().unwrap();
+                                    let ssid = fields.next().unwrap();
+                                    let priority = priorities.get(id).copied().unwrap_or_default();
+                                    data.push_str(&format!("network={{\nssid=\"{ssid}\"\n"));
+                                    data.push_str(&format!("priority={priority}\n"));
+                                    data.push_str("psk=\"test-only\"\n}\n");
+                                }
+                                if config.with_extension("truncate").exists() {
+                                    data.clear();
+                                }
+                                fs::write(&config, data).unwrap();
+                                "OK\n"
+                            }
+                            c if c.starts_with("GET_NETWORK ") && c.ends_with(" priority") => {
+                                let id = c.split(' ').nth(1).unwrap();
+                                &priorities.get(id).copied().unwrap_or_default().to_string()
+                            }
+                            c if c.starts_with("SET_NETWORK ") && c.contains(" priority ") => {
+                                let fields: Vec<_> = c.split(' ').collect();
+                                priorities.insert(fields[1].into(), fields[3].parse().unwrap());
+                                "OK\n"
+                            }
+                            c if c.starts_with("REMOVE_NETWORK ") => {
+                                let id = c.split(' ').nth(1).unwrap();
+                                let mut rows = listed.lock().unwrap();
+                                *rows = rows
+                                    .lines()
+                                    .filter(|r| r.split('\t').next() != Some(id))
+                                    .map(|r| format!("{r}\n"))
+                                    .collect();
+                                "OK\n"
+                            }
                             c if c.starts_with("GET_NETWORK ") && c.ends_with(" ssid") => {
                                 let id = c.split(' ').nth(1).unwrap_or("");
                                 &listed
@@ -1693,15 +1756,9 @@ mod tests {
                                     .and_then(|l| l.split('\t').nth(1))
                                     .map_or("FAIL\n".to_owned(), |name| format!("\"{name}\"\n"))
                             }
-                            c if [
-                                "SET_NETWORK ",
-                                "SELECT_NETWORK ",
-                                "REMOVE_NETWORK ",
-                                "ENABLE_NETWORK ",
-                            ]
-                            .iter()
-                            .any(|p| c.starts_with(p))
-                                || c == "SAVE_CONFIG" =>
+                            c if ["SET_NETWORK ", "SELECT_NETWORK ", "ENABLE_NETWORK "]
+                                .iter()
+                                .any(|p| c.starts_with(p)) =>
                             {
                                 "OK\n"
                             }
@@ -1776,6 +1833,66 @@ mod tests {
         PendingJoin::start(&fake.paths, 2, "Home", Some("password1"), None, false).unwrap();
         assert!(!probes(&fake), "a visible network is not probed");
     }
+    #[test]
+    fn empty_config_recovers_and_switching_keeps_both_profiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Supplicant::new(HEADER.into());
+        fake.paths.radio(true, false).unwrap();
+        let path = fake.root.join("wpa_supplicant.conf");
+        fs::write(&path, "").unwrap();
+        assert!(persistence::prepare(&fake.paths).unwrap());
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("update_config=1"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        *fake.saved.lock().unwrap() = "0\tHome\tany\t\n1\tCafe\tany\t\n".into();
+        persistence::recover(&fake.paths).unwrap();
+        for (id, name) in [(1, "Cafe"), (0, "Home")] {
+            let join = PendingJoin::start(&fake.paths, 1, name, None, Some(id), false).unwrap();
+            join.finish(&fake.paths, JoinOutcome::Joined).unwrap();
+        }
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(data.contains("ssid=\"Home\"\npriority=2"));
+        assert!(data.contains("ssid=\"Cafe\"\npriority=1"));
+        assert!(!persistence::prepare(&fake.paths).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        let requests = fake.requests.lock().unwrap();
+        assert!(!requests
+            .iter()
+            .any(|r| r.contains(" psk ") || r == "ADD_NETWORK"));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "ENABLE_NETWORK all")
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_truncated_save_restores_the_previous_file_and_reports_failure() {
+        let fake = Supplicant::new(HEADER.into());
+        fake.paths.radio(true, false).unwrap();
+        let path = fake.root.join("wpa_supplicant.conf");
+        let original = "update_config=1\nnetwork={\nssid=\"Home\"\ndisabled=1\n}\n";
+        fs::write(&path, original).unwrap();
+        *fake.saved.lock().unwrap() = "0\tHome\tany\t[DISABLED]\n".into();
+        assert!(persistence::prepare(&fake.paths).unwrap());
+        fs::write(path.with_extension("truncate"), "").unwrap();
+        assert!(persistence::recover(&fake.paths).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_file(path.with_extension("truncate")).unwrap();
+        persistence::recover(&fake.paths).unwrap();
+        assert!(!persistence::prepare(&fake.paths).unwrap());
+        let c = Control::at(&fake.paths).unwrap();
+        c.request("REMOVE_NETWORK 0").unwrap();
+        persistence::save(&fake.paths, &c).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "update_config=1\n");
+    }
+
     #[test]
     fn a_join_is_saved_only_when_it_connects() {
         // Y2Reborn #20: one wrong letter, 15 tries; each try was saved at once,
