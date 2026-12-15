@@ -2765,6 +2765,99 @@ mod metadata_tests {
         );
         assert_eq!(DspConfig::default().tempo(), 1.0);
     }
+    // Turn the chapter fixture into a sparse 118-hour book. Only the two
+    // playable regions exist. Reading through the gap, truncating co64 to
+    // 32 bits or building MOV's full sample index all break this test.
+    #[test]
+    fn long_m4b_seeks_across_four_gibibytes_and_back() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut src = std::fs::read(path("book-chapters.m4b")).unwrap();
+        let atom = |tag: &[u8]| src.windows(4).position(|s| s == tag).unwrap();
+        let (mdat, moov, ts, sc, sz, co) = (
+            atom(b"mdat"),
+            atom(b"moov"),
+            atom(b"stts"),
+            atom(b"stsc"),
+            atom(b"stsz"),
+            atom(b"stco"),
+        );
+        let parents = [
+            moov,
+            atom(b"trak"),
+            atom(b"mdia"),
+            atom(b"minf"),
+            atom(b"stbl"),
+        ];
+        let number = |p| u32::from_be_bytes(src[p..p + 4].try_into().unwrap());
+        let frames = number(sz + 12);
+        let first = number(co + 12);
+        let rate = number(atom(b"mdhd") + 16);
+        let delay = number(atom(b"elst") + 16);
+        let gap = 9_200_000u32;
+        let offset = (1u64 << 32) + 8192;
+        let extra = 12 + 4 * gap + 12;
+        let updates = parents.map(|p| (p - 4, number(p - 4) + extra));
+        for (p, value) in updates.into_iter().chain([
+            (ts + 12, gap + frames - 1),
+            (sc - 4, 40),
+            (sc + 8, 2),
+            (sc + 16, gap),
+            (sz - 4, number(sz - 4) + gap * 4),
+            (sz + 12, gap + frames),
+        ]) {
+            src[p..p + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let dest = std::env::temp_dir().join(format!("long-book-{}.m4b", std::process::id()));
+        let mut file = std::fs::File::create(&dest).unwrap();
+        file.write_all(&src[..moov - 4]).unwrap();
+        file.write_all(b"\0\0\0\x01free").unwrap();
+        file.write_all(&(offset - (moov - 4) as u64).to_be_bytes())
+            .unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&src[mdat - 4..sz - 4]).unwrap();
+        for word in [2, frames, 1] {
+            file.write_all(&word.to_be_bytes()).unwrap();
+        }
+        file.write_all(&src[sz - 4..co - 4]).unwrap();
+        file.seek(SeekFrom::Current(i64::from(gap - frames) * 4))
+            .unwrap();
+        file.write_all(&src[sz + 16..co - 4]).unwrap();
+        file.write_all(b"\0\0\0 co64\0\0\0\0\0\0\0\x02").unwrap();
+        file.write_all(&u64::from(first).to_be_bytes()).unwrap();
+        file.write_all(&(offset + u64::from(first) - (mdat - 4) as u64).to_be_bytes())
+            .unwrap();
+        file.write_all(&src[co + 16..]).unwrap();
+        drop(file);
+
+        let mut scan = MediaFile::open(&dest, Cancel::new().unwrap()).unwrap();
+        assert_eq!(scan.chapters().unwrap().len(), 3);
+        let late = (u64::from(gap) * 1024 - u64::from(delay)) * 1000 / u64::from(rate);
+        assert!(late > 118 * 3600 * 1000);
+        assert!(scan.metadata.duration_ms > late + 5000);
+        let mut decoder = Decoder::open(&dest, rate, Cancel::new().unwrap()).unwrap();
+        let mut streamed = Decoder::open_seekable(
+            "book.m4b",
+            std::fs::File::open(&dest).unwrap(),
+            OutputSpec {
+                rate,
+                format: PcmFormat::S32LE,
+            },
+            DspConfig::with_volume(100),
+            Cancel::new().unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(dest).unwrap();
+        for target in [0, late + 2000, 1000] {
+            streamed.seek(target).unwrap();
+            let remote = streamed.read().unwrap().unwrap();
+            assert!(remote.position_ms.abs_diff(target) < 50);
+            assert!(remote.data.iter().any(|&byte| byte != 0));
+            decoder.seek(target).unwrap();
+            let pcm = decoder.read().unwrap().unwrap();
+            assert!(pcm.position_ms.abs_diff(target) < 50);
+            assert!(pcm.data.iter().any(|&byte| byte != 0));
+        }
+    }
     #[test]
     fn audiobook_chapters_are_read_from_m4b_and_mp3() {
         for name in [
