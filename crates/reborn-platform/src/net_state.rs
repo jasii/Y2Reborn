@@ -138,8 +138,9 @@ pub struct ProbeOutcome {
 pub fn probe_endpoints(curl: &str, name: &str, ep: &Endpoints, ssid: Option<&str>) -> ProbeOutcome {
     let headers = ep.header_lines();
     let mut tried = Vec::new();
-    for url in ep.ordered(ssid) {
-        match probe_one(curl, name, &url, &headers) {
+    let mut urls = ep.ordered(ssid).into_iter().peekable();
+    while let Some(url) = urls.next() {
+        match probe_one(curl, name, &url, &headers, urls.peek().is_none()) {
             Ok(version) => {
                 let kind = ep.kind(&url);
                 tried.push(serde_json::json!({ "url": url, "ok": true }));
@@ -202,12 +203,23 @@ fn why_not(error: &Error) -> &'static str {
 }
 
 /// Ask one address who it is. The reason it failed never carries an address or a header.
-fn probe_one(curl: &str, name: &str, base: &str, headers: &[String]) -> Result<String, String> {
+fn probe_one(
+    curl: &str,
+    name: &str,
+    base: &str,
+    headers: &[String],
+    retry: bool,
+) -> Result<String, String> {
     let (path, version) = probe_request(name);
     let mut all = vec!["Accept: application/json".to_owned()];
     all.extend(headers.iter().cloned());
     let url = format!("{base}{path}");
-    let (status, body) = curl_exchange::request(
+    let exchange = if retry {
+        curl_exchange::check
+    } else {
+        curl_exchange::request
+    };
+    let (status, body) = exchange(
         curl,
         "GET",
         &url,

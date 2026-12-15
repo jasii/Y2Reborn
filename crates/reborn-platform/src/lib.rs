@@ -17,6 +17,7 @@ pub mod cast_http;
 pub mod chromecast;
 pub mod client;
 pub mod codecs;
+mod connection_retry;
 pub mod contract;
 mod curl_exchange;
 pub mod endpoints;
