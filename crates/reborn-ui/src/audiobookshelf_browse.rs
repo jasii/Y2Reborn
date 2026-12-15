@@ -121,7 +121,7 @@ pub struct AbsName {
     pub books: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsSeries {
     pub id: String,
     pub name: String,

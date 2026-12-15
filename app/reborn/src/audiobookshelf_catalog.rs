@@ -1,4 +1,4 @@
-//! Disk-backed Books and Authors lists. Only the browse worker opens SQLite.
+//! Disk-backed Books, Authors and Series lists. Only the browse worker opens SQLite.
 //! Each sort keeps the exact server order. A replacement is published in one
 //! transaction, so interrupted scans never overwrite the last complete list.
 use super::*;
@@ -19,7 +19,10 @@ pub(super) fn prefetch(page: &AbsDelivered) -> Option<AbsRead> {
 const REFRESH_SECONDS: u64 = 6 * 60 * 60;
 
 pub(super) fn supported(read: &AbsRead) -> bool {
-    matches!(read, AbsRead::Books { .. } | AbsRead::Authors)
+    matches!(
+        read,
+        AbsRead::Books { .. } | AbsRead::Authors | AbsRead::SeriesList | AbsRead::Series(_)
+    )
 }
 
 fn scope(client: &Client, library: &str, read: &AbsRead) -> String {
@@ -58,6 +61,7 @@ fn store(db: &mut Connection, key: &str, page: &AbsDelivered) -> rusqlite::Resul
     let bytes = match &page.data {
         AbsData::Books(rows) => serde_json::to_vec(rows),
         AbsData::Authors(rows) => serde_json::to_vec(rows),
+        AbsData::Series(rows) => serde_json::to_vec(rows),
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -109,7 +113,10 @@ fn batch(db: &Connection, key: &str, read: &AbsRead) -> Option<(AbsDelivered, bo
         .optional()
         .ok()??;
     let data = match read {
-        AbsRead::Books { .. } => AbsData::Books(serde_json::from_slice(&body).ok()?),
+        AbsRead::Books { .. } | AbsRead::Series(_) => {
+            AbsData::Books(serde_json::from_slice(&body).ok()?)
+        }
+        AbsRead::SeriesList => AbsData::Series(serde_json::from_slice(&body).ok()?),
         AbsRead::Authors => AbsData::Authors(serde_json::from_slice(&body).ok()?),
         _ => return None,
     };
@@ -370,6 +377,31 @@ mod tests {
             Ok(Answer::Browsed(data)) if data.next == 3 && !data.more));
         assert!(!cache.syncing());
         assert_eq!(prefetch(&page("bound", PREFETCH_BOOKS - 1, true)), None);
+    }
+
+    #[test]
+    fn series_and_their_books_have_separate_offline_entries() {
+        let client = Client::new("https://abs.example", None).unwrap();
+        let mut db = open(Path::new(":memory:")).unwrap();
+        let series = whole_page(
+            &AbsRead::SeriesList,
+            AbsData::Series(vec![AbsSeries {
+                id: "s".into(),
+                name: "Cradle".into(),
+                books: 1,
+                seconds: 100,
+            }]),
+        );
+        let detail = whole_page(&AbsRead::Series("s".into()), page("book", 0, false).data);
+        for entry in [&series, &detail] {
+            assert!(supported(&entry.read));
+            store(&mut db, &scope(&client, "books", &entry.read), entry).unwrap();
+        }
+        for entry in [series, detail] {
+            let key = scope(&client, "books", &entry.read);
+            let (cached, _) = lookup(&db, &key, &entry.read).unwrap();
+            assert_eq!(cached, entry);
+        }
     }
 
     #[test]
