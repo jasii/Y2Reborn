@@ -581,6 +581,7 @@ pub(crate) fn run() -> Result<(), String> {
         power_poll,
         player_publish,
         platform_refresh,
+        stream_fallback: Default::default(),
         usb_poll,
         zone_found_on,
         zone_tried,
@@ -869,6 +870,7 @@ pub(crate) struct MainLoop {
     player_publish: Instant,
     platform_refresh: Instant,
     usb_poll: Instant,
+    stream_fallback: track_art::StreamFallback,
     zone_found_on: Option<String>,
     zone_tried: Option<Instant>,
     zone_in_flight: bool,
@@ -890,6 +892,8 @@ impl MainLoop {
         self.scan_results(rt);
         self.query_results(rt);
         self.wifi_and_replies(rt);
+        // Both streaming services have now installed their cache locations.
+        self.stream_fallback.request(rt);
         self.bluetooth(rt);
         self.transport_epoch(rt);
         self.control_requests(rt);
@@ -939,6 +943,7 @@ impl MainLoop {
                 }
                 if reply.full && rt.resume_art == Some(reply.thumb) {
                     // The song restored at boot: its cover before the first Play.
+                    self.stream_fallback.finished(reply.rgba.is_none());
                     let song = &rt.model;
                     let shown = track_art::restored_picture(song, rt.art, reply.thumb, reply.rgba);
                     if let Some((rgba, owner)) = shown.filter(|_| rt.graphics.is_some()) {
@@ -1120,11 +1125,6 @@ impl MainLoop {
                             }
                         }
                     }
-                }
-                if let Some(job) =
-                    track_art::restored_job(&rt.model, rt.art, &mut rt.resume_art, &cache)
-                {
-                    worker.want_cover(job);
                 }
                 if let Some((key, index)) = rt.ui.take_cover_request() {
                     if let Some(track) = tracks.get(index) {

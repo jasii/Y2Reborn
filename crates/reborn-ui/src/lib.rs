@@ -269,6 +269,7 @@ pub struct NetworkView {
 pub enum WifiJoinOutcome {
     Checking,
     Joined,
+    JoinedUnsaved,
     WrongPassword,
     NotFound,
     Failed,
@@ -429,7 +430,7 @@ pub struct AudiobookshelfView {
 pub enum CastPhase {
     /// Wi-Fi is off or not connected: nothing to look on.
     Offline,
-    /// Looking, nothing found yet.
+    /// Initial discovery is still running, even if some devices have replied.
     #[default]
     Searching,
     Found,

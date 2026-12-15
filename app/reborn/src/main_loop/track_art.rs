@@ -22,6 +22,11 @@ pub(super) fn job(model: &AppModel, track: &Track, thumb: u64, cache: PathBuf) -
 const RESTORED: u64 = 1 << 62;
 
 pub(super) fn restored_key(track: &Track) -> u64 {
+    if track.is_streamed() {
+        // Album labels can coincide across services or editions.
+        return reborn_core::logo_key(&format!("{}:{}", track.source_id, track.path.display()))
+            ^ RESTORED;
+    }
     reborn_ui::art_key(track) ^ RESTORED
 }
 
@@ -38,13 +43,155 @@ pub(super) fn restored_job(
     // The artwork worker rejects a zero size, consuming the only boot request.
     let track = model
         .current()
-        .filter(|t| !t.is_radio() && !t.is_streamed() && t.size > 0)?;
+        .filter(|t| !t.is_radio() && (t.is_streamed() || t.size > 0))?;
     if art || asked.is_some() || model.generation != 0 || model.playback != PlaybackState::Paused {
         return None;
     }
     let key = restored_key(track);
     *asked = Some(key);
+    if track.is_streamed() {
+        return Some(artwork::Job {
+            thumb: key,
+            art: artwork::Art::Stream(Box::new(track.clone())),
+            cache: cache.to_path_buf(),
+        });
+    }
     Some(job(model, track, key, cache.to_path_buf()))
+}
+
+/// Use the same account, disk keys and in-flight requests as the service lists.
+fn browse_cover(
+    track: &Track,
+    cache: &Path,
+    online: bool,
+    navidrome: &mut crate::navidrome::Navidrome,
+    shelf: &mut crate::audiobookshelf::Audiobookshelf,
+) -> Option<PathBuf> {
+    if track.is_navidrome() {
+        let id = track.navidrome_cover.as_deref().filter(|s| !s.is_empty())?;
+        let (key, _) = reborn_ui::navidrome_browse::cover_address(id);
+        return navidrome.cover(cache, online, key, id);
+    }
+    let what = format!("item:{}", track.audiobookshelf_item()?);
+    let (key, _) = reborn_ui::audiobookshelf_browse::cover_address(&what);
+    crate::audiobookshelf_downloads::local_cover(&what)
+        .or_else(|| shelf.cover(online, cache, key, &what))
+}
+
+/// Only a miss in the playback cache needs the service's browse worker.
+/// Polling is bounded to once a second while waiting for Wi-Fi or a download.
+#[derive(Default)]
+pub(super) enum StreamFallback {
+    #[default]
+    Idle,
+    Reading,
+    Waiting {
+        due: Instant,
+        attempts: u8,
+        checked_offline: bool,
+    },
+}
+
+impl StreamFallback {
+    pub(super) fn request(&mut self, rt: &mut Runtime) {
+        if rt.art
+            || rt.model.generation != 0
+            || rt.model.playback != PlaybackState::Paused
+            || rt.model.screen_off
+            || rt.sleep_prepared
+            || rt.graphics.is_none()
+            || (rt.resume_art.is_some() && !matches!(self, Self::Waiting { .. }))
+        {
+            return;
+        }
+        let Some(worker) = &mut rt.thumbs else { return };
+        let cache = rt.root.join("cache");
+        if let Some(job) = restored_job(&rt.model, false, &mut rt.resume_art, &cache) {
+            self.started(&job);
+            worker.want_restored(job);
+            return;
+        }
+        let online = rt.ui.online();
+        if let Some(job) = self.next(&rt.model, rt.resume_art, &cache, online, |track| {
+            browse_cover(
+                track,
+                &cache,
+                online,
+                &mut rt.navidrome,
+                &mut rt.audiobookshelf,
+            )
+        }) {
+            worker.want_restored(job);
+        }
+    }
+
+    fn started(&mut self, job: &artwork::Job) {
+        *self = if matches!(job.art, artwork::Art::Stream(_)) {
+            Self::Reading
+        } else {
+            Self::Idle
+        };
+    }
+
+    pub(super) fn finished(&mut self, missing: bool) {
+        *self = if missing && matches!(self, Self::Reading) {
+            Self::Waiting {
+                due: Instant::now(),
+                attempts: 0,
+                checked_offline: false,
+            }
+        } else {
+            Self::Idle
+        };
+    }
+
+    fn next(
+        &mut self,
+        model: &AppModel,
+        asked: Option<u64>,
+        cache: &Path,
+        online: bool,
+        file: impl FnOnce(&Track) -> Option<PathBuf>,
+    ) -> Option<artwork::Job> {
+        let Self::Waiting {
+            due,
+            attempts,
+            checked_offline,
+        } = self
+        else {
+            return None;
+        };
+        if Instant::now() < *due || (!online && *checked_offline) {
+            return None;
+        }
+        let track = model.current()?;
+        if model.generation != 0
+            || model.playback != PlaybackState::Paused
+            || !track.is_streamed()
+            || asked != Some(restored_key(track))
+        {
+            *self = Self::Idle;
+            return None;
+        }
+        // An offline miss should only wait for connectivity. Online, bound
+        // the wait for the browse worker so a missing cover costs no idle I/O.
+        if *attempts >= 30 {
+            *self = Self::Idle;
+            return None;
+        }
+        *checked_offline = !online;
+        if online {
+            *attempts += 1;
+            *due = Instant::now() + Duration::from_secs(1);
+        }
+        let path = file(track)?;
+        *self = Self::Idle;
+        Some(artwork::Job {
+            thumb: asked?,
+            art: artwork::Art::Logo(path),
+            cache: cache.to_owned(),
+        })
+    }
 }
 
 /// A source came or went: the restored song is asked for again. On a cold start the first request

@@ -400,6 +400,7 @@ impl Runtime {
             Effect::PlayBook(key, start) => self.start_book(&key, start)?,
             Effect::SetSleepTimer(choice) => self.set_sleep_timer(choice),
             Effect::SetCastTarget(target) => self.set_cast_target(target),
+            Effect::RefreshCast => self.refresh_cast(),
             Effect::SetBookSpeed(percent) => self.on_set_book_speed(percent)?,
             Effect::SetAudiobooksOnHome(on) => {
                 self.model.settings.audiobooks_on_home = on;

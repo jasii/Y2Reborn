@@ -1614,23 +1614,24 @@ fn the_cast_page_lists_this_player_then_the_receivers_and_chooses_one() {
         labels,
         [
             ("This Player", ""),
+            ("Refresh", ""),
             ("Den", "AirPlay 2"),
             ("Kitchen", "Chromecast"),
             ("Study", "AirPlay"),
         ]
     );
     assert!(matches!(rows[0].kind, RowKind::Check(true)));
-    assert!(matches!(rows[1].kind, RowKind::Check(false)));
+    assert!(matches!(rows[2].kind, RowKind::Check(false)));
     assert_eq!(crate::screens::screen_title(&m), "Cast");
     // Choosing a receiver records it as the target, and the check follows it.
-    m.navigation.focus = 2;
+    m.navigation.focus = 3;
     let effect = ui.model_action(&mut m, Action::Select);
     let target = CastTarget::of(cast_device("abc", "Kitchen", CastKind::Chromecast));
     assert_eq!(effect, Effect::SetCastTarget(target.clone()));
     m.cast_target = target;
     let rows = cast_page_rows(&ui, &m);
     assert!(matches!(rows[0].kind, RowKind::Check(false)));
-    assert!(matches!(rows[2].kind, RowKind::Check(true)));
+    assert!(matches!(rows[3].kind, RowKind::Check(true)));
     m.navigation.focus = 0;
     assert_eq!(
         ui.model_action(&mut m, Action::Select),
@@ -1658,13 +1659,74 @@ fn an_airplay_output_is_named_by_its_receiver_and_the_player_says_it_casts() {
 }
 
 #[test]
+fn cast_wheel_works_while_joining_wifi_and_keeps_focus_through_discovery() {
+    use reborn_core::CastKind;
+    let mut ui = radios();
+    let mut m = app(Screen::Cast);
+    let old = cast_entry("old", "Porch", CastKind::Chromecast, false);
+    ui.wifi.status = WifiStatus::Connecting("Home".into());
+    ui.cast = CastView {
+        phase: CastPhase::Offline,
+        devices: vec![old.clone()],
+    };
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(cast_page_rows(&ui, &m)[m.navigation.focus].key, "wifi");
+    assert!(drawn_text(&ui.draw(&m, &[], false)).contains("Connecting to Wi-Fi…"));
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(
+        cast_page_rows(&ui, &m)[m.navigation.focus].key,
+        "cast_set:old"
+    );
+    ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+    ui.wifi.status = WifiStatus::GettingAddress("Home".into());
+    assert!(drawn_text(&ui.draw(&m, &[], false)).contains("Getting network address…"));
+    ui.wifi.status = WifiStatus::Connected("Home".into());
+    ui.update_cast(
+        &mut m,
+        CastView {
+            phase: CastPhase::Searching,
+            devices: vec![old.clone()],
+        },
+    );
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::RefreshCast);
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    assert_eq!(
+        cast_page_rows(&ui, &m)[m.navigation.focus].secondary,
+        "Checking…"
+    );
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    let den = cast_entry("den", "Den", CastKind::AirPlay2, true);
+    ui.update_cast(
+        &mut m,
+        CastView {
+            phase: CastPhase::Searching,
+            devices: vec![den, old],
+        },
+    );
+    assert_eq!(
+        cast_page_rows(&ui, &m)[m.navigation.focus].key,
+        "cast_set:old"
+    );
+    ui.update_cast(
+        &mut m,
+        CastView {
+            phase: CastPhase::Empty,
+            devices: vec![],
+        },
+    );
+    assert_eq!(
+        cast_page_rows(&ui, &m)[m.navigation.focus].key,
+        "cast_refresh"
+    );
+}
+
+#[test]
 fn the_cast_page_says_what_the_scan_is_doing() {
     use reborn_core::CastKind;
     let mut ui = radios();
     let m = app(Screen::Cast);
-    let last = |ui: &Ui| cast_page_rows(ui, &m).pop().unwrap();
     for (phase, text) in [
-        (CastPhase::Searching, "Searching…"),
+        (CastPhase::Searching, "Searching for devices…"),
         (CastPhase::Empty, "No devices found"),
         (CastPhase::Offline, "Connect to Wi-Fi first"),
     ] {
@@ -1672,12 +1734,12 @@ fn the_cast_page_says_what_the_scan_is_doing() {
             phase,
             devices: vec![],
         };
-        let row = last(&ui);
-        assert_eq!((row.label.as_str(), row.enabled), (text, false));
+        let page = crate::pages::page(&ui, &m, &[]);
+        assert_eq!(page.status.as_deref(), Some(text));
+        assert!(page.rows[1].enabled);
         assert!(drawn_text(&ui.draw(&m, &m.library.tracks, false)).contains(text));
     }
-    // With receivers there is no status row; a remembered one the scan has not seen is
-    // listed, greyed and not chosen.
+    // A remembered device can request a new scan without using an old address.
     ui.cast = CastView {
         phase: CastPhase::Found,
         devices: vec![
@@ -1686,11 +1748,14 @@ fn the_cast_page_says_what_the_scan_is_doing() {
         ],
     };
     let rows = cast_page_rows(&ui, &m);
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[1].label, "Porch");
-    assert!(!rows[1].enabled && rows[2].enabled);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2].label, "Porch");
+    assert_eq!(rows[2].secondary, "Unavailable");
     let mut m = m;
-    assert_eq!(ui.select_row(&mut m, &[], "cast_set:old"), Effect::None);
+    assert_eq!(
+        ui.select_row(&mut m, &[], "cast_set:old"),
+        Effect::RefreshCast
+    );
     assert_eq!(
         ui.select_row(&mut m, &[], "cast_set:new"),
         Effect::SetCastTarget(reborn_core::CastTarget::of(cast_device(

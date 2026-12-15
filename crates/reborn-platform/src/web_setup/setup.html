@@ -680,7 +680,7 @@ document.addEventListener('visibilitychange',()=>{
 
 /* ---- Wi-Fi ---- */
 const W={sel:null,hidden:false,last:'',fails:0,joined:false,shown:null,lost:false,tick:0,cur:''};
-const JOIN_TXT={checking:'Checking…',joined:'Joined',wrong_password:'Wrong password',
+const JOIN_TXT={checking:'Checking…',joined:'Joined',joined_unsaved:'Connected, but Wi-Fi settings were not saved',wrong_password:'Wrong password',
   not_found:'Network not found',failed:'Failed'};
 const JOIN_KIND={checking:'info',joined:'ok'};
 function bucket(sig){return sig>=-55?4:sig>=-65?3:sig>=-75?2:1;}
