@@ -50,6 +50,7 @@ fn browse(effect: Effect) -> Browse {
 
 fn album(n: u32) -> NdAlbum {
     NdAlbum {
+        artist_id: None,
         id: format!("al{n}"),
         title: format!("Album {n}"),
         artist: "Northark".into(),
@@ -187,11 +188,13 @@ fn drilling_from_an_artist_to_an_album_and_back() {
 
     ui.nd.apply(Delivered::Artists(vec![
         NdArtist {
+            cover: None,
             id: "ar1".into(),
             name: "Northark".into(),
             albums: 2,
         },
         NdArtist {
+            cover: None,
             id: "ar2".into(),
             name: "Verdant".into(),
             albums: 1,
@@ -390,6 +393,7 @@ fn search_groups_artists_albums_and_songs() {
         query: "north".into(),
         found: crate::navidrome_browse::NdFound {
             artists: vec![NdArtist {
+                cover: None,
                 id: "ar1".into(),
                 name: "Northark".into(),
                 albums: 2,
@@ -697,6 +701,7 @@ fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeArtists, "");
     ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        cover: None,
         id: "ar1".into(),
         name: "Northark".into(),
         albums: 2,
@@ -1010,6 +1015,7 @@ fn fast_artist_scroll_jumps_both_ways_and_ignores_the_article() {
     let mut m = at(Screen::NavidromeArtists, "");
     let artists = (0..60)
         .map(|n| NdArtist {
+            cover: None,
             id: n.to_string(),
             name: format!("The {} {n}", ["Alpha", "Bravo", "Charlie"][n / 20]),
             albums: 1,
@@ -1146,6 +1152,7 @@ fn artists_after_wake_offer_retry_and_reload_once_on_connection() {
     ui.nd_deliver(
         &mut m,
         Delivered::Artists(vec![NdArtist {
+            cover: None,
             id: "id".into(),
             name: "Artist".into(),
             albums: 1,
@@ -1218,4 +1225,49 @@ fn virtual_album_and_playlist_windows_match_the_menu_including_the_tail() {
     let m = at(Screen::NavidromePlaylist, &named("p", "Mix"));
     assert_eq!(ui.nd.seconds("p", true), seconds);
     assert_eq!(ui.visible_rows(&m, &[], 494, 6), rows(&ui, &m)[494..]);
+}
+
+#[test]
+fn artist_tiles_prefer_portraits_and_fall_back_to_album_art_by_id() {
+    use reborn_graphics::Tex;
+    let mut ui = signed_in();
+    let m = at(Screen::NavidromeArtists, "");
+    let artist = |id: &str, albums| NdArtist {
+        id: id.into(),
+        name: "Same name".into(),
+        cover: Some(format!("portrait-{id}")),
+        albums,
+    };
+    ui.nd
+        .apply(Delivered::Artists(vec![artist("a", 1), artist("b", 2)]));
+    let mut record = album(9);
+    record.artist_id = Some("a".into());
+    let page = |albums| Delivered::AlbumList {
+        kind: AlbumKind::AlphabeticalByName,
+        offset: 0,
+        albums,
+        more: false,
+    };
+    ui.nd.apply(page(vec![record.clone()]));
+    ui.draw(&m, &[], false);
+    let wanted = ui.take_wanted_logos();
+    assert!(wanted.iter().any(|(_, url)| url == "navidrome:cv9"));
+    assert!(wanted.iter().any(|(_, url)| url == "navidrome:portrait-a"));
+    assert!(wanted.iter().any(|(_, url)| url == "navidrome:portrait-b"));
+    let cover = crate::navidrome_browse::cover_address("cv9").0;
+    let portrait = crate::navidrome_browse::cover_address("portrait-a").0;
+    ui.set_resident_thumbs([cover]);
+    let frame = ui.draw(&m, &[], false);
+    assert!(frame.iter().any(|q| q.tex == Tex::Thumb(cover)));
+    ui.set_resident_thumbs([cover, portrait]);
+    let frame = ui.draw(&m, &[], false);
+    assert!(frame.iter().any(|q| q.tex == Tex::Thumb(portrait)));
+    assert!(!frame.iter().any(|q| q.tex == Tex::Thumb(cover)));
+    ui.nd.apply(page(vec![]));
+    assert_eq!(ui.nd.artist_cover(&artist("a", 1)), None);
+    ui.nd.apply(Delivered::Artist {
+        id: "a".into(),
+        albums: vec![record],
+    });
+    assert_eq!(ui.nd.artist_cover(&artist("a", 1)), Some("cv9"));
 }

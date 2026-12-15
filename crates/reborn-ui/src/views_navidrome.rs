@@ -61,6 +61,17 @@ pub(crate) fn cover(
     initials_tile(c, name, x, y, size);
 }
 
+fn artist_art<'a>(ui: &'a Ui, artist: &'a nd::NdArtist) -> Option<&'a str> {
+    if let Some(id) = artist.cover.as_deref().filter(|id| !id.is_empty()) {
+        let (key, address) = nd::cover_address(id);
+        if ui.thumb_resident(key) {
+            return Some(id);
+        }
+        ui.want_logo(key, &address);
+    }
+    ui.nd.artist_cover(artist)
+}
+
 fn album_at<'a>(ui: &'a Ui, m: &AppModel, i: usize) -> Option<&'a nd::NdAlbum> {
     let filter = &m.navigation.filter;
     match m.screen {
@@ -108,8 +119,9 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Note, 20.);
     } else if row.key.starts_with("nd_song:") {
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 18.);
-    } else if row.key.starts_with("nd_artist:") {
-        initials_tile(c, &row.label, x, y, 38.);
+    } else if let Some(id) = row.key.strip_prefix("nd_artist:") {
+        let art = ui.nd.find_artist(id).and_then(|a| artist_art(ui, a));
+        cover(c, ui, art, &row.label, x, y, 38.);
     } else {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Search, 18.);
     }
@@ -141,7 +153,13 @@ fn list(
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        if let Some(album) = album_at(ui, m, i) {
+        if m.screen == Screen::NavidromeArtists {
+            let art = match ui.nd.artists() {
+                Some(Load::Ready(artists)) => artists.get(i).and_then(|a| artist_art(ui, a)),
+                _ => None,
+            };
+            cover(c, ui, art, &row.label, 20., y + 7., 38.);
+        } else if let Some(album) = album_at(ui, m, i) {
             cover(c, ui, album.cover.as_deref(), &row.label, 20., y + 7., 38.);
         } else {
             tile(c, ui, &row, 20., y + 7.);

@@ -246,6 +246,7 @@ fn artist(a: &subsonic::Artist) -> NdArtist {
         id: a.id.clone(),
         name: a.name.clone(),
         albums: a.album_count,
+        cover: a.cover_art.clone(),
     }
 }
 
@@ -254,6 +255,7 @@ fn album(a: &subsonic::Album) -> NdAlbum {
         id: a.id.clone(),
         title: a.name.clone(),
         artist: a.artist.clone(),
+        artist_id: a.artist_id.clone(),
         year: a.year,
         songs: a.song_count,
         cover: a.cover_art.clone(),
