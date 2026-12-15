@@ -160,17 +160,38 @@ pub(crate) mod test_support {
         dir
     }
 
-    /// A stand-in for curl: a shell script, written under another name, synced and renamed
-    /// so no thread holds it open for writing while another test runs it.
+    // A concurrent fork can inherit the writer until exec, even after we close
+    // it. Retry only the harmless probe, never the simulated request.
+    pub(super) fn probe(
+        mut run: impl FnMut() -> std::io::Result<std::process::ExitStatus>,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match run() {
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ETXTBSY)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Publish a mock curl only after Linux can execute it.
     pub(crate) fn fake_curl(dir: &Path, script: &str) -> String {
         let path = dir.join("curl");
         let temp = dir.join(".curl.tmp");
         let mut file = fs::File::create(&temp).expect("script");
-        file.write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
+        file.write_all(format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{script}\n").as_bytes())
             .expect("script");
         file.sync_all().expect("sync");
         drop(file);
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let status = probe(|| std::process::Command::new(&temp).arg("--probe").status())
+            .expect("execute mock curl probe");
+        assert!(status.success(), "mock curl probe failed: {status}");
         fs::rename(&temp, &path).expect("rename");
         path.to_string_lossy().into_owned()
     }
@@ -181,6 +202,30 @@ mod tests {
     use super::*;
     use crate::curl_exchange::test_support::{fake_curl, sandbox};
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_mock_retries_without_consuming_a_request() {
+        let dir = sandbox("busy-probe");
+        let curl = fake_curl(&dir, r#"echo called >> "$0.log""#);
+        let mut writer = Some(fs::OpenOptions::new().write(true).open(&curl).unwrap());
+        let mut attempts = 0;
+        let status = test_support::probe(|| {
+            attempts += 1;
+            let result = std::process::Command::new(&curl).arg("--probe").status();
+            drop(writer.take());
+            result
+        })
+        .unwrap();
+        assert!(status.success());
+        assert!(attempts >= 2);
+        assert!(!dir.join("curl.log").exists());
+        assert!(std::process::Command::new(curl).status().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(dir.join("curl.log")).unwrap(),
+            "called\n"
+        );
+    }
 
     #[test]
     fn returns_status_and_body() {

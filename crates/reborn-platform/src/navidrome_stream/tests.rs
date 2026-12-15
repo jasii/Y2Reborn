@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use crate::curl_exchange::test_support::fake_curl;
 
 /// The jobs, the protected songs and the network state are the process's: tests that use them
 /// take turns.
@@ -12,20 +12,6 @@ fn sandbox(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("temp dir");
     dir
-}
-
-/// A stand-in for curl: a shell script run instead of `/usr/bin/curl`.
-fn fake_curl(dir: &Path, script: &str) -> String {
-    let path = dir.join("curl");
-    let temp = dir.join(".curl.tmp");
-    let mut file = fs::File::create(&temp).expect("script");
-    file.write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
-        .expect("script");
-    file.sync_all().expect("sync");
-    drop(file);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
-    fs::rename(&temp, &path).expect("rename");
-    path.to_string_lossy().into_owned()
 }
 
 /// Every call writes `body` to the file curl was asked for and says it is audio.
