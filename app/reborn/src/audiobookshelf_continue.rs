@@ -204,7 +204,8 @@ impl Runtime {
         let Some(item) = next else {
             return;
         };
-        match self.abs_play_request(&item, BookStart::Resume) {
+        // The next book may already be downloaded and open its sink here.
+        match self.with_model_action(|rt| rt.abs_play_request(&item, BookStart::Resume)) {
             Ok(()) => self.dirty.mark_both(),
             Err(why) => {
                 self.ui.flash(why);

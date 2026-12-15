@@ -490,16 +490,14 @@ fn prefetch_wanted(
     current: Option<&Track>,
     upcoming: &[Track],
 ) -> Option<navidrome_stream::Song> {
+    let next = upcoming.first().and_then(navidrome_stream::Song::of)?;
     let waiting = current
         .and_then(navidrome_stream::Song::of)
         .is_some_and(|song| !setup.is_cached(&song));
     if waiting {
         return None;
     }
-    upcoming
-        .first()
-        .and_then(navidrome_stream::Song::of)
-        .filter(|song| !setup.is_cached(song))
+    (!setup.is_cached(&next)).then_some(next)
 }
 
 /// "OK, Navidrome 0.54.1" for a server that said so.
@@ -629,12 +627,10 @@ impl Runtime {
         self.navidrome_network();
         self.navidrome_prefetch();
         self.navidrome_sync_tick();
-        let cached = self.abs_cached()
-            || self.model.current().is_some_and(|track| {
-                navidrome_stream::Song::of(track)
-                    .zip(navidrome_stream::setup())
-                    .is_some_and(|(song, setup)| setup.is_cached(&song))
-            });
+        let cached = self
+            .model
+            .current()
+            .is_some_and(crate::playback::stream_cached);
         if cached != self.ui.navidrome.cached {
             self.ui.navidrome.cached = cached;
             self.dirty.mark_render();
@@ -711,13 +707,24 @@ impl Runtime {
 
     /// The song after the one playing is fetched into the cache while it is not there yet; a
     /// change of the queue drops the fetch (which ends it) and starts the new one.
+    pub(crate) fn next_to_prefetch(&self) -> Option<&Track> {
+        if self.casting() || self.model.playback != PlaybackState::Playing {
+            return None;
+        }
+        self.model.next_entry().map(|(track, _)| track)
+    }
+
     fn navidrome_prefetch(&mut self) {
-        let Some(setup) = navidrome_stream::setup() else {
+        let Some((next, setup)) = self
+            .next_to_prefetch()
+            .filter(|track| track.is_navidrome())
+            .and_then(|track| Some((track, navidrome_stream::setup()?)))
+        else {
             self.navidrome.prefetch = None;
             self.navidrome.prefetch_for = None;
             return;
         };
-        let want = prefetch_wanted(&setup, self.model.current(), &self.model.upcoming(1).0);
+        let want = prefetch_wanted(&setup, self.model.current(), std::slice::from_ref(next));
         let net = self.navidrome.network.unwrap_or(Network::Offline);
         let key = want.as_ref().map(|song| (song.id.clone(), net));
         if key == self.navidrome.prefetch_for {

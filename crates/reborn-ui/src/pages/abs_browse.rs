@@ -17,11 +17,10 @@ fn loading() -> Page {
 
 /// A page that could not be read: why, and how to try again (or get online).
 fn failed(why: &str) -> Page {
-    let rows = if why == OFFLINE {
-        vec![row("Connect to Wi-Fi", "abs_wifi", "")]
-    } else {
-        vec![row("Try Again", "abs_retry", "")]
-    };
+    let mut rows = vec![row("Try Again", "abs_retry", "")];
+    if why == OFFLINE {
+        rows.push(row("Connect to Wi-Fi", "abs_wifi", ""));
+    }
     Page::hero("Couldn't Load", why).with_rows(rows)
 }
 
@@ -50,6 +49,9 @@ fn progress_text(book: &AbsBook) -> Option<String> {
 /// A book's row: title over author, length and how far the listener is. `numbered`: the book's
 /// place in the series leads the line.
 fn book_row(b: &AbsBook, numbered: bool) -> Item {
+    if let Some(count) = b.series_count {
+        return list_row(&b.title, &AbsRead::Series(b.id.clone()), books_word(count));
+    }
     let mut detail = Vec::new();
     if numbered && !b.sequence.is_empty() {
         detail.push(format!("#{}", b.sequence));
@@ -249,13 +251,15 @@ fn loaded(entry: Option<&AbsEntry>, rows: impl FnOnce(&AbsEntry, &AbsData) -> Pa
 
 /// The rows that close a list that is read in batches: why the next one failed, or that it is
 /// on the way.
-fn batch_tail(entry: &AbsEntry, rows: &mut Vec<Item>) {
+fn batch_tail(entry: &AbsEntry) -> Option<Item> {
     if let Some(why) = entry.error.as_ref().filter(|_| entry.more) {
-        rows.push(row("Couldn't load more. Try Again", "abs_more_retry", why));
+        Some(row("Couldn't load more. Try Again", "abs_more_retry", why))
     } else if entry.asking {
         let mut waiting = row("Loading more…", "abs_more", "");
         waiting.enabled = false;
-        rows.push(waiting);
+        Some(waiting)
+    } else {
+        None
     }
 }
 
@@ -273,12 +277,13 @@ fn libraries(ui: &Ui) -> Page {
     )
 }
 
-fn sorts() -> Page {
+fn sorts(ui: &Ui) -> Page {
     Page::rows(
         AbsSort::ALL
             .iter()
             .map(|sort| {
                 let read = AbsRead::Books {
+                    collapse_series: ui.audiobookshelf.collapse_series,
                     sort: *sort,
                     offset: 0,
                 };
@@ -288,10 +293,84 @@ fn sorts() -> Page {
     )
 }
 
+/// A flat list borrows the catalog. Only the visible window needs formatted items.
+pub(crate) struct FlatList<'a> {
+    read: AbsRead,
+    data: &'a AbsData,
+    pub(crate) count: usize,
+    pub(crate) letters: &'a [(usize, char)],
+    tail: Option<Item>,
+}
+
+impl Ui {
+    pub(crate) fn abs_rows(&self, m: &AppModel) -> Option<FlatList<'_>> {
+        if m.screen != Screen::AudiobookshelfList {
+            return None;
+        }
+        let read = AbsRead::from_filter(&m.navigation.filter)?;
+        let entry = self.abs.entry(&read.key())?;
+        let data = entry.data.as_ref()?;
+        // Play and Follow headers and sectioned pages keep their own layouts.
+        let count = match data {
+            AbsData::Books(b) if !matches!(read, AbsRead::Playlist(_) | AbsRead::Collection(_)) => {
+                b.len()
+            }
+            AbsData::Authors(a) => a.len(),
+            AbsData::Narrators(n) => n.len(),
+            AbsData::Series(s) => s.len(),
+            AbsData::Groups(g) => g.len(),
+            AbsData::Episodes(e) if matches!(read, AbsRead::Episodes) => e.len(),
+            _ => return None,
+        };
+        (count > 0).then(|| FlatList {
+            read,
+            data,
+            count,
+            letters: &entry.letters,
+            tail: batch_tail(entry),
+        })
+    }
+}
+
+impl FlatList<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.count + usize::from(self.tail.is_some())
+    }
+
+    pub(crate) fn series_count(&self, i: usize) -> Option<u32> {
+        let AbsData::Books(books) = self.data else {
+            return None;
+        };
+        books.get(i)?.series_count
+    }
+
+    pub(crate) fn selectable(&self) -> usize {
+        self.count + usize::from(self.tail.as_ref().is_some_and(|t| t.enabled))
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Option<Item> {
+        if i == self.count {
+            return self.tail.clone();
+        }
+        Some(match self.data {
+            AbsData::Books(b) => book_row(b.get(i)?, matches!(self.read, AbsRead::Series(_))),
+            AbsData::Authors(a) => author_row(a.get(i)?),
+            AbsData::Narrators(n) => name_row(n.get(i)?),
+            AbsData::Series(s) => series_row(s.get(i)?),
+            AbsData::Groups(g) => {
+                let group = g.get(i)?;
+                group_row(group, group_read(&self.read, &group.id))
+            }
+            AbsData::Episodes(e) => episode_row(e.get(i)?, true),
+            _ => return None,
+        })
+    }
+}
+
 fn list(ui: &Ui, filter: &str) -> Page {
     match filter {
         "libraries" => return libraries(ui),
-        "sorts" => return sorts(),
+        "sorts" => return sorts(ui),
         _ => {}
     }
     if let Some((kind, item)) = crate::audiobookshelf_lists::addto(filter) {
@@ -341,7 +420,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
         if let AbsRead::Podcast(show) = &read {
             rows.insert(0, crate::audiobookshelf_episodes::follow_row(ui, show));
         }
-        batch_tail(entry, &mut rows);
+        rows.extend(batch_tail(entry));
         Page::rows(rows)
     })
 }

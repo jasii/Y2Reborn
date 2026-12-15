@@ -44,6 +44,40 @@ struct Found {
     import: Option<PathBuf>,
 }
 
+/// Remember a rejected import across boots without copying or hashing its password.
+/// A new Web Setup submission always gets a fresh attempt, even on coarse FAT clocks.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ImportStamp {
+    file: PathBuf,
+    modified: SystemTime,
+    length: u64,
+}
+
+impl ImportStamp {
+    fn read(file: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(file).ok()?;
+        Some(Self {
+            file: file.to_owned(),
+            modified: meta.modified().ok()?,
+            length: meta.len(),
+        })
+    }
+
+    fn rejected(&self, state: &Path) -> bool {
+        std::fs::read(state.with_extension("rejected"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .as_ref()
+            == Some(self)
+    }
+
+    fn remember(&self, state: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = reborn_core::atomic_write(&state.with_extension("rejected"), &bytes);
+        }
+    }
+}
+
 struct Reply {
     sequence: u64,
     result: Result<Found, Error>,
@@ -122,6 +156,7 @@ pub struct Audiobookshelf {
     check: Check,
     /// An import file is waiting for Wi-Fi.
     import_waiting: bool,
+    importing: Option<ImportStamp>,
 }
 
 impl Audiobookshelf {
@@ -147,7 +182,7 @@ impl Audiobookshelf {
         Audiobookshelf {
             state: State::load(&path),
             path,
-            browser: Browser::start(),
+            browser: Browser::start(root),
             bookmarks: Bookmarks::load(root),
             downloads: Downloads::start(),
             podcasts: AutoPodcasts::load(root),
@@ -156,12 +191,14 @@ impl Audiobookshelf {
             latest: 0,
             check: Check::Untested,
             import_waiting: false,
+            importing: None,
         }
     }
 
     /// Queue a call; whether the worker took it.
     fn send(&mut self, call: Call) -> bool {
         self.latest += 1;
+        self.importing = None;
         let job = Job {
             sequence: self.latest,
             call,
@@ -180,19 +217,18 @@ impl Audiobookshelf {
 
     /// Every answer still on the way is stale (sign out, another account).
     fn forget(&mut self) {
+        self.importing = None;
+        self.import_waiting = false;
         self.latest += 1;
     }
 }
 
 pub(crate) const NO_WORKER: &str = "The network worker isn't running";
-pub(crate) const OFFLINE: &str = "Connect to Wi-Fi first";
+pub(crate) use reborn_ui::audiobookshelf_browse::OFFLINE;
 
 impl Runtime {
     pub(crate) fn abs_online(&self) -> bool {
-        matches!(
-            self.ui.wifi.status,
-            WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
-        )
+        self.ui.online()
     }
 
     /// What Settings > Audiobookshelf shows.
@@ -223,6 +259,7 @@ impl Runtime {
             keep_next: settings.keep_next,
             auto_podcasts: settings.auto_podcasts,
             smart_continue: settings.smart_continue,
+            collapse_series: settings.collapse_series,
             status: match &a.check {
                 Check::Said(text) => Some(text.clone()),
                 Check::Untested | Check::Running => None,
@@ -243,17 +280,35 @@ impl Runtime {
             if reply.sequence != self.audiobookshelf.latest {
                 continue;
             }
+            let import = self.audiobookshelf.importing.take();
             match reply.result {
-                Ok(found) => self.audiobookshelf_found(found),
+                Ok(found) => self.audiobookshelf_found(found, import),
                 Err(error) => {
-                    let said = error.to_string();
-                    self.ui.flash(said.clone());
+                    let explicit = self.web_setup.abs_pending.is_some();
+                    self.finish_abs_setup(false);
+                    let mut said = error.to_string();
+                    if let Some(file) = &import {
+                        if matches!(error, Error::WrongCredentials) {
+                            file.remember(&self.audiobookshelf.path);
+                        }
+                        said = format!("{}: {said}", account::IMPORT_FILE);
+                    }
+                    if import.is_none()
+                        || explicit
+                        || self.audiobookshelf.state.credentials.is_none()
+                    {
+                        self.ui.flash(said.clone());
+                    }
                     self.audiobookshelf.check = Check::Said(said);
                 }
             }
             self.audiobookshelf_view();
         }
         self.audiobookshelf_browse_tick();
+        if let Some((library, read)) = self.ui.abs_resume_online(&self.model) {
+            self.audiobookshelf_browse(library, read);
+            self.dirty.mark_render();
+        }
         self.abs_bookmarks_flush();
         self.abs_downloads_tick();
         self.abs_podcasts_tick();
@@ -275,8 +330,28 @@ impl Runtime {
         a.forget();
     }
 
+    fn finish_abs_setup(&mut self, ok: bool) {
+        if let Some(id) = self.web_setup.abs_pending.take() {
+            self.web_setup.abs_import = Some((id, ok));
+        }
+    }
+
     /// A sign-in or test succeeded: keep the (maybe new) tokens and libraries.
-    fn audiobookshelf_found(&mut self, found: Found) {
+    fn audiobookshelf_found(&mut self, found: Found, import: Option<ImportStamp>) {
+        if self
+            .audiobookshelf
+            .state
+            .credentials
+            .as_ref()
+            .is_some_and(|old| {
+                old.user_id != found.credentials.user_id
+                    || old.url != found.credentials.url
+                    || old.user != found.credentials.user
+            })
+        {
+            self.audiobookshelf_forget_covers();
+            self.ui.abs.clear();
+        }
         let a = &mut self.audiobookshelf;
         a.state.adopt(found.credentials, &found.libraries);
         a.check = Check::Said(found.said.clone());
@@ -284,12 +359,21 @@ impl Runtime {
             let said = format!("Couldn't save the account: {e}");
             self.ui.flash(said.clone());
             a.check = Check::Said(said);
+            self.finish_abs_setup(false);
             return;
         }
         // The file goes only now that the account is on disk.
         let mut left_file = false;
         if let Some(file) = found.import {
-            left_file = (self.import_remover())(&file).is_err();
+            self.finish_abs_setup(true);
+            // A later edit belongs to a different setup attempt.
+            if let Some(stamp) = import.filter(|s| ImportStamp::read(&file).as_ref() == Some(s)) {
+                left_file = (self.import_remover())(&file).is_err();
+                if stamp.rejected(&self.audiobookshelf.path) {
+                    let _ =
+                        std::fs::remove_file(self.audiobookshelf.path.with_extension("rejected"));
+                }
+            }
         }
         self.ui.flash(if left_file {
             format!("Delete {} yourself", account::IMPORT_FILE)
@@ -323,10 +407,12 @@ impl Runtime {
         let pending = match account::find_import(&roots) {
             Ok(Some(pending)) => pending,
             Ok(None) => {
+                self.finish_abs_setup(false);
                 self.audiobookshelf.import_waiting = false;
                 return;
             }
             Err(why) => {
+                self.finish_abs_setup(false);
                 self.audiobookshelf.import_waiting = false;
                 self.log.emit(
                     Level::Warn,
@@ -340,15 +426,26 @@ impl Runtime {
                 return;
             }
         };
-        if !self.abs_online() {
-            if !self.audiobookshelf.import_waiting {
-                self.ui
-                    .flash("Connect to Wi-Fi to sign in to Audiobookshelf");
+        self.audiobookshelf.import_waiting = false;
+        let stamp = ImportStamp::read(&pending.file);
+        if self.web_setup.abs_pending.is_none() {
+            if let Some(file) = &stamp {
+                if self.audiobookshelf.importing.as_ref() == Some(file) {
+                    return;
+                }
+                if file.rejected(&self.audiobookshelf.path) {
+                    self.audiobookshelf.check = Check::Said(
+                        "Audiobookshelf.json rejected. Correct the file or use Web Setup.".into(),
+                    );
+                    self.audiobookshelf_view();
+                    return;
+                }
             }
+        }
+        if !self.abs_online() {
             self.audiobookshelf.import_waiting = true;
             return;
         }
-        self.audiobookshelf.import_waiting = false;
         self.log.emit(
             Level::Info,
             "audiobookshelf",
@@ -357,12 +454,16 @@ impl Runtime {
             None,
             json!({}),
         );
-        self.audiobookshelf.send(Call::SignIn {
+        if self.audiobookshelf.send(Call::SignIn {
             net: pending.net,
             user: pending.user,
             password: pending.password,
             import: Some(pending.file),
-        });
+        }) {
+            self.audiobookshelf.importing = stamp;
+        } else {
+            self.finish_abs_setup(false);
+        }
         self.audiobookshelf_view();
         self.dirty.mark_render();
     }
@@ -471,6 +572,11 @@ impl Runtime {
                 title,
                 follow,
             } => self.abs_follow_podcast(&show, &title, follow)?,
+            AudiobookshelfRequest::ToggleCollapseSeries => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.collapse_series = !settings.collapse_series;
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
             AudiobookshelfRequest::ToggleSmartContinue => {
                 let settings = &mut self.audiobookshelf.state.settings;
                 settings.smart_continue = !settings.smart_continue;
@@ -526,10 +632,11 @@ impl Runtime {
     }
 
     fn audiobookshelf_clear_cache(&mut self) {
+        self.audiobookshelf.browser.clear_catalog();
         let dir = self.model.settings.music_directory.join(account::CACHE_DIR);
         let freed = account::clear_cache(&dir).unwrap_or(0);
         self.ui.flash(if freed == 0 {
-            "Cache is empty".to_owned()
+            "Catalog cache reset".to_owned()
         } else {
             format!("Cache cleared ({} MB)", freed.div_ceil(1_000_000))
         });
@@ -539,6 +646,25 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_import_waits_for_an_edit_and_keeps_no_secret() {
+        let root = std::env::temp_dir().join(format!("abs-rejection-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(account::IMPORT_FILE);
+        let state = root.join("account.json");
+        std::fs::write(&file, "fixture-password").unwrap();
+        let stamp = ImportStamp::read(&file).unwrap();
+        stamp.remember(&state);
+        assert!(ImportStamp::read(&file).unwrap().rejected(&state));
+        let marker = std::fs::read_to_string(state.with_extension("rejected")).unwrap();
+        assert!(!marker.contains("fixture-password"));
+        std::fs::write(&file, "corrected-fixture").unwrap();
+        assert!(!ImportStamp::read(&file).unwrap().rejected(&state));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(state.with_extension("rejected")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn the_ok_line_names_the_server_version_when_it_sent_one() {

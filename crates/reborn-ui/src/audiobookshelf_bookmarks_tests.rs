@@ -380,3 +380,18 @@ fn a_bookmark_added_while_its_page_is_known_appears_there_waiting_offline() {
     let row = ui.rows(&m, &[]).into_iter().nth(2).expect("row");
     assert_eq!(row.secondary, "8:20");
 }
+
+#[test]
+fn now_playing_opens_the_audiobookshelf_item() {
+    let mut ui = ui();
+    let mut m = playing("abs:b1");
+    assert!(ui
+        .context_rows(&m, &[])
+        .iter()
+        .any(|row| row.key == "abs_go_book"));
+    assert!(
+        matches!(the_request(ui.context_action(&mut m,&[],"abs_go_book")), Request::Browse {read: AbsRead::Book(id), ..} if id=="b1")
+    );
+    assert_eq!(m.screen, Screen::AudiobookshelfBook);
+    assert_eq!(m.position_ms, 100000);
+}

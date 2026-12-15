@@ -896,6 +896,8 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
             .with_kind(RowKind::Toggle(a.smart_continue)),
         row("Auto-download Podcasts", "audiobookshelf_auto_podcasts", "")
             .with_kind(RowKind::Toggle(a.auto_podcasts)),
+        row("Collapse Series", "audiobookshelf_collapse_series", "")
+            .with_kind(RowKind::Toggle(a.collapse_series)),
         row("Sign Out", "confirm:audiobookshelf_sign_out", ""),
     ]);
     Page::rows(rows)

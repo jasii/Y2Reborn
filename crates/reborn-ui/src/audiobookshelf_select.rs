@@ -60,6 +60,14 @@ impl Ui {
         }
     }
 
+    /// Resume an offline page on connection or when returning from Wi-Fi settings.
+    pub fn abs_resume_online(&mut self, m: &AppModel) -> Option<(String, AbsRead)> {
+        if !self.online() {
+            return None;
+        }
+        self.abs.resume(self.abs_read(m)?)
+    }
+
     /// Ask for a read and note that the page waits for it.
     pub(crate) fn abs_ask(&mut self, read: AbsRead) -> Effect {
         let Some(library) = self.abs.library().map(|l| l.id.clone()) else {
@@ -76,6 +84,23 @@ impl Ui {
             Some(read) => self.abs_ask(read),
             None => Effect::None,
         }
+    }
+
+    pub(crate) fn abs_go_book(&mut self, m: &mut AppModel) -> Effect {
+        let Some((book, _)) = m.book_part() else {
+            return Effect::None;
+        };
+        let Some(item) = audiobookshelf_play::item_of_key(&book.key) else {
+            return Effect::None;
+        };
+        let (id, episode) = reborn_core::audiobookshelf_episode::split_item(item);
+        let (screen, read) = if episode.is_some() {
+            (Screen::AudiobookshelfList, AbsRead::Podcast(id.to_owned()))
+        } else {
+            (Screen::AudiobookshelfBook, AbsRead::Book(id.to_owned()))
+        };
+        let filter = named(&read.key(), &book.title);
+        self.abs_open(m, screen, &filter)
     }
 
     /// Select on an Audiobookshelf page.
@@ -335,49 +360,35 @@ impl Ui {
         if !Self::abs_lettered(m) {
             return None;
         }
-        let rows = self.rows(m, &[]);
-        let label = &rows.get(index).filter(|r| r.enabled)?.label;
-        Some(crate::initial(label, letter_screen(&m.navigation.filter)))
+        let list = self.abs_rows(m)?;
+        let letters = list.letters;
+        if index >= list.count {
+            return None;
+        }
+        let after = letters.partition_point(|(start, _)| *start <= index);
+        Some(letters.get(after.checked_sub(1)?)?.1)
     }
 
-    /// Where a letter jump from the focused row lands.
+    /// Jump between runs without rebuilding the list on every wheel turn.
     pub(crate) fn abs_letter_step(&self, m: &AppModel, forward: bool) -> Option<usize> {
         if !Self::abs_lettered(m) {
             return None;
         }
-        let rows = self.rows(m, &[]);
-        let screen = letter_screen(&m.navigation.filter);
-        let letters: Vec<Option<char>> = rows
-            .iter()
-            .map(|r| r.enabled.then(|| crate::initial(&r.label, screen)))
-            .collect();
-        let from = m.navigation.focus.min(letters.len().checked_sub(1)?);
-        let here = letters[from]?;
+        let list = self.abs_rows(m)?;
+        let letters = list.letters;
+        let last = list.count.checked_sub(1)?;
+        let from = m.navigation.focus.min(last);
+        let after = letters.partition_point(|(start, _)| *start <= from);
+        let here = after.checked_sub(1)?;
         if forward {
-            let next = (from + 1..letters.len()).find(|i| letters[*i] != Some(here));
-            return Some(next.unwrap_or(letters.len() - 1));
+            return Some(letters.get(after).map_or(last, |r| r.0));
         }
-        let mut first = from;
-        while first > 0 && letters[first - 1] == Some(here) {
-            first -= 1;
-        }
-        if first < from || first == 0 {
-            return Some(first);
-        }
-        let before = letters[first - 1];
-        let mut i = first - 1;
-        while i > 0 && letters[i - 1] == before {
-            i -= 1;
-        }
-        Some(i)
-    }
-}
-
-/// Authors and narrators file by their names; the rest by titles.
-fn letter_screen(filter: &str) -> Screen {
-    match AbsRead::from_filter(filter) {
-        Some(AbsRead::Authors | AbsRead::Narrators) => Screen::Artists,
-        _ => Screen::AudiobookshelfList,
+        let first = letters[here].0;
+        Some(if first == from {
+            letters[here.saturating_sub(1)].0
+        } else {
+            first
+        })
     }
 }
 

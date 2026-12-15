@@ -785,6 +785,8 @@ pub enum AudiobookshelfRequest {
     },
     /// Continue to the next book when one ends: on or off.
     ToggleSmartContinue,
+    /// Group series in Audiobookshelf Books.
+    ToggleCollapseSeries,
     ClearCache,
     /// A browse page asks for a read of one library.
     Browse {
@@ -864,6 +866,7 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::NextKeepNext => f.write_str("NextKeepNext"),
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
             Self::FollowPodcast { follow, .. } => write!(f, "FollowPodcast({follow})"),
+            Self::ToggleCollapseSeries => f.write_str("ToggleCollapseSeries"),
             Self::ToggleSmartContinue => f.write_str("ToggleSmartContinue"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
