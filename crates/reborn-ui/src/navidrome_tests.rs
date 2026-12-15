@@ -1010,6 +1010,31 @@ fn create_and_rename_keep_the_server_ids() {
 }
 
 #[test]
+fn navidrome_artist_letters_skip_only_the() {
+    let mut ui = signed_in();
+    let m = at(Screen::NavidromeArtists, "");
+    let artists = [
+        "A Setting Sun",
+        "An Artist",
+        "the bird and the bee",
+        "La Sera",
+        "The Smiths",
+    ]
+    .into_iter()
+    .map(|name| NdArtist {
+        id: name.into(),
+        name: name.into(),
+        cover: None,
+        albums: 1,
+    })
+    .collect();
+    ui.nd.apply(Delivered::Artists(artists));
+    for (index, letter) in "AABLS".chars().enumerate() {
+        assert_eq!(ui.row_letter(&m, &[], index), Some(letter));
+    }
+}
+
+#[test]
 fn fast_artist_scroll_jumps_both_ways_and_ignores_the_article() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeArtists, "");
