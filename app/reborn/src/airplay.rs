@@ -105,6 +105,7 @@ pub(crate) struct Link {
     notes: Arc<Mutex<Vec<String>>>,
     /// The number of the last session begun.
     generations: Arc<AtomicU64>,
+    release: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl Default for Link {
@@ -143,6 +144,7 @@ impl Link {
             pairings: Arc::new(Mutex::new(store)),
             notes: Arc::default(),
             generations: Arc::default(),
+            release: Arc::default(),
         }
     }
 
@@ -161,6 +163,10 @@ impl Link {
         if let Err(error) = started {
             locked(&self.notes).push(format!("could not save the pairing: {error}"));
         }
+    }
+
+    pub(crate) fn pairing(&self, id: &str) -> Option<two::Pairing> {
+        locked(&self.pairings).get(id).cloned()
     }
 
     /// What the sink thread has to say, once.
@@ -203,13 +209,23 @@ impl Link {
     pub(crate) fn end(&self) -> Option<Ended> {
         let session = locked(&self.session).take()?;
         if let Some(stream) = &session.stream {
-            stream.close();
+            if let Some(done) = stream.close_for_handoff() {
+                self.after_release(done);
+            }
         }
         Some(Ended {
             name: session.device.name,
             local_volume: session.local_volume,
             before: session.before,
         })
+    }
+
+    pub(crate) fn after_release(&self, done: std::sync::mpsc::Receiver<()>) {
+        *locked(&self.release) = Some(done);
+    }
+
+    pub(crate) fn take_release(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        locked(&self.release).take()
     }
 
     /// The id of the receiver that is the output.
@@ -295,6 +311,15 @@ impl Link {
             Some(stream) if stream.lost().is_none() => stream,
             Some(_) => return Err(GONE.into()),
             None => {
+                if let Some(done) = self.take_release() {
+                    let _ = done.recv_timeout(Duration::from_secs(6));
+                    if locked(&self.session)
+                        .as_ref()
+                        .is_none_or(|s| s.generation != generation)
+                    {
+                        return Err(GONE.into());
+                    }
+                }
                 let stream = Arc::new(match &target {
                     Receiver::One(one) => connect_one(one)?,
                     Receiver::Two(two) => self.connect_two(&id, two)?,
@@ -338,7 +363,7 @@ impl Link {
     /// a receiver that wants a code says so ([`PIN_NEEDED`]); any other failure falls back to
     /// AirPlay 1 when the receiver has it.
     fn connect_two(&self, id: &str, two: &TwoTarget) -> Result<Stream, String> {
-        let pairing = locked(&self.pairings).get(id).cloned();
+        let pairing = self.pairing(id);
         match two::connect(&two.target, pairing.as_ref()) {
             Ok(stream) => Ok(stream),
             Err(two::Error::PinNeeded) => Err(PIN_NEEDED.into()),
@@ -347,14 +372,25 @@ impl Link {
                 let _ = locked(&self.pairings).remove(id);
                 Err(PIN_NEEDED.into())
             }
-            Err(error @ two::Error::Busy) => Err(format!("AirPlay: {}", error.text())),
+            Err(
+                error @ (two::Error::Busy
+                | two::Error::PairingRefused
+                | two::Error::Refused {
+                    status: 401 | 403, ..
+                }),
+            ) => Err(format!("AirPlay: {}", error.text())),
             Err(error) => match &two.fallback {
                 Some(one) => {
                     locked(&self.notes).push(format!(
                         "AirPlay 2 failed ({}); using AirPlay 1",
                         error.text()
                     ));
-                    connect_one(one)
+                    connect_one(one).map_err(|fallback| {
+                        format!(
+                            "AirPlay: {} (legacy fallback failed: {fallback})",
+                            error.text()
+                        )
+                    })
                 }
                 None => Err(format!("AirPlay: {}", error.text())),
             },
@@ -674,6 +710,7 @@ mod tests {
             address: Ipv4Addr::new(10, 0, 0, 9),
             port: 7000,
             raop_port: None,
+            airplay_video: None,
             txt: txt
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

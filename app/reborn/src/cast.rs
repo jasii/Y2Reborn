@@ -522,6 +522,9 @@ impl Runtime {
         self.stop_other_casts_for(crate::video_cast::CastOwner::Music, next_cc.as_deref());
         self.ui.video_output = None;
         self.select_receiver(target.device());
+        if self.model.cast_target == target && (self.casting() || self.airplay.id().is_some()) {
+            return;
+        }
         let resume = self.cast_stop();
         if let Some((device, receiver)) = airplay {
             if let Some(resume) = &resume {
@@ -574,6 +577,7 @@ mod tests {
             address: Ipv4Addr::new(10, 0, 0, 9),
             port: 7000,
             raop_port: None,
+            airplay_video: None,
             txt: Vec::new(),
         }
     }
