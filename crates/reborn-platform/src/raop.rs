@@ -236,6 +236,7 @@ pub fn connect(target: &Target) -> Result<Stream, Error> {
             .map_err(rtsp_error)?,
     )?;
 
+    let timing = stream::start_timing(timing)?;
     let transport = format!(
         "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={control_port};\
          timing_port={timing_port}"

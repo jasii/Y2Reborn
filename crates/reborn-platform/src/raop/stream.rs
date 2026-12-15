@@ -82,8 +82,8 @@ pub(super) enum Command {
 pub(super) struct Wire {
     pub audio: UdpSocket,
     pub control: UdpSocket,
-    /// The socket timing requests come to (AirPlay 1, and AirPlay 2 on NTP timing).
-    pub timing: Option<UdpSocket>,
+    /// Already answering requests when SETUP advertises the timing port.
+    pub timing: Option<Arc<Mutex<Timing>>>,
     pub audio_to: SocketAddr,
     pub control_to: SocketAddr,
 }
@@ -283,7 +283,8 @@ impl Core {
             }
             return poll;
         };
-        let due_until = Core::clock(&segment, now) + frames_in(LEAD);
+        let lead = frames_in(LEAD).min(u64::from(setup.latency));
+        let due_until = Core::clock(&segment, now) + lead;
         if self
             .last_sync
             .is_none_or(|at| now.duration_since(at) >= SYNC_EVERY)
@@ -319,15 +320,15 @@ impl Core {
             sent += 1;
         }
         self.trim(now, setup.latency);
-        poll.wait = self.wait_for_next(now, &segment);
+        poll.wait = self.wait_for_next(now, &segment, lead);
         poll
     }
 
     /// How long until the next packet or sync is due.
-    fn wait_for_next(&self, now: Instant, segment: &Segment) -> Duration {
+    fn wait_for_next(&self, now: Instant, segment: &Segment, lead: u64) -> Duration {
         let mut wait = Duration::from_millis(20);
         if self.pcm.len() >= alac::PCM_BYTES {
-            let due = self.next_timestamp.saturating_sub(frames_in(LEAD));
+            let due = self.next_timestamp.saturating_sub(lead);
             let clock = Core::clock(segment, now);
             wait = wait.min(duration_of(due.saturating_sub(clock)));
         }
@@ -453,7 +454,6 @@ pub(super) struct Inner {
     control_ms: AtomicU32,
     operation: Mutex<&'static str>,
     stopped: AtomicBool,
-    timing: Mutex<Timing>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -514,6 +514,7 @@ impl Inner {
 /// An open stream to a receiver.
 pub struct Stream {
     pub(super) inner: Arc<Inner>,
+    released: Mutex<Option<Receiver<()>>>,
 }
 
 /// The sender's end of the PCM: what a player's sink writes to.
@@ -531,7 +532,7 @@ pub fn volume_db(percent: u8) -> f32 {
 
 impl Stream {
     pub(super) fn start(
-        wire: Wire,
+        mut wire: Wire,
         setup: Setup,
         seq: u16,
         timestamp: u32,
@@ -540,7 +541,7 @@ impl Stream {
         commands: (Sender<Command>, Receiver<Command>),
     ) -> Result<Stream, String> {
         let (sender, queue) = commands;
-        let now = Instant::now();
+        let timing = wire.timing.take();
         let inner = Arc::new(Inner {
             core: Mutex::new(Core::new(seq, timestamp)),
             wake: Condvar::new(),
@@ -558,25 +559,21 @@ impl Stream {
             control_ms: AtomicU32::new(0),
             operation: Mutex::new("connect"),
             stopped: AtomicBool::new(false),
-            timing: Mutex::new(Timing {
-                started: now,
-                last: None,
-            }),
         });
         let mut jobs: Vec<Job> = Vec::new();
         let pacer = inner.clone();
         jobs.push(("raop-pace", Box::new(move || pace(&pacer))));
         let rtsp = inner.clone();
+        let (done, released) = channel();
         jobs.push((
             "raop-rtsp",
-            Box::new(move || conduct(&rtsp, client, &uri, &queue)),
+            Box::new(move || {
+                conduct(&rtsp, client, &uri, &queue, timing.as_deref());
+                let _ = done.send(());
+            }),
         ));
         let control = inner.clone();
         jobs.push(("raop-control", Box::new(move || answer_resends(&control))));
-        if inner.wire.timing.is_some() {
-            let timing = inner.clone();
-            jobs.push(("raop-timing", Box::new(move || answer_timing(&timing))));
-        }
         let mut started = Vec::new();
         for (name, run) in jobs {
             match thread::Builder::new().name(name.to_owned()).spawn(run) {
@@ -595,7 +592,16 @@ impl Stream {
                 }
             }
         }
-        Ok(Stream { inner })
+        Ok(Stream {
+            inner,
+            released: Mutex::new(Some(released)),
+        })
+    }
+
+    /// A worker switching protocols can wait for TEARDOWN off the UI thread.
+    pub fn close_for_handoff(&self) -> Option<Receiver<()>> {
+        self.close();
+        locked(&self.released).take()
     }
 
     /// The end the player's sink writes to.
@@ -794,7 +800,13 @@ fn pace(inner: &Inner) {
 
 /// The RTSP thread: commands to the receiver, the keepalive and the check on its timing
 /// requests; the session ends with a TEARDOWN.
-fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<Command>) {
+fn conduct(
+    inner: &Inner,
+    mut client: rtsp::Client,
+    uri: &str,
+    queue: &Receiver<Command>,
+    timing: Option<&Mutex<Timing>>,
+) {
     let mut asked = Instant::now();
     loop {
         let command = match queue.recv_timeout(Duration::from_millis(500)) {
@@ -894,6 +906,7 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
                 TimedOut
                     | WouldBlock
                     | NetworkUnreachable
+                    | ConnectionReset
                     | HostUnreachable
                     | NetworkDown
                     | AddrNotAvailable
@@ -909,8 +922,7 @@ fn conduct(inner: &Inner, mut client: rtsp::Client, uri: &str, queue: &Receiver<
             client.shutdown();
             return;
         }
-        let listening = matches!(inner.setup.clock, Clock::Ntp);
-        if listening && timing_gone(&locked(&inner.timing), Instant::now()) {
+        if timing.is_some_and(|state| timing_gone(&locked(state), Instant::now())) {
             inner.control_ms.store(0, Ordering::Relaxed);
             *locked(&inner.operation) = "timing";
             inner.retryable.store(true, Ordering::Release);
@@ -1010,24 +1022,43 @@ fn answer_resends(inner: &Inner) {
     }
 }
 
-/// The timing socket's thread: every request is answered with the time it came and the time
-/// the answer left.
-fn answer_timing(inner: &Inner) {
-    let Some(socket) = &inner.wire.timing else {
-        return;
-    };
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut buffer = [0u8; 64];
-    while !inner.stopped() {
-        let Ok((length, from)) = socket.recv_from(&mut buffer) else {
-            continue;
-        };
-        let received = rtp::Ntp::now();
-        if let Some(reply) = rtp::timing_reply(&buffer[..length], received, rtp::Ntp::now()) {
-            locked(&inner.timing).last = Some(Instant::now());
-            let _ = socket.send_to(&reply, from);
-        }
-    }
+/// A receiver may wait for a clock reply before it answers SETUP or RECORD.
+/// The RTSP worker owns the only strong reference after setup succeeds.
+pub(super) fn start_timing(socket: UdpSocket) -> std::io::Result<Arc<Mutex<Timing>>> {
+    use std::io::ErrorKind;
+    socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let timing = Arc::new(Mutex::new(Timing {
+        started: Instant::now(),
+        last: None,
+    }));
+    let owner = Arc::downgrade(&timing);
+    thread::Builder::new()
+        .name("raop-timing".into())
+        .spawn(move || {
+            let mut buffer = [0u8; 64];
+            while owner.strong_count() != 0 {
+                let (length, from) = match socket.recv_from(&mut buffer) {
+                    Ok(packet) => packet,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(_) => break,
+                };
+                let received = rtp::Ntp::now();
+                let Some(state) = owner.upgrade() else { break };
+                if let Some(reply) = rtp::timing_reply(&buffer[..length], received, rtp::Ntp::now())
+                {
+                    locked(&state).last = Some(Instant::now());
+                    let _ = socket.send_to(&reply, from);
+                }
+            }
+        })?;
+    Ok(timing)
 }
 
 /// Channels for the commands of a new stream.

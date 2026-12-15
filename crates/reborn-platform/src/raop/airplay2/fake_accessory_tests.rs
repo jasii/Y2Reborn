@@ -388,6 +388,7 @@ fn an_audio_packet_is_the_header_the_sealed_frame_the_tag_and_the_nonce() {
 struct Seen {
     conn: usize,
     method: String,
+    protocol: String,
     uri: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -424,6 +425,7 @@ struct Config {
     controller: Option<([u8; 32], Vec<u8>)>,
     /// Refuse a SETUP that asks for NTP timing.
     refuse_ntp: bool,
+    setup_error: Option<u16>,
 }
 
 impl Default for Config {
@@ -433,6 +435,7 @@ impl Default for Config {
             transient: true,
             controller: None,
             refuse_ntp: false,
+            setup_error: None,
         }
     }
 }
@@ -473,6 +476,7 @@ fn read_request(reader: &mut impl BufRead, conn: usize) -> Option<Seen> {
     let mut parts = line.split(' ');
     let method = parts.next()?.to_owned();
     let uri = parts.next()?.to_owned();
+    let protocol = parts.next()?.trim().to_owned();
     let mut headers = Vec::new();
     loop {
         line.clear();
@@ -494,6 +498,7 @@ fn read_request(reader: &mut impl BufRead, conn: usize) -> Option<Seen> {
     Some(Seen {
         conn,
         method,
+        protocol,
         uri,
         headers,
         body,
@@ -539,7 +544,42 @@ fn info_plist(config: &Config) -> Vec<u8> {
     ]))
 }
 
-fn setup_answer(request: &Seen, config: &Config, ports: Ports) -> (u16, Vec<u8>) {
+/// A paired speaker may wait for a clock reply before accepting the first SETUP.
+fn require_clock(port: i64) {
+    let clock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    clock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut probe = [0u8; 32];
+    probe[..4].copy_from_slice(&[0x80, 0xd2, 0, 7]);
+    clock
+        .send_to(&probe, (Ipv4Addr::LOCALHOST, port as u16))
+        .unwrap();
+    let mut reply = [0u8; 32];
+    assert_eq!(clock.recv(&mut reply).unwrap(), 32);
+    assert_eq!(reply[..4], [0x80, 0xd3, 0, 7]);
+}
+
+/// Hold the RECORD response until an encrypted notification is acknowledged.
+fn require_event(listener: &TcpListener, secret: &[u8]) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let send = crypto::derive_key(secret, "Events-Salt", "Events-Write-Encryption-Key").unwrap();
+    let receive = crypto::derive_key(secret, "Events-Salt", "Events-Read-Encryption-Key").unwrap();
+    Sealer::new(&socket, send)
+        .write_all(b"POST /event RTSP/1.0\r\nCSeq: 42\r\nContent-Length: 3\r\n\r\nabc")
+        .unwrap();
+    let mut reader = BufReader::new(Opener::new(&socket, receive));
+    let reply = crate::raop::rtsp::read_response(&mut reader).unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("CSeq"), Some("42"));
+    socket
+}
+
+fn setup_answer(request: &Seen, config: &Config, ports: Ports, event_port: u16) -> (u16, Vec<u8>) {
     let plist = request.plist();
     if let Some(streams) = plist.get("streams") {
         let stream = &streams.as_array().unwrap()[0];
@@ -552,16 +592,30 @@ fn setup_answer(request: &Seen, config: &Config, ports: Ports) -> (u16, Vec<u8>)
                     ("dataPort", Value::Int(i64::from(ports.data))),
                     ("controlPort", Value::Int(i64::from(ports.control))),
                     ("type", Value::Int(96)),
+                    (
+                        "latencyMax",
+                        Value::Int(if config.controller.is_some() {
+                            44100
+                        } else {
+                            88200
+                        }),
+                    ),
                 ])]),
             )])),
         );
     }
     let ntp = plist.get("timingProtocol").and_then(Value::as_str) == Some("NTP");
+    if let Some(status) = config.setup_error {
+        return (status, Vec::new());
+    }
     if ntp && config.refuse_ntp {
         return (400, Vec::new());
     }
-    let mut entries = vec![("eventPort", Value::Int(1))];
-    if ntp {
+    let mut entries = vec![("eventPort", Value::Int(i64::from(event_port)))];
+    if ntp && config.controller.is_some() {
+        // Only the sender needs to supply an NTP port.
+        require_clock(plist.get("timingPort").and_then(Value::as_int).unwrap());
+    } else if ntp {
         entries.push(("timingPort", Value::Int(i64::from(ports.timing))));
     } else {
         entries.push(("timingPort", Value::Int(0)));
@@ -582,6 +636,9 @@ fn serve(
     let mut reader: BufReader<Box<dyn Read + Send>> =
         BufReader::new(Box::new(stream.try_clone().unwrap()));
     let mut writer: Box<dyn Write + Send> = Box::new(stream.try_clone().unwrap());
+    let events = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut secret_for_events = None;
+    let mut _event_socket = None;
     while let Some(request) = read_request(&mut reader, conn) {
         let cseq = request.header("CSeq").unwrap_or("0").to_owned();
         let name = request.name();
@@ -598,6 +655,21 @@ fn serve(
                 }
                 (200, answer)
             }
+            "RECORD" if config.controller.is_some() => {
+                _event_socket = Some(require_event(
+                    &events,
+                    secret_for_events.as_deref().unwrap(),
+                ));
+                (200, Vec::new())
+            }
+            "GET /playback-info" => (
+                200,
+                bplist::encode(&Value::dict(vec![
+                    ("duration", Value::Real(90.0)),
+                    ("position", Value::Real(12.5)),
+                    ("rate", Value::Real(1.0)),
+                ])),
+            ),
             "SETUP" => {
                 if let Some(streams) = request.plist().get("streams") {
                     let key = streams.as_array().unwrap()[0]
@@ -606,7 +678,12 @@ fn serve(
                         .unwrap();
                     *shk.lock().unwrap() = <[u8; 32]>::try_from(key).ok();
                 }
-                setup_answer(&request, &config, ports)
+                let port = if config.controller.is_some() {
+                    events.local_addr().unwrap().port()
+                } else {
+                    0
+                };
+                setup_answer(&request, &config, ports, port)
             }
             _ => (200, Vec::new()),
         };
@@ -615,6 +692,7 @@ fn serve(
         }
         if let Some(secret) = secure {
             let keys = Keys::control(&secret).unwrap();
+            secret_for_events = Some(secret.to_vec());
             // The sender's write key is our read key.
             reader = BufReader::new(Box::new(Opener::new(
                 stream.try_clone().unwrap(),
@@ -748,8 +826,8 @@ fn a_session_is_paired_encrypted_set_up_and_carries_sealed_music() {
             "POST /pair-setup",
             "POST /pair-setup",
             "SETUP",
-            "SETUP",
             "RECORD",
+            "SETUP",
             "SET_PARAMETER"
         ]
     );
@@ -850,6 +928,17 @@ fn a_session_is_paired_encrypted_set_up_and_carries_sealed_music() {
 }
 
 #[test]
+fn access_denied_is_not_a_clock_failure() {
+    let receiver = Receiver::start(Config {
+        setup_error: Some(403),
+        ..Config::default()
+    });
+    let error = connect(&receiver.target(), None).err().unwrap();
+    assert_eq!(error.text(), "session setup refused (403)");
+    assert!(receiver.names(1).is_empty());
+}
+
+#[test]
 fn a_receiver_that_refuses_ntp_is_tried_again_with_ptp() {
     let receiver = Receiver::start(Config {
         refuse_ntp: true,
@@ -920,6 +1009,90 @@ fn a_receiver_that_wants_another_code_than_3939_asks_for_one_too() {
 }
 
 #[test]
+fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    let config = Config {
+        transient: false,
+        ..Config::default()
+    };
+    let tv = Receiver::start(config.clone());
+    let target = tv.target();
+    assert!(matches!(
+        AirPlayVideo::try_connect(Mode::AirPlay2, target.address, target.port, None),
+        Err(Error::PinNeeded)
+    ));
+    let pairing = PinSession::start(&target)
+        .unwrap()
+        .finish(&config.pin)
+        .unwrap();
+    let known = Receiver::start(Config {
+        controller: Some((
+            Identity::from_seed(&pairing.seed)
+                .unwrap()
+                .public()
+                .unwrap(),
+            pairing.identifier.as_bytes().to_vec(),
+        )),
+        ..config
+    });
+    let target = known.target();
+    let mut client =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    client
+        .play("https://media.example/movie", 12500, 0)
+        .unwrap();
+    assert_eq!(client.playback_info().unwrap().position_ms, 12500);
+    assert_eq!(
+        &known.names(0)[3..],
+        [
+            "SETUP",
+            "POST /feedback",
+            "RECORD",
+            "POST /play",
+            "POST /rate?value=1.000000",
+            "POST /feedback",
+            "GET /playback-info",
+        ]
+    );
+    let play = known.request("POST /play", 0);
+    assert_eq!(play.protocol, "HTTP/1.1");
+    assert_eq!(play.header("X-Apple-ProtocolVersion"), Some("1"));
+    assert_eq!(
+        play.plist().get("Start-Position-Seconds"),
+        Some(&Value::Real(12.5))
+    );
+    assert_eq!(
+        play.plist().get("uuid").and_then(Value::as_str),
+        play.header("X-Apple-Session-ID")
+    );
+    assert_eq!(known.request("RECORD", 0).protocol, "RTSP/1.0");
+    assert!(client.ready_for_replacement());
+    client
+        .play("https://media.example/second", 34000, 120000)
+        .unwrap();
+    let names = known.names(0);
+    for (method, count) in [
+        ("SETUP", 1),
+        ("RECORD", 1),
+        ("POST /play", 2),
+        ("POST /stop", 0),
+    ] {
+        assert_eq!(names.iter().filter(|n| n.as_str() == method).count(), count);
+    }
+    client.refresh_playback_info(Some(&pairing)).unwrap();
+    assert_eq!(
+        known
+            .request("GET /playback-info", 1)
+            .header("X-Apple-Session-ID"),
+        play.header("X-Apple-Session-ID")
+    );
+    assert!(!known
+        .names(1)
+        .iter()
+        .any(|n| n == "POST /play" || n == "RECORD"));
+}
+
+#[test]
 fn a_pin_session_pairs_with_the_code_and_a_kept_pairing_verifies() {
     let config = Config {
         pin: "2468".into(),
@@ -947,13 +1120,15 @@ fn a_pin_session_pairs_with_the_code_and_a_kept_pairing_verifies() {
     });
     // This receiver is the same accessory as the one paired with (seed 7).
     let stream = connect(&known.target(), Some(&pairing)).unwrap();
+    assert_eq!(stream.latency_ms(), 1000);
     assert_eq!(
-        known.names(0)[..5],
+        known.names(0)[..6],
         [
             "GET /info",
             "POST /pair-verify",
             "POST /pair-verify",
             "SETUP",
+            "RECORD",
             "SETUP"
         ]
     );

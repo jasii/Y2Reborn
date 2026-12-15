@@ -19,6 +19,14 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// The receiver initiates events, so it writes with the Events-Write key.
+    pub(super) fn events(secret: &[u8]) -> Result<Keys, String> {
+        Ok(Keys {
+            write: crypto::derive_key(secret, "Events-Salt", "Events-Read-Encryption-Key")?,
+            read: crypto::derive_key(secret, "Events-Salt", "Events-Write-Encryption-Key")?,
+        })
+    }
+
     /// The control channel keys from the secret both sides hold.
     pub fn control(secret: &[u8]) -> Result<Keys, String> {
         Ok(Keys {
