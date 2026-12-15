@@ -9,7 +9,7 @@
 use super::{encode, text, tolerant, Saved};
 use crate::subsonic;
 use serde::Deserialize;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// A reply larger than this is refused (a song's lyrics are a few tens of KB).
 const MAX_BYTES: u32 = 2_000_000;
@@ -252,8 +252,7 @@ impl Client {
         }
     }
 
-    /// Run curl through another program (tests).
-    #[cfg(test)]
+    /// Select the curl program for a new client.
     pub(crate) fn with_curl(mut self, program: &str) -> Client {
         self.curl = program.to_string();
         self
@@ -342,7 +341,13 @@ impl Client {
     }
 
     fn run<T: for<'de> Deserialize<'de>>(&self, config: &str, call: Call) -> Result<T, Error> {
-        let (status, raw) = self.exchange(config)?;
+        let exchange = || self.exchange(config);
+        let (status, raw) = if call == Call::Read {
+            crate::connection_retry::run(exchange, crate::connection_retry::http)
+        } else {
+            exchange()
+        }
+        .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
         let (body, retry_after) = split_response(&raw);
         if status == 404 && call == Call::RequestStatus {
             return serde_json::from_str(r#"{"status":"unknown"}"#)
@@ -357,7 +362,7 @@ impl Client {
 
     /// Run curl; the HTTP status and the body. Any status is a reply: only a curl failure is an
     /// error here.
-    fn exchange(&self, config: &str) -> Result<(u16, Vec<u8>), Error> {
+    fn exchange(&self, config: &str) -> Result<(u16, Vec<u8>), subsonic::Error> {
         let mut command = subsonic::curl_command_no_redirects(&self.curl);
         command
             .args(["--max-time", "20", "--max-filesize", &MAX_BYTES.to_string()])
@@ -365,14 +370,12 @@ impl Client {
             .args(["--write-out", "\n%{http_code}"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = spawn(&mut command, config)?;
-        let output = child
-            .wait_with_output()
-            .map_err(|e| Error::Network(self.scrub(&e.to_string())))?;
+        let child = subsonic::spawn_with_config(&mut command, config)
+            .map_err(|e| subsonic::Error::Tool(e.to_string()))?;
+        let output = child.wait_with_output().map_err(subsonic::io_error)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let why = subsonic::curl_error(output.status.code(), &stderr).to_string();
-            return Err(Error::Network(self.scrub(&why)));
+            return Err(subsonic::curl_error(output.status.code(), &stderr));
         }
         let split = output.stdout.iter().rposition(|b| *b == b'\n');
         let (body, code) = split.map_or((&output.stdout[..], &[][..]), |at| {
@@ -381,7 +384,7 @@ impl Client {
         let status = String::from_utf8_lossy(code)
             .trim()
             .parse::<u16>()
-            .map_err(|_| Error::Network("The station did not answer.".into()))?;
+            .map_err(|_| subsonic::Error::BadResponse("The station did not answer.".into()))?;
         Ok((status, body.to_vec()))
     }
 
@@ -393,11 +396,6 @@ impl Client {
             text.replace(&self.password, "<redacted>")
         }
     }
-}
-
-fn spawn(command: &mut Command, config: &str) -> Result<std::process::Child, Error> {
-    subsonic::spawn_with_config(command, config)
-        .map_err(|e| Error::Network(format!("Network tool unavailable: {e}")))
 }
 
 /// A server text fit for the screen: no control characters, bounded.

@@ -112,6 +112,14 @@ impl Client {
         })
     }
 
+    pub(crate) fn for_setup(ep: Endpoints, api_key: &str, curl: &str) -> Self {
+        Self {
+            net: Net::new(ep),
+            api_key: api_key.to_owned(),
+            curl: curl.to_owned(),
+        }
+    }
+
     pub fn with_curl(mut self, curl: &str) -> Self {
         self.curl = curl.to_owned();
         self
@@ -128,9 +136,17 @@ impl Client {
         let headers = self
             .net
             .with_headers(vec![format!("x-api-key: {}", self.api_key)]);
-        for base in &self.net.bases() {
+        let bases = self.net.bases();
+        let check = method == "GET" && matches!(path, "/api/albums" | "/api/api-keys/me");
+        for (index, base) in bases.iter().enumerate() {
             let url = format!("{base}{path}");
-            let reply = curl_exchange::request(
+            let last = index + 1 == bases.len();
+            let exchange = if check && last {
+                curl_exchange::check
+            } else {
+                curl_exchange::request
+            };
+            let reply = exchange(
                 &self.curl,
                 method,
                 &url,
@@ -153,6 +169,9 @@ impl Client {
                     continue;
                 }
             };
+            if check && !last && crate::connection_retry::status(http) {
+                continue;
+            }
             if http == 401 {
                 return Err(Error::SignInRequired);
             }

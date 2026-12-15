@@ -986,6 +986,23 @@ fn credentials_survive_a_round_trip_through_json() {
 }
 
 #[test]
+fn temporary_library_failure_retries_only_the_read() {
+    let dir = sandbox("library-retry");
+    put(&dir, "1", 200, fixture!("status"));
+    put(&dir, "2", 200, fixture!("login"));
+    put(&dir, "3", 503, "temporarily unavailable");
+    put(&dir, "4", 200, fixture!("libraries"));
+    let c = Client::new("https://abs.example", None)
+        .expect("client")
+        .with_curl(&recorder(&dir));
+    c.login("joe", "pw").expect("login");
+    c.libraries().expect("recovered");
+    assert_eq!(runs(&dir), 4);
+    assert!(stdin(&dir, 3).contains("/api/libraries"));
+    assert_eq!(stdin(&dir, 3), stdin(&dir, 4));
+}
+
+#[test]
 fn wrong_credentials_are_told_apart_from_an_expired_token() {
     let dir = sandbox("wrong-password");
     put(&dir, "1", 200, fixture!("status"));

@@ -15,6 +15,22 @@ const TRAILER_MAX: usize = 16;
 /// Headers and body go to curl as config lines on stdin, so a credential never shows on the
 /// command line. A reply over `max_body` bytes stops curl (killed and reaped) and gives
 /// [`Error::TooLarge`] instead of leaving curl blocked on a full pipe.
+pub(crate) fn check(
+    curl: &str,
+    method: &str,
+    url: &str,
+    headers: &[String],
+    body: Option<&str>,
+    max_body: usize,
+    timeout_seconds: u32,
+) -> Result<(u16, Vec<u8>), Error> {
+    crate::connection_retry::run(
+        || request(curl, method, url, headers, body, max_body, timeout_seconds),
+        crate::connection_retry::http,
+    )
+}
+
+/// Send once. Callers that can safely repeat a service check use `check`.
 pub(crate) fn request(
     curl: &str,
     method: &str,
