@@ -51,11 +51,13 @@ enum Job {
     },
     /// An item's details for its Info screen: `shown_id` is the id the UI knows it by.
     PlexInfo {
+        owner: u64,
         client: plex::Client,
         item_id: String,
         shown_id: String,
     },
     JellyfinInfo {
+        owner: u64,
         client: jellyfin::Client,
         item_id: String,
     },
@@ -96,8 +98,9 @@ enum Reply {
         start_ms: u64,
         result: Result<plex::CastStream, String>,
     },
-    Details(Result<VideoDetails, String>),
+    Details(VideoService, Result<VideoDetails, String>),
     Info {
+        owner: u64,
         service: VideoService,
         item_id: String,
         result: Result<MediaDetails, String>,
@@ -256,6 +259,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 item_id,
                 scope,
             } => Reply::Details(
+                VideoService::Plex,
                 client
                     .video_details(&item_id)
                     .map(|mut d| {
@@ -274,22 +278,30 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 ok: plex::account::avatar("curl", &url).is_ok_and(|bytes| save(&dest, &bytes)),
             },
             Job::PlexInfo {
+                owner,
                 client,
                 item_id,
                 shown_id,
             } => Reply::Info {
+                owner,
                 service: VideoService::Plex,
                 item_id: shown_id,
                 result: client.media_details(&item_id).map_err(|e| error_text(&e)),
             },
-            Job::JellyfinInfo { client, item_id } => Reply::Info {
+            Job::JellyfinInfo {
+                owner,
+                client,
+                item_id,
+            } => Reply::Info {
+                owner,
                 service: VideoService::Jellyfin,
                 result: client.media_details(&item_id).map_err(|e| error_text(&e)),
                 item_id,
             },
-            Job::JellyfinDetails { client, item_id } => {
-                Reply::Details(client.video_details(&item_id).map_err(|e| error_text(&e)))
-            }
+            Job::JellyfinDetails { client, item_id } => Reply::Details(
+                VideoService::Jellyfin,
+                client.video_details(&item_id).map_err(|e| error_text(&e)),
+            ),
             Job::PlexPoster {
                 client,
                 item_id,
@@ -355,7 +367,7 @@ impl Runtime {
         self.stop_other_casts_for(owner, Some(target_id));
         self.select_video_output(&receiver);
         let v = &self.ui.cast_video;
-        if !(v.active && v.target_id == target_id && v.item_id == item_id) {
+        if !(v.active && v.service == service && v.target_id == target_id && v.item_id == item_id) {
             let start = self.video_start_for(service, target_id, item_id, start_ms);
             self.ui.cast_video.start(start);
             self.ui.video_began();
@@ -397,14 +409,24 @@ impl Runtime {
         }
     }
 
+    fn video_load_failed(&mut self, message: &str) {
+        if !self.video_cast.has_target() {
+            self.video_cast_stopped();
+        }
+        self.ui.flash(message);
+        self.dirty.mark_both();
+    }
+
     /// Load the player's video at `start_ms` with its options (a reload keeps the place).
     fn video_load(&mut self, start_ms: u64) {
+        self.video_player.load_seq += 1;
         let v = &self.ui.cast_video;
         let (item_id, options) = (v.item_id.clone(), v.options.clone());
         let fetch_details = v.details.is_none();
         match v.service {
             VideoService::Plex => {
                 let Some((client, bare_id)) = self.plex.client_for(&item_id) else {
+                    self.video_load_failed("Plex server unavailable");
                     return;
                 };
                 if fetch_details {
@@ -415,34 +437,47 @@ impl Runtime {
                         scope,
                     });
                 }
-                self.video_player.load_seq += 1;
                 let part_id = v
                     .details
                     .as_ref()
                     .map(|d| d.part_id.clone())
                     .filter(|p| !p.is_empty());
-                let _ = self.video_player.jobs.send(Job::PlexLoad {
-                    client,
-                    item_id: bare_id,
-                    shown_id: item_id,
-                    part_id,
-                    options,
-                    start_ms,
-                    seq: self.video_player.load_seq,
-                });
+                if self
+                    .video_player
+                    .jobs
+                    .send(Job::PlexLoad {
+                        client,
+                        item_id: bare_id,
+                        shown_id: item_id,
+                        part_id,
+                        options,
+                        start_ms,
+                        seq: self.video_player.load_seq,
+                    })
+                    .is_err()
+                {
+                    self.video_load_failed("Video player unavailable");
+                }
             }
             VideoService::Jellyfin => {
                 let Some(client) = self.jellyfin.client() else {
+                    self.video_load_failed("Jellyfin server unavailable");
                     return;
                 };
-                self.video_player.load_seq += 1;
-                let _ = self.video_player.jobs.send(Job::JellyfinLoad {
-                    client: client.clone(),
-                    item_id: item_id.clone(),
-                    options,
-                    start_ms,
-                    seq: self.video_player.load_seq,
-                });
+                if self
+                    .video_player
+                    .jobs
+                    .send(Job::JellyfinLoad {
+                        client: client.clone(),
+                        item_id: item_id.clone(),
+                        options,
+                        start_ms,
+                        seq: self.video_player.load_seq,
+                    })
+                    .is_err()
+                {
+                    self.video_load_failed("Video player unavailable");
+                }
                 if fetch_details {
                     let _ = self
                         .video_player
@@ -562,12 +597,14 @@ impl Runtime {
                 self.plex
                     .client_for(&item_id)
                     .map(|(client, bare)| Job::PlexInfo {
+                        owner: self.ui.plex.poster_scope,
                         client,
                         item_id: bare,
                         shown_id: item_id.clone(),
                     })
             }
             VideoService::Jellyfin => self.jellyfin.client().map(|client| Job::JellyfinInfo {
+                owner: self.ui.jf.poster_scope,
                 client,
                 item_id: item_id.clone(),
             }),
@@ -700,7 +737,14 @@ impl Runtime {
                         }
                     }
                 }
-                Reply::Details(Ok(details)) => {
+                Reply::Details(service, Ok(details)) => {
+                    let current = &self.ui.cast_video;
+                    if !current.active
+                        || current.service != service
+                        || current.item_id != details.item_id
+                    {
+                        continue;
+                    }
                     if let Some(VideoSource::Plex {
                         item_id,
                         duration_ms,
@@ -717,12 +761,21 @@ impl Runtime {
                     self.ui.cast_video.apply_details(details);
                     self.dirty.mark_both();
                 }
-                Reply::Details(Err(_)) => {}
+                Reply::Details(_, Err(_)) => {}
                 Reply::Info {
+                    owner,
                     service,
                     item_id,
                     result,
                 } => {
+                    // A server switch can reuse the same item ID.
+                    let current = match service {
+                        VideoService::Plex => self.ui.plex.poster_scope,
+                        VideoService::Jellyfin => self.ui.jf.poster_scope,
+                    };
+                    if current != owner {
+                        continue;
+                    }
                     self.ui.apply_media_info(service, &item_id, result);
                     self.dirty.mark_render();
                 }

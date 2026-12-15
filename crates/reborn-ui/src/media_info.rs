@@ -362,7 +362,8 @@ pub(crate) fn first_line(focus: usize, actions: usize) -> usize {
 
 fn poster(c: &mut Canvas, ui: &Ui, t: &Target) {
     let (x, y, w, h) = POSTER;
-    let (key, address) = crate::views_video_cast::poster_address(t.service, &t.id);
+    let (key, address) =
+        ui.scoped_poster(crate::views_video_cast::poster_address(t.service, &t.id));
     if ui.thumb_resident(key) {
         c.draw.push(reborn_graphics::Quad {
             tex: reborn_graphics::Tex::Thumb(key),

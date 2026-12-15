@@ -373,6 +373,14 @@ impl Runtime {
         let ui = &mut self.ui.plex;
         ui.signed_in = self.plex.client.is_some();
         let creds = self.plex.creds.as_ref();
+        ui.poster_scope = creds.map_or(0, |c| {
+            let server = if c.machine_id.is_empty() {
+                &c.url
+            } else {
+                &c.machine_id
+            };
+            reborn_core::logo_key(&format!("plex:{server}\u{1f}{}", c.user_uuid))
+        });
         ui.server_name = creds.map(|c| c.server_name.clone()).unwrap_or_default();
         ui.user_title = creds.map(|c| c.user_title.clone()).unwrap_or_default();
         ui.user_uuid = creds.map(|c| c.user_uuid.clone()).unwrap_or_default();
@@ -413,6 +421,10 @@ impl Runtime {
         self.ui.plex.users = None;
         self.ui.plex.entries.clear();
         self.ui.plex.items.clear();
+        self.ui
+            .media_info
+            .details
+            .retain(|k, _| !k.starts_with("px:"));
         self.plex_show_account();
         self.dirty.mark_both();
     }
