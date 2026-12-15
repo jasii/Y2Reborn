@@ -45,8 +45,12 @@ impl Response {
 
 /// A request as the bytes that go out.
 pub fn encode(request: &Request<'_>, cseq: u32, session: Option<&str>) -> Vec<u8> {
+    encode_as(request, cseq, session, "RTSP/1.0")
+}
+
+fn encode_as(request: &Request<'_>, cseq: u32, session: Option<&str>, protocol: &str) -> Vec<u8> {
     let mut text = format!(
-        "{} {} RTSP/1.0\r\nCSeq: {cseq}\r\n",
+        "{} {} {protocol}\r\nCSeq: {cseq}\r\n",
         request.method, request.uri
     );
     if let Some(session) = session {
@@ -98,6 +102,19 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| bad("no status code"))?;
     let reason = parts.next().unwrap_or("").to_owned();
+    let (headers, body) = read_payload(reader)?;
+    Ok(Response {
+        status,
+        reason,
+        headers,
+        body,
+    })
+}
+
+type Payload = (Vec<(String, String)>, Vec<u8>);
+
+fn read_payload(reader: &mut impl BufRead) -> io::Result<Payload> {
+    let mut line = String::new();
     let mut headers = Vec::new();
     let mut lines = 0;
     loop {
@@ -127,12 +144,7 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    Ok(Response {
-        status,
-        reason,
-        headers,
-        body,
-    })
+    Ok((headers, body))
 }
 
 /// The two directions of an encrypted connection, made from the TCP stream.
@@ -141,9 +153,49 @@ pub struct Halves {
     pub writer: Box<dyn Write + Send>,
 }
 
+/// Acknowledge notifications without interpreting their contents as player commands.
+fn answer_event(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()> {
+    let mut line = String::new();
+    read_line(reader, &mut line)?;
+    let protocol = match line.split_whitespace().last() {
+        Some(p @ ("RTSP/1.0" | "HTTP/1.1" | "HTTP/1.0")) => p,
+        _ => return Err(bad("invalid event request")),
+    };
+    let (headers, _) = read_payload(reader)?;
+    let mut reply = format!("{protocol} 200 OK\r\n");
+    if let Some((_, server)) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Server"))
+    {
+        if server.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            reply.push_str(&format!("Server: {server}\r\n"));
+        }
+    }
+    if let Some((_, value)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("CSeq")) {
+        let seq = value
+            .parse::<u32>()
+            .map_err(|_| bad("invalid event sequence"))?;
+        reply.push_str(&format!("CSeq: {seq}\r\n"));
+    }
+    if protocol.starts_with("HTTP/") {
+        reply.push_str("Content-Length: 0\r\n");
+    }
+    reply.push_str("\r\n");
+    writer.write_all(reply.as_bytes())
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some((socket, _)) = self.events.take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// The connection to a receiver.
 pub struct Client {
     tcp: TcpStream,
+    events: Option<(TcpStream, std::thread::JoinHandle<()>)>,
     writer: Box<dyn Write + Send>,
     reader: BufReader<Box<dyn Read + Send>>,
     cseq: u32,
@@ -161,6 +213,7 @@ impl Client {
             reader: BufReader::new(Box::new(stream.try_clone()?)),
             writer: Box::new(stream.try_clone()?),
             tcp: stream,
+            events: None,
             cseq: 0,
             session: None,
             common,
@@ -191,14 +244,70 @@ impl Client {
     }
 
     /// Send `request` and read its answer.
-    pub fn call(&mut self, mut request: Request<'_>) -> io::Result<Response> {
+    pub fn call(&mut self, request: Request<'_>) -> io::Result<Response> {
+        self.exchange(request, "RTSP/1.0")
+    }
+
+    pub(crate) fn http(&mut self, request: Request<'_>) -> io::Result<Response> {
+        self.exchange(request, "HTTP/1.1")
+    }
+
+    fn exchange(&mut self, mut request: Request<'_>, protocol: &str) -> io::Result<Response> {
+        if self
+            .events
+            .as_ref()
+            .is_some_and(|(_, worker)| worker.is_finished())
+            && !matches!(request.method, "TEARDOWN")
+            && request.uri != "/stop"
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "event channel closed",
+            ));
+        }
         for (name, value) in &self.common {
             request.headers.push((name, value.clone()));
         }
         self.cseq += 1;
-        let bytes = encode(&request, self.cseq, self.session.as_deref());
-        self.writer.write_all(&bytes)?;
-        read_response(&mut self.reader)
+        let bytes = encode_as(&request, self.cseq, self.session.as_deref(), protocol);
+        let result = self
+            .writer
+            .write_all(&bytes)
+            .and_then(|_| read_response(&mut self.reader));
+        result.map_err(|error| {
+            use io::ErrorKind::{TimedOut, WouldBlock};
+            let stage = match request.uri {
+                "/pair-setup" => "pairing",
+                "/pair-verify" => "pair verification",
+                "/info" => "receiver info",
+                "/feedback" => "feedback",
+                "/play" => "video start",
+                "/playback-info" => "video status",
+                _ => request.method,
+            };
+            if matches!(error.kind(), TimedOut | WouldBlock) {
+                io::Error::new(TimedOut, format!("{stage} timed out"))
+            } else {
+                io::Error::new(error.kind(), format!("{stage}: {error}"))
+            }
+        })
+    }
+
+    /// AirPlay 2 receivers can send encrypted requests back on a second socket.
+    pub(super) fn listen_for_events(
+        &mut self,
+        tcp: TcpStream,
+        mut halves: Halves,
+    ) -> io::Result<()> {
+        tcp.set_write_timeout(Some(ANSWER_TIME))?;
+        let worker = std::thread::Builder::new()
+            .name("raop-events".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(halves.reader);
+                while answer_event(&mut reader, &mut halves.writer).is_ok() {}
+            })?;
+        self.events = Some((tcp, worker));
+        Ok(())
     }
 
     /// Whether the receiver still holds the connection open (it has not hung up).
@@ -224,6 +333,43 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_event_socket_is_reported_before_another_command() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = Client::new(TcpStream::connect(addr).unwrap(), vec![]).unwrap();
+        let _control = listener.accept().unwrap();
+        let events = TcpStream::connect(addr).unwrap();
+        let halves = Halves {
+            reader: Box::new(events.try_clone().unwrap()),
+            writer: Box::new(events.try_clone().unwrap()),
+        };
+        client.listen_for_events(events, halves).unwrap();
+        drop(listener.accept().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !client.events.as_ref().unwrap().1.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = client.call(request(None)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(error.to_string(), "event channel closed");
+    }
+
+    #[test]
+    fn event_replies_echo_server_and_sequence_without_rtsp_latency_headers() {
+        let mut events = &b"POST /command RTSP/1.0\r\nServer: TV/1\r\nCSeq: 7\r\n\r\n\
+            POST /event HTTP/1.1\r\nCSeq: 8\r\n\r\n"[..];
+        let mut replies = Vec::new();
+        super::answer_event(&mut events, &mut replies).unwrap();
+        super::answer_event(&mut events, &mut replies).unwrap();
+        assert_eq!(
+            replies,
+            b"RTSP/1.0 200 OK\r\nServer: TV/1\r\nCSeq: 7\r\n\r\n\
+            HTTP/1.1 200 OK\r\nCSeq: 8\r\nContent-Length: 0\r\n\r\n"
+        );
+    }
 
     fn request<'a>(body: Option<(&'a str, Vec<u8>)>) -> Request<'a> {
         Request {

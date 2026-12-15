@@ -4,6 +4,7 @@
 //! does, the keyboard opens for it. What is typed goes to a second worker (`finish`): the
 //! pairing it leaves is kept, and the receiver is chosen again, now paired. A wrong code asks
 //! the receiver for a new one and says so on the keyboard.
+use crate::video_cast::VideoPin;
 use crate::*;
 use reborn_core::CastDevice;
 use reborn_platform::raop::airplay2 as two;
@@ -38,8 +39,10 @@ struct Waiting {
 
 /// The workers and what they are waiting for.
 pub(crate) struct Pairer {
-    replies: Sender<Reply>,
-    inbox: Inbox<Reply>,
+    replies: Sender<(u64, Reply)>,
+    inbox: Inbox<(u64, Reply)>,
+    generation: u64,
+    video: Option<VideoPin>,
     waiting: Option<Waiting>,
 }
 
@@ -49,6 +52,8 @@ impl Default for Pairer {
         Pairer {
             replies,
             inbox,
+            generation: 0,
+            video: None,
             waiting: None,
         }
     }
@@ -63,21 +68,45 @@ impl Runtime {
         target: two::Target,
         note: &str,
     ) {
+        self.start_pin_for(device, target, note, None);
+    }
+
+    fn cancel_pin(&mut self) {
+        self.airplay_pin.generation += 1;
         self.airplay_pin.waiting = None;
+        if let Some(video) = self.airplay_pin.video.take() {
+            self.finish_video_pin(video, None);
+        }
+    }
+
+    pub(crate) fn start_pin_for(
+        &mut self,
+        device: CastDevice,
+        target: two::Target,
+        note: &str,
+        video: Option<VideoPin>,
+    ) {
+        self.cancel_pin();
+        self.airplay_pin.video = video;
         let replies = self.airplay_pin.replies.clone();
+        let generation = self.airplay_pin.generation;
         let note = note.to_owned();
         let spawned = std::thread::Builder::new()
             .name("airplay-pin".into())
             .spawn(move || {
                 let result = two::PinSession::start(&target);
-                let _ = replies.send(Reply::Started {
-                    device,
-                    target,
-                    note,
-                    result,
-                });
+                let _ = replies.send((
+                    generation,
+                    Reply::Started {
+                        device,
+                        target,
+                        note,
+                        result,
+                    },
+                ));
             });
         if spawned.is_err() {
+            self.cancel_pin();
             self.ui.flash("Can't pair right now");
         }
     }
@@ -89,6 +118,7 @@ impl Runtime {
             return;
         };
         let replies = self.airplay_pin.replies.clone();
+        let generation = self.airplay_pin.generation;
         let pin = pin.to_owned();
         let Waiting {
             device,
@@ -99,13 +129,17 @@ impl Runtime {
             .name("airplay-pair".into())
             .spawn(move || {
                 let result = session.finish(&pin);
-                let _ = replies.send(Reply::Paired {
-                    device,
-                    target,
-                    result,
-                });
+                let _ = replies.send((
+                    generation,
+                    Reply::Paired {
+                        device,
+                        target,
+                        result,
+                    },
+                ));
             });
         if spawned.is_err() {
+            self.cancel_pin();
             self.ui.flash("Can't pair right now");
         } else {
             self.ui.flash("Pairing...");
@@ -120,9 +154,20 @@ impl Runtime {
                 matches!(k.purpose, reborn_ui::keyboard::Purpose::AirPlayPin { .. })
             })
         {
-            self.airplay_pin.waiting = None;
+            self.cancel_pin();
         }
-        while let Ok(reply) = self.airplay_pin.inbox.try_recv() {
+        if self
+            .airplay_pin
+            .video
+            .as_ref()
+            .is_some_and(|pin| !self.video_pin_current(pin))
+        {
+            self.cancel_pin();
+        }
+        while let Ok((generation, reply)) = self.airplay_pin.inbox.try_recv() {
+            if generation != self.airplay_pin.generation {
+                continue;
+            }
             match reply {
                 Reply::Started {
                     device,
@@ -141,6 +186,7 @@ impl Runtime {
                 Reply::Started {
                     result: Err(error), ..
                 } => {
+                    self.cancel_pin();
                     self.ui.flash(error.text());
                     self.dirty.mark_both();
                 }
@@ -149,9 +195,11 @@ impl Runtime {
                     result: Ok(pairing),
                     ..
                 } => {
-                    self.airplay.keep_pairing(&device.id, pairing);
+                    self.airplay.keep_pairing(&device.id, pairing.clone());
                     self.ui.flash(format!("Paired with {}", device.name));
-                    if let Err(error) =
+                    if let Some(video) = self.airplay_pin.video.take() {
+                        self.finish_video_pin(video, Some(pairing));
+                    } else if let Err(error) =
                         self.effect(Effect::SetCastTarget(reborn_core::CastTarget::of(device)))
                     {
                         self.fail("cast", error);
@@ -162,10 +210,14 @@ impl Runtime {
                     device,
                     target,
                     result: Err(two::Error::WrongPin),
-                } => self.airplay_pin_start(device, target, WRONG),
+                } => {
+                    let video = self.airplay_pin.video.take();
+                    self.start_pin_for(device, target, WRONG, video);
+                }
                 Reply::Paired {
                     result: Err(error), ..
                 } => {
+                    self.cancel_pin();
                     self.ui.flash(error.text());
                     self.dirty.mark_both();
                 }

@@ -639,19 +639,12 @@ mod tests {
 
     /// A stand-in curl: records argv and stdin, answers from a file.
     fn fake_curl(root: &Path, reply: &str) -> PathBuf {
-        let script = root.join("curl");
         fs::write(root.join("reply.json"), reply).unwrap();
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$@\" > {r}/argv\ncat > {r}/body\ncat {r}/reply.json\n",
-                r = root.display()
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        script
+        let script = format!(
+            "echo \"$@\" > {r}/argv\ncat > {r}/body\ncat {r}/reply.json\n",
+            r = root.display()
+        );
+        crate::curl_exchange::test_support::fake_curl(root, &script).into()
     }
 
     fn client_with(curl: &Path) -> Client {
@@ -777,17 +770,13 @@ mod tests {
     fn an_invalid_play_is_left_out_instead_of_blocking_the_queue() {
         let root = dir("invalid");
         // Refuses any batch holding the play titled "Bad" (error 6).
-        let script = root.join("curl");
-        fs::write(
-            &script,
-            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n\
+        let script = crate::curl_exchange::test_support::fake_curl(
+            &root,
+            "body=$(cat)\ncase \"$body\" in\n\
              *track%5B0%5D=Bad*|*track%5B1%5D=*) echo '{\"error\":6,\"message\":\"Invalid parameters\"}' ;;\n\
              *) echo '{\"scrobbles\":{\"@attr\":{\"accepted\":1,\"ignored\":0}}}' ;;\nesac\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let c = client_with(&script);
+        );
+        let c = client_with(Path::new(&script));
         let queue = crate::scrobble::Queue::new(root.join("q.jsonl"));
         let now = 1_800_000_000;
         for (i, title) in ["One", "Bad", "Two"].into_iter().enumerate() {

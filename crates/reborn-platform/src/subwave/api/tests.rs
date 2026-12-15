@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const PASSWORD: &str = "pw\"sec ret";
@@ -15,24 +14,15 @@ fn sandbox(name: &str) -> PathBuf {
 /// A stand-in for curl that records its arguments and its stdin config, then answers `body`
 /// and the status line `--write-out` would add.
 fn fake_curl(dir: &Path, status: u16, body: &str) -> String {
-    use std::io::Write;
     fs::write(dir.join("reply"), body).expect("fixture");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ncat > '{stdin}'\ncat '{reply}'\n\
+        "printf '%s\\n' \"$@\" > '{argv}'\ncat > '{stdin}'\ncat '{reply}'\n\
          printf '\\n{status}'\n",
         argv = dir.join("argv").display(),
         stdin = dir.join("stdin").display(),
         reply = dir.join("reply").display(),
     );
-    let temp = dir.join(".curl.tmp");
-    let mut file = fs::File::create(&temp).expect("script");
-    file.write_all(script.as_bytes()).expect("script");
-    file.sync_all().expect("sync");
-    drop(file);
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755)).expect("chmod");
-    let path = dir.join("curl");
-    fs::rename(&temp, &path).expect("rename");
-    path.to_string_lossy().into_owned()
+    crate::curl_exchange::test_support::fake_curl(dir, &script)
 }
 
 fn client(dir: &Path, status: u16, body: &str) -> Client {
@@ -401,18 +391,10 @@ fn a_request_status_carries_the_outcome_and_a_404_means_stop() {
 #[test]
 fn a_curl_failure_is_a_network_error_without_the_password() {
     let dir = sandbox("network");
-    let program = {
-        use std::io::Write;
-        let path = dir.join("curl");
-        let mut file = fs::File::create(dir.join(".c")).expect("script");
-        file.write_all(b"#!/bin/sh\ncat >/dev/null\necho 'pw\"sec ret' >&2\nexit 7\n")
-            .expect("script");
-        file.sync_all().expect("sync");
-        drop(file);
-        fs::set_permissions(dir.join(".c"), fs::Permissions::from_mode(0o755)).expect("chmod");
-        fs::rename(dir.join(".c"), &path).expect("rename");
-        path.to_string_lossy().into_owned()
-    };
+    let program = crate::curl_exchange::test_support::fake_curl(
+        &dir,
+        "cat >/dev/null\necho 'pw\"sec ret' >&2\nexit 7",
+    );
     let station = Saved {
         url: "https://radio.example.com".into(),
         password: PASSWORD.into(),

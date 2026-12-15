@@ -12,6 +12,24 @@
 - The Navidrome and Audiobookshelf download pipes can accumulate up to 64 KiB before playback or wait 600 ms, whichever comes first. An Audiobookshelf range read retries a transient connection failure once. Radio and cast stream readers gather a small initial block, checking a 750 ms target between reads. A blocking read can exceed this target. The added startup delay is a tradeoff for more audio ready when a short interruption occurs.
 - AirPlay video accepts XML and binary status, allows one outstanding poll, and refreshes the control connection after a missed poll. Four consecutive misses end control. It does not reload the video. Duration alone cannot distinguish two videos of the same length.
 
+## AirPlay media changes
+
+Songs and audiobooks share the selected audio stream. When changing between audio and video, the playback workers wait up to six seconds for the other protocol to release the receiver. This keeps network waits off the UI thread. A slow TV can still show its home screen or pause briefly during the change.
+
+For consecutive videos on the same receiver, AirPlay 1 keeps a session ID across HTTP requests and uses the advertised video endpoint when available. AirPlay 2 checks the existing encrypted connection before reusing it. If that check fails, the worker opens a fresh session before sending the replacement video. It never retries an ambiguous `/play` automatically.
+
+The Y2 retires the previous video's UI updates while Plex or Jellyfin prepares the next URL. It allows up to six startup polls for an empty status or a duration that still matches the previous film alone. Test by starting a book, playing two films of different lengths in succession, then starting a song. Check the selected output, displayed title, position and pause controls after each change. Repeat with a stored PIN pairing and a slow-loading video.
+
+## Chromecast media changes
+
+The [Cast sender guide](https://developers.google.com/cast/docs/web_sender/integrate) loads media through the current Cast session. The [media protocol](https://developers.google.com/cast/docs/media/messages) gives each playback a `mediaSessionId`. Replacing media can produce an `IDLE` status with reason `INTERRUPTED` for the previous playback.
+
+Music, books, photos and video share one connection to the same receiver ID and address. The Y2 stops accepting the old video's replies as soon as it starts preparing a replacement. This also covers the time Plex or Jellyfin spends resolving a stream. Old media and queue item IDs cannot close the new video. An interruption of the current playback still yields to another sender.
+
+If a load acknowledgement goes missing, the Y2 polls for status. After a socket failure during a load, it can rejoin only if the same app session reports the requested content in an active state with a media ID outside the recent history. It does not resend the load. A media change can still take time to buffer.
+
+On hardware, select the TV once and play a song, an Audiobookshelf book, two different Plex videos and another song. Try the second video both mid-playback and just as the first ends. Check that Now Playing stays on the new selection, that pause and seek affect only that selection and that Stop releases the TV. Repeat with Jellyfin and compare the receiver events below. The simulated receiver covers protocol ordering. This device test also exercises server response times and the Now Playing screen.
+
 ## Diagnostics and verification
 
 The `airplay_network` loss event includes send errors, requested, resent, missing and truncated packets, the last control operation and elapsed milliseconds. `airplay_restart` records an attempt. Chromecast and AirPlay video emit events on reconnect attempts and resumed status. Network summaries count association and Bluetooth power transitions observed during casting, report whether the address changed, and include uptime, Wi-Fi readiness and dark time. No scan is needed. These counters cannot see a radio transition that happens between platform updates.

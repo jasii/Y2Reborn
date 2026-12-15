@@ -123,6 +123,12 @@ impl Local {
         &self.pending
     }
 
+    /// The active session stays local until it closes. A position update
+    /// must not consume the listening time or reuse the session ID.
+    pub fn active(&self) -> Option<&Saved> {
+        self.open.as_ref()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty() && self.open.is_none()
     }

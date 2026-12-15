@@ -16,8 +16,7 @@ use reborn_core::{CastDevice, CastTarget};
 use reborn_platform::cast_formats::{self, StreamPlan};
 use reborn_platform::cast_http::{Served, Server, COVER, COVER_PLAYABLE};
 use reborn_platform::chromecast::{
-    Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Seek, Status, Timing,
-    Worker,
+    Event as CastEvent, Item, Load, Loss, Media, PlayerState, Reply, Request, Seek, Status,
 };
 #[cfg(test)]
 use reborn_platform::navidrome::StreamQuality;
@@ -26,7 +25,7 @@ use reborn_platform::navidrome_stream::{self, Song};
 use reborn_platform::subsonic::Client;
 use reborn_platform::subsonic::StreamOptions;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::Sender;
 
 /// A receiver state that contradicts a Play or Pause sent this recently is the receiver
 /// catching up, not someone else pressing a button.
@@ -41,7 +40,7 @@ const COVER_SIZE: u32 = 512;
 /// A receiver the player is connected to.
 pub(crate) struct Remote {
     requests: Sender<Request>,
-    replies: Receiver<Reply>,
+    address: SocketAddr,
     epoch: u64,
     device: CastDevice,
     /// The player's own volume, back when the cast ends.
@@ -68,29 +67,16 @@ pub(crate) struct Resume {
 }
 
 impl Remote {
-    fn spawn(device: CastDevice, address: SocketAddr, local_volume: u8) -> Option<Remote> {
-        let (requests, queue) = channel();
-        let (replies_tx, replies) = channel();
-        let worker = Worker {
-            requests: queue,
-            replies: replies_tx,
-            timing: Timing::default(),
-        };
-        std::thread::Builder::new()
-            .name("chromecast".into())
-            .spawn(move || worker.run())
-            .ok()?;
-        let epoch = 1;
-        requests
-            .send(Request::Open {
-                epoch,
-                address,
-                receiver_id: device.id.clone(),
-            })
-            .ok()?;
+    fn connect(
+        cast: &mut crate::video_cast::VideoCast,
+        device: CastDevice,
+        address: SocketAddr,
+        local_volume: u8,
+    ) -> Option<Remote> {
+        let (epoch, requests) = cast.open_chromecast(address, &device.id)?;
         Some(Remote {
             requests,
-            replies,
+            address,
             epoch,
             device,
             local_volume,
@@ -208,7 +194,7 @@ impl Runtime {
         self.stop_local_sound();
         let volume = self.model.settings.volume;
         let name = device.name.clone();
-        let Some(remote) = Remote::spawn(device, address, volume) else {
+        let Some(remote) = Remote::connect(&mut self.video_cast, device, address, volume) else {
             self.model.cast_target = CastTarget::ThisPlayer;
             self.model.playback = PlaybackState::Paused;
             self.ui.flash(format!("Can't reach {name}"));
@@ -257,8 +243,9 @@ impl Runtime {
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
         );
-        // The worker closes its session on this and ends when `requests` is dropped.
-        let _ = remote.requests.send(Request::Close { stop_app });
+        if stop_app {
+            let _ = remote.requests.send(Request::Close { stop_app });
+        }
         self.model.settings.volume = remote.local_volume;
         self.dirty.mark_persistence();
         Some(Resume {
@@ -506,7 +493,7 @@ impl Runtime {
                             remote.current = None;
                             remote.next = None;
                             remote.loaded = false;
-                            let _ = remote.requests.send(Request::Close { stop_app: true });
+                            let _ = remote.requests.send(Request::Pause);
                         }
                         self.model.playback = PlaybackState::Paused;
                         self.dirty.mark_both();
@@ -526,6 +513,14 @@ impl Runtime {
         let Some(remote) = self.remote.as_mut() else {
             return Err("not casting".into());
         };
+        if remote.current.is_some() {
+            let (epoch, _) = self
+                .video_cast
+                .open_chromecast(remote.address, &remote.device.id)
+                .ok_or("Chromecast player unavailable")?;
+            remote.epoch = epoch;
+            remote.reconnecting = false;
+        }
         remote.current = Some(load.current.entry);
         remote.next = load.next.as_ref().map(|item| item.entry);
         remote.loaded = true;
@@ -662,25 +657,20 @@ impl Runtime {
 
     // ---------------------------------------------------------------- what the receiver says
 
-    /// Once per tick: the receiver's news, and the position moved on between them.
     pub(crate) fn cast_play_tick(&mut self) {
-        let Some(remote) = self.remote.as_ref() else {
-            return;
-        };
-        let epoch = remote.epoch;
-        let events: Vec<CastEvent> = remote
-            .replies
-            .try_iter()
-            .filter(|reply| reply.epoch == epoch)
-            .map(|reply| reply.event)
-            .collect();
-        for event in events {
-            if self.remote.is_none() {
-                return;
-            }
-            self.cast_event(event);
+        if self.remote.is_some() {
+            self.cast_interpolate();
         }
-        self.cast_interpolate();
+    }
+
+    pub(crate) fn cast_reply(&mut self, reply: Reply) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.epoch == reply.epoch)
+        {
+            self.cast_event(reply.event);
+        }
     }
 
     fn cast_event(&mut self, event: CastEvent) {
@@ -944,11 +934,10 @@ mod tests {
     use super::*;
 
     fn remote_at(status: Option<(Status, Instant)>) -> Remote {
-        let (requests, _) = channel();
-        let (_, replies) = channel();
+        let (requests, _) = std::sync::mpsc::channel();
         Remote {
             requests,
-            replies,
+            address: SocketAddr::from(([127, 0, 0, 1], 8009)),
             epoch: 1,
             device: CastDevice {
                 id: "a".into(),

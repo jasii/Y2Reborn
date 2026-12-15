@@ -551,6 +551,21 @@ pub struct RecentEpisodes {
 
 // ----------------------------------------------------------------- browsing
 
+/// Some endpoints echo the query's page and limit as decimal strings.
+fn page_number<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Integer(u32),
+        Text(String),
+    }
+    match Option::<Number>::deserialize(d)? {
+        Some(Number::Integer(n)) => Ok(n),
+        Some(Number::Text(n)) => n.parse().map_err(serde::de::Error::custom),
+        None => Ok(0),
+    }
+}
+
 /// One page of a list call.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, bound(deserialize = "T: Deserialize<'de>"))]
@@ -558,8 +573,11 @@ pub struct Page<T> {
     /// `authors` on the author list.
     #[serde(alias = "authors", deserialize_with = "nullable")]
     pub results: Vec<T>,
+    #[serde(deserialize_with = "page_number")]
     pub total: u32,
+    #[serde(deserialize_with = "page_number")]
     pub limit: u32,
+    #[serde(deserialize_with = "page_number")]
     pub page: u32,
 }
 

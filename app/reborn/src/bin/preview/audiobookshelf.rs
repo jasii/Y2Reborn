@@ -148,6 +148,7 @@ pub fn library() -> AbsBrowse {
     put(
         AbsRead::SeriesList,
         AbsData::Series(vec![AbsSeries {
+            first_book: Some("b1".into()),
             id: "s1".into(),
             name: "The Lord of the Rings".into(),
             books: 3,
@@ -178,6 +179,7 @@ pub fn library() -> AbsBrowse {
         AbsRead::Author("a1".into()),
         AbsData::Author(AbsAuthorPage {
             series: vec![AbsSeries {
+                first_book: Some("b1".into()),
                 id: "s1".into(),
                 name: "The Lord of the Rings".into(),
                 books: 3,
@@ -215,6 +217,7 @@ pub fn library() -> AbsBrowse {
                 books: 2,
             }],
             series: vec![AbsSeries {
+                first_book: Some("b1".into()),
                 id: "s1".into(),
                 name: "The Lord of the Rings".into(),
                 books: 3,

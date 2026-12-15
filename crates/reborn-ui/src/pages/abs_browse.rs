@@ -351,6 +351,14 @@ impl FlatList<'_> {
         self.count + usize::from(self.tail.is_some())
     }
 
+    pub(crate) fn first_book(&self, i: usize) -> Option<&str> {
+        match self.data {
+            AbsData::Series(series) => series.get(i)?.first_book.as_deref(),
+            AbsData::Books(books) => books.get(i)?.first_book.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn series_count(&self, i: usize) -> Option<u32> {
         let AbsData::Books(books) = self.data else {
             return None;
