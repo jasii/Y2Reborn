@@ -192,7 +192,7 @@ pub enum Command {
 
 impl Command {
     /// What the pickers offer, in their order.
-    pub const OFFERED: [Self; 35] = [
+    pub const OFFERED: [Self; 36] = [
         Self::Select,
         Self::Back,
         Self::Home,
