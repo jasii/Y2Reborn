@@ -299,7 +299,7 @@ impl Client {
         self.search_metadata(&body)
     }
 
-    /// Fetch JPEG preview bytes (`size=preview`) for AirPlay `/photo`, Chromecast, or screensaver.
+    /// Fetch preview bytes (`size=preview`) for AirPlay `/photo`, Chromecast, or screensaver.
     pub fn fetch_preview(&self, asset_id: &str) -> Result<Vec<u8>, Error> {
         let path = format!(
             "/api/assets/{}/thumbnail?size=preview",
@@ -308,7 +308,7 @@ impl Client {
         self.send_raw("GET", &path, None, 4 * 1024 * 1024)
     }
 
-    /// Fetch small JPEG thumbnail bytes (`size=thumbnail`) for UI lists.
+    /// Fetch small thumbnail bytes (`size=thumbnail`) for UI lists.
     pub fn fetch_thumb(&self, asset_id: &str) -> Result<Vec<u8>, Error> {
         let path = format!(
             "/api/assets/{}/thumbnail?size=thumbnail",
@@ -327,6 +327,41 @@ impl Client {
             return ApiKeyAccess::Unknown;
         };
         classify_api_key_permissions(&me.permissions)
+    }
+
+    /// Ask the same endpoint the TV would fetch. Fall back to relay when the
+    /// server does not support HEAD, or requires headers the receiver cannot send.
+    pub fn direct_photo(&self, asset_id: &str) -> Option<(String, &'static str)> {
+        use std::process::Stdio;
+        let url = self.cast_url(asset_id);
+        let mut cmd = subsonic::curl_command_no_redirects(&self.curl);
+        cmd.args([
+            "--head",
+            "--fail",
+            "--max-time",
+            "10",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{content_type}",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let reply = subsonic::spawn_with_config(&mut cmd, &subsonic::url_config(&url, &[]))
+            .ok()?
+            .wait_with_output()
+            .ok()?;
+        if !reply.status.success() {
+            return None;
+        }
+        let content_type = String::from_utf8(reply.stdout).ok()?;
+        let mime = match content_type.split(';').next()?.trim() {
+            "image/jpeg" => "image/jpeg",
+            "image/webp" => "image/webp",
+            "image/png" => "image/png",
+            _ => return None,
+        };
+        Some((url, mime))
     }
 
     /// Preview URL for Chromecast (`CC1AD845`) in Direct mode.
@@ -426,15 +461,26 @@ struct AlbumRecord {
     album_thumbnail_asset_id: Option<String>,
 }
 
-#[derive(Default)]
-struct HostState {
-    seq: u64,
-    jpeg: Vec<u8>,
-    video: Option<RelayVideo>,
+#[derive(Clone)]
+enum Published {
+    Photo(std::sync::Arc<[u8]>, &'static str),
+    Video(RelayVideo),
 }
 
-/// Tiny local HTTP server that hosts the current Immich JPEG or relayed video for Chromecast
-/// (`CC1AD845`) so the receiver doesn't need Immich `x-api-key` headers or HTTPS trust.
+#[derive(Default)]
+struct HostState {
+    current: Option<(std::net::Ipv4Addr, String, Published)>,
+}
+
+impl HostState {
+    fn resolve(&self, peer: std::net::IpAddr, path: &str) -> Option<Published> {
+        let (receiver, expected, item) = self.current.as_ref()?;
+        (peer == *receiver && expected == path).then(|| item.clone())
+    }
+}
+
+/// Serve one asset to the selected receiver. A late request for an old URL
+/// cannot retrieve a different picture or video after a handoff.
 pub struct PhotoHost {
     port: u16,
     current: std::sync::Arc<std::sync::Mutex<HostState>>,
@@ -453,19 +499,7 @@ impl Drop for PhotoHost {
 /// Most photo requests served at once; more are dropped (the receiver asks again).
 const MAX_PHOTO_CLIENTS: usize = 8;
 
-/// The request comes from a Chromecast (`CrKey`) or the Android TV client behind it.
-fn is_receiver_request(head: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(head);
-    head.lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("user-agent").then_some(value)
-        })
-        .is_some_and(|agent| agent.contains("CrKey") || agent.contains("Dalvik"))
-}
-
-/// Answer one HTTP request: `/video-...` streams from Immich via curl, anything else serves
-/// the current photo (404 until published).
+/// Check the receiver address and per-asset URL, irrespective of its HTTP client.
 fn serve_photo(mut stream: std::net::TcpStream, state: &std::sync::Mutex<HostState>) {
     use std::io::{Read as _, Write as _};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -478,47 +512,80 @@ fn serve_photo(mut stream: std::net::TcpStream, state: &std::sync::Mutex<HostSta
             Ok(n) => seen.extend_from_slice(&buf[..n]),
         }
     }
-    // The player's Wi-Fi is slow, so a photo or video goes only to the receiver and the TV client
-    // that shows it, not to anything else on the network that spots the cast and fetches it.
-    if !is_receiver_request(&seen) {
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-        return;
-    }
     let head_str = String::from_utf8_lossy(&seen);
-    let path = head_str
+    let mut words = head_str
         .lines()
         .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("/");
-    if path.starts_with("/video-") {
-        let video = state.lock().ok().and_then(|g| g.video.clone());
-        let Some(video) = video else {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-            return;
-        };
-        let range = head_str.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("range")
-                .then(|| value.trim().to_owned())
-        });
-        serve_video_relay(stream, &video, range.as_deref());
-        return;
-    }
-    let bytes = state.lock().map(|g| g.jpeg.clone()).unwrap_or_default();
-    if bytes.is_empty() {
+        .unwrap_or_default()
+        .split_whitespace();
+    let method = words.next().unwrap_or_default();
+    let path = words
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    let item = stream
+        .peer_addr()
+        .ok()
+        .and_then(|peer| state.lock().ok()?.resolve(peer.ip(), path));
+    let Some(item) = item else {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-    } else {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-            bytes.len()
-        );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(&bytes);
+        return;
+    };
+    match method {
+        "OPTIONS" => {
+            let options = concat!(
+                "HTTP/1.1 204 No Content\r\n",
+                "Access-Control-Allow-Origin: *\r\n",
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+                "Access-Control-Allow-Headers: Range\r\n\r\n",
+            );
+            let _ = stream.write_all(options.as_bytes());
+            return;
+        }
+        "GET" | "HEAD" => {}
+        _ => {
+            let _ =
+                stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+    }
+    let head_only = method == "HEAD";
+    match item {
+        Published::Video(video) => {
+            let range = head_str.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("range")
+                    .then(|| value.trim().to_owned())
+            });
+            serve_video_relay(stream, &video, range.as_deref(), head_only);
+        }
+        Published::Photo(bytes, mime) => {
+            let head = format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: {}\r\nContent-Length: {}\r\n",
+                    "Access-Control-Allow-Origin: *\r\n",
+                    "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                ),
+                mime,
+                bytes.len()
+            );
+            if stream.write_all(head.as_bytes()).is_ok() && !head_only {
+                let _ = stream.write_all(&bytes);
+            }
+        }
     }
 }
 
-/// Relay an Immich video stream to Chromecast over `curl` without buffering the file in RAM.
-fn serve_video_relay(mut stream: std::net::TcpStream, video: &RelayVideo, range: Option<&str>) {
+/// Relay a video without buffering the file or forwarding credentials on redirects.
+fn serve_video_relay(
+    mut stream: std::net::TcpStream,
+    video: &RelayVideo,
+    range: Option<&str>,
+    head_only: bool,
+) {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
@@ -529,8 +596,11 @@ fn serve_video_relay(mut stream: std::net::TcpStream, video: &RelayVideo, range:
     if let Some(r) = range {
         cfg.push_str(&subsonic::config_line("header", &format!("Range: {r}")));
     }
-    let mut cmd = subsonic::curl_command("curl");
-    cmd.args(["--fail", "--max-time", "1800", "-D", "-"])
+    let mut cmd = subsonic::curl_command_no_redirects("curl");
+    if head_only {
+        cmd.args(["--head", "--output", "/dev/null"]);
+    }
+    cmd.args(["--max-time", "1800", "-D", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok(mut child) = subsonic::spawn_with_config(&mut cmd, &cfg) else {
@@ -557,12 +627,18 @@ fn serve_video_relay(mut stream: std::net::TcpStream, video: &RelayVideo, range:
     }
     let hdr_text = String::from_utf8_lossy(&hdr);
     let mut lines = hdr_text.lines();
-    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let status_line = lines.next().unwrap_or_default();
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(200);
+        .unwrap_or(502);
+    if !matches!(code, 200 | 206 | 416) {
+        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
     let mut reply_head = format!(
         "HTTP/1.1 {code} {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n",
         if code == 206 { "Partial Content" } else { "OK" }
@@ -578,7 +654,7 @@ fn serve_video_relay(mut stream: std::net::TcpStream, video: &RelayVideo, range:
         }
     }
     reply_head.push_str("\r\n");
-    if stream.write_all(reply_head.as_bytes()).is_err() {
+    if stream.write_all(reply_head.as_bytes()).is_err() || head_only {
         let _ = child.kill();
         let _ = child.wait();
         return;
@@ -643,22 +719,31 @@ impl PhotoHost {
         })
     }
 
-    pub fn publish(&self, jpeg: Vec<u8>) -> Option<String> {
+    fn replace(&self, receiver: std::net::Ipv4Addr, item: Published, ext: &str) -> Option<String> {
         let ip = crate::share::own_address()?;
-        let mut guard = self.current.lock().ok()?;
-        guard.seq = guard.seq.wrapping_add(1);
-        let seq = guard.seq;
-        guard.jpeg = jpeg;
-        Some(format!("http://{ip}:{}/photo-{seq}.jpg", self.port))
+        let path = format!("/{}.{}", crate::share::random_hex(16).ok()?, ext);
+        let url = format!("http://{ip}:{}{path}", self.port);
+        self.current.lock().ok()?.current = Some((receiver, path, item));
+        Some(url)
     }
 
-    pub fn publish_video(&self, video: RelayVideo) -> Option<String> {
-        let ip = crate::share::own_address()?;
-        let mut guard = self.current.lock().ok()?;
-        guard.seq = guard.seq.wrapping_add(1);
-        let seq = guard.seq;
-        guard.video = Some(video);
-        Some(format!("http://{ip}:{}/video-{seq}.mp4", self.port))
+    pub fn publish(
+        &self,
+        receiver: std::net::Ipv4Addr,
+        bytes: Vec<u8>,
+        mime: &'static str,
+    ) -> Option<String> {
+        let ext = match mime {
+            "image/webp" => "webp",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            _ => return None,
+        };
+        self.replace(receiver, Published::Photo(bytes.into(), mime), ext)
+    }
+
+    pub fn publish_video(&self, receiver: std::net::Ipv4Addr, video: RelayVideo) -> Option<String> {
+        self.replace(receiver, Published::Video(video), "mp4")
     }
 }
 
@@ -814,15 +899,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_chromecast_and_its_tv_client_get_photos() {
-        let chromecast = b"GET /photo-1.jpg HTTP/1.1\r\nUser-Agent: Mozilla/5.0 CrKey/1.56\r\n\r\n";
-        let tv =
-            b"GET /photo-1.jpg HTTP/1.1\r\nuser-agent: Dalvik/2.1.0 (Linux; Android 14)\r\n\r\n";
-        let other = b"GET /photo-1.jpg HTTP/1.1\r\nUser-Agent: Music Assistant/2.11\r\n\r\n";
-        assert!(is_receiver_request(chromecast));
-        assert!(is_receiver_request(tv));
-        assert!(!is_receiver_request(other));
-        assert!(!is_receiver_request(b"GET / HTTP/1.1\r\n\r\n"));
+    fn relay_only_serves_the_current_url_to_its_receiver() {
+        use std::net::Ipv4Addr;
+        let peer = Ipv4Addr::LOCALHOST;
+        let state = HostState {
+            current: Some((
+                peer,
+                "/next.jpg".into(),
+                Published::Photo(b"new".as_slice().into(), "image/jpeg"),
+            )),
+        };
+        assert!(state.resolve(peer.into(), "/old.jpg").is_none());
+        assert!(state
+            .resolve(Ipv4Addr::UNSPECIFIED.into(), "/next.jpg")
+            .is_none());
+        assert!(matches!(
+            state.resolve(peer.into(), "/next.jpg"),
+            Some(Published::Photo(..))
+        ));
+    }
+
+    #[test]
+    fn relay_allows_airplay_and_cast_clients_and_handles_head() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        for (method, path, status, body) in [
+            ("GET", "/current.webp", "200", "photo"),
+            ("HEAD", "/current.webp", "200", ""),
+            ("OPTIONS", "/current.webp", "204", ""),
+            ("GET", "/old.webp", "404", ""),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let mut client =
+                TcpStream::connect(listener.local_addr().expect("local")).expect("connect");
+            let (server, _) = listener.accept().expect("accept");
+            let state = std::sync::Mutex::new(HostState {
+                current: Some((
+                    Ipv4Addr::LOCALHOST,
+                    "/current.webp".into(),
+                    Published::Photo(b"photo".as_slice().into(), "image/webp"),
+                )),
+            });
+            write!(client, "{method} {path} HTTP/1.1\r\nHost: receiver\r\n\r\n").expect("request");
+            serve_photo(server, &state);
+            let mut response = String::new();
+            client.read_to_string(&mut response).expect("response");
+            let (headers, content) = response.split_once("\r\n\r\n").expect("headers");
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+            if status == "200" {
+                assert!(headers.contains("Content-Type: image/webp"));
+            }
+            assert_eq!(content, body);
+        }
     }
 
     #[test]

@@ -16,11 +16,13 @@ const ROW_H: f32 = 53.;
 const ROWS: usize = 6;
 
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+    if m.screen == Screen::ImmichList {
+        if let Some(rows) = ui.window(m) {
+            return grid(c, ui, m, &rows, interactive);
+        }
+    }
     let page = pages::page(ui, m, tracks);
     match m.screen {
-        Screen::ImmichList if page.hero.is_none() && is_photo_grid(&page.rows) => {
-            grid(c, ui, m, &page.rows, interactive)
-        }
         Screen::ImmichList if page.hero.is_none() => list(c, ui, m, &page.rows, interactive),
         Screen::ImmichViewer => viewer(c, ui, m, &page.rows, interactive),
         _ => views_system::page(c, ui, m, tracks, interactive),
@@ -88,10 +90,6 @@ const GRID_AREA: f32 = 360. - GRID_TOP;
 const BANNER_H: f32 = 48.;
 const SCREEN_H: f32 = 360.;
 
-fn is_photo_grid(rows: &[Item]) -> bool {
-    rows.iter().any(|r| r.key.starts_with("im_photo:"))
-}
-
 /// Line geometry of the grid: `headers` banner lines, then `photos` tiles, COLS a line.
 #[derive(Clone, Copy)]
 struct Grid {
@@ -100,14 +98,11 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(rows: &[Item]) -> Self {
-        let headers = rows
-            .iter()
-            .take_while(|r| !r.key.starts_with("im_photo:"))
-            .count();
+    fn new(total: usize, banner: bool) -> Self {
+        let headers = usize::from(banner);
         Self {
             headers,
-            photos: rows.len() - headers,
+            photos: total - headers,
         }
     }
 
@@ -142,9 +137,9 @@ impl Grid {
     fn first_line(self, focus_line: usize) -> usize {
         let lines = self.lines();
         let end = self.line_top(lines) - GAP;
-        let mut last_first = 0;
-        while last_first + 1 < lines && end - self.line_top(last_first) > GRID_AREA {
-            last_first += 1;
+        let mut last_first = lines.saturating_sub(1);
+        while last_first > 0 && end - self.line_top(last_first - 1) <= GRID_AREA {
+            last_first -= 1;
         }
         let mut first = focus_line.saturating_sub(1).min(last_first);
         while first < focus_line
@@ -169,11 +164,30 @@ impl Grid {
     }
 }
 
-fn grid(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool) {
+fn grid(
+    c: &mut Canvas,
+    ui: &Ui,
+    m: &AppModel,
+    rows: &pages::window::Window<'_>,
+    interactive: bool,
+) {
     let accent = ui.accent();
     components::status_bar(c, ui, m, &screen_title(m), true);
-    let g = Grid::new(rows);
+    let g = Grid::new(
+        rows.len(),
+        rows.get(0).is_some_and(|r| r.key == "im_slideshow_here"),
+    );
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
+    if let Some(id) = rows
+        .get(focus)
+        .as_ref()
+        .and_then(|row| photo_asset_id(ui, row))
+    {
+        let (key, address) = cover_address(id);
+        if !ui.thumb_resident(key) {
+            ui.want_logo(key, &address);
+        }
+    }
     let first = g.first_line(g.cell(focus).0);
     let width = COLS as f32 * TILE + (COLS - 1) as f32 * GAP;
     let mut chosen = None;
@@ -183,7 +197,9 @@ fn grid(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
             break;
         }
         if line < g.headers {
-            let row = &rows[line];
+            let Some(row) = rows.get(line) else {
+                continue;
+            };
             let selected = interactive && line == focus;
             if selected {
                 components::focus_row(c, GRID_X, y, width, BANNER_H);
@@ -212,16 +228,15 @@ fn grid(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
             let Some(row) = rows.get(index) else { break };
             let x = GRID_X + col as f32 * (TILE + GAP);
             if interactive && index == focus {
-                chosen = Some((x, y));
+                chosen = Some((x, y, row));
                 continue;
             }
-            grid_tile(c, ui, row, x, y, TILE);
+            grid_tile(c, ui, &row, x, y, TILE);
         }
     }
     // The focused tile last: a little larger, with an accent outline, over its neighbours.
-    if let Some((x, y)) = chosen {
-        let row = &rows[focus];
-        grid_tile(c, ui, row, x - 2., y - 2., TILE + 4.);
+    if let Some((x, y, row)) = chosen {
+        grid_tile(c, ui, &row, x - 2., y - 2., TILE + 4.);
         c.rrect_outline(x - 3., y - 3., TILE + 6., TILE + 6., 12., 3., accent);
     }
     let visible = g.visible_lines(first);
@@ -337,6 +352,21 @@ pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], inter
                 tex: reborn_graphics::Tex::Video,
                 ..reborn_graphics::Quad::rect(x, y, w, h, color::TEXT)
             });
+        } else if let Some((key, _)) = cur
+            .map(|a| cover_address(&a.id))
+            .filter(|(key, _)| ui.thumb_resident(*key))
+        {
+            // Show the resident tile immediately without starting a second download.
+            c.draw.push(reborn_graphics::Quad {
+                tex: reborn_graphics::Tex::Thumb(key),
+                ..reborn_graphics::Quad::rect(
+                    (WIDTH - HEIGHT) / 2.,
+                    0.,
+                    HEIGHT,
+                    HEIGHT,
+                    color::TEXT,
+                )
+            });
         } else {
             c.text_mid_center(WIDTH / 2., HEIGHT / 2., "Loading…", Face::S13, color::MUTED);
         }
@@ -374,10 +404,14 @@ pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], inter
     } else {
         format!("Photo {} of {}", ss.index + 1, ss.assets.len())
     };
-    let status = if ss.paused {
+    let status = if ui.immich.loading_photo {
+        "Loading…".to_owned()
+    } else if ss.paused {
         "Paused".to_owned()
-    } else {
+    } else if ss.auto_advance {
         format!("Playing ({}s)", ui.immich_slide_secs())
+    } else {
+        "On screen".to_owned()
     };
     let (x, w) = (264., WIDTH - 264. - 12.);
     c.text_mid(x, 62., w, title, Face::S15, color::TEXT);
@@ -428,23 +462,49 @@ mod tests {
     }
 
     #[test]
+    fn deep_immich_grid_uses_only_visible_thumbnails_and_prioritizes_focus() {
+        let mut ui = Ui::default();
+        let mut m = AppModel {
+            screen: Screen::ImmichList,
+            ..Default::default()
+        };
+        m.navigation.filter = "recent\u{1f}Recent".into();
+        let assets = (0..5000)
+            .map(|n| reborn_core::video_cast::ImmichAsset {
+                id: n.to_string(),
+                title: format!("Photo {n}"),
+                ..Default::default()
+            })
+            .collect();
+        ui.immich.apply_assets("recent", Ok(assets));
+        m.navigation.focus = 4501;
+        let grid = ui.window(&m).expect("window");
+        assert_eq!(grid.len(), 5001);
+        assert_eq!(grid.get(4501).expect("cell").label, "Photo 4500");
+        drop(grid);
+        ui.draw(&m, &[], true);
+        let wanted = ui.take_wanted_logos();
+        assert_eq!(wanted.first(), Some(&cover_address("4500")));
+        assert!(wanted.len() <= 16);
+    }
+
+    #[test]
     fn focus_maps_row_major_after_the_banner() {
         let r = rows(1, 10);
-        assert!(is_photo_grid(&r));
-        let g = Grid::new(&r);
+        let g = Grid::new(r.len(), true);
         assert_eq!((g.headers, g.photos, g.lines()), (1, 10, 4));
         assert_eq!(g.cell(0), (0, 0));
         assert_eq!(g.cell(1), (1, 0));
         assert_eq!(g.cell(4), (1, 3));
         assert_eq!(g.cell(5), (2, 0));
         assert_eq!(g.cell(10), (3, 1));
-        assert!(!is_photo_grid(&rows(1, 0)));
+        assert_eq!(Grid::new(10, false).cell(0), (0, 0));
     }
 
     #[test]
     fn window_keeps_the_focused_line_in_view_and_never_blank_at_the_end() {
         let r = rows(1, 40);
-        let g = Grid::new(&r);
+        let g = Grid::new(r.len(), true);
         assert_eq!(g.first_line(0), 0);
         assert_eq!(g.first_line(1), 0);
         for focus in 0..r.len() {
@@ -459,7 +519,7 @@ mod tests {
         assert!(g.line_top(g.lines()) - GAP - g.line_top(first) <= GRID_AREA);
         assert!(g.visible_lines(first) >= 2);
         // Short lists never scroll.
-        assert_eq!(Grid::new(&rows(1, 4)).first_line(1), 0);
+        assert_eq!(Grid::new(5, true).first_line(1), 0);
     }
 
     #[test]

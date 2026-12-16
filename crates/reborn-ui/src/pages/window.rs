@@ -46,6 +46,7 @@ impl<'a> Window<'a> {
 impl Ui {
     pub(crate) fn window<'a>(&'a self, m: &'a AppModel) -> Option<Window<'a>> {
         let (entries, paging, more) = match m.screen {
+            Screen::ImmichList => return immich::window(self, m),
             Screen::PlexList => (&self.plex.entries, &self.plex.pages, "px_more"),
             Screen::JellyfinList => (&self.jf.entries, &self.jf.pages, "jf_more"),
             _ => return navidrome::window(self, m),

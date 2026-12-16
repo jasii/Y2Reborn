@@ -409,7 +409,7 @@ impl Ui {
                     self.plex.remote.active = false;
                     return Some(eff);
                 }
-                if self.immich.slideshow.active {
+                if self.immich.slideshow.active || self.immich.video_target.is_some() {
                     self.immich.slideshow.active = false;
                     return Some(Effect::Immich(
                         reborn_core::video_cast::ImmichRequest::SlideshowStop,

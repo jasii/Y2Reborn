@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jpeg-encoder = "0.6.1"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

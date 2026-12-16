@@ -321,24 +321,25 @@ impl Session {
             return Ok(());
         };
         let request = self.next_request();
-        let payload = if load.current.media.live {
-            msg::load(request, &app.session, &load.current.media, 0, load.autoplay)
-        } else if self.single_video() {
-            // A resume point is a position in the full movie, not a queue item's start boundary.
-            msg::load(
-                request,
-                &app.session,
-                &load.current.media,
-                load.start_ms,
-                load.autoplay,
-            )
-        } else {
-            let (media, start_ms, base_ms) = self.start_of(&load.current, load.start_ms);
-            self.offset = (base_ms > 0).then_some((load.current.entry, base_ms));
-            let mut items = vec![msg::queue_item(&media, start_ms, load.autoplay)];
-            items.extend(load.next.iter().map(|n| msg::queue_item(&n.media, 0, true)));
-            msg::queue_load(request, &app.session, items)
-        };
+        let payload =
+            if load.current.media.live || load.current.media.content_type.starts_with("image/") {
+                msg::load(request, &app.session, &load.current.media, 0, load.autoplay)
+            } else if self.single_video() {
+                // A resume point is a position in the full movie, not a queue item's start boundary.
+                msg::load(
+                    request,
+                    &app.session,
+                    &load.current.media,
+                    load.start_ms,
+                    load.autoplay,
+                )
+            } else {
+                let (media, start_ms, base_ms) = self.start_of(&load.current, load.start_ms);
+                self.offset = (base_ms > 0).then_some((load.current.entry, base_ms));
+                let mut items = vec![msg::queue_item(&media, start_ms, load.autoplay)];
+                items.extend(load.next.iter().map(|n| msg::queue_item(&n.media, 0, true)));
+                msg::queue_load(request, &app.session, items)
+            };
         self.load_request = request;
         self.load_in_flight = true;
         self.load_sent = Some(Instant::now());

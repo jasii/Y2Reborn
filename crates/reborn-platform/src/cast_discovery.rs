@@ -125,6 +125,16 @@ impl CastDevice {
         }
     }
 
+    /// AirPlay advertises still photos separately from video and mirroring.
+    /// Allow older devices without a feature list to negotiate directly.
+    pub fn can_show_photo(&self) -> bool {
+        if self.kind == Kind::Chromecast {
+            return self.can_show_video();
+        }
+        let flags = self.video_flags();
+        flags == 0 || flags & ((1 << 1) | (1 << 13)) != 0
+    }
+
     pub fn paired_video(&self) -> bool {
         self.kind == Kind::AirPlay2 || self.video_flags() & (1 << 49) != 0
     }
@@ -1006,6 +1016,10 @@ mod tests {
         assert!(device.can_show_video());
         device.txt = vec![("features".into(), "0x201".into())];
         assert!(device.can_show_video());
+        assert!(!device.can_show_photo());
+        device.txt = vec![("features".into(), "0x202".into())];
+        assert!(device.can_show_photo());
+        assert!(!device.can_show_video());
         device.txt.clear();
         assert!(device.can_show_video());
     }

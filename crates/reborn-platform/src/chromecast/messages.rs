@@ -171,15 +171,19 @@ pub fn queue_item(media: &Media, start_ms: u64, autoplay: bool) -> Value {
 
 /// A single stream, or a song when no queue is wanted.
 pub fn load(request: u64, session: &str, media: &Media, start_ms: u64, autoplay: bool) -> String {
-    json!({
+    let mut message = json!({
         "type": "LOAD",
         "requestId": request,
         "sessionId": session,
         "media": media.json(),
         "autoplay": autoplay,
-        "currentTime": seconds(start_ms),
-    })
-    .to_string()
+    });
+    if !media.content_type.starts_with("image/") {
+        if let Some(fields) = message.as_object_mut() {
+            fields.insert("currentTime".into(), json!(seconds(start_ms)));
+        }
+    }
+    message.to_string()
 }
 
 pub fn queue_load(request: u64, session: &str, items: Vec<Value>) -> String {

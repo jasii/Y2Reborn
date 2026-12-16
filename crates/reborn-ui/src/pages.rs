@@ -1261,7 +1261,9 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
         Some(("Jellyfin", ui.jf.remote.target_name.as_str()))
     } else if ui.plex.remote.active {
         Some(("Plex", ui.plex.remote.target_name.as_str()))
-    } else if ui.immich.slideshow.active {
+    } else if let Some(name) = ui.immich.video_target.as_deref() {
+        Some(("Immich", name))
+    } else if ui.immich.slideshow.active && !ui.immich.slideshow.target_id.is_empty() {
         Some(("Immich", ui.immich.slideshow.target_name.as_str()))
     } else {
         None
