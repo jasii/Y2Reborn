@@ -1345,6 +1345,21 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
         )
         .with_kind(RowKind::Check(current))
     }));
+    if chosen.is_some() && !offline {
+        let info = &ui.cast_details;
+        if !info.route.is_empty() {
+            rows.push(row("Stream", "cast_route", info.route));
+        }
+        if let Some(label) = info.links {
+            rows.push(row("Public song links", "cast_links", label));
+        }
+        if let Some(label) = info.probe {
+            rows.push(row("Test audio URL", "cast_probe", label));
+        }
+        if info.retry_direct {
+            rows.push(row("Retry direct book", "cast_direct", ""));
+        }
+    }
     let mut page = Page::rows(rows);
     page.status = match ui.cast.phase {
         CastPhase::Offline => Some(

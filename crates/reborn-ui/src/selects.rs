@@ -417,6 +417,9 @@ impl Ui {
                 }
                 Effect::None
             }
+            "cast_links" => Effect::CastLinks,
+            "cast_probe" => Effect::CastProbe,
+            "cast_direct" => Effect::CastDirectBook,
             "cast_refresh" => Effect::RefreshCast,
             "cast_set:this" => {
                 self.sync_cast_target(None);

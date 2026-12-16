@@ -254,6 +254,8 @@ impl Core {
             error: None,
         };
         if self.paused {
+            // Resume wakes the pacer. Keepalives and retransmits run independently.
+            poll.wait = Duration::from_secs(1);
             return poll;
         }
         let waiting = self.queued_frames();
@@ -342,7 +344,8 @@ impl Core {
     /// The next frame of PCM as a packet, kept in the history.
     fn cut(&mut self, setup: &Setup) -> Result<Vec<u8>, String> {
         let pcm: Vec<u8> = self.pcm.drain(..alac::PCM_BYTES).collect();
-        let frame = alac::verbatim(&pcm).ok_or("a frame of the wrong size")?;
+        let mut frame = [0; alac::FRAME_BYTES];
+        alac::pack(&pcm, &mut frame);
         let head = |payload: &[u8]| {
             rtp::audio(
                 self.fresh,
@@ -764,11 +767,19 @@ impl Pipe {
         }
         let room = QUEUE_FRAMES.saturating_sub(core.queued_frames());
         let frames = (pcm.len() / 4).min(room);
+        // Once a full packet is queued the pacer already has its next deadline.
+        // Refilling behind that packet would only wake it to go back to sleep.
+        let wake = frames != 0 && !core.paused && core.queued_frames() < FRAMES;
+        if frames == 0 {
+            return Ok(0);
+        }
         core.pcm.extend(&pcm[..frames * 4]);
         core.accepted += frames as u64;
         core.last_write = Instant::now();
         drop(core);
-        inner.wake.notify_all();
+        if wake {
+            inner.wake.notify_all();
+        }
         Ok(frames)
     }
 

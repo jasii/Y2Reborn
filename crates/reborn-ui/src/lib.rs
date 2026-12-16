@@ -708,6 +708,14 @@ pub struct ServiceNetView {
     pub test_status: String,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct CastDetails {
+    pub route: &'static str,
+    pub links: Option<&'static str>,
+    pub probe: Option<&'static str>,
+    pub retry_direct: bool,
+}
+
 #[derive(Default)]
 pub struct Ui {
     /// The cast video player Now Playing can show.
@@ -735,6 +743,7 @@ pub struct Ui {
     pub audiobookshelf: AudiobookshelfView,
     /// The Cast page's receivers.
     pub cast: CastView,
+    pub cast_details: CastDetails,
     /// Receiver reserved for the next audio load while video owns the transport.
     pub video_output: Option<reborn_core::CastDevice>,
     /// What the Navidrome library pages show.

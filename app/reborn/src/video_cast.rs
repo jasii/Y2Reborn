@@ -144,7 +144,7 @@ enum AirPlayReply {
 }
 
 pub(crate) struct VideoCast {
-    requests: Sender<Request>,
+    requests: reborn_platform::chromecast::Commands,
     replies: Receiver<Reply>,
     ap_requests: Sender<AirPlayJob>,
     ap_replies: Receiver<AirPlayReply>,
@@ -174,7 +174,7 @@ impl VideoCast {
         &mut self,
         address: SocketAddr,
         id: &str,
-    ) -> Option<(u64, Sender<Request>)> {
+    ) -> Option<(u64, reborn_platform::chromecast::Commands)> {
         self.epoch += 1;
         self.recovering = None;
         self.poll_pending = None;
@@ -207,7 +207,7 @@ impl VideoCast {
     }
 
     pub(crate) fn new() -> Self {
-        let (req_tx, req_rx) = channel();
+        let (req_tx, req_rx) = reborn_platform::chromecast::request_channel();
         let (rep_tx, rep_rx) = channel();
         let worker = Worker {
             requests: req_rx,

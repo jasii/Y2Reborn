@@ -402,6 +402,9 @@ impl Runtime {
             Effect::PlayBook(key, start) => self.start_book(&key, start)?,
             Effect::SetSleepTimer(choice) => self.set_sleep_timer(choice),
             Effect::SetCastTarget(target) => self.set_cast_target(target),
+            Effect::CastLinks => self.cast_links(),
+            Effect::CastProbe => self.cast_probe(),
+            Effect::CastDirectBook => self.cast_direct_book(),
             Effect::RefreshCast => self.refresh_cast(),
             Effect::SetBookSpeed(percent) => self.on_set_book_speed(percent)?,
             Effect::SetAudiobooksOnHome(on) => {

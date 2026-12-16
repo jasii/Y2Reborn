@@ -10,6 +10,8 @@
 //! so are Navidrome songs and their covers, which `cast_http` fetches from the server itself:
 //! the receiver never gets an address with the account's sign-in in it. Stations are given as
 //! the address the receiver fetches itself.
+#[path = "cast_routes.rs"]
+mod routes;
 use crate::runtime::{art_owner_of, keeps_art};
 use crate::*;
 use reborn_core::{CastDevice, CastTarget};
@@ -24,8 +26,8 @@ use reborn_platform::navidrome_stream::{self, Song};
 #[cfg(test)]
 use reborn_platform::subsonic::Client;
 use reborn_platform::subsonic::StreamOptions;
+pub(crate) use routes::Routes;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::mpsc::Sender;
 
 /// A receiver state that contradicts a Play or Pause sent this recently is the receiver
 /// catching up, not someone else pressing a button.
@@ -39,7 +41,7 @@ const COVER_SIZE: u32 = 512;
 
 /// A receiver the player is connected to.
 pub(crate) struct Remote {
-    requests: Sender<Request>,
+    requests: reborn_platform::chromecast::Commands,
     address: SocketAddr,
     epoch: u64,
     device: CastDevice,
@@ -57,6 +59,8 @@ pub(crate) struct Remote {
     volume_sent: Option<Instant>,
     chapter: Option<(u64, usize)>,
     reconnecting: bool,
+    books: BookRoutes,
+    public_links: bool,
     /// Gives the receiver the local songs; not running without a Wi-Fi address.
     server: Option<Server>,
 }
@@ -67,7 +71,29 @@ pub(crate) struct Resume {
     pub(crate) playing: bool,
 }
 
+/// Whether the current and queued files use an open ABS session on the server.
+/// After a receiver fails, relay the rest of this cast without repeated retries.
+#[derive(Default)]
+struct BookRoutes {
+    current: bool,
+    next: bool,
+    relay: bool,
+}
+
+struct Prepared {
+    item: Item,
+    direct_book: bool,
+}
+
 impl Remote {
+    fn retry_book(&mut self, entry: u64) -> bool {
+        if self.current != Some(entry) || !self.loaded || !self.books.current || self.books.relay {
+            return false;
+        }
+        self.books.relay = true;
+        true
+    }
+
     fn connect(
         cast: &mut crate::video_cast::VideoCast,
         device: CastDevice,
@@ -89,6 +115,8 @@ impl Remote {
             volume_sent: None,
             chapter: None,
             reconnecting: false,
+            books: BookRoutes::default(),
+            public_links: false,
             server: reborn_platform::share::own_address().and_then(|host| Server::start(host).ok()),
         })
     }
@@ -207,6 +235,9 @@ impl Runtime {
             self.dirty.mark_both();
             return;
         };
+        let mut remote = remote;
+        remote.books.relay = self.cast.routes.book_relay.contains(&remote.device.id);
+        self.cast.routes.confirm = None;
         self.remote = Some(remote);
         self.log.emit(
             Level::Info,
@@ -243,7 +274,11 @@ impl Runtime {
     /// Leave the receiver, stopping the receiver app unless another app on the player is taking
     /// over the same Chromecast.
     pub(crate) fn cast_stop_with(&mut self, stop_app: bool) -> Option<Resume> {
+        self.cast.routes.confirm = None;
         let remote = self.remote.take()?;
+        if let Some(server) = &remote.server {
+            server.clear_links();
+        }
         let position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
         let playing = matches!(
             self.model.playback,
@@ -318,7 +353,8 @@ impl Runtime {
     }
 
     /// The song as the receiver is told it, or what to say when it cannot play it.
-    fn cast_item(&self, track: &Track, entry: u64) -> Result<Item, String> {
+    fn cast_item(&self, track: &Track, entry: u64) -> Result<Prepared, String> {
+        let mut direct_book = false;
         let mut media = Media {
             title: track.title.clone(),
             artist: track.artist.clone(),
@@ -334,7 +370,7 @@ impl Runtime {
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
         } else if let Some(abs_file) = reborn_platform::audiobookshelf_stream::File::of(track) {
-            self.cast_audiobookshelf(track, &abs_file, entry, &mut media)?;
+            direct_book = self.cast_audiobookshelf(track, &abs_file, entry, &mut media)?;
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
@@ -370,7 +406,10 @@ impl Runtime {
                 server.add(COVER | entry, cover);
             }
         }
-        Ok(Item { entry, media })
+        Ok(Prepared {
+            item: Item { entry, media },
+            direct_book,
+        })
     }
 
     fn cast_cover(&self, track: &Track) -> Served {
@@ -464,7 +503,15 @@ impl Runtime {
             .as_ref()
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this song")?;
-        navidrome_media(&setup, server, track, song, entry, media);
+        navidrome_media(
+            &setup,
+            server,
+            track,
+            song,
+            entry,
+            media,
+            self.remote.as_ref().is_some_and(|r| r.public_links),
+        );
         Ok(())
     }
 
@@ -474,7 +521,7 @@ impl Runtime {
         file: &reborn_platform::audiobookshelf_stream::File,
         entry: u64,
         media: &mut Media,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let setup = reborn_platform::audiobookshelf_stream::setup()
             .ok_or("Sign in to Audiobookshelf to play this book")?;
         let server = self
@@ -483,17 +530,31 @@ impl Runtime {
             .and_then(|remote| remote.server.as_ref())
             .ok_or("Connect to Wi-Fi to cast this book")?;
         let served = match cast_formats::audiobookshelf(&file.ext) {
-            Ok(playable) => Served::cached(setup.cache_path(file), &file.address, playable)
-                .unwrap_or_else(|| {
+            Ok(playable) => {
+                if let Some(cached) =
+                    Served::cached(setup.cache_path(file), &file.address, playable)
+                {
+                    cached
+                } else if let Some(url) = self
+                    .remote
+                    .as_ref()
+                    .filter(|r| !r.books.relay)
+                    .and_then(|_| self.abs_receiver_track(track, &setup.client))
+                {
+                    media.url = url;
+                    media.content_type = playable.content_type.into();
+                    return Ok(true);
+                } else {
                     Served::abs_stream(setup.client, file.address.clone(), playable)
-                }),
+                }
+            }
             Err(_) => crate::playback::cast_wav(track, &self.model.settings.music_directory)?,
         };
         let playable = served.playable;
         server.add(entry, served);
         media.url = server.url(entry, &playable);
         media.content_type = playable.content_type.into();
-        Ok(())
+        Ok(false)
     }
 
     /// A file of the player: the receiver fetches it from `cast_http`. A format it cannot play
@@ -542,7 +603,7 @@ impl Runtime {
     }
 
     /// The song after the current one, when the receiver can have it ready.
-    fn cast_next_item(&self) -> Option<Item> {
+    fn cast_next_item(&self) -> Option<Prepared> {
         let (track, id) = self.model.next_entry()?;
         self.cast_item(track, id.0).ok()
     }
@@ -558,6 +619,10 @@ impl Runtime {
                 Ok(item) => break (item, tries != self.model.queue.len()),
                 Err(message) => {
                     self.ui.flash(message);
+                    if self.model.book.is_some() {
+                        self.pause_failed_book();
+                        return Ok(());
+                    }
                     self.model.position_ms = 0;
                     if tries == 0 || !self.model.step(1) {
                         if let Some(remote) = self.remote.as_mut() {
@@ -575,11 +640,14 @@ impl Runtime {
             }
         };
         let radio = self.model.current().is_some_and(Track::is_radio);
+        let next = self.cast_next_item();
+        let direct_next = next.as_ref().is_some_and(|x| x.direct_book);
+        let direct_current = current.direct_book;
         let load = Load {
-            next: self.cast_next_item(),
+            next: next.map(|x| x.item),
             start_ms: if radio { 0 } else { self.model.position_ms },
             autoplay,
-            current,
+            current: current.item,
         };
         let Some(remote) = self.remote.as_mut() else {
             return Err("not casting".into());
@@ -593,6 +661,8 @@ impl Runtime {
             remote.reconnecting = false;
         }
         remote.chapter = None;
+        remote.books.current = direct_current;
+        remote.books.next = direct_next;
         remote.current = Some(load.current.entry);
         remote.next = load.next.as_ref().map(|item| item.entry);
         remote.loaded = true;
@@ -630,6 +700,8 @@ impl Runtime {
     /// The queue changed after the song playing: the receiver gets the new next song.
     pub(crate) fn cast_next_changed(&mut self) {
         let next = self.cast_next_item();
+        let direct = next.as_ref().is_some_and(|x| x.direct_book);
+        let next = next.map(|x| x.item);
         let wanted = next.as_ref().map(|item| item.entry);
         let Some(remote) = self.remote.as_mut() else {
             return;
@@ -637,6 +709,7 @@ impl Runtime {
         if remote.next == wanted || !remote.loaded {
             return;
         }
+        remote.books.next = direct;
         remote.next = wanted;
         let epoch = remote.epoch;
         self.cast_retain();
@@ -802,6 +875,9 @@ impl Runtime {
                 }
             }
             CastEvent::SeekFailed { entry, position_ms } => {
+                if self.retry_direct_relay(entry, Some(position_ms)) {
+                    return;
+                }
                 if let Some(remote) = self.remote.as_mut().filter(|r| r.current == Some(entry)) {
                     remote.loaded = false;
                     remote.seen = None;
@@ -881,6 +957,7 @@ impl Runtime {
         if remote.next != Some(entry) {
             return;
         }
+        remote.books.current = std::mem::take(&mut remote.books.next);
         remote.current = Some(entry);
         remote.next = None;
         remote.seen = None;
@@ -916,8 +993,57 @@ impl Runtime {
         }
     }
 
+    /// A replacement session invalidates both the playing URL and the next part.
+    pub(crate) fn cast_refresh_book_session(&mut self) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.loaded && !r.books.relay && (r.books.current || r.books.next))
+        {
+            if let Err(error) = self.cast_load(self.model.playback != PlaybackState::Paused) {
+                self.fail("cast", error);
+            }
+        }
+    }
+
+    fn retry_direct_relay(&mut self, entry: u64, seek: Option<u64>) -> bool {
+        let Some(remote) = self.remote.as_mut() else {
+            return false;
+        };
+        if remote.retry_book(entry) {
+            self.cast.routes.book_relay.insert(remote.device.id.clone());
+        } else if remote.current == Some(entry)
+            && remote.loaded
+            && remote.public_links
+            && remote.server.as_ref().and_then(|s| s.link_result(entry)) == Some(true)
+        {
+            remote.public_links = false;
+            self.cast
+                .routes
+                .link_failed
+                .insert(remote.device.id.clone());
+        } else {
+            return false;
+        }
+        self.ui.flash("Retrying through Y2");
+        if self.seek_until.is_none() {
+            if let Some(position) = seek {
+                self.model.position_ms = position;
+            }
+        }
+        self.seek_until = None;
+        let play = self.model.playback != PlaybackState::Paused;
+        if let Err(error) = self.cast_load(play) {
+            self.fail("cast", error);
+        }
+        true
+    }
+
     /// The receiver could not play the song: said, and the queue goes on.
     fn cast_failed(&mut self, entry: u64, message: &str) {
+        if self.retry_direct_relay(entry, None) {
+            return;
+        }
         let current = self.remote.as_ref().and_then(|remote| remote.current);
         self.log.emit(
             Level::Warn,
@@ -928,6 +1054,10 @@ impl Runtime {
             json!({"entry":entry}),
         );
         if current != Some(entry) {
+            return;
+        }
+        if self.model.book.is_some() {
+            self.pause_failed_book();
             return;
         }
         self.ui.flash("The receiver can't play this song");
@@ -946,6 +1076,22 @@ impl Runtime {
         if let Err(error) = result {
             self.fail("cast", error);
         }
+        self.dirty.mark_both();
+    }
+
+    fn pause_failed_book(&mut self) {
+        if let Some(r) = self.remote.as_mut() {
+            r.loaded = false;
+            r.seen = None;
+            r.current = None;
+            r.next = None;
+            let _ = r.requests.send(Request::Pause);
+        }
+        self.seek_until = None;
+        self.model.playback = PlaybackState::Paused;
+        self.paused_at = Some(Instant::now());
+        self.checkpoint();
+        self.ui.flash("Book paused. Press Play to retry.");
         self.dirty.mark_both();
     }
 
@@ -999,6 +1145,7 @@ fn navidrome_media(
     song: &Song,
     entry: u64,
     media: &mut Media,
+    public_links: bool,
 ) {
     // The scan's codec for a Navidrome song is the file's suffix: only a codec that is
     // more than that says what is inside an `.m4a`.
@@ -1044,7 +1191,12 @@ fn navidrome_media(
         let stream = client.stream_url(&song.id, &options);
         Served::stream(client.clone(), stream, playable)
     });
-    server.add(entry, served);
+    let share = (public_links
+        && served.is_stream()
+        && matches!(plan, StreamPlan::Original { .. })
+        && track.duration_ms < 3_300_000)
+        .then_some(song.id.as_str());
+    server.add_song(entry, served, share);
     media.url = server.url(entry, &playable);
     media.content_type = content_type.into();
     let Some(cover_id) = &song.cover_art else {
@@ -1073,7 +1225,7 @@ mod tests {
     use super::*;
 
     fn remote_at(status: Option<(Status, Instant)>) -> Remote {
-        let (requests, _) = std::sync::mpsc::channel();
+        let (requests, _) = reborn_platform::chromecast::request_channel();
         Remote {
             requests,
             address: SocketAddr::from(([127, 0, 0, 1], 8009)),
@@ -1092,6 +1244,8 @@ mod tests {
             volume_sent: None,
             chapter: None,
             reconnecting: false,
+            books: BookRoutes::default(),
+            public_links: false,
             server: None,
         }
     }
@@ -1103,6 +1257,18 @@ mod tests {
             state,
             position_ms,
         }
+    }
+
+    #[test]
+    fn only_the_current_direct_book_can_trigger_one_relay_retry() {
+        let mut r = remote_at(None);
+        r.current = Some(4);
+        assert!(!r.retry_book(4));
+        r.books.current = true;
+        assert!(!r.retry_book(3));
+        assert!(r.retry_book(4));
+        assert!(r.books.relay);
+        assert!(!r.retry_book(4));
     }
 
     #[test]
@@ -1127,12 +1293,12 @@ mod tests {
             cache_dir: std::env::temp_dir().join(format!("nd-cast-{}", std::process::id())),
             cap_bytes: 0,
         };
-        navidrome_media(&setup, &server, &track, &song, 7, &mut media);
+        navidrome_media(&setup, &server, &track, &song, 7, &mut media, false);
         assert!(server.is_stream(7));
         std::fs::create_dir_all(&setup.cache_dir).unwrap();
         std::fs::write(setup.cache_path(&song), b"audio").unwrap();
         let mut cached = Media::default();
-        navidrome_media(&setup, &server, &track, &song, 8, &mut cached);
+        navidrome_media(&setup, &server, &track, &song, 8, &mut cached, false);
         assert!(!server.is_stream(8));
         assert!(server.range_seekable(8));
         setup.trim();

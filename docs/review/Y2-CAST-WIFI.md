@@ -2,6 +2,20 @@
 
 13 December 2026 · The original review started on Reborn 38133cee. No loss trace from the reporting player was available.
 
+## Diagnosing a slow wake
+
+A quick display wake can keep an existing connection. With playback stopped and no other activity, Reborn can request suspend after 60 seconds of darkness. The separate idle policy can turn off an unused radio after five minutes of darkness on battery while the system is awake. Active casts defer both.
+
+On [jasii.30](https://github.com/jasii/Y2Linux/blob/v1.0.0-jasii.30/platform/crates/y2-radiod/src/arbiter.rs), a headset connected before suspend can take priority on the shared radio for up to 12 seconds. Check for `wifi_held` and `wifi_released` in `/data/system/platform/bluetooth-journal.jsonl`. The [connection hook](https://github.com/jasii/Y2Linux/blob/v1.0.0-jasii.30/buildroot/board/y2/production-overlay/usr/libexec/y2/wpa-event) starts DHCP after association.
+
+Compare several idle wakes on the same access point with no headset, with a headset that returns, and with one switched off during sleep. Leave SSH and Web Setup off during the test. Afterward, look for `restore_observed` in Reborn's Wi-Fi events. The times start when the worker receives the wake or power-on request.
+
+- `associated_ms` is the first observed completed association. A long delay here includes radio startup, any headset hold, scanning and authentication.
+- `elapsed_ms` is the observed time to a usable connection or the end of the faster checks. When `online` is true, a large gap after association suggests checking address assignment and platform readiness.
+- `online: false` means the observation window expired. Normal monitoring and the platform's reconnection attempts continue.
+
+These are sampled times. Reborn checks every 400 ms with the radio on, backing off to one second while off or still searching after five seconds. The normal three-second cadence resumes once online or after 20 seconds. The checks never request an access point scan.
+
 ## Recovery on the casting-fixes branch
 
 - The Y2 uses the IP network for AirPlay audio, video control and receiver discovery. It has no Bluetooth fallback for AirPlay. [Apple's peer-to-peer mode](https://support.apple.com/en-sg/guide/deployment/dep9151c4ace/web) can use Bluetooth for discovery and a direct Wi-Fi link for media on supported Apple devices.
@@ -29,6 +43,31 @@ Music, books, photos and video share one connection to the same receiver ID and 
 If a load acknowledgement goes missing, the Y2 polls for status. After a socket failure during a load, it can rejoin only if the same app session reports the requested content in an active state with a media ID outside the recent history. It does not resend the load. A media change can still take time to buffer.
 
 On hardware, select the TV once and play a song, an Audiobookshelf book, two different Plex videos and another song. Try the second video both mid-playback and just as the first ends. Check that Now Playing stays on the new selection, that pause and seek affect only that selection and that Stop releases the TV. Repeat with Jellyfin and compare the receiver events below. The simulated receiver covers protocol ordering. This device test also exercises server response times and the Now Playing screen.
+
+## Screen-off battery use
+
+| Playback path | Work on the Y2 |
+| --- | --- |
+| Plex video to AirPlay or Chromecast | Sends a media URL to the receiver. The receiver fetches video from Plex. The Y2 maintains controls and reports progress. |
+| AirPlay audio | Decodes audio and sends timed packets to the receiver. Online sources also require inbound Wi-Fi traffic. |
+| Chromecast music and books | Serves local files or relays authenticated streams. Downloads can eliminate the upstream transfer. |
+| Downloaded music and books on speaker or wired headphones | Decodes locally. On battery, unused Wi-Fi can shut down after five minutes with the screen off. Bluetooth playback keeps an enabled Wi-Fi radio available to avoid interruptions on the shared chip. |
+
+The Chromecast worker waits for commands, receiver traffic or the heartbeat
+during steady playback. Setup and recovery retain shorter deadlines. The
+local media listener waits for a connection or shutdown. These changes
+remove the regular 100 ms and 25 ms idle checks respectively. Discovery
+pauses with the display off. Active casts and paused sessions still keep
+Wi-Fi available. Select This Player after a session to release the receiver.
+
+To compare firmware builds, repeat each path for at least an hour unplugged
+with Web Setup and SSH off. Match the starting battery range, volume, track
+or episode, receiver, access point and screen timeout. Compare downloaded
+and streamed copies of the same book. For Plex, verify the receiver fetches
+the stream and record the server's playback mode. Record battery percentage
+points lost per hour and any dropouts. Repeat runs if the difference is
+near the battery gauge's resolution. Test pause, seek and wake separately
+so the display stays dark during the measurement.
 
 ## Diagnostics and verification
 
