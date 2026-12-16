@@ -132,6 +132,11 @@ impl Runtime {
             return Ok(json!({"sleep_ready":true,"screen_off":self.model.screen_off}));
         }
         self.sleep_refusals = 0;
+        // A true resume restores Wi-Fi through the platform after this reply.
+        // An idle-off radio already schedules observation in wifi_idle_restore.
+        if !self.wifi_idle_off {
+            self.watch_wifi_restore();
+        }
         self.effect_inner(Effect::ScreenWake)?;
         if let Some(graphics) = self.graphics.as_mut() {
             let presented = graphics.render(&self.ui.draw(
