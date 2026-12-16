@@ -107,6 +107,33 @@ pub fn thumb_address(item_id: &str, wide: bool) -> (u64, String) {
     (reborn_core::logo_key(&address), address)
 }
 
+/// Keep the browser artwork on the playback options page. Loading and errors
+/// retain their standard headers.
+pub(crate) fn item_header(c: &mut Canvas, ui: &Ui, m: &AppModel, page: &mut pages::Page) -> f32 {
+    let id = m
+        .navigation
+        .filter
+        .split('\u{1f}')
+        .next()
+        .unwrap_or_default();
+    let Some(Load::Ready(item)) = ui.plex.items.get(id) else {
+        return 38.;
+    };
+    let Some(hero) = page.hero.take() else {
+        return 38.;
+    };
+    poster(c, ui, item, (20., 44., 80., 120.), thumb_address);
+    let width = WIDTH - 136.;
+    let lines = crate::text::wrap(Face::S17, &hero.title, width, 2);
+    let mut y = 92. - 11. * (lines.len() as f32 - 1.);
+    for line in lines {
+        c.text_mid(116., y, width, &line, Face::S17, color::TEXT);
+        y += 22.;
+    }
+    c.text_mid(116., y, width, &hero.body, Face::R15, color::MUTED);
+    170.
+}
+
 /// The media list on screen, when Cover or Grid View is on and the list holds posters.
 fn cover_items<'a>(ui: &'a Ui, m: &AppModel) -> Option<&'a [MediaItem]> {
     if m.settings.plex_view() == reborn_core::VideoView::List {
@@ -227,6 +254,10 @@ pub(crate) fn cover_list(
     let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
     let first = components::list_window(m, focus, ROWS);
     let (from, shown) = components::scroll_rows(ui, first, ROWS, rows.len());
+    // Queue the focused poster before neighbouring rows fill the download slots.
+    if let Some(item) = items.get(focus) {
+        poster(c, ui, item, (BIG_X, BIG_Y, BIG_W, BIG_H), thumb);
+    }
     let rows_start = c.draw.len();
     for (i, row) in rows.range(from, shown) {
         let y = 38. + (i as f32 - first as f32) * ROW_H;
@@ -259,7 +290,6 @@ pub(crate) fn cover_list(
         first,
     });
     if let Some(item) = items.get(focus) {
-        poster(c, ui, item, (BIG_X, BIG_Y, BIG_W, BIG_H), thumb);
         let y = BIG_Y + BIG_H + 16.;
         c.text_mid(BIG_X, y, BIG_W, &item.title, Face::S15, color::TEXT);
         c.text_mid(

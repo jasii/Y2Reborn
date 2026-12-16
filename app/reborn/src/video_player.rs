@@ -14,9 +14,10 @@ use reborn_observability::Level;
 use reborn_platform::subsonic::redact;
 use reborn_platform::{jellyfin, plex};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 const TICKS_PER_MS: u64 = 10_000;
 
@@ -65,7 +66,7 @@ enum Job {
     PlexPoster {
         client: plex::Client,
         item_id: String,
-        small: bool,
+        small: Option<(u32, u32)>,
         thumb: u64,
         dest: PathBuf,
     },
@@ -116,7 +117,9 @@ pub(crate) struct VideoPlayerWork {
     replies: Receiver<Reply>,
     /// The newest video load; an older one's answer is dropped.
     load_seq: u64,
+    artwork: Sender<Job>,
     posters_fetching: HashSet<u64>,
+    poster_retry: HashMap<u64, Instant>,
     /// Local music was playing at the last tick (its start takes Now Playing).
     music_playing: bool,
 }
@@ -125,6 +128,16 @@ impl VideoPlayerWork {
     pub(crate) fn new() -> Self {
         let (jobs_tx, jobs_rx) = channel::<Job>();
         let (replies_tx, replies) = channel::<Reply>();
+        // Browsing artwork must not queue slow HTTP requests ahead of Play.
+        let (art_tx, art_rx) = channel();
+        let art_replies = replies_tx.clone();
+        let artwork = match std::thread::Builder::new()
+            .name("video-art".into())
+            .spawn(move || worker_loop(art_rx, art_replies))
+        {
+            Ok(_) => art_tx,
+            Err(_) => jobs_tx.clone(),
+        };
         let _ = std::thread::Builder::new()
             .name("video-player".into())
             .spawn(move || worker_loop(jobs_rx, replies_tx));
@@ -132,7 +145,9 @@ impl VideoPlayerWork {
             jobs: jobs_tx,
             replies,
             load_seq: 0,
+            artwork,
             posters_fetching: HashSet::new(),
+            poster_retry: HashMap::new(),
             music_playing: false,
         }
     }
@@ -154,48 +169,47 @@ impl VideoPlayerWork {
         if self.posters_fetching.contains(&thumb) {
             return None;
         }
-        // Cover View asks while scrolling: keep few in flight so rows scrolled past are
-        // not fetched and a video load is never stuck behind a queue of thumbnails.
-        let small = ["plexs:", "plexw:", "jfs:", "jfw:"]
-            .iter()
-            .any(|p| what.starts_with(p));
-        if small && self.posters_fetching.len() >= MAX_THUMBS_IN_FLIGHT {
+        if self
+            .poster_retry
+            .get(&thumb)
+            .is_some_and(|until| *until > Instant::now())
+        {
             return None;
         }
-        let job = match what.split_once(':') {
-            Some(("plex" | "plexs" | "plexw", _)) => {
-                clients.0.map(|(client, item_id)| Job::PlexPoster {
-                    client,
-                    item_id,
-                    small,
-                    thumb,
-                    dest,
-                })
-            }
-            Some(("url", url)) if url.starts_with("https://") => Some(Job::Picture {
-                url: url.to_owned(),
+        // Keep the queue short when scrolling past rows.
+        let (kind, id) = what.split_once(':')?;
+        let small = match kind {
+            "plexs" | "jfs" => Some(SMALL_POSTER),
+            "plexw" | "jfw" => Some(SMALL_STILL),
+            _ => None,
+        };
+        if small.is_some() && self.posters_fetching.len() >= MAX_THUMBS_IN_FLIGHT {
+            return None;
+        }
+        let job = match kind {
+            "plex" | "plexs" | "plexw" => clients.0.map(|(client, item_id)| Job::PlexPoster {
+                client,
+                item_id,
+                small,
                 thumb,
                 dest,
             }),
-            Some((kind @ ("jf" | "jfs" | "jfw"), id)) => {
-                let small = match kind {
-                    "jfs" => Some(SMALL_POSTER),
-                    "jfw" => Some(SMALL_STILL),
-                    _ => None,
-                };
-                clients.1.map(|client| Job::JellyfinPoster {
-                    client,
-                    item_id: id.to_owned(),
-                    small,
-                    thumb,
-                    dest,
-                })
-            }
+            "url" if id.starts_with("https://") => Some(Job::Picture {
+                url: id.to_owned(),
+                thumb,
+                dest,
+            }),
+            "jf" | "jfs" | "jfw" => clients.1.map(|client| Job::JellyfinPoster {
+                client,
+                item_id: id.to_owned(),
+                small,
+                thumb,
+                dest,
+            }),
             _ => None,
         };
-        if let Some(job) = job {
+        if job.is_some_and(|job| self.artwork.send(job).is_ok()) {
             self.posters_fetching.insert(thumb);
-            let _ = self.jobs.send(job);
         }
         None
     }
@@ -309,8 +323,8 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 thumb,
                 dest,
             } => {
-                let bytes = if small {
-                    client.fetch_poster_sized(&item_id, SMALL_POSTER.0, SMALL_POSTER.1)
+                let bytes = if let Some((width, height)) = small {
+                    client.fetch_poster_sized(&item_id, width, height)
                 } else {
                     client.fetch_poster(&item_id)
                 };
@@ -795,9 +809,15 @@ impl Runtime {
                 }
                 Reply::Poster { thumb, ok } => {
                     self.video_player.posters_fetching.remove(&thumb);
-                    if ok {
-                        self.dirty.mark_render();
+                    // Even a failed poster frees a slot for another visible row.
+                    // Avoid immediately requesting the missing picture again.
+                    let retries = &mut self.video_player.poster_retry;
+                    let now = Instant::now();
+                    retries.retain(|_, until| *until > now);
+                    if !ok {
+                        retries.insert(thumb, now + Duration::from_secs(30));
                     }
+                    self.dirty.mark_render();
                 }
             }
         }

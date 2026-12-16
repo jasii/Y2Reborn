@@ -45,7 +45,7 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
             return;
         }
     }
-    let page = match m.screen {
+    let mut page = match m.screen {
         Screen::Diagnostics | Screen::DiagnosticSection => Page {
             rows: ui.rows(m, tracks),
             ..Default::default()
@@ -58,6 +58,10 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
             install_id(c, m, &ui.rows(m, tracks), interactive)
         }
         Screen::ValueDetail => value_detail(c, m, &ui.rows(m, tracks), interactive),
+        Screen::PlexItem => {
+            let top = crate::views_plex::item_header(c, ui, m, &mut page);
+            group_page(c, ui, m, &page, focus, interactive, top);
+        }
         _ => group_page(c, ui, m, &page, focus, interactive, 38.),
     }
 }

@@ -53,11 +53,12 @@ fn customize_switches_each_row() {
     select(&mut ui, &mut m, "px_customize");
     assert_eq!(m.screen, Screen::PlexList);
     assert_eq!(keys(&ui, &m).len(), 8);
+    m.settings.set_plex_view(VideoView::List);
     assert_eq!(
         select(&mut ui, &mut m, "px_view"),
         Effect::SetPlexView(VideoView::Cover)
     );
-    m.settings.plex_cover_view = true;
+    m.settings.set_plex_view(VideoView::Cover);
     assert_eq!(
         select(&mut ui, &mut m, "px_view"),
         Effect::SetPlexView(VideoView::GridSmall)
@@ -238,7 +239,7 @@ fn a_loaded_library_opens_again_without_asking() {
 fn cover_view_asks_for_posters_of_drawn_rows_only() {
     let (mut ui, mut m) = signed_in();
     in_library(&mut m);
-    m.settings.plex_cover_view = true;
+    m.navigation.focus = 4;
     ui.plex.apply_page(
         &PlexRead::Library("1".into()),
         Ok((movies(0, 100), Some(100))),
@@ -249,9 +250,28 @@ fn cover_view_asks_for_posters_of_drawn_rows_only() {
     let wanted = ui.take_wanted_logos();
     let (first, _) = crate::views_plex::thumb_address("0", false);
     let (far, _) = crate::views_plex::thumb_address("50", false);
+    assert_eq!(
+        wanted.first(),
+        Some(&crate::views_plex::thumb_address("4", false))
+    );
     assert!(wanted.iter().any(|(k, _)| *k == first), "{wanted:?}");
     assert!(!wanted.iter().any(|(k, _)| *k == far));
     assert!(wanted.len() <= 8, "{wanted:?}");
+}
+
+#[test]
+fn movie_actions_reuse_the_browser_poster_before_playback() {
+    let (mut ui, mut m) = signed_in();
+    m.screen = Screen::PlexItem;
+    m.navigation.filter = "0\u{1f}Film 0".into();
+    ui.plex.apply_item("0", Ok(movies(0, 1).remove(0)));
+    let frame = ui.draw(&m, &[], true);
+    let text = crate::tests::drawn_text(&frame);
+    assert!(text.contains("Play from Beginning"), "{text}");
+    assert_eq!(
+        ui.take_wanted_logos(),
+        vec![crate::views_plex::thumb_address("0", false)]
+    );
 }
 
 #[test]
@@ -286,7 +306,7 @@ fn cover_view_is_off_for_plain_lists() {
     ui.plex
         .apply_page(&PlexRead::Library("1".into()), Ok((movies(0, 2), None)));
     assert!(crate::views_plex::is_covers(&ui, &m));
-    m.settings.plex_cover_view = false;
+    m.settings.set_plex_view(VideoView::List);
     assert!(!crate::views_plex::is_covers(&ui, &m));
 }
 
