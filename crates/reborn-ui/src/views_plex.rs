@@ -137,13 +137,18 @@ pub(crate) fn item_header(c: &mut Canvas, ui: &Ui, m: &AppModel, page: &mut page
         .split('\u{1f}')
         .next()
         .unwrap_or_default();
-    let Some(Load::Ready(item)) = ui.plex.items.get(id) else {
+    let (items, thumb): (_, ThumbAddress) = if m.screen == reborn_core::Screen::JellyfinItem {
+        (&ui.jf.items, crate::views_jellyfin::thumb_address)
+    } else {
+        (&ui.plex.items, thumb_address)
+    };
+    let Some(Load::Ready(item)) = items.get(id) else {
         return 38.;
     };
     let Some(hero) = page.hero.take() else {
         return 38.;
     };
-    poster(c, ui, item, (20., 44., 80., 120.), thumb_address);
+    poster(c, ui, item, (20., 44., 80., 120.), thumb);
     let width = WIDTH - 136.;
     let lines = crate::text::wrap(Face::S17, &hero.title, width, 2);
     let mut y = 92. - 11. * (lines.len() as f32 - 1.);

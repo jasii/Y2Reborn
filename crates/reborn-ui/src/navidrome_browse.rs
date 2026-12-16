@@ -819,7 +819,7 @@ impl Ui {
     }
 
     /// The songs the page on screen lists, in order.
-    fn navidrome_page_songs(&self, m: &AppModel) -> &[NdSong] {
+    pub(crate) fn navidrome_page_songs(&self, m: &AppModel) -> &[NdSong] {
         let (id, _) = id_and_name(&m.navigation.filter);
         let page = match m.screen {
             Screen::NavidromeAlbum => self.nd.album(id),

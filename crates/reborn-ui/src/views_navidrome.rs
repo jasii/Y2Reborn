@@ -66,7 +66,7 @@ pub(crate) fn cover(
     initials_tile(c, name, x, y, size);
 }
 
-fn artist_art<'a>(ui: &'a Ui, artist: &'a nd::NdArtist) -> Option<&'a str> {
+pub(crate) fn artist_art<'a>(ui: &'a Ui, artist: &'a nd::NdArtist) -> Option<&'a str> {
     if let Some(id) = artist.cover.as_deref().filter(|id| !id.is_empty()) {
         let (key, address) = nd::cover_address(id);
         if ui.thumb_resident(key) {
@@ -77,7 +77,7 @@ fn artist_art<'a>(ui: &'a Ui, artist: &'a nd::NdArtist) -> Option<&'a str> {
     ui.nd.artist_cover(artist)
 }
 
-fn album_at<'a>(ui: &'a Ui, m: &AppModel, i: usize) -> Option<&'a nd::NdAlbum> {
+pub(crate) fn album_at<'a>(ui: &'a Ui, m: &AppModel, i: usize) -> Option<&'a nd::NdAlbum> {
     let filter = &m.navigation.filter;
     match m.screen {
         Screen::NavidromeAlbumList => ui
