@@ -129,37 +129,58 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
                 "This list has no photos."
             },
         ),
-        Some(Load::Ready(assets)) => {
-            let photo_count = assets.iter().filter(|a| !a.is_video).count();
-            let mut rows = Vec::new();
-            if photo_count > 0 {
-                rows.push(row(
-                    "Start Slideshow",
-                    "im_slideshow_here",
-                    crate::components::count(photo_count, "photo", "photos"),
-                ));
-            }
-            rows.extend(assets.iter().enumerate().map(|(i, a)| {
-                let mut detail = a.date.clone();
-                if a.is_video {
-                    detail = if detail.is_empty() {
-                        "Video".into()
-                    } else {
-                        format!("{detail} · Video")
-                    };
-                }
-                if a.is_favorite {
-                    detail = if detail.is_empty() {
-                        "★".into()
-                    } else {
-                        format!("{detail} · ★")
-                    };
-                }
-                row(&a.title, format!("im_photo:{key}\u{1f}{i}"), detail)
-            }));
+        Some(Load::Ready(_)) => {
+            let rows = window(ui, m)
+                .map(|w| w.range(0, w.len()).map(|(_, row)| row).collect())
+                .unwrap_or_default();
             Page::rows(rows)
         }
     }
+}
+
+/// Build labels and action keys only for the cells the renderer or wheel asks for.
+pub(crate) fn window<'a>(ui: &'a Ui, m: &'a AppModel) -> Option<pages::window::Window<'a>> {
+    let key = m.navigation.filter.split('\u{1f}').next()?;
+    let Load::Ready(assets) = ui.immich.lists.get(key)? else {
+        return None;
+    };
+    if assets.is_empty() {
+        return None;
+    }
+    let count = ui
+        .immich
+        .photo_counts
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| assets.iter().filter(|a| !a.is_video).count());
+    let banner = usize::from(count > 0);
+    pages::window::Window::new(assets.len() + banner, move |index| {
+        if index < banner {
+            return row(
+                "Start Slideshow",
+                "im_slideshow_here",
+                crate::components::count(count, "photo", "photos"),
+            );
+        }
+        let i = index - banner;
+        let a = &assets[i];
+        let mut detail = a.date.clone();
+        if a.is_video {
+            detail = if detail.is_empty() {
+                "Video".into()
+            } else {
+                format!("{detail} · Video")
+            };
+        }
+        if a.is_favorite {
+            detail = if detail.is_empty() {
+                "★".into()
+            } else {
+                format!("{detail} · ★")
+            };
+        }
+        row(&a.title, format!("im_photo:{key}\u{1f}{i}"), detail)
+    })
 }
 
 /// A screen a slideshow can show on: Chromecast and AirPlay, not a Plex player.

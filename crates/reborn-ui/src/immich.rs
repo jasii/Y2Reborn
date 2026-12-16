@@ -48,6 +48,8 @@ pub struct ListPageState {
 pub struct ImmichState {
     pub signed_in: bool,
     pub target: Option<CastTarget>,
+    pub video_target: Option<String>,
+    pub loading_photo: bool,
     /// True once the user explicitly picks "This Y2" or a cast device, so discovery won't
     /// override their choice.
     pub target_chosen: bool,
@@ -56,6 +58,7 @@ pub struct ImmichState {
     pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
     pub slideshow: SlideshowState,
     pub pages: HashMap<String, ListPageState>,
+    pub(crate) photo_counts: HashMap<String, usize>,
 }
 
 impl Default for ImmichState {
@@ -63,12 +66,15 @@ impl Default for ImmichState {
         Self {
             signed_in: false,
             target: None,
+            video_target: None,
+            loading_photo: false,
             target_chosen: false,
             targets: Load::Loading,
             albums: Load::Loading,
             lists: HashMap::new(),
             slideshow: SlideshowState::default(),
             pages: HashMap::new(),
+            photo_counts: HashMap::new(),
         }
     }
 }
@@ -106,6 +112,12 @@ impl ImmichState {
                 },
             );
         }
+        if let Ok(assets) = &result {
+            self.photo_counts.insert(
+                key.to_owned(),
+                assets.iter().filter(|a| !a.is_video).count(),
+            );
+        }
         self.lists.insert(
             key.to_owned(),
             match result {
@@ -129,11 +141,19 @@ impl ImmichState {
                 state.page = page;
                 state.error = None;
                 if let Some(Load::Ready(existing)) = self.lists.get_mut(key) {
-                    for asset in batch {
-                        if !existing.iter().any(|a| a.id == asset.id) {
-                            existing.push(asset);
-                        }
-                    }
+                    let mut seen: std::collections::HashSet<_> =
+                        existing.iter().map(|a| a.id.as_str()).collect();
+                    let added: Vec<_> = batch
+                        .iter()
+                        .filter(|a| seen.insert(&a.id))
+                        .cloned()
+                        .collect();
+                    let count = self
+                        .photo_counts
+                        .entry(key.to_owned())
+                        .or_insert_with(|| existing.iter().filter(|a| !a.is_video).count());
+                    *count += added.iter().filter(|a| !a.is_video).count();
+                    existing.extend(added);
                 }
             }
             Err(why) => {
@@ -170,9 +190,7 @@ impl ImmichState {
     pub fn apply_targets(&mut self, result: Result<Vec<CastTarget>, String>) {
         match result {
             Ok(list) => {
-                if !self.target_chosen && self.target.is_none() {
-                    self.target = list.first().cloned();
-                }
+                // Discovery alone never grants permission to display a personal photo.
                 self.targets = Load::Ready(list);
             }
             Err(why) => {
@@ -183,6 +201,13 @@ impl ImmichState {
 }
 
 impl Ui {
+    pub fn end_immich_viewer(&mut self, m: &mut AppModel) {
+        self.immich.slideshow.active = false;
+        if m.screen == Screen::ImmichViewer && m.navigation.modal.is_none() {
+            Self::back(m);
+        }
+    }
+
     pub fn immich_slide_secs(&self) -> u64 {
         if self.immich.slideshow.interval_secs == 0 {
             10
@@ -333,9 +358,8 @@ impl Ui {
         if let Some(rest) = key.strip_prefix("im_photo:") {
             let (lkey, idx_str) = rest.split_once('\u{1f}').unwrap_or(("recent", "0"));
             let idx = idx_str.parse::<usize>().unwrap_or(0);
-            let assets = match self.immich.lists.get(lkey) {
-                Some(Load::Ready(list)) => list.clone(),
-                _ => Vec::new(),
+            let Some(Load::Ready(assets)) = self.immich.lists.get(lkey) else {
+                return Effect::None;
             };
             let Some(chosen) = assets.get(idx).cloned() else {
                 return Effect::None;
@@ -343,7 +367,7 @@ impl Ui {
             if chosen.is_video {
                 return self.cast_immich_video(m, &chosen);
             }
-            let photos: Vec<ImmichAsset> = assets.into_iter().filter(|a| !a.is_video).collect();
+            let photos: Vec<ImmichAsset> = assets.iter().filter(|a| !a.is_video).cloned().collect();
             let photo_idx = photos.iter().position(|a| a.id == chosen.id).unwrap_or(0);
             return self.start_immich_slideshow(m, photos, photo_idx, false);
         }
@@ -408,8 +432,8 @@ impl Ui {
         self.immich.slideshow = SlideshowState {
             active: true,
             paused: false,
-            assets: assets.clone(),
             index: start_index.min(assets.len().saturating_sub(1)),
+            assets,
             target_name,
             target_id: target_id.clone(),
             interval_secs,
@@ -418,10 +442,7 @@ impl Ui {
         };
         Self::go(m, Screen::ImmichViewer, "");
         Effect::Immich(ImmichRequest::StartSlideshow {
-            assets,
-            start_index,
             target_id,
-            interval_secs,
             auto_advance,
         })
     }
@@ -569,6 +590,26 @@ mod tests {
             }
         );
         assert!(!m.settings.immich_charging_screensaver);
+    }
+
+    #[test]
+    fn discovery_never_selects_a_screen_for_private_photos() {
+        let mut ui = Ui::default();
+        let tv = CastTarget {
+            id: "cc:tv".into(),
+            name: "TV".into(),
+            client: "Chromecast".into(),
+            kind: CastTargetKind::Chromecast,
+            supports_volume: true,
+        };
+        ui.immich.apply_targets(Ok(vec![tv.clone()]));
+        assert!(ui.immich.target.is_none());
+        ui.immich.target = Some(tv);
+        ui.immich.apply_targets(Ok(vec![]));
+        assert_eq!(
+            ui.immich.target.as_ref().map(|t| t.id.as_str()),
+            Some("cc:tv")
+        );
     }
 
     #[test]

@@ -1950,3 +1950,28 @@ fn empty_status_requires_confirmation_and_stops_only_once() {
         Event::Stopped { .. } | Event::Ended { .. }
     )));
 }
+
+#[test]
+fn music_photos_and_video_share_one_receiver_app() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "song"), None, 0));
+    h.until(is_playing(1));
+    for (entry, mime) in [(2, "image/jpeg"), (3, "image/webp"), (4, "video/mp4")] {
+        let mut asset = item(entry, "asset");
+        asset.media.content_type = mime.into();
+        asset.media.url = format!("http://10.0.0.2:5000/test/{entry}");
+        asset.media.duration_ms = 0;
+        h.send(load(asset, None, 0));
+        h.until(is_playing(entry));
+    }
+    assert_eq!(h.fake.got("LAUNCH").len(), 1);
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+    let loads = h.fake.got("LOAD");
+    assert_eq!(loads.len(), 3);
+    for load in &loads[..2] {
+        let message = &load.body;
+        assert_eq!(message["media"]["metadata"]["metadataType"], 4);
+        assert_eq!(message["media"]["streamType"], "NONE");
+        assert!(message.get("currentTime").is_none());
+    }
+}

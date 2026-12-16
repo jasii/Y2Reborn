@@ -480,10 +480,7 @@ pub enum ImmichRequest {
         title: String,
     },
     StartSlideshow {
-        assets: Vec<ImmichAsset>,
-        start_index: usize,
         target_id: String,
-        interval_secs: u64,
         auto_advance: bool,
     },
     SlideshowNext,

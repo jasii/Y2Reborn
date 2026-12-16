@@ -438,8 +438,14 @@ impl Runtime {
         );
         let network = self.ui.wifi.status.network().filter(|_| online);
         if self.cast.network.as_deref() != network {
+            let next_network = network.map(str::to_owned);
+            if self.immich.casting() {
+                self.immich_stop_slideshow();
+                self.ui.flash("Immich cast ended. Wi-Fi changed.");
+                self.dirty.mark_both();
+            }
             self.cast.follow(false);
-            self.cast.network = network.map(str::to_owned);
+            self.cast.network = next_network;
             self.cast.selected = None;
             self.cast.found.clear();
             self.ui.video_output = None;
@@ -503,6 +509,15 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(discovery::CastDevice::can_show_video)
         }));
+        if let Some(screen) = selected
+            .as_ref()
+            .filter(|d| d.can_show_photo() && !d.can_show_video())
+        {
+            self.ui.immich.target = self
+                .airplay_screens(true)
+                .into_iter()
+                .find(|t| t.id == format!("ap:{}", screen.id));
+        }
         self.cast.selected = selected;
         if let Some(device) = device.filter(|d| self.cast.last.as_ref() != Some(*d)) {
             if let Err(error) = self.cast.remember(device) {

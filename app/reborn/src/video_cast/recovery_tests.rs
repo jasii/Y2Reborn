@@ -411,3 +411,65 @@ fn explicit_zero_still_rewinds_a_paused_movie() {
         matches!(&replies[1],AirPlayReply::Info{info,..} if info.position_ms==0 && info.paused)
     );
 }
+
+#[test]
+fn airplay_photos_acknowledge_each_display_and_stop_once() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+    let port = listener.local_addr().expect("local").port();
+    let (jobs, rx) = channel();
+    let (tx, replies) = channel();
+    let worker = std::thread::spawn(move || airplay_worker(rx, tx));
+    let server = std::thread::spawn(move || {
+        for (request, bytes) in [
+            ("PUT /photo ", b"one".as_slice()),
+            ("PUT /photo ", b"two"),
+            ("POST /stop ", b""),
+        ] {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("start");
+            assert!(line.starts_with(request), "{line}");
+            let mut header = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).expect("read") > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                header.push_str(&line);
+            }
+            if !bytes.is_empty() {
+                assert!(header.contains("Content-Type: image/jpeg"));
+            }
+            let mut body = vec![0; bytes.len()];
+            reader.read_exact(&mut body).expect("body");
+            assert_eq!(body, bytes);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .expect("response");
+        }
+    });
+    for (epoch, bytes) in [(1, b"one"), (2, b"two")] {
+        jobs.send(AirPlayJob::Photo {
+            epoch,
+            mode: AirPlayMode::AirPlay1,
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            pairing: None,
+            jpeg: bytes.to_vec(),
+        })
+        .expect("photo");
+        assert!(
+            matches!(replies.recv_timeout(Duration::from_secs(4)),Ok(AirPlayReply::PhotoShown(id)) if id==epoch)
+        );
+    }
+    jobs.send(AirPlayJob::Stop(None)).expect("stop");
+    assert!(matches!(
+        replies.recv_timeout(Duration::from_secs(4)),
+        Ok(AirPlayReply::Stopped { epoch: 2 })
+    ));
+    drop(jobs);
+    server.join().expect("server");
+    worker.join().expect("worker");
+}

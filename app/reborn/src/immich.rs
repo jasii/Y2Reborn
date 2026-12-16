@@ -8,31 +8,22 @@ use reborn_core::video_cast::{
 use reborn_core::Screen;
 use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
 use reborn_platform::subsonic::redact;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+mod photos;
+use photos::{Clock, Picture};
 
 enum Job {
     Browse {
         client: Client,
         read: ImmichRead,
     },
-    FetchPhoto {
-        client: Client,
-        asset_id: String,
-        target_id: String,
-        /// Slideshow generation the fetch belongs to; `None` for a one-off photo.
-        generation: Option<u64>,
-    },
     FetchThumb {
         client: Client,
         thumb: u64,
-        asset_id: String,
-        dest: PathBuf,
-    },
-    FetchLocalPhoto {
-        client: Client,
         asset_id: String,
         dest: PathBuf,
     },
@@ -50,16 +41,12 @@ enum Reply {
     PhotoReady {
         target_id: String,
         asset_id: String,
-        generation: Option<u64>,
-        jpeg: Result<Vec<u8>, String>,
+        generation: u64,
+        picture: Result<Picture, String>,
     },
     ThumbReady {
         thumb: u64,
         ok: bool,
-    },
-    LocalPhotoReady {
-        asset_id: String,
-        decoded: Result<(u32, u32, Vec<u8>), String>,
     },
     VideoReady {
         asset_id: String,
@@ -73,12 +60,15 @@ pub(crate) struct Immich {
     client: Option<Client>,
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
-    last_slide: Instant,
+    clock: Clock,
+    photos: Sender<Option<photos::Fetch>>,
+    output: Option<String>,
     charging_active: bool,
     screensaver_pending_album: Option<String>,
     thumbs_fetching: HashSet<u64>,
+    retry_thumb: HashMap<u64, Instant>,
+    thumbs: Sender<Job>,
     full_photo_id: Option<String>,
-    full_photo_fetching: Option<String>,
     photo_host: Option<PhotoHost>,
     /// Bumped for every slide request and on stop, so replies for older slides are dropped.
     slide_gen: u64,
@@ -92,6 +82,20 @@ impl Immich {
             .and_then(|c| Client::from_credentials(c).ok());
         let (jobs_tx, jobs_rx) = channel::<Job>();
         let (replies_tx, replies) = channel::<Reply>();
+        let (photos, photo_rx) = channel();
+        let (thumbs, thumb_jobs) = channel();
+        let thumb_replies = replies_tx.clone();
+        let thumbs = match std::thread::Builder::new()
+            .name("immich-thumbs".into())
+            .spawn(move || worker_loop(thumb_jobs, thumb_replies))
+        {
+            Ok(_) => thumbs,
+            Err(_) => jobs_tx.clone(),
+        };
+        let photo_replies = replies_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("immich-cast".into())
+            .spawn(move || photos::run(photo_rx, photo_replies));
         let _ = std::thread::Builder::new()
             .name("immich".into())
             .spawn(move || worker_loop(jobs_rx, replies_tx));
@@ -100,12 +104,15 @@ impl Immich {
             client,
             jobs: jobs_tx,
             replies,
-            last_slide: Instant::now(),
+            clock: Clock::Loading,
+            photos,
+            output: None,
             charging_active: false,
             screensaver_pending_album: None,
             thumbs_fetching: HashSet::new(),
+            retry_thumb: HashMap::new(),
+            thumbs,
             full_photo_id: None,
-            full_photo_fetching: None,
             photo_host: None,
             slide_gen: 0,
         }
@@ -145,78 +152,16 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     client.album_assets(&id).map_err(|e| redact(&e.to_string())),
                 ),
             },
-            Job::FetchPhoto {
-                client,
-                asset_id,
-                target_id,
-                generation,
-            } => Reply::PhotoReady {
-                jpeg: client
-                    .fetch_preview(&asset_id)
-                    .map_err(|e| redact(&e.to_string())),
-                target_id,
-                asset_id,
-                generation,
-            },
             Job::FetchThumb {
                 client,
                 thumb,
                 asset_id,
                 dest,
             } => {
-                let ok = client.fetch_thumb(&asset_id).is_ok_and(|bytes| {
-                    let dest = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-                        dest.with_extension("webp")
-                    } else {
-                        dest
-                    };
-                    if let Some(parent) = dest.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let tmp = dest.with_extension("tmp");
-                    std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &dest).is_ok()
-                });
+                let ok = client
+                    .fetch_thumb(&asset_id)
+                    .is_ok_and(|bytes| photos::save(&dest, &bytes).is_ok());
                 Reply::ThumbReady { thumb, ok }
-            }
-            Job::FetchLocalPhoto {
-                client,
-                asset_id,
-                dest,
-            } => {
-                let webp = dest.with_extension("webp");
-                let path = if webp.is_file() {
-                    Ok(webp)
-                } else if dest.is_file() {
-                    Ok(dest)
-                } else {
-                    client
-                        .fetch_preview(&asset_id)
-                        .map_err(|e| redact(&e.to_string()))
-                        .and_then(|bytes| {
-                            let actual = if bytes.starts_with(b"RIFF")
-                                && bytes.get(8..12) == Some(b"WEBP")
-                            {
-                                webp
-                            } else {
-                                dest
-                            };
-                            if let Some(parent) = actual.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let tmp = actual.with_extension("tmp");
-                            std::fs::write(&tmp, &bytes)
-                                .and_then(|()| std::fs::rename(&tmp, &actual))
-                                .map(|()| {
-                                    if let Some(dir) = actual.parent() {
-                                        prune_full_photo_cache(dir, 32 * 1024 * 1024);
-                                    }
-                                    actual
-                                })
-                                .map_err(|e| e.to_string())
-                        })
-                };
-                let decoded = path.and_then(|p| reborn_media::decode_photo(&p, 480, 360));
-                Reply::LocalPhotoReady { asset_id, decoded }
             }
             Job::FetchVideo {
                 client,
@@ -274,6 +219,10 @@ fn is_webp(path: &Path) -> bool {
 }
 
 impl Immich {
+    pub(crate) fn casting(&self) -> bool {
+        self.output.is_some()
+    }
+
     pub(crate) fn has_photo_host(&self) -> bool {
         self.photo_host.is_some()
     }
@@ -291,6 +240,10 @@ impl Immich {
             return Some(webp);
         }
         let dest = cache.join(format!("immich_{thumb:016x}.jpg"));
+        let png = dest.with_extension("png");
+        if png.is_file() {
+            return Some(png);
+        }
         if dest.is_file() {
             if !is_webp(&dest) {
                 return Some(dest);
@@ -302,18 +255,27 @@ impl Immich {
         // fetched and the ones on screen are never stuck behind a queue of them.
         if !online
             || self.thumbs_fetching.contains(&thumb)
+            || self
+                .retry_thumb
+                .get(&thumb)
+                .is_some_and(|until| *until > Instant::now())
             || self.thumbs_fetching.len() >= MAX_THUMBS_IN_FLIGHT
         {
             return None;
         }
         let client = self.client.clone()?;
-        self.thumbs_fetching.insert(thumb);
-        let _ = self.jobs.send(Job::FetchThumb {
-            client,
-            thumb,
-            asset_id: asset_id.to_owned(),
-            dest,
-        });
+        if self
+            .thumbs
+            .send(Job::FetchThumb {
+                client,
+                thumb,
+                asset_id: asset_id.to_owned(),
+                dest,
+            })
+            .is_ok()
+        {
+            self.thumbs_fetching.insert(thumb);
+        }
         None
     }
 }
@@ -336,6 +298,7 @@ impl Runtime {
     pub(crate) fn immich_import(&mut self, root: &Path) {
         match immich::import_if_present(root, &self.root) {
             Ok(Some(creds)) => {
+                self.immich_stop_slideshow();
                 self.immich.client = Client::from_credentials(&creds).ok();
                 self.immich.creds = Some(creds);
                 self.ui.immich.signed_in = self.immich.client.is_some();
@@ -354,6 +317,7 @@ impl Runtime {
     pub(crate) fn immich_request(&mut self, req: ImmichRequest) -> Result<(), String> {
         match req {
             ImmichRequest::Forget => {
+                self.immich_stop_slideshow();
                 immich::delete_credentials(&self.root);
                 self.immich.creds = None;
                 self.immich.client = None;
@@ -371,30 +335,30 @@ impl Runtime {
                 asset_id,
                 target_id,
             } => {
-                if !target_id.is_empty() {
-                    self.pause_audio_if_playing();
-                    self.stop_other_casts_for(
-                        crate::video_cast::CastOwner::Immich,
-                        Some(&target_id),
-                    );
-                }
-                self.cast_immich_asset(&asset_id, &target_id, None);
+                self.ui.immich.slideshow = reborn_ui::immich::SlideshowState {
+                    active: true,
+                    target_id: target_id.clone(),
+                    assets: vec![ImmichAsset {
+                        id: asset_id,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                self.begin_slides(&target_id, false);
             }
             ImmichRequest::CastVideo {
                 asset_id,
                 title,
                 target_id,
             } => {
-                self.pause_audio_if_playing();
-                if !target_id.is_empty() {
-                    self.stop_other_casts_for(
-                        crate::video_cast::CastOwner::Immich,
-                        Some(&target_id),
-                    );
+                if self.begin_immich_output(&target_id, true) {
+                    if let Err(why) = self.cast_immich_video(&asset_id, &title, &target_id) {
+                        self.immich_failed(why);
+                    }
                 }
-                self.cast_immich_video(&asset_id, &title, &target_id);
             }
             ImmichRequest::PlayLocalVideo { asset_id, title } => {
+                self.immich_stop_slideshow();
                 self.pause_audio_if_playing();
                 let Some(client) = self.immich.client.clone() else {
                     self.ui.flash("Sign in to Immich first");
@@ -416,23 +380,12 @@ impl Runtime {
                 auto_advance,
                 ..
             } => {
-                if auto_advance || !target_id.is_empty() {
-                    self.pause_audio_if_playing();
-                }
-                if !target_id.is_empty() {
-                    self.stop_other_casts_for(
-                        crate::video_cast::CastOwner::Immich,
-                        Some(&target_id),
-                    );
-                }
-                self.immich.last_slide = Instant::now();
-                self.cast_current_slide();
+                self.begin_slides(&target_id, auto_advance);
             }
             ImmichRequest::SlideshowNext => {
                 let len = self.ui.immich.slideshow.assets.len();
                 if len > 0 {
                     self.ui.immich.slideshow.index = (self.ui.immich.slideshow.index + 1) % len;
-                    self.immich.last_slide = Instant::now();
                     self.cast_current_slide();
                     self.dirty.mark_both();
                 }
@@ -442,12 +395,12 @@ impl Runtime {
                 if len > 0 {
                     self.ui.immich.slideshow.index =
                         (self.ui.immich.slideshow.index + len - 1) % len;
-                    self.immich.last_slide = Instant::now();
                     self.cast_current_slide();
                     self.dirty.mark_both();
                 }
             }
             ImmichRequest::SlideshowTogglePause => {
+                self.immich.clock.restart();
                 self.dirty.mark_both();
             }
             ImmichRequest::SlideshowStop => {
@@ -467,28 +420,80 @@ impl Runtime {
     }
 
     pub(crate) fn immich_stop_slideshow(&mut self) {
-        self.ui.immich.slideshow.active = false;
-        self.immich.slide_gen += 1;
-        self.immich.photo_host = None;
-        self.immich.full_photo_id = None;
-        self.immich.full_photo_fetching = None;
-        if !self
-            .model
-            .current()
-            .is_some_and(reborn_core::Track::is_video)
-        {
-            self.ui.video = Default::default();
+        self.immich_detach(true);
+    }
+
+    pub(crate) fn immich_detach(&mut self, stop: bool) {
+        if self.ui.immich.slideshow.target_id.is_empty() && self.immich.full_photo_id.is_some() {
+            self.clear_local_photo();
         }
-        let target_id = self.ui.immich.slideshow.target_id.clone();
-        if !target_id.is_empty() && self.video_cast_is_active(&target_id) {
-            self.video_cast_command(&target_id, &reborn_core::video_cast::TransportCommand::Stop);
+        self.ui.end_immich_viewer(&mut self.model);
+        self.reset_immich_output(stop);
+    }
+
+    fn reset_immich_output(&mut self, stop: bool) {
+        self.immich.slide_gen = self.immich.slide_gen.wrapping_add(1);
+        let _ = self.immich.photos.send(None);
+        self.immich.clock = Clock::Loading;
+        self.ui.immich.loading_photo = false;
+        self.immich.photo_host = None;
+        self.ui.immich.video_target = None;
+        let Some(id) = self.immich.output.take() else {
+            return;
+        };
+        self.ui.video_output = None;
+        if self.video_cast_is_active(&id) {
+            self.video_cast_stop(&id, stop);
         }
     }
 
-    fn load_local_full_photo(&mut self, asset_id: &str) {
-        if self.immich.full_photo_id.as_deref() == Some(asset_id) && self.ui.video.width > 0 {
+    fn begin_immich_output(&mut self, id: &str, video: bool) -> bool {
+        let Some(receiver) = self.cast.receiver_for(id).cloned() else {
+            self.immich_failed("Receiver not found. Scan again.");
+            return false;
+        };
+        if (video && !receiver.can_show_video()) || (!video && !receiver.can_show_photo()) {
+            self.immich_failed(if video {
+                "Receiver doesn't support video"
+            } else {
+                "Receiver doesn't support photos"
+            });
+            return false;
+        }
+        let changed = self.immich.output.as_deref() != Some(id);
+        self.reset_immich_output(changed);
+        self.pause_audio_if_playing();
+        self.stop_other_casts_for(crate::video_cast::CastOwner::Immich, Some(id));
+        self.select_video_output(&receiver);
+        self.immich.output = Some(id.to_owned());
+        if video {
+            self.ui.immich.slideshow.active = false;
+            self.ui.immich.video_target = Some(receiver.name.clone());
+        } else {
+            self.ui.immich.slideshow.target_name = receiver.name.clone();
+        }
+        true
+    }
+
+    fn begin_slides(&mut self, id: &str, auto: bool) {
+        if id.is_empty() {
+            self.reset_immich_output(true);
+            if auto {
+                self.pause_audio_if_playing();
+            }
+        } else if !self.begin_immich_output(id, false) {
             return;
         }
+        self.cast_current_slide();
+    }
+
+    fn immich_failed(&mut self, why: impl Into<String>) {
+        self.immich_stop_slideshow();
+        self.ui.flash(why.into());
+        self.dirty.mark_both();
+    }
+
+    fn clear_local_photo(&mut self) {
         self.immich.full_photo_id = None;
         if !self
             .model
@@ -497,138 +502,161 @@ impl Runtime {
         {
             self.ui.video = Default::default();
         }
-        if self.immich.full_photo_fetching.as_deref() == Some(asset_id) {
-            return;
-        }
-        let Some(client) = self.immich.client.clone() else {
-            return;
-        };
-        self.immich.full_photo_fetching = Some(asset_id.to_owned());
-        let dest = self
-            .root
-            .join("cache/immich")
-            .join(format!("full_{asset_id}.jpg"));
-        let _ = self.immich.jobs.send(Job::FetchLocalPhoto {
-            client,
-            asset_id: asset_id.to_owned(),
-            dest,
-        });
     }
 
     fn cast_current_slide(&mut self) {
-        self.immich.slide_gen += 1;
-        let generation = self.immich.slide_gen;
+        self.immich.slide_gen = self.immich.slide_gen.wrapping_add(1);
+        self.immich.clock = Clock::Loading;
+        self.ui.immich.loading_photo = true;
         let ss = &self.ui.immich.slideshow;
-        if let Some(asset) = ss.assets.get(ss.index).cloned() {
-            let target_id = ss.target_id.clone();
-            if target_id.is_empty() {
-                self.load_local_full_photo(&asset.id);
-            } else {
-                self.cast_immich_asset(&asset.id, &target_id, Some(generation));
-            }
-        }
-    }
-
-    /// Whether a fetched photo is still the slide the slideshow wants on screen.
-    fn slide_wanted(&self, target_id: &str, asset_id: &str, generation: Option<u64>) -> bool {
-        let Some(generation) = generation else {
-            return true;
-        };
-        let ss = &self.ui.immich.slideshow;
-        ss.active
-            && generation == self.immich.slide_gen
-            && ss.target_id == target_id
-            && ss.assets.get(ss.index).is_some_and(|a| a.id == asset_id)
-    }
-
-    fn cast_immich_asset(&mut self, asset_id: &str, target_id: &str, generation: Option<u64>) {
-        if target_id.is_empty() {
+        if !ss.active {
             return;
         }
+        let Some(asset) = ss.assets.get(ss.index) else {
+            self.immich_failed("No photos");
+            return;
+        };
         let Some(client) = self.immich.client.clone() else {
+            self.immich_failed("Sign in to Immich first");
             return;
         };
-        if target_id.starts_with("cc:")
-            && self.model.settings.immich_cast_mode == ImmichCastMode::Direct
-        {
-            let url = client.cast_url(asset_id);
-            let title = self
-                .ui
-                .immich
-                .slideshow
-                .assets
-                .get(self.ui.immich.slideshow.index)
-                .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
-            self.video_cast_chromecast(
-                target_id,
-                crate::video_cast::VideoLoad {
-                    url,
-                    content_type: "image/jpeg".into(),
-                    title,
-                    subtitle: "Immich".into(),
-                    thumb: String::new(),
-                    start_ms: 0,
-                    duration_ms: 0,
-                    source: crate::video_cast::VideoSource::Photo,
-                },
-            );
-            return;
-        }
-        if target_id.starts_with("cc:") || target_id.starts_with("ap:") {
-            let _ = self.immich.jobs.send(Job::FetchPhoto {
-                client,
-                asset_id: asset_id.to_owned(),
-                target_id: target_id.to_owned(),
-                generation,
-            });
-        }
-    }
-
-    fn cast_immich_video(&mut self, asset_id: &str, title: &str, target_id: &str) {
-        let Some(client) = self.immich.client.clone() else {
-            return;
-        };
-        if !target_id.starts_with("cc:") {
-            self.ui.flash("Video casting requires a Chromecast");
-            return;
-        }
-        self.immich.slide_gen += 1;
-        let url = if self.model.settings.immich_cast_mode == ImmichCastMode::Direct {
-            client.cast_video_url(asset_id)
-        } else {
-            if self.immich.photo_host.is_none() {
-                match PhotoHost::start() {
-                    Ok(host) => self.immich.photo_host = Some(host),
-                    Err(why) => {
-                        self.ui.flash(why);
-                        return;
-                    }
-                }
-            }
-            let Some(url) = self
-                .immich
-                .photo_host
-                .as_ref()
-                .and_then(|host| host.publish_video(client.relay_video_source(asset_id)))
-            else {
-                self.ui.flash("No Wi-Fi IP for Chromecast video");
+        if ss.target_id.is_empty() {
+            if self.immich.full_photo_id.as_deref() == Some(&asset.id) && self.ui.video.width > 0 {
+                self.immich.clock = Clock::Visible(Instant::now());
+                self.ui.immich.loading_photo = false;
                 return;
-            };
-            url
+            }
+            self.immich.full_photo_id = None;
+            self.ui.video = Default::default();
+        }
+        let next = (ss.auto_advance && ss.assets.len() > 1)
+            .then(|| ss.assets[(ss.index + 1) % ss.assets.len()].id.clone());
+        let fetch = photos::Fetch {
+            cache: self.root.join("cache"),
+            client,
+            asset: asset.id.clone(),
+            target: ss.target_id.clone(),
+            generation: self.immich.slide_gen,
+            direct: ss.target_id.starts_with("cc:")
+                && self.model.settings.immich_cast_mode == ImmichCastMode::Direct,
+            next,
         };
-        self.video_cast_chromecast(
-            target_id,
-            crate::video_cast::VideoLoad {
-                url,
-                content_type: "video/mp4".into(),
-                title: title.to_owned(),
-                subtitle: "Immich".into(),
-                thumb: String::new(),
-                start_ms: 0,
-                duration_ms: 0,
-                source: crate::video_cast::VideoSource::ImmichVideo,
-            },
+        if self.immich.photos.send(Some(fetch)).is_err() {
+            self.immich_failed("Photo worker unavailable");
+        }
+    }
+
+    pub(crate) fn immich_photo_sent(&mut self, epoch: u64) {
+        self.immich.clock = Clock::Sent(epoch, Instant::now());
+    }
+
+    pub(crate) fn immich_photo_shown(&mut self, epoch: u64) {
+        self.immich.clock.shown(epoch);
+        if self.ui.immich.loading_photo && matches!(self.immich.clock, Clock::Visible(_)) {
+            self.ui.immich.loading_photo = false;
+            self.dirty.mark_render();
+        }
+    }
+
+    fn relay(&mut self) -> Result<&PhotoHost, String> {
+        if self.immich.photo_host.is_none() {
+            self.immich.photo_host = Some(PhotoHost::start()?);
+        }
+        self.immich
+            .photo_host
+            .as_ref()
+            .ok_or_else(|| "Photo relay unavailable".into())
+    }
+
+    fn show_immich_photo(&mut self, id: &str, picture: Picture) -> Result<(), String> {
+        if let Picture::Local(w, h, rgba) = picture {
+            let renderer = self.graphics.as_mut().ok_or("Display unavailable")?;
+            renderer
+                .video(&rgba, w, h)
+                .map_err(|_| "Cannot display photo")?;
+            self.ui.video = reborn_ui::views_videos::VideoPicture {
+                width: w,
+                height: h,
+                subtitle: String::new(),
+            };
+            let ss = &self.ui.immich.slideshow;
+            self.immich.full_photo_id = ss.assets.get(ss.index).map(|a| a.id.clone());
+            self.immich.clock = Clock::Visible(Instant::now());
+            self.ui.immich.loading_photo = false;
+            return Ok(());
+        }
+        let receiver = self
+            .cast
+            .receiver_for(id)
+            .ok_or("Receiver unavailable")?
+            .address;
+        let previous = self.video_cast.epoch;
+        match picture {
+            Picture::Bytes(bytes, _) if id.starts_with("ap:") => {
+                self.video_cast_photo_airplay(id, bytes)
+            }
+            other => {
+                let (url, mime) = match other {
+                    Picture::Local(..) => return Err("Expected a cast photo".into()),
+                    Picture::Direct(url, mime) => (url, mime),
+                    Picture::Bytes(bytes, mime) => (
+                        self.relay()?
+                            .publish(receiver, bytes, mime)
+                            .ok_or("No Wi-Fi address for photo")?,
+                        mime,
+                    ),
+                };
+                let ss = &self.ui.immich.slideshow;
+                let title = ss
+                    .assets
+                    .get(ss.index)
+                    .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
+                self.video_cast_chromecast(
+                    id,
+                    immich_load(url, mime, title, crate::video_cast::VideoSource::Photo),
+                );
+            }
+        }
+        if self.video_cast.epoch == previous || !self.video_cast_is_active(id) {
+            return Err("Could not send photo".into());
+        }
+        self.immich_photo_sent(self.video_cast.epoch);
+        Ok(())
+    }
+
+    fn cast_immich_video(&mut self, asset: &str, title: &str, id: &str) -> Result<(), String> {
+        let client = self
+            .immich
+            .client
+            .clone()
+            .ok_or("Sign in to Immich first")?;
+        let receiver = self
+            .cast
+            .receiver_for(id)
+            .ok_or("Receiver unavailable")?
+            .address;
+        let url = if self.model.settings.immich_cast_mode == ImmichCastMode::Direct {
+            client.cast_video_url(asset)
+        } else {
+            self.relay()?
+                .publish_video(receiver, client.relay_video_source(asset))
+                .ok_or("No Wi-Fi address for video")?
+        };
+        let load = immich_load(
+            url,
+            "video/mp4",
+            title.to_owned(),
+            crate::video_cast::VideoSource::ImmichVideo,
         );
+        if id.starts_with("ap:") {
+            self.video_cast_airplay(id, load);
+        } else {
+            self.video_cast_chromecast(id, load);
+        }
+        if !self.video_cast_is_active(id) {
+            return Err("Could not send video".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn immich_tick(&mut self) {
@@ -659,34 +687,14 @@ impl Runtime {
                 }
                 Reply::ThumbReady { thumb, ok } => {
                     self.immich.thumbs_fetching.remove(&thumb);
-                    if ok {
-                        self.dirty.mark_render();
+                    let now = Instant::now();
+                    self.immich.retry_thumb.retain(|_, until| *until > now);
+                    if !ok {
+                        self.immich
+                            .retry_thumb
+                            .insert(thumb, now + Duration::from_secs(30));
                     }
-                    continue;
-                }
-                Reply::LocalPhotoReady { asset_id, decoded } => {
-                    if self.immich.full_photo_fetching.as_deref() == Some(asset_id.as_str()) {
-                        self.immich.full_photo_fetching = None;
-                    }
-                    let ss = &self.ui.immich.slideshow;
-                    let wanted = ss.active
-                        && ss.target_id.is_empty()
-                        && ss.assets.get(ss.index).is_some_and(|a| a.id == asset_id);
-                    if wanted {
-                        if let Ok((w, h, rgba)) = decoded {
-                            if let Some(renderer) = self.graphics.as_mut() {
-                                if renderer.video(&rgba, w, h).is_ok() {
-                                    self.ui.video = reborn_ui::views_videos::VideoPicture {
-                                        width: w,
-                                        height: h,
-                                        subtitle: String::new(),
-                                    };
-                                    self.immich.full_photo_id = Some(asset_id);
-                                    self.dirty.mark_render();
-                                }
-                            }
-                        }
-                    }
+                    self.dirty.mark_render();
                     continue;
                 }
                 Reply::VideoReady {
@@ -731,73 +739,42 @@ impl Runtime {
                     target_id,
                     asset_id,
                     generation,
-                    jpeg,
-                } => match jpeg {
-                    _ if !self.slide_wanted(&target_id, &asset_id, generation) => {}
-                    Ok(bytes) if target_id.starts_with("ap:") => {
-                        self.video_cast_photo_airplay(&target_id, bytes)
+                    picture,
+                } => {
+                    let ss = &self.ui.immich.slideshow;
+                    if !ss.active
+                        || generation != self.immich.slide_gen
+                        || ss.target_id != target_id
+                        || !ss.assets.get(ss.index).is_some_and(|a| a.id == asset_id)
+                    {
+                        continue;
                     }
-                    Ok(bytes) if target_id.starts_with("cc:") => {
-                        if self.immich.photo_host.is_none() {
-                            match PhotoHost::start() {
-                                Ok(host) => self.immich.photo_host = Some(host),
-                                Err(why) => {
-                                    self.ui.flash(why);
-                                    continue;
-                                }
-                            }
-                        }
-                        let Some(url) = self
-                            .immich
-                            .photo_host
-                            .as_ref()
-                            .and_then(|host| host.publish(bytes))
-                        else {
-                            self.ui.flash("No Wi-Fi IP for Chromecast photo");
-                            continue;
-                        };
-                        let title = self
-                            .ui
-                            .immich
-                            .slideshow
-                            .assets
-                            .get(self.ui.immich.slideshow.index)
-                            .map_or_else(|| "Immich Photo".into(), |a| a.title.clone());
-                        self.video_cast_chromecast(
-                            &target_id,
-                            crate::video_cast::VideoLoad {
-                                url,
-                                content_type: "image/jpeg".into(),
-                                title,
-                                subtitle: "Immich".into(),
-                                thumb: String::new(),
-                                start_ms: 0,
-                                duration_ms: 0,
-                                source: crate::video_cast::VideoSource::Photo,
-                            },
-                        );
+                    if let Err(why) =
+                        picture.and_then(|data| self.show_immich_photo(&target_id, data))
+                    {
+                        self.immich_failed(why);
                     }
-                    Ok(_) => {}
-                    Err(why) => self.ui.flash(why),
-                },
+                }
             }
             self.dirty.mark_both();
         }
         if self.model.screen == Screen::ImmichTargets {
             let mut targets = self.chromecast_cast_targets();
-            targets.extend(self.airplay_cast_targets());
+            targets.extend(self.airplay_screens(true));
             self.ui.immich.apply_targets(Ok(targets));
+        }
+        if self.immich.clock.expired() && !self.video_cast.waiting_for_pin() {
+            self.immich_failed("Receiver didn't confirm the photo");
         }
         if self.ui.immich.slideshow.active
             && self.ui.immich.slideshow.auto_advance
             && !self.ui.immich.slideshow.paused
         {
             let interval = Duration::from_secs(self.ui.immich.slideshow.interval_secs.max(2));
-            if self.immich.last_slide.elapsed() >= interval {
+            if self.immich.clock.due(interval) {
                 let len = self.ui.immich.slideshow.assets.len();
                 if len > 1 {
                     self.ui.immich.slideshow.index = (self.ui.immich.slideshow.index + 1) % len;
-                    self.immich.last_slide = Instant::now();
                     self.cast_current_slide();
                     self.dirty.mark_both();
                 }
@@ -834,7 +811,10 @@ impl Runtime {
     }
 
     fn start_charging_screensaver(&mut self, list: &[ImmichAsset]) {
-        if !self.model.settings.immich_charging_screensaver || self.ui.immich.slideshow.active {
+        if !self.model.settings.immich_charging_screensaver
+            || self.ui.immich.slideshow.active
+            || self.immich.casting()
+        {
             return;
         }
         let (target_name, target_id) = match &self.ui.immich.target {
@@ -854,10 +834,6 @@ impl Runtime {
             self.ui.immich.slideshow.interval_secs
         };
         let local = target_id.is_empty();
-        self.pause_audio_if_playing();
-        if !local {
-            self.stop_other_casts_for(crate::video_cast::CastOwner::Immich, Some(&target_id));
-        }
         self.ui.immich_began();
         let seq = self.ui.immich.slideshow.seq;
         self.ui.immich.slideshow = reborn_ui::immich::SlideshowState {
@@ -871,11 +847,29 @@ impl Runtime {
             auto_advance: true,
             seq,
         };
-        self.immich.last_slide = Instant::now();
+        let target_id = self.ui.immich.slideshow.target_id.clone();
         if local {
             reborn_ui::Ui::go(&mut self.model, Screen::ImmichViewer, "");
         }
-        self.cast_current_slide();
+        self.begin_slides(&target_id, true);
+    }
+}
+
+fn immich_load(
+    url: String,
+    mime: &str,
+    title: String,
+    source: crate::video_cast::VideoSource,
+) -> crate::video_cast::VideoLoad {
+    crate::video_cast::VideoLoad {
+        url,
+        content_type: mime.into(),
+        title,
+        subtitle: "Immich".into(),
+        thumb: String::new(),
+        start_ms: 0,
+        duration_ms: 0,
+        source,
     }
 }
 
