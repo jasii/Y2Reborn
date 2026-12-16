@@ -135,6 +135,7 @@ pub struct SyncedItem {
     pub songs: usize,
     /// Every song arrived.
     pub complete: bool,
+    pub synced_at: u64,
 }
 
 /// What is on the player from Navidrome, and what the sync is doing.
@@ -149,6 +150,19 @@ pub struct NdSync {
 }
 
 impl NdSync {
+    pub fn items(&self) -> &[SyncedItem] {
+        &self.items
+    }
+    pub fn saved_playlist(&self, id: &str) -> Option<NavidromeSyncItem> {
+        self.items
+            .iter()
+            .find(|i| i.playlist && i.id == id)
+            .map(|i| NavidromeSyncItem {
+                playlist: true,
+                id: i.id.clone(),
+                name: i.name.clone(),
+            })
+    }
     /// Rebuild on manifest changes, never once per drawn album.
     pub fn set_items(&mut self, items: Vec<SyncedItem>) {
         self.keys = items.iter().map(|i| i.key.clone()).collect();
@@ -548,7 +562,7 @@ impl Ui {
         if !self.navidrome.signed_in {
             return None;
         }
-        let online = self.online();
+        let online = self.nd_online();
         let filter = &m.navigation.filter;
         let should_read = match m.screen {
             Screen::NavidromeArtists => due(self.nd.artists(), online),
@@ -729,6 +743,20 @@ impl Ui {
                     return self.navidrome_ask(browse);
                 }
             }
+            "nd_sync_all" => {
+                return Effect::Navidrome(NavidromeRequest::Sync(
+                    self.nd
+                        .sync
+                        .items
+                        .iter()
+                        .map(|i| NavidromeSyncItem {
+                            playlist: i.playlist,
+                            id: i.id.clone(),
+                            name: i.name.clone(),
+                        })
+                        .collect(),
+                ))
+            }
             "nd_synced" => Self::go(m, Screen::NavidromeSynced, ""),
             "nd_cancel_sync" => return Effect::Navidrome(NavidromeRequest::CancelSync),
             "nd_wifi" => Self::go(m, Screen::Wifi, ""),
@@ -746,9 +774,24 @@ impl Ui {
         // A row of On This Player opens the album or playlist it names.
         if let Some(synced) = key.strip_prefix("nd_synced:") {
             let (kind, id) = synced.split_once(':').unwrap_or(("", synced));
-            let opened = format!("nd_{kind}:{id}");
+            let title = self
+                .nd
+                .sync
+                .items
+                .iter()
+                .find(|i| i.key == synced)
+                .map_or("", |i| i.name.as_str());
+            let filter = named(&format!("saved:{id}"), title);
             return if kind == "album" || kind == "playlist" {
-                self.navidrome_open_item(m, &opened)
+                self.navidrome_open(
+                    m,
+                    if kind == "album" {
+                        Screen::NavidromeAlbum
+                    } else {
+                        Screen::NavidromePlaylist
+                    },
+                    filter,
+                )
             } else {
                 Effect::None
             };
@@ -924,7 +967,10 @@ impl Ui {
             rows
         };
         let with_sync = |mut rows: Vec<Item>, subject: Option<NavidromeSyncItem>| {
-            if let Some(subject) = subject {
+            if let Some(subject) = subject.filter(|s| {
+                self.nd.sync.has(&s.key())
+                    || (self.nd_online() && !s.id.starts_with("local-album-"))
+            }) {
                 rows.push(self.sync_row(&subject.key()));
             }
             rows
@@ -935,6 +981,9 @@ impl Ui {
                 whole(in_list),
                 self.sync_subject(m, key).filter(|_| in_list),
             );
+            if !self.nd_online() || id_and_name(&m.navigation.filter).0.starts_with("saved:") {
+                return rows;
+            }
             if let Some(index) = self.nd_song_index(m, song_id) {
                 rows.extend(Self::nd_edit_rows(
                     self.navidrome_page_songs(m)[index].links.starred,
@@ -949,21 +998,41 @@ impl Ui {
         }
         if key.starts_with("nd_album:") || key.starts_with("nd_playlist:") {
             let mut rows = with_sync(whole(true), self.sync_subject(m, key));
-            if key.starts_with("nd_playlist:") {
+            if self.nd_online() && key.starts_with("nd_playlist:") {
                 rows.push(Item::new("Rename Playlist…", "nd_rename"));
             }
             return rows;
         }
         if let Some(id) = key.strip_prefix("nd_artist:") {
             let name = self.nd.find_artist(id).map(|a| a.name.clone());
-            let mut rows = vec![Item::new("Sync to Player", "nd_sync")];
+            let mut rows = if self.nd_online() && !id.starts_with("local-artist-") {
+                vec![Item::new("Sync to Player", "nd_sync")]
+            } else {
+                Vec::new()
+            };
             if name.is_some_and(|n| !self.nd.sync.albums_of(&n).is_empty()) {
                 rows.push(Item::new("Remove from Player", "nd_unsync"));
             }
             return rows;
         }
         if key.starts_with("nd_synced:") {
-            return vec![Item::new("Remove from Player", "nd_unsync")];
+            let mut rows = whole(true);
+            if self.nd_online() {
+                let repair =
+                    self.nd.sync.items.iter().any(|i| {
+                        !i.complete && Some(i.key.as_str()) == key.strip_prefix("nd_synced:")
+                    });
+                rows.push(Item::new(
+                    if repair {
+                        "Repair Download"
+                    } else {
+                        "Update Download"
+                    },
+                    "nd_sync",
+                ));
+            }
+            rows.push(Item::new("Remove from Player", "nd_unsync"));
+            return rows;
         }
         Vec::new()
     }
@@ -1003,6 +1072,7 @@ impl Ui {
             return Some(item(found.playlist, &found.id, Some(found.name.clone())));
         }
         let (id, name) = id_and_name(&m.navigation.filter);
+        let id = id.strip_prefix("saved:").unwrap_or(id);
         match m.screen {
             Screen::NavidromeAlbum => Some(item(false, id, Some(name.to_owned()))),
             Screen::NavidromePlaylist if !id.is_empty() => {
@@ -1070,7 +1140,19 @@ impl Ui {
         if key.starts_with("nd_song:") {
             return self.navidrome_play_song(m, key, how, shuffle);
         }
-        let (what, label) = if let Some(id) = key.strip_prefix("nd_album:") {
+        let (what, label) = if let Some(item) = key
+            .strip_prefix("nd_synced:")
+            .and_then(|key| self.nd.sync.items.iter().find(|i| i.key == key))
+        {
+            (
+                if item.playlist {
+                    NavidromeWhat::Playlist(format!("saved:{}", item.id))
+                } else {
+                    NavidromeWhat::Album(format!("saved:{}", item.id))
+                },
+                Some(item.name.clone()),
+            )
+        } else if let Some(id) = key.strip_prefix("nd_album:") {
             let title = self.nd.find_album(id).map(|a| a.title.clone());
             (NavidromeWhat::Album(id.to_owned()), title)
         } else if let Some(id) = key.strip_prefix("nd_playlist:") {

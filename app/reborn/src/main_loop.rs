@@ -271,6 +271,8 @@ pub(crate) fn run() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let background = background::Gate::new(&model.settings.music_directory, &model.sources);
+    let abs = audiobookshelf::Audiobookshelf::load(&root);
+    let abs_root = abs.storage.root.clone();
     let mut rt = Runtime {
         queued_platform: None,
         update_idle_since: None,
@@ -335,9 +337,9 @@ pub(crate) fn run() -> Result<(), String> {
         radio_favorites: reborn_platform::radio::load_favorites(&root.join("state/radio.json")),
         radio_current: None,
         navidrome: navidrome::Navidrome::load(&root),
-        audiobookshelf: audiobookshelf::Audiobookshelf::load(&root),
-        abs_play: audiobookshelf_play::AbsPlay::load(&root),
-        abs_local: audiobookshelf_local::AbsLocal::load(&root),
+        audiobookshelf: abs,
+        abs_play: audiobookshelf_play::AbsPlay::load(&abs_root),
+        abs_local: audiobookshelf_local::AbsLocal::load(&abs_root),
         abs_continue: audiobookshelf_continue::AbsContinue::default(),
         jellyfin: jellyfin::Jellyfin::load(&root),
         plex: plex::Plex::load(&root),

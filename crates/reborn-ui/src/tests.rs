@@ -7475,12 +7475,15 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
     assert!(ui.keyboard.is_none());
     // Signed in: the rows, the values and what each does.
     ui.navidrome = NavidromeView {
+        downloaded_only: false,
+        unavailable: None,
         signed_in: true,
         server: "https://music.example.com".into(),
         user: "luca".into(),
         quality: "Original".into(),
         sync_format: "Opus 192".into(),
         send_plays: true,
+        auto_refresh: false,
         cache_size: "1 GB".into(),
         status: Some("OK, Navidrome 0.54.1".into()),
         busy: false,
@@ -7502,6 +7505,8 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
             "svc_wifi:navidrome",
             "navidrome_quality",
             "navidrome_sync_format",
+            "navidrome_downloaded_only",
+            "navidrome_auto_refresh",
             "navidrome_send_plays",
             "navidrome_cache_size",
             "navidrome_clear_cache",
@@ -7521,8 +7526,18 @@ fn navidrome_page_signs_in_over_three_keyboards_and_masks_the_password() {
         select_key(&mut ui, &mut m, "navidrome_send_plays"),
         Effect::Navidrome(NavidromeRequest::ToggleSendPlays)
     );
-    assert_eq!(rows[11].label, "Send plays to Navidrome");
-    assert_eq!(rows[11].kind, RowKind::Toggle(true));
+    assert_eq!(rows[11].kind, RowKind::Toggle(false));
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_downloaded_only"),
+        Effect::Navidrome(NavidromeRequest::ToggleDownloadedOnly)
+    );
+    assert_eq!(rows[12].kind, RowKind::Toggle(false));
+    assert_eq!(
+        select_key(&mut ui, &mut m, "navidrome_auto_refresh"),
+        Effect::Navidrome(NavidromeRequest::ToggleAutoRefresh)
+    );
+    assert_eq!(rows[13].label, "Send plays to Navidrome");
+    assert_eq!(rows[13].kind, RowKind::Toggle(true));
     assert_eq!(
         select_key(&mut ui, &mut m, "navidrome_clear_cache"),
         Effect::Navidrome(NavidromeRequest::ClearCache)

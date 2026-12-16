@@ -50,6 +50,8 @@ pub struct Book {
     pub narrator: String,
     pub series: String,
     pub sequence: String,
+    pub author_id: String,
+    pub series_id: String,
     pub seconds: f64,
     pub library_id: String,
     /// The storage the book was downloaded to (kept so a later change of the download location

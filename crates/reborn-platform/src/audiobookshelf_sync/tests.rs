@@ -156,6 +156,7 @@ impl Rig {
     }
     fn engine(&self) -> Engine {
         let online = Arc::clone(&self.online);
+        let epoch = *super::generation();
         Engine::new(
             Box::new(self.fake.clone()),
             &self.storage(),
@@ -163,6 +164,7 @@ impl Rig {
             Box::new(move || online.load(Ordering::Relaxed)),
             Arc::clone(&self.cancel),
             self.outbox.clone(),
+            epoch,
         )
         .with_free(Box::new(|_| Some(u64::MAX)))
     }
@@ -185,6 +187,21 @@ fn run_all(engine: &mut Engine) {
 
 const TWO: [(&str, &str, u64); 2] = [("f1", "Part A.mp3", 100), ("f2", "Part B.mp3", 200)];
 
+#[test]
+fn replaced_worker_cannot_publish_a_late_download() {
+    let rig = Rig::new("retired");
+    let fake = rig
+        .fake
+        .clone()
+        .with("old", book("Dune", "Frank Herbert", &TWO));
+    let rig = Rig { fake, ..rig };
+    let mut old = rig.engine();
+    super::claim_index();
+    old.enqueue(vec![job("old", "Dune")]);
+    run_all(&mut old);
+    assert!(old.manifest().books["old"].complete);
+    assert!(folder_of("old").is_none());
+}
 #[test]
 fn a_book_lands_in_author_and_title_folders_with_its_cover() {
     let rig = Rig::new("lands");

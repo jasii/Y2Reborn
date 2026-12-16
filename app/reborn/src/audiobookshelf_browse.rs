@@ -25,6 +25,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[path = "audiobookshelf_catalog.rs"]
 mod catalog;
+mod listening;
+pub(crate) mod offline;
 
 /// The size covers are asked for.
 const COVER_SIZE: u32 = 256;
@@ -41,16 +43,20 @@ const EPISODES: u32 = 50;
 /// One call to the server.
 #[derive(Clone, Debug)]
 pub(crate) enum Call {
+    Probe,
     Browse {
+        downloaded: Vec<AbsBook>,
         library: String,
         read: AbsRead,
     },
     Finish {
         item: String,
         finished: bool,
+        since: Option<i64>,
     },
     Hide {
         progress: String,
+        since: Option<i64>,
     },
     Bookmark(BookmarkCall),
     List(ListCall),
@@ -65,6 +71,8 @@ pub(crate) enum Call {
 /// What a call is about: a newer call about the same thing makes an older answer stale.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
+    Catalog,
+    Probe,
     Browse(String, AbsRead),
     Finish(String),
     Hide(String),
@@ -79,9 +87,10 @@ pub(crate) enum Key {
 impl Call {
     fn key(&self) -> Key {
         match self {
-            Call::Browse { library, read } => Key::Browse(library.clone(), read.clone()),
+            Call::Probe => Key::Probe,
+            Call::Browse { library, read, .. } => Key::Browse(library.clone(), read.clone()),
             Call::Finish { item, .. } => Key::Finish(item.clone()),
-            Call::Hide { progress } => Key::Hide(progress.clone()),
+            Call::Hide { progress, .. } => Key::Hide(progress.clone()),
             Call::Bookmark(BookmarkCall::Add { item, time, .. }) => {
                 Key::BookmarkAdd(item.clone(), *time)
             }
@@ -97,6 +106,10 @@ impl Call {
 pub(crate) enum Answer {
     Offline,
     Browsed(AbsDelivered),
+    Preview(AbsDelivered),
+    LocalShelf(AbsDelivered),
+    Superseded,
+    Saved(AbsDelivered),
     Done,
     /// The cover is on disk (`true`) or could not be fetched.
     Cover(bool),
@@ -127,6 +140,7 @@ pub(crate) struct Reply {
 struct Pending {
     last: u64,
     newest: HashMap<Key, u64>,
+    retired: u64,
 }
 
 impl Pending {
@@ -138,6 +152,9 @@ impl Pending {
 
     /// Whether an answer is the newest about its key; it is then used up.
     fn accept(&mut self, key: &Key, sequence: u64) -> bool {
+        if *key == Key::Catalog {
+            return sequence > self.retired;
+        }
         if self.newest.get(key) == Some(&sequence) {
             self.newest.remove(key);
             true
@@ -148,6 +165,7 @@ impl Pending {
 
     fn forget(&mut self) {
         self.newest.clear();
+        self.retired = self.last;
     }
 }
 
@@ -156,9 +174,14 @@ pub(crate) struct Browser {
     covers: Option<Sender<Job>>,
     jobs: Option<Sender<Work>>,
     online: bool,
+    selection: Option<reborn_ui::ServiceSelection>,
+    showing_offline: bool,
     refreshed: Receiver<(String, Credentials)>,
     replies: Receiver<Reply>,
     pending: Pending,
+    listening: Option<(String, Vec<AbsBook>)>,
+    positions: HashMap<String, usize>,
+    saved: Option<Sender<offline::Projection>>,
     fetching: HashSet<u64>,
     settled: HashSet<u64>,
 }
@@ -170,6 +193,7 @@ impl Browser {
         let (refresh, refreshed) = channel();
         let (jobs, queue) = channel::<Work>();
         let (replies_tx, replies) = channel::<Reply>();
+        let saved = offline::worker(replies_tx.clone());
         // Slow or obsolete thumbnails must not queue ahead of a catalog read.
         let (covers, images) = channel::<Job>();
         let finished = replies_tx.clone();
@@ -177,7 +201,7 @@ impl Browser {
             .name("audiobookshelf-covers".into())
             .spawn(move || {
                 for job in images {
-                    if finished.send(run(job, None, true)).is_err() {
+                    if finished.send(run(job, None, true, &finished)).is_err() {
                         break;
                     }
                 }
@@ -189,13 +213,21 @@ impl Browser {
             .spawn(move || {
                 let mut cache = catalog::Catalog::new(path, refresh);
                 let mut online = false;
+                let mut catalog_sequence = 0;
                 loop {
                     let work = if cache.syncing() && online {
                         match queue.recv_timeout(Duration::from_millis(150)) {
                             Ok(work) => work,
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(_) => {
-                                cache.step();
+                                if let Err(error) = cache.step() {
+                                    let _ = replies_tx.send(Reply {
+                                        key: Key::Catalog,
+                                        sequence: catalog_sequence,
+                                        refresh: None,
+                                        result: Err(error),
+                                    });
+                                }
                                 continue;
                             }
                         }
@@ -207,7 +239,8 @@ impl Browser {
                         Work::Network(connected) => online = connected,
                         Work::Clear => cache.clear(),
                         Work::Request(job) => {
-                            let reply = run(*job, Some(&mut cache), online);
+                            catalog_sequence = job.sequence;
+                            let reply = run(*job, Some(&mut cache), online, &replies_tx);
                             if replies_tx.send(reply).is_err() {
                                 break;
                             }
@@ -220,17 +253,22 @@ impl Browser {
         Browser {
             covers,
             online: false,
+            selection: None,
+            showing_offline: false,
             refreshed,
             jobs,
             replies,
             pending: Pending::default(),
+            listening: None,
+            saved,
+            positions: HashMap::new(),
             fetching: HashSet::new(),
             settled: HashSet::new(),
         }
     }
 
     /// Queue a call; whether the worker took it.
-    fn send(&mut self, credentials: Credentials, call: Call) -> bool {
+    pub(crate) fn send(&mut self, credentials: Credentials, call: Call) -> bool {
         let sequence = self.pending.issue(call.key());
         let job = Job {
             sequence,
@@ -266,6 +304,9 @@ impl Browser {
     /// Every answer still on the way is stale (sign out, another account).
     pub(crate) fn forget(&mut self) {
         self.pending.forget();
+        self.listening = None;
+        self.positions.clear();
+        self.selection = None;
         self.clear_catalog();
     }
 
@@ -319,7 +360,12 @@ fn cover_path(what: &str) -> Option<String> {
     }
 }
 
-fn run(job: Job, cache: Option<&mut catalog::Catalog>, online: bool) -> Reply {
+fn run(
+    job: Job,
+    cache: Option<&mut catalog::Catalog>,
+    online: bool,
+    replies: &Sender<Reply>,
+) -> Reply {
     let Job {
         sequence,
         credentials,
@@ -338,7 +384,80 @@ fn run(job: Job, cache: Option<&mut catalog::Catalog>, online: bool) -> Reply {
         }
     };
     let result = match (&call, cache) {
-        (Call::Browse { library, read }, Some(cache)) if catalog::supported(read) => {
+        (
+            Call::Browse {
+                library,
+                read,
+                downloaded,
+            },
+            Some(cache),
+        ) if listening::is(read) => {
+            let cached = cache.snapshot(&client, library, read);
+            if online {
+                if let Some(page) = cached {
+                    let _ = replies.send(Reply {
+                        sequence,
+                        key: key.clone(),
+                        refresh: None,
+                        result: Ok(Answer::Preview(page)),
+                    });
+                }
+                listening::fetch(&client, library, read, downloaded).map(|page| {
+                    cache.save_snapshot(&client, library, &page);
+                    Answer::Browsed(page)
+                })
+            } else {
+                Ok(Answer::LocalShelf(cached.unwrap_or_else(|| {
+                    whole_page(read, AbsData::Books(Vec::new()))
+                })))
+            }
+        }
+        (
+            Call::Browse {
+                library,
+                read,
+                downloaded,
+            },
+            Some(cache),
+        ) if offline::group_list(read).is_some() => {
+            let list = offline::group_list(read).unwrap_or_else(|| read.clone());
+            if online {
+                let page = read_page(&client, library, read);
+                if let Ok(page) = &page {
+                    if read == &list {
+                        cache.save_snapshot(&client, library, page);
+                    } else if let (
+                        AbsRead::Playlist(id) | AbsRead::Collection(id),
+                        AbsData::Books(books),
+                        Some(mut saved),
+                    ) = (read, &page.data, cache.snapshot(&client, library, &list))
+                    {
+                        if let AbsData::Groups(rows) = &mut saved.data {
+                            if let Some(row) = rows.iter_mut().find(|row| row.id == *id) {
+                                row.members = books.iter().map(|book| book.id.clone()).collect();
+                                row.books = books.len() as u32;
+                                row.seconds = books.iter().map(|book| book.seconds).sum();
+                                cache.save_snapshot(&client, library, &saved);
+                            }
+                        }
+                    }
+                }
+                page.map(Answer::Browsed)
+            } else {
+                let groups = match cache
+                    .snapshot(&client, library, &list)
+                    .map(|page| page.data)
+                {
+                    Some(AbsData::Groups(rows)) => rows,
+                    _ => Vec::new(),
+                };
+                Ok(Answer::Browsed(whole_page(
+                    read,
+                    offline::groups(read, groups, downloaded),
+                )))
+            }
+        }
+        (Call::Browse { library, read, .. }, Some(cache)) if catalog::supported(read) => {
             cache.read(&client, library, read, online)
         }
         _ => carry_out(&client, call),
@@ -354,16 +473,43 @@ fn run(job: Job, cache: Option<&mut catalog::Catalog>, online: bool) -> Reply {
 
 fn carry_out(client: &Client, call: Call) -> Result<Answer, Error> {
     match call {
-        Call::Browse { library, read } => read_page(client, &library, &read).map(Answer::Browsed),
-        Call::Finish { item, finished } => {
+        Call::Probe => client.authorize().map(|_| Answer::Done),
+        Call::Browse { library, read, .. } => {
+            read_page(client, &library, &read).map(Answer::Browsed)
+        }
+        Call::Finish {
+            item,
+            finished,
+            since,
+        } => {
             let (show, episode) = split_item(&item);
+            if let Some(at) = since {
+                if client
+                    .progress(show, episode)?
+                    .is_some_and(|p| p.last_update > at)
+                {
+                    return Ok(Answer::Superseded);
+                }
+            }
             client
                 .update_progress(show, episode, &ProgressUpdate::finished(finished))
                 .map(|()| Answer::Done)
         }
-        Call::Hide { progress } => client
-            .hide_from_continue_listening(&progress)
-            .map(|()| Answer::Done),
+        Call::Hide { progress, since } => {
+            if let Some(at) = since {
+                if client
+                    .me()?
+                    .media_progress
+                    .iter()
+                    .any(|p| p.id == progress && p.last_update > at)
+                {
+                    return Ok(Answer::Superseded);
+                }
+            }
+            client
+                .hide_from_continue_listening(&progress)
+                .map(|()| Answer::Done)
+        }
         Call::Bookmark(call) => call.carry_out(client).map(|()| Answer::Done),
         Call::List(call) => call.carry_out(client).map(|()| Answer::Done),
         Call::Cover { path, dest, .. } => {
@@ -456,6 +602,12 @@ pub(crate) fn book_record(
         .unwrap_or_default();
     AbsBook {
         series_count: None,
+        author_id: metadata
+            .authors
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_default(),
+        series_id: place.map(|s| s.id.clone()).unwrap_or_default(),
         first_book: None,
         id: item.id.clone(),
         title: item.title().to_owned(),
@@ -1089,7 +1241,14 @@ impl Runtime {
             .ok_or("Sign in first")?;
         let online = self.abs_online();
         self.audiobookshelf.browser.set_online(online);
-        if !online && !matches!(&call, Call::Browse { read, .. } if catalog::supported(read)) {
+        if !online
+            && !matches!(
+                &call,
+                Call::Browse { read, .. }
+                    if catalog::supported(read) || listening::is(read)
+                        || offline::group_list(read).is_some()
+            )
+        {
             return Err(crate::audiobookshelf::OFFLINE.into());
         }
         if self.audiobookshelf.browser.send(credentials, call) {
@@ -1100,13 +1259,54 @@ impl Runtime {
     }
 
     /// A browse page asks for a read.
+    pub(crate) fn abs_refresh_groups(&mut self) {
+        if self.abs_online() {
+            if let Some(library) = self.ui.abs.library().map(|l| l.id.clone()) {
+                self.audiobookshelf_browse(library.clone(), AbsRead::Playlists);
+                self.audiobookshelf_browse(library, AbsRead::Collections);
+            }
+        }
+    }
+
     pub(crate) fn audiobookshelf_browse(&mut self, library: String, read: AbsRead) {
         // Downloaded books read from the player; so does a book's page when the server is out
         // of reach.
         if self.abs_reads_local(&read) && self.abs_read_local(&read) {
             return;
         }
+        if let AbsRead::Book(id) = &read {
+            // Open saved chapters immediately while refreshing the server details.
+            self.abs_deliver_local_page(id);
+        }
+        if (!self.abs_online() || offline::local(&read)) && self.abs_offline_page(&library, &read) {
+            return;
+        }
+        if let AbsRead::Bookmarks(item) = &read {
+            let rows = self.audiobookshelf.bookmarks.saved(item);
+            if !rows.is_empty() || !self.abs_online() {
+                self.ui
+                    .abs
+                    .apply(whole_page(&read, AbsData::Bookmarks(rows)));
+            }
+            if !self.abs_online() {
+                self.ui.abs.refresh_on_connect(&read);
+                return;
+            }
+        }
+        let downloaded = if !self.abs_online() && offline::group_list(&read).is_some() {
+            self.abs_saved_rows(&library)
+        } else if listening::is(&read) {
+            if self.abs_online() {
+                self.abs_listening_downloads(&library).collect()
+            } else {
+                self.abs_render_listening(&library);
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let call = Call::Browse {
+            downloaded,
             library,
             read: read.clone(),
         };
@@ -1118,11 +1318,79 @@ impl Runtime {
     /// Mark a book finished or not (the pages already say so), or take one off Continue
     /// Listening.
     pub(crate) fn audiobookshelf_progress(&mut self, call: Call) -> Result<(), String> {
-        self.abs_send(call)
+        self.abs_manual(call)
+    }
+
+    pub(crate) fn abs_show(&mut self, mut page: AbsDelivered) {
+        let visible = self
+            .ui
+            .abs_read(&self.model)
+            .is_some_and(|r| r.key() == page.read.key());
+        if visible && self.audiobookshelf.browser.selection.is_none() {
+            self.audiobookshelf.browser.selection = self.ui.service_selection(&self.model);
+        }
+        page.data.visit_books(&mut |book| {
+            if let Some(place) = self
+                .abs_play
+                .progress
+                .get(&book.id)
+                .filter(|p| p.updated_ms > book.progress.as_ref().map_or(0, |p| p.updated_ms))
+            {
+                let p = book.progress.get_or_insert_with(|| AbsProgress {
+                    hidden: true,
+                    ..Default::default()
+                });
+                p.seconds = whole(place.seconds);
+                p.percent = if place.finished {
+                    100
+                } else {
+                    (place.seconds * 100. / f64::from(book.seconds.max(1)))
+                        .round()
+                        .clamp(0., 100.) as u8
+                };
+                p.finished = place.finished;
+                p.updated_ms = place.updated_ms;
+            }
+            self.audiobookshelf.bookmarks.apply(book);
+        });
+        self.ui.abs.apply(page);
+        if visible {
+            self.ui.restore_service_selection(
+                &mut self.model,
+                &mut self.audiobookshelf.browser.selection,
+            );
+        }
+    }
+
+    pub(crate) fn abs_invalidate_offline(&mut self) {
+        self.audiobookshelf
+            .browser
+            .pending
+            .newest
+            .retain(|key, _| !matches!(key, Key::Browse(..)));
+        if self.ui.abs_read(&self.model).is_some() {
+            if let Some(anchor) = self.ui.service_selection(&self.model) {
+                self.audiobookshelf.browser.selection = Some(anchor);
+            }
+        }
+        self.ui.abs.invalidate_pages();
+        self.dirty.mark_render();
     }
 
     /// Answers from the browse worker.
     pub(crate) fn audiobookshelf_browse_tick(&mut self) {
+        if self.ui.online() && self.audiobookshelf.availability.due() {
+            if let Some(c) = self.audiobookshelf.state.credentials.clone() {
+                self.audiobookshelf.browser.send(c, Call::Probe);
+            }
+        }
+        let offline = !self.abs_online();
+        if self.audiobookshelf.browser.showing_offline != offline {
+            self.audiobookshelf.browser.showing_offline = offline;
+            if offline {
+                self.abs_invalidate_offline();
+            }
+        }
         self.audiobookshelf.browser.set_online(self.abs_online());
         while let Ok(refresh) = self.audiobookshelf.browser.refreshed.try_recv() {
             self.abs_keep_refresh(Some(refresh));
@@ -1138,15 +1406,57 @@ impl Runtime {
             if let Key::Cover(thumb) = &key {
                 self.audiobookshelf.browser.fetching.remove(thumb);
             }
+            if let Ok(Answer::Preview(page)) = result {
+                let Key::Browse(library, _) = &key else {
+                    continue;
+                };
+                if self.audiobookshelf.browser.pending.newest.get(&key) == Some(&sequence) {
+                    self.abs_listening_received(library, page);
+                }
+                continue;
+            }
             if !self.audiobookshelf.browser.pending.accept(&key, sequence) {
                 continue;
             }
             self.abs_keep_refresh(refresh);
+            if !matches!(key, Key::Cover(_)) {
+                let availability = &mut self.audiobookshelf.availability;
+                match &result {
+                    Ok(_) if key == Key::Probe => *availability = Default::default(),
+                    Err(Error::WrongCredentials | Error::SignInAgain | Error::Http(401)) => {
+                        availability.failed(true)
+                    }
+                    Err(
+                        Error::Unreachable { .. }
+                        | Error::Timeout { .. }
+                        | Error::Tls { .. }
+                        | Error::Http(500..=599)
+                        | Error::BadResponse(_)
+                        | Error::Curl { .. },
+                    ) => availability.failed(false),
+                    _ => {}
+                }
+                if self.ui.audiobookshelf.unavailable != availability.reason {
+                    self.audiobookshelf_view();
+                }
+            }
+            if let Key::Browse(library, _) = &key {
+                if self.ui.abs.library().is_none_or(|l| l.id != *library) {
+                    continue;
+                }
+            }
             match (key, result) {
                 (Key::Browse(library, read), Ok(Answer::Browsed(mut delivered))) => {
+                    if listening::is(&read) {
+                        self.abs_listening_received(&library, delivered);
+                        continue;
+                    }
                     self.abs_bookmarks_merge(&mut delivered);
                     let next = catalog::prefetch(&delivered);
-                    self.ui.abs.apply(delivered);
+                    self.abs_show(delivered);
+                    if !self.abs_online() && offline::group_list(&read).is_some() {
+                        self.ui.abs.refresh_on_connect(&read);
+                    }
                     // Keep filling the open list without requiring another wheel event.
                     // Leaving the page returns the remaining sync to the idle worker.
                     if let Some(next) = next.filter(|_| {
@@ -1157,28 +1467,44 @@ impl Runtime {
                         self.audiobookshelf_browse(library, next);
                     }
                 }
+                (Key::Browse(_, read), Ok(Answer::Saved(page))) => {
+                    self.abs_show(page);
+                    if !offline::local(&read) {
+                        self.ui.abs.refresh_on_connect(&read);
+                    }
+                }
+                (Key::Browse(library, read), Ok(Answer::LocalShelf(page))) => {
+                    if self.ui.abs.library().is_some_and(|l| l.id == library) {
+                        self.abs_listening_received(&library, page);
+                        // Wi-Fi may already have returned while the worker was busy.
+                        self.ui.abs.refresh_on_connect(&read);
+                    }
+                }
                 (Key::Browse(_, read), Ok(Answer::Offline)) => {
                     self.ui
                         .abs
                         .fail(&read, crate::audiobookshelf::OFFLINE.into());
                 }
                 (Key::Browse(_, read), Err(error)) => {
-                    if !self.abs_read_local(&read) {
+                    if listening::is(&read) && !self.abs_online() {
+                        self.abs_update_listening();
+                    } else if !self.abs_read_local(&read) {
                         self.ui.abs.fail(&read, error.to_string());
                     }
                 }
                 // The next frame asks again and finds the file.
                 (Key::Cover(_), Ok(Answer::Cover(true))) => {}
+                (
+                    Key::Finish(_) | Key::Hide(_) | Key::Bookmark(_, _) | Key::BookmarkAdd(_, _),
+                    result,
+                ) => {
+                    self.abs_change_reply(result.map(|a| matches!(a, Answer::Superseded)));
+                }
                 (Key::Cover(thumb), _) => {
                     self.audiobookshelf.browser.settled.insert(thumb);
                 }
-                (Key::BookmarkAdd(item, time), result) => {
-                    self.abs_bookmark_added(&item, time, result.map(|_| ()));
-                }
-                (
-                    Key::Finish(_) | Key::Hide(_) | Key::Bookmark(_, _) | Key::List(_),
-                    Err(error),
-                ) => {
+                (Key::List(_), Ok(_)) => self.abs_refresh_groups(),
+                (Key::List(_), Err(error)) => {
                     self.ui.flash(error.to_string());
                 }
                 _ => {}

@@ -156,6 +156,8 @@ fn home_opens_navidrome_and_the_root_leads_on_when_signed_in() {
     let mut m = at(Screen::Home, "");
     assert_eq!(select(&mut ui, &mut m, NAVIDROME_PLACE), Effect::None);
     assert_eq!(m.screen, Screen::NavidromeRoot);
+    assert_eq!(keys(&ui, &m)[0], "nd_synced");
+    ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         keys(&ui, &m),
         [
@@ -291,6 +293,8 @@ fn a_failed_page_says_why_and_tries_again() {
 fn the_albums_page_offers_four_lists_and_opens_each() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeAlbums, "");
+    assert_eq!(rows(&ui, &m).len(), 1);
+    ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         rows(&ui, &m)
             .iter()
@@ -313,6 +317,7 @@ fn the_albums_page_offers_four_lists_and_opens_each() {
 #[test]
 fn an_album_list_asks_for_the_next_batch_near_its_end_and_only_once() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeAlbums, "");
     select(&mut ui, &mut m, "nd_list:newest");
     ui.nd.apply(Delivered::AlbumList {
@@ -535,6 +540,7 @@ fn album_page(ui: &mut Ui) -> AppModel {
 #[test]
 fn a_songs_menu_plays_or_queues_it_and_an_album_page_adds_shuffle() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = album_page(&mut ui);
     assert_eq!(
         menu(&mut ui, &mut m, "nd_song:s2"),
@@ -585,6 +591,7 @@ fn a_songs_menu_plays_or_queues_it_and_an_album_page_adds_shuffle() {
 #[test]
 fn an_album_and_a_playlist_play_whole_from_their_rows() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeAlbumList, "newest");
     ui.nd.apply(Delivered::AlbumList {
         kind: AlbumKind::Newest,
@@ -621,12 +628,14 @@ fn on_player(playlist: bool, id: &str, name: &str, artist: &str, complete: bool)
         artist: artist.into(),
         songs: 10,
         complete,
+        synced_at: 0,
     }
 }
 
 #[test]
 fn sync_to_player_is_on_album_and_playlist_menus_and_remove_replaces_it_once_synced() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeAlbumList, "newest");
     ui.nd.apply(Delivered::AlbumList {
         kind: AlbumKind::Newest,
@@ -671,6 +680,7 @@ fn sync_to_player_is_on_album_and_playlist_menus_and_remove_replaces_it_once_syn
 #[test]
 fn a_playlist_and_an_album_pages_song_menu_syncs_the_whole_page() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = album_page(&mut ui);
     menu(&mut ui, &mut m, "nd_song:s1");
     let Effect::Navidrome(NavidromeRequest::Sync(items)) = choose(&mut ui, &mut m, "nd_sync")
@@ -699,6 +709,7 @@ fn a_playlist_and_an_album_pages_song_menu_syncs_the_whole_page() {
 #[test]
 fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeArtists, "");
     ui.nd.apply(Delivered::Artists(vec![NdArtist {
         cover: None,
@@ -732,6 +743,7 @@ fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
 fn the_root_shows_what_is_on_the_player_and_the_sync_progress() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeRoot, "");
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let on_player_row = |ui: &Ui| rows(ui, &m).into_iter().find(|r| r.key == "nd_synced");
     assert_eq!(on_player_row(&ui).map(|r| r.secondary), Some(String::new()));
     ui.nd.sync.set_items(vec![
@@ -776,7 +788,13 @@ fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
     assert_eq!(screens::screen_title(&m), "On This Player");
     assert_eq!(
         menu(&mut ui, &mut m, "nd_synced:album:al1"),
-        ["Remove from Player"]
+        [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Add to Queue",
+            "Remove from Player"
+        ]
     );
     assert_eq!(
         choose(&mut ui, &mut m, "nd_unsync"),
@@ -784,7 +802,7 @@ fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
     );
     // Select opens the album page.
     let effect = select(&mut ui, &mut m, "nd_synced:album:al1");
-    assert_eq!(browse(effect), Browse::Album("al1".into()));
+    assert_eq!(browse(effect), Browse::Album("saved:al1".into()));
     assert_eq!(m.screen, Screen::NavidromeAlbum);
 
     // A synced album says so in the lists, and a synced playlist too.
@@ -926,6 +944,7 @@ fn streamed_song_actions_keep_the_selected_id_and_return_to_the_song() {
 #[test]
 fn duplicate_playlist_rows_remove_the_selected_occurrence() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromePlaylist, &named("p1", "Trips"));
     ui.nd.apply(Delivered::Playlist {
         id: "p1".into(),
@@ -949,6 +968,7 @@ fn duplicate_playlist_rows_remove_the_selected_occurrence() {
 #[test]
 fn favorites_use_the_server_list_without_playlist_mutations() {
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeRoot, "");
     assert_eq!(
         select(&mut ui, &mut m, "nd_favorites"),
@@ -975,6 +995,7 @@ fn favorites_use_the_server_list_without_playlist_mutations() {
 fn create_and_rename_keep_the_server_ids() {
     use reborn_core::NavidromeEdit;
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = album_page(&mut ui);
     menu(&mut ui, &mut m, "nd_song:s2");
     choose(&mut ui, &mut m, "nd_add");

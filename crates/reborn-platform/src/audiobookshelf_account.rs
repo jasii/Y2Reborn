@@ -57,6 +57,7 @@ impl Location {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub downloaded_only: bool,
     /// Libraries left off the browse pages (a new library shows until it is hidden).
     pub hidden_libraries: Vec<String>,
     /// The cap of the streaming cache in megabytes.
@@ -80,6 +81,7 @@ impl Default for Settings {
             download_location: Location::default(),
             keep_next: 0,
             auto_podcasts: false,
+            downloaded_only: false,
             smart_continue: true,
             collapse_series: true,
         }

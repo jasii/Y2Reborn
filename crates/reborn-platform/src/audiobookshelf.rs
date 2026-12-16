@@ -707,6 +707,15 @@ impl Client {
         Some((before, previous))
     }
 
+    /// Keep a long-lived download client in step with this account's renewed session.
+    pub fn adopt_tokens(&self, current: &Credentials) {
+        let mut session = lock(&self.inner.session);
+        if session.user_id == current.user_id && session.user == current.user {
+            session.access.clone_from(&current.access);
+            session.refresh.clone_from(&current.refresh);
+        }
+    }
+
     pub fn user_id(&self) -> String {
         lock(&self.inner.session).user_id.clone()
     }

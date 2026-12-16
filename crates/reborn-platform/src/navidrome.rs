@@ -105,6 +105,8 @@ impl SyncFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub downloaded_only: bool,
+    pub auto_refresh: bool,
     pub stream_quality: StreamQuality,
     pub sync_format: SyncFormat,
     /// The cap of the stream cache in megabytes.
@@ -119,6 +121,8 @@ impl Default for Settings {
             stream_quality: StreamQuality::default(),
             sync_format: SyncFormat::default(),
             cache_mb: DEFAULT_CACHE_MB,
+            downloaded_only: false,
+            auto_refresh: false,
             send_plays: true,
         }
     }
@@ -331,6 +335,8 @@ mod tests {
                 Credentials::from_password("https://m.example", "luca", "pw").expect("credentials"),
             ),
             settings: Settings {
+                downloaded_only: false,
+                auto_refresh: false,
                 stream_quality: StreamQuality::Mp3320,
                 sync_format: SyncFormat::Opus192,
                 cache_mb: 2048,

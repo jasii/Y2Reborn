@@ -87,7 +87,7 @@ impl Ui {
     fn abs_episode_play(&mut self, m: &mut AppModel, item: &str, start: BookStart) -> Effect {
         // An episode on the player plays without the network.
         let on_player = self.abs.downloads.state(item) == DownloadState::Done;
-        if !on_player && !self.online() {
+        if !on_player && !self.abs_online() {
             self.flash(OFFLINE);
             return Effect::None;
         }

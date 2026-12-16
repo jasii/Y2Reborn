@@ -203,35 +203,58 @@ fn root(ui: &Ui) -> Page {
         );
     }
     if library.podcasts {
-        rows.push(list_row("Podcasts", &AbsRead::Podcasts { offset: 0 }, ""));
-        rows.push(list_row("Latest Episodes", &AbsRead::Episodes, ""));
+        if ui.abs_online() {
+            rows.push(list_row("Podcasts", &AbsRead::Podcasts { offset: 0 }, ""));
+            rows.push(list_row("Latest Episodes", &AbsRead::Episodes, ""));
+        }
+        let count = ui.abs.saved_count.unwrap_or_default();
+        rows.push(list_row(
+            "Downloaded",
+            &AbsRead::Downloaded,
+            crate::components::count(count, "episode", "episodes"),
+        ));
+        if !ui.abs_online() {
+            return Page::rows(rows);
+        }
         rows.push(list_row("Stats", &AbsRead::Stats, ""));
     } else {
         rows.push(
             row(
                 "Continue Listening",
                 &format!("abs_list:{}", continue_listening_filter()),
-                "",
+                if ui.audiobookshelf.downloaded_only {
+                    "Downloaded Only"
+                } else if ui.abs_online() {
+                    ""
+                } else {
+                    ui.audiobookshelf.unavailable.unwrap_or("Offline")
+                },
             )
             .with_kind(RowKind::Chevron),
         );
+        let count = ui.abs.saved_count.unwrap_or(ui.abs.downloads.ids.len());
+        let held = if count == 0 {
+            String::new()
+        } else {
+            books_word(count as u32)
+        };
         let shelf = |label: &str, id: &str| list_row(label, &AbsRead::Shelf(id.into()), "");
-        rows.push(shelf("Recently Added", "recently-added"));
-        rows.push(shelf("Continue Series", "continue-series"));
+        if ui.abs_online() {
+            rows.push(shelf("Recently Added", "recently-added"));
+            rows.push(shelf("Continue Series", "continue-series"));
+        } else {
+            rows.push(list_row("Downloaded", &AbsRead::Downloaded, held.clone()));
+        }
         rows.push(row("Books", "abs_sorts", "").with_kind(RowKind::Chevron));
         rows.push(list_row("Authors", &AbsRead::Authors, ""));
         rows.push(list_row("Narrators", &AbsRead::Narrators, ""));
         rows.push(list_row("Series", &AbsRead::SeriesList, ""));
         rows.push(list_row("Collections", &AbsRead::Collections, ""));
         rows.push(list_row("Playlists", &AbsRead::Playlists, ""));
-        let count = ui.abs.downloads.ids.len();
-        let held = if count == 0 {
-            String::new()
-        } else {
-            books_word(count as u32)
-        };
-        rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
-        rows.push(list_row("Stats", &AbsRead::Stats, ""));
+        if ui.abs_online() {
+            rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
+            rows.push(list_row("Stats", &AbsRead::Stats, ""));
+        }
     }
     rows.push(row("Search", "abs_search", ui.abs.query.clone()).with_kind(RowKind::Chevron));
     Page::rows(rows)
@@ -295,6 +318,7 @@ fn sorts(ui: &Ui) -> Page {
     Page::rows(
         AbsSort::ALL
             .iter()
+            .filter(|sort| ui.abs_online() || **sort != AbsSort::Added)
             .map(|sort| {
                 let read = AbsRead::Books {
                     collapse_series: ui.audiobookshelf.collapse_series,
@@ -333,7 +357,9 @@ impl Ui {
             AbsData::Narrators(n) => n.len(),
             AbsData::Series(s) => s.len(),
             AbsData::Groups(g) => g.len(),
-            AbsData::Episodes(e) if matches!(read, AbsRead::Episodes) => e.len(),
+            AbsData::Episodes(e) if matches!(read, AbsRead::Episodes | AbsRead::Downloaded) => {
+                e.len()
+            }
             _ => return None,
         };
         (count > 0).then(|| FlatList {
@@ -428,7 +454,7 @@ fn list(ui: &Ui, filter: &str) -> Page {
                 .collect(),
             AbsData::Episodes(episodes) => episodes
                 .iter()
-                .map(|e| episode_row(e, matches!(read, AbsRead::Episodes)))
+                .map(|e| episode_row(e, matches!(read, AbsRead::Episodes | AbsRead::Downloaded)))
                 .collect(),
             AbsData::Author(author) => author_rows(author),
             AbsData::Bookmarks(list) => crate::audiobookshelf_bookmarks::list_rows(ui, list),
@@ -494,7 +520,7 @@ fn empty_body(read: &AbsRead) -> &'static str {
         AbsRead::Episodes | AbsRead::Podcast(_) => "There are no episodes yet.",
         AbsRead::Bookmarks(_) => crate::audiobookshelf_bookmarks::empty_body(),
         AbsRead::Stats => "Listen to a book and your numbers appear here.",
-        AbsRead::Downloaded => "Download a book from its page to listen without Wi-Fi.",
+        AbsRead::Downloaded => "Download a book or episode to listen without Wi-Fi.",
         _ => "This library has nothing here yet.",
     }
 }
@@ -545,7 +571,9 @@ fn book_actions(ui: &Ui, page: &AbsBookPage) -> Vec<Item> {
         rows.push(row("Chapters", "abs_chapters", detail).with_kind(RowKind::Chevron));
     }
     rows.extend(crate::audiobookshelf_bookmarks::page_row(ui, &page.book));
-    rows.extend(crate::audiobookshelf_lists::page_rows(&page.book));
+    if ui.abs_online() {
+        rows.extend(crate::audiobookshelf_lists::page_rows(&page.book));
+    }
     if let Some(id) = &page.series_id {
         if !page.book.series.is_empty() {
             rows.push(list_row(

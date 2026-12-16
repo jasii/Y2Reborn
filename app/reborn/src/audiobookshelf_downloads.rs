@@ -32,6 +32,9 @@ struct Setup {
 pub(crate) struct Downloads {
     handle: Option<Handle>,
     setup: Option<Setup>,
+    library: Option<String>,
+    primed: Option<(String, bool)>,
+    client: Option<(Client, reborn_platform::audiobookshelf::Credentials)>,
     /// Every book of the manifest (whole or not).
     books: Vec<Downloaded>,
     /// The ids of the jobs waiting or running.
@@ -44,6 +47,9 @@ impl Downloads {
         Downloads {
             handle: Handle::spawn(),
             setup: None,
+            library: None,
+            primed: None,
+            client: None,
             books: Vec::new(),
             queue: Vec::new(),
             status: sync::Status::default(),
@@ -55,7 +61,7 @@ impl Downloads {
         &self.books
     }
 
-    fn whole(&self, item: &str) -> Option<&Downloaded> {
+    pub(crate) fn whole(&self, item: &str) -> Option<&Downloaded> {
         self.books
             .iter()
             .find(|d| d.item == item && d.book.complete)
@@ -108,10 +114,41 @@ impl Runtime {
     /// Once per tick: the worker follows the account and the location, then its news.
     pub(crate) fn abs_downloads_tick(&mut self) {
         self.abs_downloads_configure();
+        let online = self.abs_online();
+        if let Some(library) = self.ui.abs.library().filter(|l| !l.podcasts) {
+            let downloads = &mut self.audiobookshelf.downloads;
+            if downloads
+                .primed
+                .as_ref()
+                .is_none_or(|(id, was)| id != &library.id || *was != online)
+                && downloads
+                    .books
+                    .iter()
+                    .any(|d| d.book.complete && d.book.library_id == library.id)
+            {
+                let id = library.id.clone();
+                downloads.primed = Some((id.clone(), online));
+                self.audiobookshelf_browse(
+                    id,
+                    AbsRead::Shelf(reborn_ui::audiobookshelf_browse::CONTINUE_LISTENING.into()),
+                );
+                if online {
+                    self.abs_refresh_groups();
+                }
+            }
+        }
         let Some(handle) = &self.audiobookshelf.downloads.handle else {
             return;
         };
         let events: Vec<Event> = handle.events.try_iter().collect();
+        self.ui.abs.playing_download = self.abs_local_item();
+        let library = self.ui.abs.library().map(|l| l.id.as_str());
+        if self.audiobookshelf.downloads.library.as_deref() != library {
+            self.audiobookshelf.downloads.library = library.map(str::to_owned);
+            self.abs_deliver_downloaded();
+        } else if events.is_empty() {
+            return;
+        }
         let mut rescan = false;
         for event in events {
             match event {
@@ -120,7 +157,11 @@ impl Runtime {
                     let downloads = &mut self.audiobookshelf.downloads;
                     downloads.books = books;
                     downloads.queue = queue;
+                    if !self.abs_online() {
+                        self.abs_invalidate_offline();
+                    }
                     self.abs_deliver_downloaded();
+                    self.abs_update_listening();
                 }
                 Event::Changed => rescan = true,
                 Event::Notice(text) => self.ui.flash(text),
@@ -134,25 +175,46 @@ impl Runtime {
     }
 
     fn abs_downloads_configure(&mut self) {
+        // Save token rotation from the download worker, including while it is idle.
+        if let Some((client, previous)) = &self.audiobookshelf.downloads.client {
+            if let Some(change) = client.refreshed_since(previous.clone()) {
+                self.abs_keep_refresh(Some(change));
+            }
+        }
         let credentials = self.audiobookshelf.state.credentials.clone();
         let now = credentials.as_ref().map(|c| Setup {
             url: c.url.clone(),
             alt_url: c.alt_url.clone(),
             net: c.net.clone(),
             user_id: c.user_id.clone(),
-            root: self.abs_download_root(),
+            root: self.audiobookshelf.storage.media(&self.abs_download_root()),
         });
         if self.audiobookshelf.downloads.setup == now {
+            if let Some(((client, previous), current)) = self
+                .audiobookshelf
+                .downloads
+                .client
+                .as_mut()
+                .zip(credentials.as_ref())
+            {
+                if current.access != previous.access || current.refresh != previous.refresh {
+                    client.adopt_tokens(current);
+                    previous.clone_from(current);
+                }
+            }
             return;
         }
+        self.audiobookshelf.downloads.client = None;
         let config = credentials
             .as_ref()
             .zip(now.as_ref())
             .and_then(|(c, setup)| {
+                let client = Client::from_credentials(c).ok()?;
+                self.audiobookshelf.downloads.client = Some((client.clone(), c.clone()));
                 Some(Box::new(Config {
-                    client: Client::from_credentials(c).ok()?,
+                    client,
                     root: setup.root.clone(),
-                    manifest: self.root.join(sync::MANIFEST),
+                    manifest: self.audiobookshelf.storage.root.join(sync::MANIFEST),
                 }))
             });
         let downloads = &mut self.audiobookshelf.downloads;
@@ -246,12 +308,21 @@ impl Runtime {
         };
         if !self
             .abs_downloads_handle()?
-            .send(Command::Enqueue(vec![Job { item, title }]))
+            .send(Command::Enqueue(vec![Job {
+                item: item.clone(),
+                title,
+            }]))
         {
             return Err("The download worker isn't running".into());
         }
         // A radio the idle power-down switched off comes back for the download.
         self.wifi_idle_restore();
+        if self.abs_online() && !is_episode(&item) {
+            if let Some(library) = self.ui.abs.library().map(|l| l.id.clone()) {
+                self.audiobookshelf_browse(library, AbsRead::Bookmarks(item));
+                self.abs_refresh_groups();
+            }
+        }
         self.ui.flash(said);
         Ok(())
     }
@@ -306,7 +377,7 @@ impl Runtime {
 
     // --------------------------------------------------- pages from the player
 
-    fn abs_book_of(&self, d: &Downloaded) -> AbsBook {
+    pub(crate) fn abs_book_of(&self, d: &Downloaded) -> AbsBook {
         let book = &d.book;
         let progress = self.abs_play.progress.get(&d.item).map(|p| {
             let percent = if p.finished {
@@ -330,6 +401,8 @@ impl Runtime {
             id: d.item.clone(),
             title: book.title.clone(),
             author: book.author.clone(),
+            author_id: book.author_id.clone(),
+            series_id: book.series_id.clone(),
             narrator: book.narrator.clone(),
             series: book.series.clone(),
             sequence: book.sequence.clone(),
@@ -347,8 +420,16 @@ impl Runtime {
             .downloads
             .books
             .iter()
-            .filter(|d| d.book.complete)
-            .map(|d| self.abs_book_of(d))
+            .filter(|d| {
+                d.book.complete
+                    && !is_episode(&d.item)
+                    && self
+                        .ui
+                        .abs
+                        .library()
+                        .is_some_and(|l| l.id == d.book.library_id)
+            })
+            .map(|d| self.abs_listening_place(self.abs_book_of(d), &d.book.library_id))
             .collect();
         list.sort_by_key(|b| (b.author.to_lowercase(), b.title.to_lowercase()));
         list
@@ -356,9 +437,43 @@ impl Runtime {
 
     /// Give the Downloaded page its books.
     pub(crate) fn abs_deliver_downloaded(&mut self) {
+        if let Some(library) = self.ui.abs.library().filter(|l| l.podcasts) {
+            let mut episodes: Vec<_> = self
+                .audiobookshelf
+                .downloads
+                .books
+                .iter()
+                .filter(|d| d.book.complete && d.book.library_id == library.id)
+                .filter_map(|d| {
+                    let (show, id) = reborn_core::audiobookshelf_episode::split_item(&d.item);
+                    let id = id?;
+                    let mut book = self.abs_book_of(d);
+                    self.audiobookshelf.bookmarks.apply(&mut book);
+                    Some(reborn_ui::audiobookshelf_browse::AbsEpisode {
+                        id: id.into(),
+                        show_id: show.into(),
+                        show: book.author,
+                        title: book.title,
+                        seconds: book.seconds,
+                        published: None,
+                        progress: book.progress,
+                    })
+                })
+                .collect();
+            episodes.sort_by_cached_key(|e| (e.show.to_lowercase(), e.title.to_lowercase()));
+            self.ui.abs.saved_count = Some(episodes.len());
+            self.abs_show(AbsDelivered {
+                read: AbsRead::Downloaded,
+                next: episodes.len() as u32,
+                data: AbsData::Episodes(episodes),
+                more: false,
+            });
+            return;
+        }
         let books = self.abs_downloaded_books();
+        self.ui.abs.saved_count = Some(books.len());
         let next = books.len() as u32;
-        self.ui.abs.apply(AbsDelivered {
+        self.abs_show(AbsDelivered {
             read: AbsRead::Downloaded,
             data: AbsData::Books(books),
             more: false,
@@ -372,10 +487,16 @@ impl Runtime {
             return false;
         };
         let page = AbsBookPage {
-            book: self.abs_book_of(d),
+            book: self.abs_listening_place(self.abs_book_of(d), &d.book.library_id),
             subtitle: String::new(),
-            author_id: None,
-            series_id: None,
+            author_id: Some(crate::audiobookshelf_browse::offline::key(
+                &d.book.author_id,
+                &d.book.author,
+            )),
+            series_id: Some(crate::audiobookshelf_browse::offline::key(
+                &d.book.series_id,
+                &d.book.series,
+            )),
             chapters: d
                 .book
                 .chapters
@@ -387,7 +508,7 @@ impl Runtime {
                 })
                 .collect(),
         };
-        self.ui.abs.apply(AbsDelivered {
+        self.abs_show(AbsDelivered {
             read: AbsRead::Book(item.to_owned()),
             data: AbsData::Book(Box::new(page)),
             more: false,
@@ -413,6 +534,101 @@ impl Runtime {
             .map(|b| b.key)
     }
 
+    /// Playback can start before the library scanner has published a new book.
+    pub(crate) fn abs_start_manifest(
+        &mut self,
+        item: &str,
+        start: BookStart,
+    ) -> Result<(), String> {
+        let d = self
+            .audiobookshelf
+            .downloads
+            .whole(item)
+            .ok_or("Download unavailable")?;
+        let book = &d.book;
+        let key = format!("download:{item}");
+        if self.model.book.as_ref().is_some_and(|b| b.key == key)
+            && !matches!(
+                self.model.playback,
+                PlaybackState::Stopped | PlaybackState::Error
+            )
+        {
+            return self.abs_jump(start);
+        }
+        let source = self
+            .model
+            .sources
+            .iter()
+            .filter(|s| s.online && book.root.starts_with(&s.root))
+            .max_by_key(|s| s.root.components().count())
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "internal".into());
+        let mut queue = Vec::new();
+        let mut lengths = Vec::new();
+        let mut titles = Vec::new();
+        for (i, file) in book.files.iter().enumerate() {
+            let path = book.file_path(i).ok_or("Download unavailable")?;
+            let duration_ms = (file.seconds * 1000.) as u64;
+            lengths.push(duration_ms);
+            titles.push(file.name.clone());
+            queue.push(Track {
+                source_id: source.clone(),
+                filename: file.name.clone(),
+                title: book.title.clone(),
+                artist: book.author.clone(),
+                album: book.title.clone(),
+                duration_ms,
+                online: true,
+                size: file.size,
+                path,
+                ..Default::default()
+            });
+        }
+        if queue.is_empty() {
+            return Err("Download unavailable".into());
+        }
+        let chapters: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| play::AbsChapter {
+                title: c.title.clone(),
+                start: c.start,
+                end: c.end,
+            })
+            .collect();
+        let spans = play::chapter_spans(&lengths, &titles, &chapters);
+        let place = match start {
+            BookStart::Beginning => (0, 0),
+            BookStart::Chapter(n) => spans.get(n).map_or((0, 0), |c| (c.part, c.start_ms)),
+            BookStart::At(s) => play::locate(&lengths, u64::from(s) * 1000),
+            BookStart::Resume => {
+                let p = self.abs_resume_point(d);
+                play::locate(
+                    &lengths,
+                    p.filter(|p| !p.finished)
+                        .map_or(0, |p| u64::from(p.seconds) * 1000),
+                )
+            }
+        };
+        let listening = books::Listening {
+            key,
+            title: book.title.clone(),
+            author: book.author.clone(),
+            parts: queue.iter().map(|t| t.path.clone()).collect(),
+            part_ms: lengths,
+            chapters: spans,
+            speed: self.abs_play.progress.get(item).map_or(1., |p| p.speed),
+        };
+        self.save_book();
+        self.abs_end_session(false);
+        self.model.replace_queue(queue, place.0)?;
+        self.model.set_source(listening.title.clone(), None);
+        self.model.position_ms = place.1;
+        self.model.book = Some(listening);
+        self.paused_at = None;
+        self.load()
+    }
+
     /// Play a downloaded book from its files. A place the server has that is newer than the
     /// player's own (the book was listened to elsewhere) is where it resumes.
     pub(crate) fn abs_start_local(
@@ -421,54 +637,45 @@ impl Runtime {
         key: &str,
         start: BookStart,
     ) -> Result<(), String> {
-        if self.model.book.as_ref().is_some_and(|b| b.key == key) {
+        if self.model.book.as_ref().is_some_and(|b| b.key == key)
+            && !matches!(
+                self.model.playback,
+                PlaybackState::Stopped | PlaybackState::Error
+            )
+        {
             return self.abs_jump(start);
         }
-        if start == BookStart::Resume {
-            self.abs_pull_server_place(item, key);
-        }
+        let start = if start == BookStart::Resume {
+            match self
+                .audiobookshelf
+                .downloads
+                .whole(item)
+                .and_then(|d| self.abs_resume_point(d))
+            {
+                Some(p) if p.finished => BookStart::Beginning,
+                Some(p) if p.updated_ms > 0 => BookStart::At(p.seconds),
+                _ => start,
+            }
+        } else {
+            start
+        };
         self.start_book(key, start)
     }
 
-    /// Put the server's place in the shelf when it is newer than the one on the player.
-    fn abs_pull_server_place(&mut self, item: &str, key: &str) {
-        let server = self
+    // The local shelf may still refer to a previous scan, especially on first boot.
+    fn abs_resume_point(&self, d: &Downloaded) -> Option<AbsProgress> {
+        let saved = self
+            .abs_listening_place(self.abs_book_of(d), &d.book.library_id)
+            .progress;
+        let visible = self
             .ui
             .abs
-            .find_book(item)
-            .and_then(|b| b.progress.clone())
-            .filter(|p| !p.finished && p.seconds > 0 && p.updated_ms > 0);
-        let known = self.abs_play.progress.get(item).map_or(0, |p| p.updated_ms);
-        let Some(server) = server.filter(|p| p.updated_ms > known) else {
-            return;
-        };
-        let Some(book) = self.book_by_key(key) else {
-            return;
-        };
-        let library = &mut self.model.library;
-        let part_ms: Vec<u64> = book
-            .parts
-            .iter()
-            .map(|&i| library.tracks[i].duration_ms)
-            .collect();
-        if part_ms.contains(&0) {
-            return;
-        }
-        let (part, position) = play::locate(&part_ms, u64::from(server.seconds) * 1000);
-        let speed = library
-            .shelf
-            .find(&book, &library.tracks)
-            .map_or(1.0, |(_, p)| p.speed);
-        let now = i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-        )
-        .unwrap_or(0);
-        library
-            .shelf
-            .record(&book, &library.tracks, part, position, speed, now);
-        self.abs_remember(item, f64::from(server.seconds), false);
+            .find_book(&d.item)
+            .and_then(|b| b.progress.clone());
+        saved
+            .into_iter()
+            .chain(visible)
+            .max_by_key(|p| p.updated_ms)
     }
 
     /// The server is not there (offline, unreachable): a book on the player reads from the
@@ -479,7 +686,13 @@ impl Runtime {
                 self.abs_deliver_downloaded();
                 true
             }
-            AbsRead::Book(id) => self.abs_deliver_local_page(id),
+            AbsRead::Book(id) => {
+                let ready = self.abs_deliver_local_page(id);
+                if ready && !is_episode(id) && !self.abs_online() {
+                    self.ui.abs.refresh_on_connect(read);
+                }
+                ready
+            }
             _ => false,
         }
     }

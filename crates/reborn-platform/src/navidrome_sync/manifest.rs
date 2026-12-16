@@ -51,6 +51,9 @@ pub struct Copied {
     /// Under the Navidrome folder: "Artist/Album/01 Title.flac".
     pub path: String,
     pub size: u64,
+    /// Older sync records only carried a path and size.
+    #[serde(default)]
+    pub metadata: Option<Box<reborn_core::NavidromeSong>>,
 }
 
 /// An album or a playlist on the player.
@@ -66,6 +69,8 @@ pub struct Group {
     /// Every song is on the player.
     #[serde(default)]
     pub complete: bool,
+    #[serde(default)]
+    pub synced_at: u64,
     /// A playlist's `.m3u8`, under the music folder.
     #[serde(default)]
     pub playlist_file: Option<String>,
@@ -99,7 +104,7 @@ impl Manifest {
     pub fn present(&self, id: &str, dir: &Path) -> bool {
         self.songs
             .get(id)
-            .is_some_and(|c| fs::metadata(dir.join(&c.path)).is_ok_and(|m| m.is_file()))
+            .is_some_and(|c| valid_file(&dir.join(&c.path), c.size))
     }
 
     /// Whether some group other than `except` holds the song.
@@ -216,7 +221,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 #[derive(Default)]
 struct Index {
-    by_id: HashMap<String, PathBuf>,
+    by_id: HashMap<String, (PathBuf, u64)>,
     by_path: HashMap<PathBuf, String>,
 }
 
@@ -228,22 +233,24 @@ pub fn publish(manifest: &Manifest, dir: &Path) {
     for (id, copied) in &manifest.songs {
         let path = dir.join(&copied.path);
         index.by_path.insert(path.clone(), id.clone());
-        index.by_id.insert(id.clone(), path);
+        index.by_id.insert(id.clone(), (path, copied.size));
     }
     if let Ok(mut slot) = INDEX.lock() {
         *slot = Some(index);
     }
 }
 
+fn valid_file(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0 && (size == 0 || m.len() == size))
+}
+
 /// The file of a synced song, if it is still there.
 pub fn local_path(id: &str) -> Option<PathBuf> {
-    let path = INDEX
+    let (path, size) = INDEX
         .lock()
         .ok()
         .and_then(|slot| slot.as_ref().and_then(|i| i.by_id.get(id).cloned()))?;
-    fs::metadata(&path)
-        .is_ok_and(|m| m.is_file())
-        .then_some(path)
+    valid_file(&path, size).then_some(path)
 }
 
 /// The Subsonic id of a file of the player's library, when it is a synced song.

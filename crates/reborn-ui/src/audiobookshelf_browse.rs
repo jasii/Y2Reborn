@@ -43,6 +43,10 @@ pub struct AbsBook {
     /// Absent in earlier SQLite catalogs and in ordinary book records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_count: Option<u32>,
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub series_id: String,
     /// Library item used for the cover, independent of the series navigation ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_book: Option<Box<str>>,
@@ -136,7 +140,7 @@ pub struct AbsSeries {
 }
 
 /// A collection or a playlist in a list.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsGroup {
     pub id: String,
     pub name: String,
@@ -205,7 +209,7 @@ pub enum AbsData {
 }
 
 impl AbsData {
-    fn visit_books(&mut self, visit: &mut impl FnMut(&mut AbsBook)) {
+    pub fn visit_books(&mut self, visit: &mut impl FnMut(&mut AbsBook)) {
         match self {
             AbsData::Books(books) => books
                 .iter_mut()
@@ -348,6 +352,8 @@ const KEPT: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 pub struct AbsBrowse {
+    pub saved_count: Option<usize>,
+    pub playing_download: Option<String>,
     /// Startup or timeout of the current server book, shown on Now Playing.
     pub opening: Option<&'static str>,
     libraries: Vec<AbsLibrary>,
@@ -368,6 +374,11 @@ impl AbsBrowse {
     /// Everything forgotten (sign out).
     pub fn clear(&mut self) {
         *self = AbsBrowse::default();
+    }
+
+    /// Rebuild visible pages against the download index when connectivity changes.
+    pub fn invalidate_pages(&mut self) {
+        self.entries.clear();
     }
 
     /// The libraries the browse pages show; the pages are forgotten when the list changed.
@@ -407,8 +418,9 @@ impl AbsBrowse {
     /// The book with this id from whichever page holds it.
     pub fn find_book(&self, id: &str) -> Option<&AbsBook> {
         let page = self.book_page(id).map(|p| &p.book);
-        page.or_else(|| {
-            self.entries.values().find_map(|e| match e.data.as_ref()? {
+        self.entries
+            .values()
+            .filter_map(|e| match e.data.as_ref()? {
                 AbsData::Books(books) => books
                     .iter()
                     .find(|b| b.series_count.is_none() && b.id == id),
@@ -416,7 +428,8 @@ impl AbsBrowse {
                 AbsData::Found(found) => found.books.iter().find(|b| b.id == id),
                 _ => None,
             })
-        })
+            .chain(page)
+            .max_by_key(|book| book.progress.as_ref().map(|p| p.updated_ms))
     }
 
     /// The bookmarks of a book, when its page was read.
@@ -535,6 +548,11 @@ impl AbsBrowse {
     fn mark_downloaded(&mut self) {
         let ids = self.downloads.ids.clone();
         self.each_book(|_| true, |book| book.downloaded = ids.contains(&book.id));
+    }
+
+    /// Keep playable rows on screen while waiting to refresh after reconnecting.
+    pub fn refresh_on_connect(&mut self, read: &AbsRead) {
+        self.touch(&read.key()).offline_offset = Some(read.offset());
     }
 
     /// A request failed: the page shows `why`.

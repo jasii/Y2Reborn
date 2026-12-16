@@ -39,6 +39,7 @@ mod plezy;
 mod runtime;
 mod scrobbling;
 mod service_setup;
+mod service_storage;
 mod share;
 mod skins;
 mod sleep_timer;

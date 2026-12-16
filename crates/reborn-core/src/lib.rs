@@ -788,6 +788,7 @@ pub enum AudiobookshelfRequest {
         follow: bool,
     },
     /// Continue to the next book when one ends: on or off.
+    ToggleDownloadedOnly,
     ToggleSmartContinue,
     /// Group series in Audiobookshelf Books.
     ToggleCollapseSeries,
@@ -840,6 +841,7 @@ pub enum AudiobookshelfRequest {
     },
     /// Play a book of a playlist or a collection; when it ends the next of that list follows.
     PlayFrom {
+        start: BookStart,
         list: AbsListRef,
         item: String,
     },
@@ -871,6 +873,7 @@ impl std::fmt::Debug for AudiobookshelfRequest {
             Self::ToggleAutoPodcasts => f.write_str("ToggleAutoPodcasts"),
             Self::FollowPodcast { follow, .. } => write!(f, "FollowPodcast({follow})"),
             Self::ToggleCollapseSeries => f.write_str("ToggleCollapseSeries"),
+            Self::ToggleDownloadedOnly => f.write_str("ToggleDownloadedOnly"),
             Self::ToggleSmartContinue => f.write_str("ToggleSmartContinue"),
             Self::ClearCache => f.write_str("ClearCache"),
             Self::Browse { read, .. } => write!(f, "Browse({read:?})"),
@@ -908,6 +911,8 @@ pub enum NavidromeRequest {
     NextQuality,
     NextSyncFormat,
     /// Send plays to the server: on or off.
+    ToggleDownloadedOnly,
+    ToggleAutoRefresh,
     ToggleSendPlays,
     NextCacheSize,
     ClearCache,
@@ -1107,6 +1112,8 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::SignOut => f.write_str("SignOut"),
             Self::NextQuality => f.write_str("NextQuality"),
             Self::NextSyncFormat => f.write_str("NextSyncFormat"),
+            Self::ToggleDownloadedOnly => f.write_str("ToggleDownloadedOnly"),
+            Self::ToggleAutoRefresh => f.write_str("ToggleAutoRefresh"),
             Self::ToggleSendPlays => f.write_str("ToggleSendPlays"),
             Self::NextCacheSize => f.write_str("NextCacheSize"),
             Self::ClearCache => f.write_str("ClearCache"),

@@ -79,7 +79,7 @@ pub(crate) fn play_row(read: &AbsRead, books: &[AbsBook]) -> Option<Item> {
 }
 
 /// The list a Playlist or Collection page shows.
-fn list_of(read: &AbsRead) -> Option<AbsListRef> {
+pub(crate) fn list_of(read: &AbsRead) -> Option<AbsListRef> {
     match read {
         AbsRead::Playlist(id) => Some(AbsListRef {
             kind: AbsListKind::Playlist,
@@ -141,7 +141,7 @@ impl Ui {
         let Some((kind, item)) = addto(&m.navigation.filter) else {
             return Effect::None;
         };
-        if !self.online() {
+        if !self.abs_online() {
             self.flash(OFFLINE);
             return Effect::None;
         }
@@ -157,7 +157,7 @@ impl Ui {
         let Some((kind, item)) = addto(&m.navigation.filter) else {
             return Effect::None;
         };
-        if !self.online() {
+        if !self.abs_online() {
             self.flash(OFFLINE);
             return Effect::None;
         }
@@ -194,12 +194,16 @@ impl Ui {
             return Effect::None;
         };
         let on_player = self.abs.downloads.state(&item) == DownloadState::Done;
-        if !on_player && !self.online() {
+        if !on_player && !self.abs_online() {
             self.flash(OFFLINE);
             return Effect::None;
         }
         Self::go(m, Screen::NowPlaying, "");
-        Effect::Audiobookshelf(Request::PlayFrom { list, item })
+        Effect::Audiobookshelf(Request::PlayFrom {
+            list,
+            item,
+            start: reborn_core::BookStart::Resume,
+        })
     }
 
     /// The name of a new list was typed: the list is made with the book in it.

@@ -177,6 +177,12 @@ fn describe(item: &LibraryItem) -> Resolved {
     Resolved {
         title: item.title().to_owned(),
         author: item.author(),
+        author_id: metadata
+            .authors
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_default(),
+        series_id: place.map(|s| s.id.clone()).unwrap_or_default(),
         narrator,
         series: place.map(|s| s.name.clone()).unwrap_or_default(),
         sequence: place.and_then(|s| s.sequence.clone()).unwrap_or_default(),
@@ -236,13 +242,32 @@ pub struct Handle {
     active: Arc<AtomicBool>,
 }
 
+// The playback index is global. Revoke the previous writer synchronously,
+// including when its last transfer has not yet returned.
+static GENERATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+fn generation() -> std::sync::MutexGuard<'static, u64> {
+    GENERATION.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn claim_index() -> u64 {
+    let mut epoch = generation();
+    *epoch = epoch.wrapping_add(1);
+    publish(&Manifest::default());
+    *epoch
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 impl Handle {
     pub fn spawn() -> Option<Handle> {
+        let epoch = claim_index();
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            epoch,
             inbox,
             outbox,
             cancel: Arc::clone(&cancel),
@@ -278,6 +303,7 @@ impl Handle {
 }
 
 struct Worker {
+    epoch: u64,
     inbox: Receiver<Command>,
     outbox: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -291,8 +317,15 @@ impl Worker {
             // The flag goes down before the commands are read: a command sent after this point
             // is either read now or comes with a flag that is still up.
             self.cancel.store(false, Ordering::Relaxed);
-            while let Ok(command) = self.inbox.try_recv() {
-                self.apply(command);
+            loop {
+                if *generation() != self.epoch {
+                    return;
+                }
+                match self.inbox.try_recv() {
+                    Ok(command) => self.apply(command),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
             self.update_active();
             let step = match self.engine.as_mut() {
@@ -341,6 +374,7 @@ impl Worker {
                         Box::new(|| navidrome_stream::network() == Network::Online),
                         Arc::clone(&self.cancel),
                         self.outbox.clone(),
+                        self.epoch,
                     )
                 });
             }

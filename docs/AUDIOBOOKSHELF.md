@@ -70,6 +70,27 @@ the SD card (your choice in settings). Downloaded books also show up in the norm
 screen, with their chapters. Downloads run one file at a time, carry on after a break, and stop when
 less than 200 MB would be left. Remove Download deletes the files again.
 
+## Listening offline
+
+Before leaving Wi-Fi, check **Audiobookshelf → Downloaded** for the books you want.
+The Audiobooks app can stay hidden. **Continue Listening** shows unfinished downloads
+with a saved position when you are offline. **Downloaded Only** in Audiobookshelf settings
+keeps the same view on Wi-Fi. It filters browsing and still lets the player send listening
+progress and pending edits when the server is reachable. In a podcast library, open
+**Downloaded** to play saved episodes. Offline, this is the only list for that library.
+
+You can browse saved books by author, series and narrator or search for them. Playlists
+and collections use the membership last retrieved from your server and show only books
+on this player. Open a list on Wi-Fi before a trip to confirm the order. Start playback
+from that list to keep its order when **Continue to Next Book** is on.
+
+While offline you can add, rename or delete bookmarks and change a book's finished status.
+The player keeps pending edits across restarts. Reconnect to sync them. When you mark
+a book finished offline and then listen to it on another device, the Y2 checks for
+newer server progress before sending the change. Keep the Y2 clock accurate for this
+comparison. If you sign out, saved positions and unsent listening sessions stay on
+the player for the same server and account.
+
 ## Progress and bookmarks
 
 While you listen to a streamed book, your place is sent to the server about every 15 seconds and

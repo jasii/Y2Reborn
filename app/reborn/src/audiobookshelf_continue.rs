@@ -32,6 +32,7 @@ pub(crate) struct AbsContinue {
     /// The books played one after the other by smart continue, so a list that holds a book
     /// twice does not go round for ever.
     chain: Vec<String>,
+    members: Vec<String>,
 }
 
 /// The longest run of books continued one after the other.
@@ -97,9 +98,29 @@ impl AbsContinue {
 
 impl Runtime {
     /// Play a book of a playlist or collection: the books of that list follow it.
-    pub(crate) fn abs_play_from(&mut self, list: AbsListRef, item: String) -> Result<(), String> {
+    pub(crate) fn abs_play_from(
+        &mut self,
+        list: AbsListRef,
+        item: String,
+        start: BookStart,
+    ) -> Result<(), String> {
+        let read = match list.kind {
+            reborn_core::AbsListKind::Playlist => reborn_core::AbsRead::Playlist(list.id.clone()),
+            reborn_core::AbsListKind::Collection => {
+                reborn_core::AbsRead::Collection(list.id.clone())
+            }
+        };
+        self.abs_continue.members =
+            match self.ui.abs.entry(&read.key()).and_then(|e| e.data.as_ref()) {
+                Some(reborn_ui::audiobookshelf_browse::AbsData::Books(rows)) => rows
+                    .iter()
+                    .filter(|b| b.id == item || !b.progress.as_ref().is_some_and(|p| p.finished))
+                    .map(|b| b.id.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
         self.abs_continue.play_from(list, &item);
-        let started = self.start_book(&play::book_key(&item), BookStart::Resume);
+        let started = self.start_book(&play::book_key(&item), start);
         if started.is_err() {
             self.abs_continue.context = None;
         }
@@ -135,10 +156,7 @@ impl Runtime {
         }
         let credentials = self.audiobookshelf.state.credentials.clone();
         let Some(credentials) = credentials.filter(|_| self.abs_online()) else {
-            // Without the server: the next downloaded book of the series.
-            let books = self.audiobookshelf.downloads.books();
-            let next = choose::next_on_player(books, &ended.item);
-            self.abs_continue_start(next);
+            self.abs_continue_finish(ended, Err(Error::Cancelled));
             return;
         };
         let context = self.abs_continue.context_of(&ended.item);
@@ -185,8 +203,19 @@ impl Runtime {
             Ok(next) => next.map(|n| n.item),
             // The server could not say: a downloaded book can still go on.
             Err(_) => {
-                let books = self.audiobookshelf.downloads.books();
-                choose::next_on_player(books, &ended.item)
+                let downloads = &self.audiobookshelf.downloads;
+                if self.abs_continue.context_of(&ended.item).is_some() {
+                    let played = self.abs_continue.played(&ended.item);
+                    self.abs_continue
+                        .members
+                        .iter()
+                        .skip_while(|id| **id != ended.item)
+                        .skip(1)
+                        .find(|id| downloads.whole(id).is_some() && !played.contains(id))
+                        .cloned()
+                } else {
+                    choose::next_on_player(downloads.books(), &ended.item)
+                }
             }
         };
         if let Some(item) = next.as_deref() {

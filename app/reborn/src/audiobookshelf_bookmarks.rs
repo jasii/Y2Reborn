@@ -1,19 +1,14 @@
-//! Audiobookshelf bookmarks, the application's side: a bookmark made on the player is written to
-//! the queue file first and sent when the network allows, so one made without Wi-Fi reaches the
-//! server on the next connection. Renaming and deleting go straight to the server (a bookmark
-//! still waiting is changed in the queue instead).
+//! A per-account journal for manual progress changes and bookmark edits.
 use crate::audiobookshelf_browse::Call;
 use crate::*;
 use reborn_platform::audiobookshelf::{Client, Error};
-use reborn_platform::audiobookshelf_bookmarks::{Queue, Waiting, FILE};
-use reborn_ui::audiobookshelf_browse::{AbsBookmark, AbsData, AbsDelivered};
+use reborn_platform::audiobookshelf_bookmarks::{Queue, FILE};
+use reborn_ui::audiobookshelf_browse::{AbsBook, AbsBookmark, AbsData, AbsDelivered};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// How long a bookmark that could not be sent waits before the next try.
-const RETRY_AFTER: Duration = Duration::from_secs(30);
-
-/// One bookmark call to the server.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum BookmarkCall {
     Add {
         item: String,
@@ -30,57 +25,174 @@ pub(crate) enum BookmarkCall {
         time: u32,
     },
 }
-
 impl BookmarkCall {
-    /// Run the call; an added or renamed bookmark's answer is not needed.
     pub(crate) fn carry_out(self, client: &Client) -> Result<(), Error> {
         match self {
-            BookmarkCall::Add { item, time, title } => {
-                client.add_bookmark(&item, time, &title).map(|_| ())
-            }
-            BookmarkCall::Rename { item, time, title } => {
+            Self::Add { item, time, title } => client.add_bookmark(&item, time, &title).map(|_| ()),
+            Self::Rename { item, time, title } => {
                 client.rename_bookmark(&item, time, &title).map(|_| ())
             }
-            BookmarkCall::Delete { item, time } => client.delete_bookmark(&item, time),
+            Self::Delete { item, time } => client.delete_bookmark(&item, time),
+        }
+    }
+    fn target(&self) -> (&str, u32) {
+        match self {
+            Self::Add { item, time, .. }
+            | Self::Rename { item, time, .. }
+            | Self::Delete { item, time } => (item, *time),
+        }
+    }
+    fn apply(&self, list: &mut Vec<AbsBookmark>, waiting: bool) {
+        let (_, time) = self.target();
+        let created = list
+            .iter()
+            .find(|b| b.time == time)
+            .map_or_else(now_ms, |b| b.created);
+        list.retain(|b| b.time != time);
+        if let Self::Add { title, .. } | Self::Rename { title, .. } = self {
+            list.push(AbsBookmark {
+                title: title.clone(),
+                time,
+                created,
+                waiting,
+            });
         }
     }
 }
 
-/// The bookmarks waiting to be sent, and the one on its way.
-pub(crate) struct Bookmarks {
-    queue: Queue,
-    file: PathBuf,
-    sending: Option<(String, u32)>,
-    not_before: Option<Instant>,
+#[derive(Clone, Serialize, Deserialize)]
+enum Change {
+    Bookmark(BookmarkCall),
+    Finish(String, bool),
+    Hide(String),
+}
+impl Change {
+    fn call(&self, journal: &Journal) -> Call {
+        match self {
+            Self::Bookmark(b) => Call::Bookmark(b.clone()),
+            Self::Finish(item, finished) => Call::Finish {
+                item: item.clone(),
+                finished: *finished,
+                since: journal.finished.get(item).map(|v| v.0),
+            },
+            Self::Hide(progress) => Call::Hide {
+                progress: progress.clone(),
+                since: journal.hidden.get(progress).copied(),
+            },
+        }
+    }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Journal {
+    pending: VecDeque<Change>,
+    lists: HashMap<String, Vec<AbsBookmark>>,
+    finished: HashMap<String, (i64, bool)>,
+    hidden: HashMap<String, i64>,
+}
+impl Journal {
+    fn overlay(&self, item: &str, list: &mut Vec<AbsBookmark>) {
+        for change in &self.pending {
+            if let Change::Bookmark(call) = change {
+                if call.target().0 == item {
+                    call.apply(list, true);
+                }
+            }
+        }
+    }
+    fn enqueue(&mut self, change: Change, sending: bool) {
+        // Keep an in-flight request until its reply. Only the final unsent toggle matters.
+        let mut first = sending;
+        self.pending.retain(|old| {
+            if std::mem::take(&mut first) {
+                return true;
+            }
+            !matches!(
+                (old, &change),
+                (Change::Finish(a, _), Change::Finish(b, _))
+                    | (Change::Hide(a), Change::Hide(b)) if a == b
+            )
+        });
+        self.update(change);
+    }
+    fn update(&mut self, change: Change) {
+        match &change {
+            Change::Finish(id, value) => {
+                self.finished.insert(id.clone(), (now_ms(), *value));
+            }
+            Change::Hide(id) => {
+                self.hidden.insert(id.clone(), now_ms());
+            }
+            Change::Bookmark(b) => {
+                b.apply(self.lists.entry(b.target().0.into()).or_default(), true)
+            }
+        }
+        self.pending.push_back(change);
+    }
+}
+
+pub(crate) struct Bookmarks {
+    journal: Journal,
+    file: PathBuf,
+    sending: bool,
+    not_before: Option<Instant>,
+}
 impl Bookmarks {
-    pub(crate) fn load(root: &Path) -> Bookmarks {
-        let file = root.join(FILE);
-        Bookmarks {
-            queue: Queue::load(&file),
+    pub(crate) fn load(root: &Path) -> Self {
+        let file = root.join("state/audiobookshelf-edits.json");
+        let journal = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| {
+                let mut j = Journal::default();
+                for old in Queue::load(&root.join(FILE)).all() {
+                    j.update(Change::Bookmark(BookmarkCall::Add {
+                        item: old.item.clone(),
+                        time: old.time,
+                        title: old.title.clone(),
+                    }));
+                }
+                j
+            });
+        Self {
+            journal,
             file,
-            sending: None,
+            sending: false,
             not_before: None,
         }
     }
-
-    /// Signing out: nothing waits for the next account.
-    pub(crate) fn clear(&mut self) {
-        self.queue = Queue::default();
-        self.sending = None;
-        self.not_before = None;
-        let _ = std::fs::remove_file(&self.file);
-    }
-
-    /// Write the queue; why it could not be.
     fn save(&self) -> Result<(), String> {
-        self.queue
-            .save(&self.file)
-            .map_err(|e| format!("Couldn't save the bookmark queue: {e}"))
+        let bytes = serde_json::to_vec(&self.journal).map_err(|e| e.to_string())?;
+        reborn_core::atomic_write(&self.file, &bytes)
+            .map_err(|e| format!("Couldn't save edits: {e}"))
+    }
+    pub(crate) fn apply(&self, book: &mut AbsBook) {
+        if let Some(&(when, finished)) = self.journal.finished.get(&book.id) {
+            let p = book.progress.get_or_insert_with(Default::default);
+            if p.updated_ms <= when {
+                p.updated_ms = when;
+                p.finished = finished;
+                if finished || p.percent >= 100 {
+                    p.seconds = if finished { book.seconds } else { 0 };
+                    p.percent = if finished { 100 } else { 0 };
+                }
+            }
+        }
+        if let Some(p) = &mut book.progress {
+            if self
+                .journal
+                .hidden
+                .get(&p.id)
+                .is_some_and(|t| *t >= p.updated_ms)
+            {
+                p.hidden = true;
+            }
+        }
+    }
+    pub(crate) fn saved(&self, item: &str) -> Vec<AbsBookmark> {
+        self.journal.lists.get(item).cloned().unwrap_or_default()
     }
 }
-
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,121 +204,201 @@ fn now_ms() -> i64 {
 fn refused(error: &Error) -> bool {
     match error {
         Error::NotFound | Error::NotAuthorized | Error::InvalidUrl => true,
-        Error::Http(code) => (400..500).contains(code) && !matches!(code, 408 | 429),
+        Error::Http(code) => (400..500).contains(code) && !matches!(code, 401 | 408 | 429),
         _ => false,
     }
 }
 
 impl Runtime {
-    /// The listener added, renamed or deleted a bookmark.
-    pub(crate) fn abs_bookmark_request(&mut self, call: BookmarkCall) -> Result<(), String> {
-        let queue = &mut self.audiobookshelf.bookmarks;
-        match call {
-            BookmarkCall::Add { item, time, title } => {
-                let dropped = queue.queue.push(Waiting {
-                    item,
-                    time,
-                    title,
-                    created_ms: now_ms(),
-                });
-                let saved = queue.save();
-                if dropped {
-                    self.ui
-                        .flash("Too many bookmarks waiting: the oldest was dropped");
-                }
-                if let Err(why) = saved {
-                    self.ui.flash(why);
-                }
-                self.abs_bookmarks_flush();
-                Ok(())
-            }
-            BookmarkCall::Rename { item, time, title }
-                if queue.queue.rename(&item, time, &title) =>
-            {
-                queue.save()
-            }
-            BookmarkCall::Delete { item, time } if queue.queue.remove(&item, time) => queue.save(),
-            other => self.abs_send(Call::Bookmark(other)),
-        }
+    pub(crate) fn abs_bookmark_request(&mut self, b: BookmarkCall) -> Result<(), String> {
+        self.abs_change(Change::Bookmark(b))
     }
 
-    /// Send the next waiting bookmark when the network is there; the answer sends the one after.
+    pub(crate) fn abs_manual(&mut self, call: Call) -> Result<(), String> {
+        self.abs_change(match call {
+            Call::Finish { item, finished, .. } => Change::Finish(item, finished),
+            Call::Hide { progress, .. } => Change::Hide(progress),
+            _ => return Err("Unsupported progress action".into()),
+        })
+    }
+    fn abs_change(&mut self, change: Change) -> Result<(), String> {
+        let b = &mut self.audiobookshelf.bookmarks;
+        b.journal.enqueue(change, b.sending);
+        b.save()?;
+        self.abs_update_listening();
+        self.abs_deliver_downloaded();
+        self.abs_bookmarks_flush();
+        Ok(())
+    }
     pub(crate) fn abs_bookmarks_flush(&mut self) {
         let b = &self.audiobookshelf.bookmarks;
-        if b.sending.is_some() || b.not_before.is_some_and(|at| Instant::now() < at) {
+        if b.sending
+            || b.not_before.is_some_and(|at| Instant::now() < at)
+            || !self.ui.online()
+            || self.audiobookshelf.availability.reason.is_some()
+        {
             return;
         }
-        let Some(next) = b.queue.first().cloned() else {
+        let Some(next) = b.journal.pending.front() else {
             return;
         };
-        if !self.abs_online() || self.audiobookshelf.state.credentials.is_none() {
+        let Some(c) = self.audiobookshelf.state.credentials.clone() else {
             return;
-        }
-        let call = Call::Bookmark(BookmarkCall::Add {
-            item: next.item.clone(),
-            time: next.time,
-            title: next.title,
-        });
-        if self.abs_send(call).is_ok() {
-            self.audiobookshelf.bookmarks.sending = Some((next.item, next.time));
+        };
+        if self.audiobookshelf.browser.send(c, next.call(&b.journal)) {
+            self.audiobookshelf.bookmarks.sending = true;
         }
     }
-
-    /// A bookmark of the queue was sent, or could not be.
-    pub(crate) fn abs_bookmark_added(&mut self, item: &str, time: u32, result: Result<(), Error>) {
+    pub(crate) fn abs_change_reply(&mut self, result: Result<bool, Error>) {
         let b = &mut self.audiobookshelf.bookmarks;
-        b.sending = None;
-        match result {
-            Ok(()) => {
-                b.queue.remove(item, time);
-                b.not_before = None;
-                let saved = b.save();
-                self.ui.abs.set_bookmark_waiting(item, time, false);
-                if let Err(why) = saved {
-                    self.ui.flash(why);
+        b.sending = false;
+        let mut refresh = false;
+        if !matches!(result, Ok(false)) {
+            if let Err(error) = result {
+                if !refused(&error) {
+                    b.not_before = Some(Instant::now() + Duration::from_secs(30));
+                    return;
                 }
+                self.ui.flash(format!("Edit rejected: {error}"));
+            } else {
+                self.ui.flash("Kept newer server progress");
             }
-            Err(error) => {
-                if refused(&error) {
-                    b.queue.remove(item, time);
-                    let saved = b.save();
-                    self.ui.flash(format!("Bookmark not saved: {error}"));
-                    if let Err(why) = saved {
-                        self.ui.flash(why);
+            match b.journal.pending.front() {
+                Some(Change::Finish(id, _)) => {
+                    if !b
+                        .journal
+                        .pending
+                        .iter()
+                        .skip(1)
+                        .any(|op| matches!(op,Change::Finish(key,_) if key==id))
+                    {
+                        b.journal.finished.remove(id);
                     }
-                } else {
-                    b.not_before = Some(Instant::now() + RETRY_AFTER);
+                }
+                Some(Change::Hide(id)) => {
+                    b.journal.hidden.remove(id);
+                }
+                Some(Change::Bookmark(call)) => {
+                    let (id, time) = call.target();
+                    if let Some(rows) = b.journal.lists.get_mut(id) {
+                        rows.retain(|r| r.time != time);
+                        for op in b.journal.pending.iter().skip(1) {
+                            if let Change::Bookmark(other) = op {
+                                if other.target() == (id, time) {
+                                    other.apply(rows, true);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            self.ui.abs.invalidate_pages();
+        }
+        if let Some(Change::Bookmark(call)) = b.journal.pending.pop_front() {
+            let (item, time) = call.target();
+            let waiting = b
+                .journal
+                .pending
+                .iter()
+                .any(|c| matches!(c,Change::Bookmark(op) if op.target()==(item,time)));
+            if !waiting {
+                self.ui.abs.set_bookmark_waiting(item, time, false);
+                if let Some(row) = b
+                    .journal
+                    .lists
+                    .get_mut(item)
+                    .and_then(|v| v.iter_mut().find(|b| b.time == time))
+                {
+                    row.waiting = false;
                 }
             }
+        } else {
+            refresh = true;
         }
-        self.abs_bookmarks_flush();
+        b.not_before = None;
+        if let Err(why) = b.save() {
+            self.ui.flash(why);
+        }
+        if refresh {
+            self.abs_refresh_listening();
+        }
     }
 
-    /// A bookmarks page that was read also lists what still waits to be sent.
-    pub(crate) fn abs_bookmarks_merge(&self, delivered: &mut AbsDelivered) {
-        let reborn_core::AbsRead::Bookmarks(item) = &delivered.read else {
+    pub(crate) fn abs_bookmarks_merge(&mut self, page: &mut AbsDelivered) {
+        let reborn_core::AbsRead::Bookmarks(item) = &page.read else {
             return;
         };
-        let AbsData::Bookmarks(list) = &mut delivered.data else {
+        let AbsData::Bookmarks(rows) = &mut page.data else {
             return;
         };
-        for w in self.audiobookshelf.bookmarks.queue.of(item) {
-            if !list.iter().any(|b| b.time == w.time) {
-                list.push(AbsBookmark {
-                    time: w.time,
-                    title: w.title.clone(),
-                    created: w.created_ms,
-                    waiting: true,
-                });
+        let b = &mut self.audiobookshelf.bookmarks;
+        b.journal.overlay(item, rows);
+        if b.journal.lists.get(item) != Some(rows) {
+            b.journal.lists.insert(item.clone(), rows.clone());
+            if let Err(e) = b.save() {
+                self.ui.flash(e);
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_latest_unsent_completion_is_replayed_with_timestamp() {
+        let mut j = Journal::default();
+        j.enqueue(Change::Finish("one".into(), true), false);
+        j.enqueue(Change::Finish("one".into(), false), false);
+        assert_eq!(j.pending.len(), 1);
+        assert!(matches!(
+            j.pending[0].call(&j),
+            Call::Finish {
+                finished: false,
+                since: Some(_),
+                ..
+            }
+        ));
+        j.enqueue(Change::Finish("one".into(), true), true);
+        assert_eq!(j.pending.len(), 2);
+    }
+
+    #[test]
+    fn edits_survive_restart_and_overlay_stale_replies() {
+        let root = std::env::temp_dir().join(format!("abs-edits-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let mut b = Bookmarks::load(&root);
+        b.journal.update(Change::Bookmark(BookmarkCall::Add {
+            item: "a".into(),
+            time: 10,
+            title: "One".into(),
+        }));
+        b.journal.update(Change::Bookmark(BookmarkCall::Rename {
+            item: "a".into(),
+            time: 10,
+            title: "Two".into(),
+        }));
+        b.journal.update(Change::Finish("a".into(), true));
+        b.save().unwrap();
+        let mut b = Bookmarks::load(&root);
+        assert_eq!(b.saved("a")[0].title, "Two");
+        let mut book = AbsBook {
+            id: "a".into(),
+            seconds: 70,
+            ..Default::default()
+        };
+        b.apply(&mut book);
+        assert_eq!(book.progress.unwrap().seconds, 70);
+        let mut stale = b.saved("a");
+        b.journal.update(Change::Bookmark(BookmarkCall::Delete {
+            item: "a".into(),
+            time: 10,
+        }));
+        b.journal.overlay("a", &mut stale);
+        assert!(stale.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn only_a_refusal_drops_a_bookmark_and_every_other_trouble_is_tried_again() {
         let down = Error::Unreachable {
@@ -226,6 +418,7 @@ mod tests {
             Error::BadResponse("html".into()),
             Error::Http(500),
             Error::Http(502),
+            Error::Http(401),
             Error::Http(408),
             Error::Http(429),
             Error::SignInAgain,
