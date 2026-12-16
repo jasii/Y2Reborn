@@ -452,6 +452,19 @@ impl Player {
         true
     }
 
+    /// The film decoder and local Immich viewer share one GPU texture. Retire
+    /// the decoder even if a photo has already replaced its last frame.
+    fn hide_film(&mut self, ui: &mut reborn_ui::Ui, photo_owns_texture: bool) -> bool {
+        let stopped = self.stop();
+        self.spare = None;
+        ui.film_running = false;
+        if photo_owns_texture || (!stopped && ui.video.width == 0) {
+            return false;
+        }
+        ui.video = Default::default();
+        true
+    }
+
     /// Tell the reader where the sound is.
     fn sync(&self, position_ms: u64, playing: bool) {
         let Some((_, link, _)) = &self.running else {
@@ -525,6 +538,7 @@ impl Runtime {
     fn show_film(&mut self, player: &mut Player) {
         self.resume_film(player);
         let visible = self.model.screen == Screen::NowPlaying
+            && !self.ui.immich_takeover(&self.model)
             && !self.model.screen_off
             && self.graphics.is_some();
         let film = self
@@ -533,17 +547,15 @@ impl Runtime {
             .filter(|t| visible && t.online && t.is_video())
             .map(|t| t.id);
         let Some(id) = film else {
-            if player.stop() || self.ui.video.width > 0 {
+            if player.hide_film(&mut self.ui, self.immich.owns_photo_texture()) {
                 if let Some(renderer) = self.graphics.as_mut() {
                     renderer.forget_video();
                 }
-                self.ui.video = Default::default();
-                self.ui.film_running = false;
-                player.spare = None;
                 self.dirty.mark_render();
             }
             return;
         };
+        self.clear_local_photo();
         if player.wants(id) {
             let film = self.model.current().map(|t| {
                 let stem = t.path.file_stem().unwrap_or_default().to_string_lossy();
@@ -691,6 +703,32 @@ mod tests {
         shelf.follow(None, &file);
         assert_eq!(shelf.follow(film(0), &file), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_film_ticks_leave_the_local_immich_preview_visible() {
+        let mut player = Player::default();
+        player.spare = Some(vec![0; 16]);
+        let mut ui = reborn_ui::Ui::default();
+        let model = reborn_core::AppModel {
+            screen: Screen::ImmichViewer,
+            ..Default::default()
+        };
+        ui.immich.slideshow.active = true;
+        ui.video.width = 480;
+        ui.video.height = 320;
+        for loading_next in [false, false, true] {
+            ui.immich.loading_photo = loading_next;
+            assert!(!player.hide_film(&mut ui, true));
+            assert!(player.spare.is_none());
+            assert!(ui
+                .draw(&model, &[], false)
+                .iter()
+                .any(|q| q.tex == reborn_graphics::Tex::Video && q.w == 480. && q.h == 320.));
+        }
+        assert!(player.hide_film(&mut ui, false));
+        assert_eq!(ui.video.width, 0);
+        assert!(!player.hide_film(&mut ui, false));
     }
 
     #[test]
