@@ -127,6 +127,7 @@ fn the_restored_song_waits_for_the_library_before_asking() {
     // stayed away until Play, on every start.
     let mut model = restored();
     model.queue[0].path = "/media/sd/Album/01 Song.flac".into();
+    model.queue[0].size = 0;
     let mut asked = None;
     assert!(model.current_is_stub());
     assert!(ask(&model, false, &mut asked).is_none());
