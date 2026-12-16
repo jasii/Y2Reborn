@@ -10,6 +10,7 @@ use std::collections::HashMap;
 /// UI state for Jellyfin browsing and remote control.
 #[derive(Default)]
 pub struct JellyfinState {
+    pub(crate) positions: crate::service_focus::Positions,
     pub signed_in: bool,
     pub poster_scope: u64,
     pub target: Option<CastTarget>,
@@ -373,8 +374,7 @@ impl Ui {
         match action {
             Action::WheelClockwise(n) => {
                 if self.jf.scrub_mode {
-                    let delta = i32::from(n.min(4)) * 15;
-                    Some(self.jf_cmd(TransportCommand::SkipSeconds(delta)))
+                    Some(self.preview_wheel(crate::scrub::Output::Jellyfin, i32::from(n)))
                 } else {
                     let next = self
                         .jf
@@ -387,8 +387,7 @@ impl Ui {
             }
             Action::WheelCounterClockwise(n) => {
                 if self.jf.scrub_mode {
-                    let delta = -i32::from(n.min(4)) * 15;
-                    Some(self.jf_cmd(TransportCommand::SkipSeconds(delta)))
+                    Some(self.preview_wheel(crate::scrub::Output::Jellyfin, -i32::from(n)))
                 } else {
                     let next = self.jf.remote.volume.saturating_sub(n.saturating_mul(3));
                     Some(self.jf_cmd(TransportCommand::SetVolume(next)))

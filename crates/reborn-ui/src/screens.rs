@@ -58,6 +58,7 @@ pub fn draw(ui: &Ui, m: &AppModel, tracks: &[Track], has_art: bool) -> Vec<Quad>
         native_screen(&mut c, ui, m, tracks, has_art, interactive);
     }
     overlays(&mut c, ui, m, tracks);
+    ui.skin_animated.set(c.animated);
     crate::motion::apply(ui, m, &mut c);
     c.finish()
 }
@@ -547,7 +548,10 @@ fn skinned_overlays(
         let at = c.draw.len();
         ui.draw_folding(c);
         skin::remap(c, at, &skin.palette, ui.cover_accent());
-        if ui.scrubbing(m) {
+        if ui.video_preview.is_some() {
+            ui.draw_scrub(c, m);
+            skin::remap(c, at, &skin.palette, ui.cover_accent());
+        } else if ui.scrubbing(m) {
             match skin.layout(crate::skin::SCRUB_LAYOUT) {
                 Some(layout) => {
                     let s = Scene {

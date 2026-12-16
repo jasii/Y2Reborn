@@ -57,6 +57,11 @@ pub(crate) fn cover(
             return;
         }
         ui.want_logo(key, &address);
+        if components::service_fallback(c, ui, Some(key), (x, y, size, size)) {
+            return;
+        }
+    } else if components::service_fallback(c, ui, None, (x, y, size, size)) {
+        return;
     }
     initials_tile(c, name, x, y, size);
 }
@@ -167,10 +172,31 @@ fn list(
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
-            c.text_mid(72., y + ROW_H / 2., 320., &row.label, face, tint);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + ROW_H / 2., 320.),
+                &row.label,
+                face,
+                tint,
+            );
         } else {
-            c.text_mid(72., y + 18., 320., &row.label, face, tint);
-            c.text_mid(72., y + 36., 320., &row.secondary, Face::R11, color::MUTED);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 18., 320.),
+                &row.label,
+                face,
+                tint,
+            );
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 36., 320.),
+                &row.secondary,
+                Face::R11,
+                color::MUTED,
+            );
         }
         let synced = [
             row.key
@@ -264,8 +290,22 @@ fn songs(
             color::DIM,
         );
         let face = if selected { Face::S15 } else { Face::R15 };
-        c.text_mid(56., y + 18., 360., &row.label, face, color::TEXT);
-        c.text_mid(56., y + 36., 360., &row.secondary, Face::R11, color::MUTED);
+        crate::skin::service_text(
+            c,
+            selected && !ui.motion_fixed,
+            (56., y + 18., 360.),
+            &row.label,
+            face,
+            color::TEXT,
+        );
+        crate::skin::service_text(
+            c,
+            selected && !ui.motion_fixed,
+            (56., y + 36., 360.),
+            &row.secondary,
+            Face::R11,
+            color::MUTED,
+        );
     }
     components::header_list_motion(c, rows_at, first, count, accent);
     // The header over the list: a song gliding up passes under it.

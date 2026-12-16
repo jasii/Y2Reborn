@@ -46,6 +46,7 @@ pub struct ListPageState {
 }
 
 pub struct ImmichState {
+    pub(crate) positions: crate::service_focus::Positions,
     pub signed_in: bool,
     pub target: Option<CastTarget>,
     pub video_target: Option<String>,
@@ -64,6 +65,7 @@ pub struct ImmichState {
 impl Default for ImmichState {
     fn default() -> Self {
         Self {
+            positions: Default::default(),
             signed_in: false,
             target: None,
             video_target: None,
@@ -477,6 +479,67 @@ impl Ui {
     }
 }
 
+/// Only the chronological server feeds use month jumps. Albums can have custom order.
+pub(crate) fn timeline(m: &AppModel) -> bool {
+    m.screen == Screen::ImmichList
+        && matches!(
+            m.navigation.filter.split('\u{1f}').next(),
+            Some("recent" | "favorites" | "videos")
+        )
+}
+
+fn month(asset: &ImmichAsset) -> Option<&str> {
+    let key = asset.date.get(..7)?;
+    (key.as_bytes()[4] == b'-'
+        && key[..4].parse::<u16>().is_ok()
+        && matches!(key[5..].parse::<u8>(), Ok(1..=12)))
+    .then_some(key)
+}
+
+impl ImmichState {
+    pub(crate) fn date_step(&self, m: &AppModel, forward: bool) -> Option<usize> {
+        let key = m.navigation.filter.split('\u{1f}').next()?;
+        let Load::Ready(assets) = self.lists.get(key)? else {
+            return None;
+        };
+        let banner = usize::from(*self.photo_counts.get(key)? > 0);
+        let at = m.navigation.focus.checked_sub(banner)?;
+        let current = month(assets.get(at)?)?;
+        // Server order is newest first. Search the loaded pages only.
+        let first = assets.partition_point(|a| month(a).is_some_and(|d| d > current));
+        let target = if forward {
+            assets
+                .partition_point(|a| month(a).is_some_and(|d| d >= current))
+                .min(assets.len() - 1)
+        } else if first == at && first > 0 {
+            let previous = month(&assets[first - 1])?;
+            assets[..first].partition_point(|a| month(a).is_some_and(|d| d > previous))
+        } else {
+            first
+        };
+        (if forward { target > at } else { target < at }).then_some(target + banner)
+    }
+    pub(crate) fn date_label(&self, m: &AppModel) -> Option<String> {
+        let key = m.navigation.filter.split('\u{1f}').next()?;
+        let Load::Ready(assets) = self.lists.get(key)? else {
+            return None;
+        };
+        let at = m
+            .navigation
+            .focus
+            .checked_sub(usize::from(*self.photo_counts.get(key)? > 0))?;
+        let date = month(assets.get(at)?)?;
+        let names = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        Some(format!(
+            "{} {}",
+            names[date[5..].parse::<usize>().ok()? - 1],
+            &date[..4]
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +841,33 @@ mod tests {
         );
         assert!(m.navigation.modal.is_none());
         assert!(!ui.immich.slideshow.active);
+    }
+
+    #[test]
+    fn timeline_keeps_photo_identity_and_jumps_by_month() {
+        let mut ui = Ui::default();
+        let mut m = AppModel::default();
+        Ui::go(&mut m, Screen::ImmichList, "recent");
+        let assets = |months: &[&str]| {
+            months
+                .iter()
+                .map(|id| ImmichAsset {
+                    id: id.to_string(),
+                    date: format!("2026-{id}"),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        ui.immich
+            .apply_assets("recent", Ok(assets(&["06-03", "06-02", "05-01"])));
+        m.navigation.focus = 2;
+        ui.normalize(&mut m, &[]);
+        assert_eq!(ui.immich.date_label(&m).as_deref(), Some("Jun 2026"));
+        assert_eq!(ui.letter_step(&m, &[], true), Some(3));
+        assert_eq!(ui.letter_step(&m, &[], false), Some(1));
+        ui.immich
+            .apply_assets("recent", Ok(assets(&["07-04", "06-03", "06-02", "05-01"])));
+        ui.normalize(&mut m, &[]);
+        assert_eq!(m.navigation.focus, 3);
     }
 }

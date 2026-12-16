@@ -59,3 +59,48 @@ do not exercise physical hardware.
    Check the restored cover before pressing Play, then change to a track without art.
 4. Scrub local and streamed audio. Repeat on AirPlay and Chromecast, checking
    the receiver position, cover and connection after a track change.
+
+## Service follow-up
+
+### Browsing
+
+Navidrome, Audiobookshelf, Plex, Jellyfin and Immich each remember up to 24
+list positions in memory. Reopening a loaded list tries the previous row,
+then looks for the same item by ID if it moved. This works across a refresh
+without fetching an entire remote library. If the item is gone or outside
+the loaded pages, focus stays within the available rows. Restarting the
+player drops the remembered positions.
+
+Plex and Jellyfin use the first letter of the server's sort title when sent.
+Immich's Recent, Favorites and Videos feeds show a month and year during fast
+scrolling. Keep turning to move between months in the loaded pages. Album
+order is left alone.
+
+### Playback and artwork
+
+- On cast video, assign **Scrub Track** or use a wheel mapped to seeking.
+  On Plex and Jellyfin remote screens select **Wheel Mode** and choose
+  **Scrub**. Turn the wheel to preview, press Select to seek once, or Back
+  to cancel. A slow video step moves 15 seconds. Faster turns take larger
+  steps. The preview needs a known duration. The skip buttons still act
+  immediately. The Chromecast volume wheel still controls volume.
+- With chapter metadata, the built-in preview shows chapter marks and the
+  chapter at the chosen time. Books seek within the current file. Skins
+  with their own audio scrub layout continue to draw it.
+- Long focused labels scroll together. A skin can supply a missing-cover
+  image. A failed fetch can be retried after 30 seconds or on Wi-Fi
+  reconnection. A local Immich slideshow keeps the previous photo visible
+  until the next one arrives.
+
+### Device checks
+
+1. Leave a list, add an item before the selected row on the server, refresh
+   and reopen. Verify the same item is selected. Switch libraries or servers
+   and check that selections remain independent.
+2. Disconnect Wi-Fi during artwork loading. Reconnect while staying on the
+   same screen and check that missing covers fill in.
+3. On both receivers, preview several wheel steps and cancel. Confirm that
+   playback continued. Try again and press Select. Check a single jump and
+   verify that changing receivers discards an outstanding preview.
+4. Spin across a month boundary in Immich, then run a local slideshow.
+   Check that dates match the photos and that transitions avoid blank frames.

@@ -1317,3 +1317,25 @@ fn artist_tiles_prefer_portraits_and_fall_back_to_album_art_by_id() {
     });
     assert_eq!(ui.nd.artist_cover(&artist("a", 1)), Some("cv9"));
 }
+
+#[test]
+fn album_selection_survives_home_and_refresh_before_reentry() {
+    let mut ui = signed_in();
+    let kind = AlbumKind::AlphabeticalByName;
+    let mut m = at(Screen::NavidromeAlbumList, kind.key());
+    let page = |ids: Vec<u32>| Delivered::AlbumList {
+        kind,
+        offset: 0,
+        more: false,
+        albums: ids.into_iter().map(album).collect(),
+    };
+    ui.nd.apply(page(vec![1, 2, 3]));
+    m.navigation.focus = 2;
+    ui.normalize(&mut m, &[]);
+    Ui::home(&mut m);
+    ui.normalize(&mut m, &[]);
+    ui.nd.apply(page(vec![2, 3]));
+    Ui::go(&mut m, Screen::NavidromeAlbumList, kind.key());
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 1);
+}

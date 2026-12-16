@@ -19,6 +19,7 @@ impl Ui {
     }
 
     pub fn normalize(&self, m: &mut AppModel, tracks: &[Track]) {
+        self.restore_service_focus(m);
         let count = self.row_count(m, tracks);
         m.navigation.focus = m.navigation.focus.min(count.saturating_sub(1));
         if m.screen == Screen::Queue {
@@ -769,8 +770,11 @@ impl Ui {
     pub(crate) fn skin_header_picture(&self, key: &str) -> Option<[u16; 4]> {
         let skin = self.skin.as_deref()?;
         match key {
-            crate::play_options::PLAY_ALL | crate::catalog::SEARCH_PLAY_ALL => skin.play_all,
-            crate::play_options::SHUFFLE_ALL => skin.shuffle_all,
+            "abs_play_list"
+            | "nd_play"
+            | crate::play_options::PLAY_ALL
+            | crate::catalog::SEARCH_PLAY_ALL => skin.play_all,
+            "nd_shuffle" | crate::play_options::SHUFFLE_ALL => skin.shuffle_all,
             _ => None,
         }
     }

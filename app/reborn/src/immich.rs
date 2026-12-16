@@ -8,7 +8,7 @@ use reborn_core::video_cast::{
 use reborn_core::Screen;
 use reborn_platform::immich::{self, Client, Credentials, PhotoHost};
 use reborn_platform::subsonic::redact;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -66,7 +66,7 @@ pub(crate) struct Immich {
     charging_active: bool,
     screensaver_pending_album: Option<String>,
     thumbs_fetching: HashSet<u64>,
-    retry_thumb: HashMap<u64, Instant>,
+    pub(crate) retry_thumb: crate::artwork::CoverRetries,
     thumbs: Sender<Job>,
     full_photo_id: Option<String>,
     photo_host: Option<PhotoHost>,
@@ -110,7 +110,7 @@ impl Immich {
             charging_active: false,
             screensaver_pending_album: None,
             thumbs_fetching: HashSet::new(),
-            retry_thumb: HashMap::new(),
+            retry_thumb: Default::default(),
             thumbs,
             full_photo_id: None,
             photo_host: None,
@@ -255,10 +255,7 @@ impl Immich {
         // fetched and the ones on screen are never stuck behind a queue of them.
         if !online
             || self.thumbs_fetching.contains(&thumb)
-            || self
-                .retry_thumb
-                .get(&thumb)
-                .is_some_and(|until| *until > Instant::now())
+            || self.retry_thumb.waiting(thumb)
             || self.thumbs_fetching.len() >= MAX_THUMBS_IN_FLIGHT
         {
             return None;
@@ -299,6 +296,9 @@ impl Runtime {
         match immich::import_if_present(root, &self.root) {
             Ok(Some(creds)) => {
                 self.immich_stop_slideshow();
+                // Disconnect the old account's reply channel before displaying the new library.
+                self.immich = Immich::load(&self.root);
+                self.ui.immich = Default::default();
                 self.immich.client = Client::from_credentials(&creds).ok();
                 self.immich.creds = Some(creds);
                 self.ui.immich.signed_in = self.immich.client.is_some();
@@ -319,9 +319,10 @@ impl Runtime {
             ImmichRequest::Forget => {
                 self.immich_stop_slideshow();
                 immich::delete_credentials(&self.root);
+                self.immich = Immich::load(&self.root);
                 self.immich.creds = None;
                 self.immich.client = None;
-                self.ui.immich.signed_in = false;
+                self.ui.immich = Default::default();
                 self.dirty.mark_both();
             }
             ImmichRequest::Browse(read) => {
@@ -526,8 +527,10 @@ impl Runtime {
                 self.ui.immich.loading_photo = false;
                 return;
             }
-            self.immich.full_photo_id = None;
-            self.ui.video = Default::default();
+            // Keep the last local slide visible until the new texture is ready.
+            if self.immich.full_photo_id.is_none() {
+                self.ui.video = Default::default();
+            }
         }
         let next = (ss.auto_advance && ss.assets.len() > 1)
             .then(|| ss.assets[(ss.index + 1) % ss.assets.len()].id.clone());
@@ -687,12 +690,9 @@ impl Runtime {
                 }
                 Reply::ThumbReady { thumb, ok } => {
                     self.immich.thumbs_fetching.remove(&thumb);
-                    let now = Instant::now();
-                    self.immich.retry_thumb.retain(|_, until| *until > now);
                     if !ok {
-                        self.immich
-                            .retry_thumb
-                            .insert(thumb, now + Duration::from_secs(30));
+                        self.ui.mark_cover_missing(thumb);
+                        self.immich.retry_thumb.defer(thumb);
                     }
                     self.dirty.mark_render();
                     continue;

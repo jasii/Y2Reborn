@@ -193,6 +193,7 @@ const KEPT: usize = 24;
 
 #[derive(Clone, Debug, Default)]
 pub struct NdBrowse {
+    pub(crate) positions: crate::service_focus::Positions,
     artist_index: crate::pages::window::Letters,
     album_index: crate::pages::window::Letters,
     album_seconds: HashMap<String, u32>,

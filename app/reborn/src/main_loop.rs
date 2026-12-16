@@ -1718,6 +1718,18 @@ impl MainLoop {
             while let Ok(s) = service.events.try_recv() {
                 let view = wifi_view(&s);
                 if view != rt.ui.wifi {
+                    if matches!(view.status, WifiStatus::Connected(_))
+                        && view.status != rt.ui.wifi.status
+                    {
+                        rt.navidrome.retries.clear();
+                        rt.audiobookshelf.browser.retries.clear();
+                        rt.video_player.poster_retry.clear();
+                        rt.immich.retry_thumb.clear();
+                        rt.ui.forget_missing_covers();
+                        if let Some(worker) = &mut rt.thumbs {
+                            worker.forget_failures();
+                        }
+                    }
                     rt.ui.wifi = view;
                     rt.ui.wifi_join_changed();
                     rt.dirty.mark_render();
@@ -2303,6 +2315,20 @@ impl MainLoop {
         if self.periodic.elapsed() > PERIODIC_EVERY {
             rt.loud_listening_tick(self.periodic.elapsed());
             self.periodic = Instant::now();
+            if !rt.model.screen_off && rt.ui.online() {
+                let mut refresh = false;
+                for retries in [
+                    &mut rt.navidrome.retries,
+                    &mut rt.audiobookshelf.browser.retries,
+                    &mut rt.video_player.poster_retry,
+                    &mut rt.immich.retry_thumb,
+                ] {
+                    refresh |= retries.expire(self.periodic);
+                }
+                if refresh {
+                    rt.dirty.mark_render();
+                }
+            }
             rt.automatic_sleep_tick();
             let quiet = rt.dark_and_quiet();
             if rt.background.update(

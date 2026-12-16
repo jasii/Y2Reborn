@@ -183,6 +183,7 @@ pub(crate) struct Browser {
     positions: HashMap<String, usize>,
     saved: Option<Sender<offline::Projection>>,
     fetching: HashSet<u64>,
+    pub(crate) retries: crate::artwork::CoverRetries,
     settled: HashSet<u64>,
 }
 
@@ -263,6 +264,7 @@ impl Browser {
             saved,
             positions: HashMap::new(),
             fetching: HashSet::new(),
+            retries: Default::default(),
             settled: HashSet::new(),
         }
     }
@@ -329,7 +331,8 @@ impl Browser {
         if file.exists() {
             return Some(file);
         }
-        if self.settled.contains(&thumb)
+        if self.retries.waiting(thumb)
+            || self.settled.contains(&thumb)
             || self.fetching.len() >= 8
             || self.fetching.contains(&thumb)
         {
@@ -345,7 +348,7 @@ impl Browser {
         if self.send(credentials, call) {
             self.fetching.insert(thumb);
         } else {
-            self.settled.insert(thumb);
+            self.retries.defer(thumb);
         }
         None
     }
@@ -1501,7 +1504,8 @@ impl Runtime {
                     self.abs_change_reply(result.map(|a| matches!(a, Answer::Superseded)));
                 }
                 (Key::Cover(thumb), _) => {
-                    self.audiobookshelf.browser.settled.insert(thumb);
+                    self.audiobookshelf.browser.retries.defer(thumb);
+                    self.ui.mark_cover_missing(thumb);
                 }
                 (Key::List(_), Ok(_)) => self.abs_refresh_groups(),
                 (Key::List(_), Err(error)) => {
@@ -1547,6 +1551,7 @@ impl Runtime {
     pub(crate) fn audiobookshelf_forget_covers(&mut self) {
         self.audiobookshelf.browser.forget();
         self.audiobookshelf.browser.settled.clear();
+        self.audiobookshelf.browser.retries.clear();
         let _ = std::fs::remove_dir_all(self.root.join("cache").join(COVER_DIR));
     }
 }

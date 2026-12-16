@@ -13,7 +13,6 @@ pub(crate) const SKIP_FORWARD_SECS: i32 = 30;
 /// A held Previous/Next repeats; one hold changes the episode once.
 const EPISODE_HOLD_GAP: Duration = Duration::from_millis(1500);
 const VOLUME_STEP: u8 = 3;
-const SCRUB_STEP_SECS: i32 = 10;
 
 /// A Chromecast or AirPlay receiver: the video plays on Now Playing.
 pub(crate) fn is_video_target(target_id: &str) -> bool {
@@ -160,12 +159,12 @@ impl Ui {
                 }
                 VideoCommand::Episode(next)
             }
-            VideoKey::Wheel(detents) => self.video_wheel(m, detents),
+            VideoKey::Wheel(detents) => return Some(self.video_wheel(m, detents)),
         };
         Some(Effect::Video(command))
     }
 
-    fn video_wheel(&mut self, m: &AppModel, detents: i32) -> VideoCommand {
+    fn video_wheel(&mut self, m: &AppModel, detents: i32) -> Effect {
         let control = if detents > 0 {
             Control::WheelForward
         } else {
@@ -182,18 +181,9 @@ impl Ui {
         match wheel_volume(self.cast_video.volume, detents, scrub) {
             Some(level) => {
                 self.cast_video.volume = level;
-                VideoCommand::Transport(TransportCommand::SetVolume(level))
+                Effect::Video(VideoCommand::Transport(TransportCommand::SetVolume(level)))
             }
-            None => {
-                let secs = detents.clamp(-4, 4) * SCRUB_STEP_SECS;
-                let ms = i64::try_from(self.cast_video.position_ms).unwrap_or(0)
-                    + i64::from(secs) * 1000;
-                let ms = u64::try_from(ms.max(0))
-                    .unwrap_or(0)
-                    .min(self.cast_video.duration_ms);
-                self.cast_video.position_ms = ms;
-                VideoCommand::SeekMs(ms)
-            }
+            None => self.preview_wheel(crate::scrub::Output::Cast, detents),
         }
     }
 

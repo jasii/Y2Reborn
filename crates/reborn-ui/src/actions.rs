@@ -443,6 +443,7 @@ impl Ui {
         // fast as a long library list.
         let accelerate = m.navigation.modal.is_none()
             && (Self::is_catalog(m.screen)
+                || crate::immich::timeline(m)
                 || Self::nd_lettered(m)
                 || Self::video_library(m)
                 || matches!(
@@ -468,7 +469,10 @@ impl Ui {
             pages.fast_until = Some(now + stay);
         }
         let forward = direction > 0;
-        if lettered && Self::lettered(m) && self.letter_too_soon(now, forward) {
+        if lettered
+            && (Self::lettered(m) || crate::immich::timeline(m))
+            && self.letter_too_soon(now, forward)
+        {
             // A fast spin's detents come 31 ms apart: one letter each crossed the alphabet in a
             // second. Within LETTER_PACE of the last letter the same way, a detent only keeps the
             // letter up; turning back jumps at once (Y2Linux #64, Y2Reborn #256).
@@ -522,6 +526,9 @@ impl Ui {
         tracks: &[Track],
         forward: bool,
     ) -> Option<usize> {
+        if crate::immich::timeline(m) {
+            return self.immich.date_step(m, forward);
+        }
         if !Self::lettered(m) {
             return None;
         }

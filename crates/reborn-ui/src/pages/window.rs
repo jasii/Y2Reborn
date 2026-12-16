@@ -81,12 +81,14 @@ impl Letters {
         screen: Screen,
         labels: impl Iterator<Item = &'a str>,
     ) {
+        self.extend_initials(start, labels.map(|label| crate::initial(label, screen)));
+    }
+    pub(crate) fn extend_initials(&mut self, start: usize, letters: impl Iterator<Item = char>) {
         if start == 0 {
             self.runs.clear();
             self.count = 0;
         }
-        for label in labels {
-            let letter = crate::initial(label, screen);
+        for letter in letters {
             if self.runs.last().is_none_or(|r| r.1 != letter) {
                 self.runs.push((self.count, letter));
             }

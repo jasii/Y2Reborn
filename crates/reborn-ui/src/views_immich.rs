@@ -40,12 +40,17 @@ fn cover(c: &mut Canvas, ui: &Ui, asset_id: Option<&str>, label: &str, x: f32, y
             return;
         }
         ui.want_logo(key, &address);
+        if components::service_fallback(c, ui, Some(key), (x, y, size, size)) {
+            return;
+        }
+    } else if components::service_fallback(c, ui, None, (x, y, size, size)) {
+        return;
     }
     tinted_tile(c, label, x, y, size);
 }
 
 /// The asset behind an `im_photo:<list>\u{1f}<idx>` row, once its list is loaded.
-fn photo_asset_id<'a>(ui: &'a Ui, row: &Item) -> Option<&'a str> {
+pub(crate) fn photo_asset_id<'a>(ui: &'a Ui, row: &Item) -> Option<&'a str> {
     let (list_key, idx_str) = row.key.strip_prefix("im_photo:")?.split_once('\u{1f}')?;
     let idx = idx_str.parse::<usize>().ok()?;
     match ui.immich.lists.get(list_key) {
@@ -239,6 +244,23 @@ fn grid(
         grid_tile(c, ui, &row, x - 2., y - 2., TILE + 4.);
         c.rrect_outline(x - 3., y - 3., TILE + 6., TILE + 6., 12., 3., accent);
     }
+    if interactive
+        && crate::immich::timeline(m)
+        && ui
+            .fast_scroll_until
+            .is_some_and(|until| until > std::time::Instant::now())
+    {
+        if let Some(label) = ui.immich.date_label(m) {
+            c.rrect(157., 152., 166., 56., 16., 0x0E1014F5);
+            c.text_center(
+                240.,
+                180. + Face::S20.mid_offset(),
+                &label,
+                Face::S20,
+                accent,
+            );
+        }
+    }
     let visible = g.visible_lines(first);
     if g.lines() > visible {
         components::scroll_rail(c, 44., 286., first, g.lines(), visible, accent);
@@ -266,10 +288,31 @@ fn list(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], interactive: bool)
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
-            c.text_mid(72., y + ROW_H / 2., 320., &row.label, face, tint);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + ROW_H / 2., 320.),
+                &row.label,
+                face,
+                tint,
+            );
         } else {
-            c.text_mid(72., y + 18., 320., &row.label, face, tint);
-            c.text_mid(72., y + 36., 320., &row.secondary, Face::R11, color::MUTED);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 18., 320.),
+                &row.label,
+                face,
+                tint,
+            );
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 36., 320.),
+                &row.secondary,
+                Face::R11,
+                color::MUTED,
+            );
         }
         if row.key.starts_with("im_album:") {
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
@@ -439,10 +482,31 @@ pub(crate) fn viewer(c: &mut Canvas, ui: &Ui, m: &AppModel, rows: &[Item], inter
         }
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
-            c.text_mid(x, y + row_h / 2., w - 8., &row.label, face, color::TEXT);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (x, y + row_h / 2., w - 8.),
+                &row.label,
+                face,
+                color::TEXT,
+            );
         } else {
-            c.text_mid(x, y + 13., w - 8., &row.label, face, color::TEXT);
-            c.text_mid(x, y + 29., w - 8., &row.secondary, Face::R13, color::MUTED);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (x, y + 13., w - 8.),
+                &row.label,
+                face,
+                color::TEXT,
+            );
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (x, y + 29., w - 8.),
+                &row.secondary,
+                Face::R13,
+                color::MUTED,
+            );
         }
     }
 }

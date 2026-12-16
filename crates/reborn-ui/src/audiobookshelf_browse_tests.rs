@@ -1029,3 +1029,34 @@ fn collapsed_series_is_one_indexed_row_that_opens_the_series() {
     );
     assert_eq!(title_of(&m), "The Cradle");
 }
+
+#[test]
+fn saved_book_tracks_insertions_and_is_scoped_to_library() {
+    let mut ui = signed_in(vec![library("a", "A", false), library("b", "B", false)]);
+    let read = books_list(AbsSort::Title);
+    let mut m = at(Screen::AudiobookshelfList, &read.key());
+    let books = || AbsData::Books(vec![book("2", "Bravo", 0), book("3", "Charlie", 0)]);
+    deliver(&mut ui, read.clone(), books(), false, 2);
+    m.navigation.focus = 1;
+    ui.normalize(&mut m, &[]);
+    deliver(
+        &mut ui,
+        read.clone(),
+        AbsData::Books(vec![
+            book("1", "Alpha", 0),
+            book("2", "Bravo", 0),
+            book("3", "Charlie", 0),
+        ]),
+        false,
+        3,
+    );
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 2);
+    Ui::home(&mut m);
+    ui.normalize(&mut m, &[]);
+    ui.abs.choose("b");
+    deliver(&mut ui, read.clone(), books(), false, 2);
+    Ui::go(&mut m, Screen::AudiobookshelfList, read.key());
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 0);
+}

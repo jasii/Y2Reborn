@@ -68,10 +68,31 @@ pub fn users(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactiv
         avatar(c, ui, row, 20., y + 7.);
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
-            c.text_mid(72., y + ROW_H / 2., 360., &row.label, face, color::TEXT);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + ROW_H / 2., 360.),
+                &row.label,
+                face,
+                color::TEXT,
+            );
         } else {
-            c.text_mid(72., y + 18., 360., &row.label, face, color::TEXT);
-            c.text_mid(72., y + 36., 360., &row.secondary, Face::R11, color::MUTED);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 18., 360.),
+                &row.label,
+                face,
+                color::TEXT,
+            );
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (72., y + 36., 360.),
+                &row.secondary,
+                Face::R11,
+                color::MUTED,
+            );
         }
     }
     c.mark_moving(Moving::List {
@@ -183,6 +204,10 @@ fn poster(
         return;
     }
     ui.want_logo(key, &address);
+    if components::service_fallback(c, ui, Some(key), (x, y, w, h)) {
+        return;
+    }
+
     c.rrect(x, y, w, h, 4., 0xFFFFFF18);
 }
 
@@ -275,10 +300,31 @@ pub(crate) fn cover_list(
         let face = if selected { Face::S15 } else { Face::R15 };
         let w = LIST_W - text_x;
         if row.secondary.is_empty() {
-            c.text_mid(text_x, y + ROW_H / 2., w, &row.label, face, color::TEXT);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (text_x, y + ROW_H / 2., w),
+                &row.label,
+                face,
+                color::TEXT,
+            );
         } else {
-            c.text_mid(text_x, y + 18., w, &row.label, face, color::TEXT);
-            c.text_mid(text_x, y + 36., w, &row.secondary, Face::R11, color::MUTED);
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (text_x, y + 18., w),
+                &row.label,
+                face,
+                color::TEXT,
+            );
+            crate::skin::service_text(
+                c,
+                selected && !ui.motion_fixed,
+                (text_x, y + 36., w),
+                &row.secondary,
+                Face::R11,
+                color::MUTED,
+            );
         }
     }
     c.mark_moving(Moving::List {
