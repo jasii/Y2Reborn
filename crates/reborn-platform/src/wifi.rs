@@ -127,6 +127,8 @@ pub enum Command {
     Saved(u32),
     Forget(u32),
     Disconnect,
+    /// Observe a platform radio restore without starting a scan or changing a join.
+    Wake,
     Refresh,
     Stop,
 }
@@ -826,14 +828,15 @@ fn status_at(paths: &Paths) -> Status {
     status_with_inventory(paths, None)
 }
 fn status_with_inventory(paths: &Paths, cached: Option<&Status>) -> Status {
+    let power = paths.power();
     let mut s = Status {
-        enabled: paths.power().unwrap_or(false),
+        enabled: power.unwrap_or(false),
         ..Default::default()
     };
     let service = Control::connect_to(&paths.controls.join("global"), &paths.clients)
         .and_then(|c| c.request("PING"))
         .is_ok_and(|s| s == "PONG");
-    s.available = paths.power().is_some() && service;
+    s.available = power.is_some() && service;
     if !s.available {
         s.state = "unavailable".into();
         s.error = Some(
@@ -1084,6 +1087,61 @@ fn association_transition(previous: &mut Option<bool>, state: &str) -> (bool, bo
     (connects, disconnects)
 }
 
+const NORMAL_POLL: Duration = Duration::from_secs(3);
+
+// Suspend restores the display before the radio. Allow for radiod's 12 s
+// headset hold, then fall back to the normal cadence even outside coverage.
+#[derive(Default)]
+struct WakeWatch {
+    start: Option<Instant>,
+    associated_ms: Option<u128>,
+}
+
+impl WakeWatch {
+    fn begin(now: Instant) -> Self {
+        Self {
+            start: Some(now),
+            associated_ms: None,
+        }
+    }
+
+    fn interval(&self, s: &Status, now: Instant) -> Duration {
+        let Some(start) = self.start else {
+            return NORMAL_POLL;
+        };
+        // Avoid sustained fast polling when no access point is in range.
+        if !s.enabled
+            || (now.duration_since(start) >= Duration::from_secs(5)
+                && matches!(
+                    s.state.as_str(),
+                    "SCANNING" | "DISCONNECTED" | "INACTIVE" | "ERROR"
+                ))
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(400)
+        }
+    }
+
+    fn observe(&mut self, s: &Status, now: Instant) -> Option<serde_json::Value> {
+        let elapsed = now.duration_since(self.start?);
+        if s.state == "COMPLETED" {
+            self.associated_ms.get_or_insert(elapsed.as_millis());
+        }
+        let online = !s.ssid.is_empty()
+            && (s.readiness == "Online"
+                || (s.readiness.is_empty() && s.state == "COMPLETED" && !s.ip.is_empty()));
+        if !online && elapsed < Duration::from_secs(20) {
+            return None;
+        }
+        self.start = None;
+        Some(
+            json!({"associated_ms": self.associated_ms, "elapsed_ms":elapsed.as_millis(),
+            "online":online,"state":s.state,"readiness":s.readiness}),
+        )
+    }
+}
+
 fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Paths) {
     let mut current = Status::default();
     let mut scan: Option<Scan> = None;
@@ -1098,12 +1156,14 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
         operation_error = Some("Could not prepare Wi-Fi settings".into());
         false
     });
+    let mut watch = WakeWatch::default();
     let mut attempts = 0u64;
     loop {
+        let interval = watch.interval(&current, Instant::now());
         let wait = if scan.is_some() || join.is_some() || publish {
             Duration::from_millis(200)
         } else {
-            Duration::from_secs(3)
+            interval
         };
         let command = match rx.recv_timeout(wait) {
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1111,7 +1171,15 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             Err(RecvTimeoutError::Timeout) => Command::Refresh,
         };
         let id = log.correlation();
-        let explicit = !matches!(command, Command::Refresh);
+        let waking = matches!(command, Command::Wake);
+        let explicit = !matches!(command, Command::Refresh | Command::Wake);
+        if matches!(command, Command::Power(true))
+            || (waking && fs::read_to_string(&paths.preference).is_ok_and(|v| v.trim() == "1"))
+        {
+            watch = WakeWatch::begin(Instant::now());
+        } else if explicit && !matches!(command, Command::Scan) {
+            watch = WakeWatch::default();
+        }
         let scanning = matches!(command, Command::Scan);
         let duplicate_scan = scanning && scan.is_some();
         if explicit && !duplicate_scan {
@@ -1133,7 +1201,7 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             }
         }
         let result = match command {
-            Command::Stop | Command::Refresh => Ok(()),
+            Command::Stop | Command::Refresh | Command::Wake => Ok(()),
             Command::Power(on) => {
                 if !on || scan.is_none() {
                     scan = None;
@@ -1232,7 +1300,7 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             }
             operation_error = Some(e);
         }
-        if explicit || refresh.elapsed() >= Duration::from_secs(3) {
+        if waking || explicit || refresh.elapsed() >= interval {
             let inventory_due = explicit || inventory_refresh.elapsed() >= Duration::from_secs(30);
             let mut s =
                 status_with_inventory(&paths, if inventory_due { None } else { Some(&current) });
@@ -1243,6 +1311,16 @@ fn run(log: Observer, rx: Receiver<Command>, et: SyncSender<Status>, paths: Path
             s.join = current.join.clone();
             current = s;
             refresh = Instant::now();
+            if let Some(timing) = watch.observe(&current, refresh) {
+                log.emit(
+                    Level::Info,
+                    "wifi",
+                    "restore_observed",
+                    "Wi-Fi restore observation ended",
+                    Some(id),
+                    timing,
+                );
+            }
             publish = true;
         }
         if let Some(job) = scan.as_mut() {
@@ -2126,6 +2204,79 @@ mod tests {
             .iter()
             .any(|s| s == "LIST_NETWORKS"));
     }
+    #[test]
+    fn wake_checks_wait_for_address_and_platform_readiness() {
+        let start = Instant::now();
+        let mut watch = WakeWatch::begin(start);
+        let mut s = Status {
+            state: "COMPLETED".into(),
+            ssid: "Home".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(watch.observe(&s, start).is_none());
+        assert_eq!(watch.interval(&s, start), Duration::from_millis(400));
+        s.ip = "192.0.2.2".into();
+        s.readiness = "AcquiringIP".into();
+        assert!(watch.observe(&s, start + Duration::from_secs(1)).is_none());
+        s.readiness = "Online".into();
+        let result = watch.observe(&s, start + Duration::from_secs(2)).unwrap();
+        assert_eq!(result["online"], true);
+        assert_eq!(result["associated_ms"], 0);
+        assert_eq!(result["elapsed_ms"], 2000);
+        assert_eq!(watch.interval(&s, start), NORMAL_POLL);
+        assert!(watch.observe(&s, start + Duration::from_secs(3)).is_none());
+        s.readiness.clear();
+        assert!(WakeWatch::begin(start).observe(&s, start).is_some());
+    }
+
+    #[test]
+    fn wake_checks_allow_headset_hold_and_expire_outside_coverage() {
+        let start = Instant::now();
+        let mut watch = WakeWatch::begin(start);
+        let s = Status::default();
+        assert_eq!(watch.interval(&s, start), Duration::from_secs(1));
+        let searching = Status {
+            enabled: true,
+            state: "SCANNING".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            watch.interval(&searching, start + Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
+        assert!(watch.observe(&s, start + Duration::from_secs(12)).is_none());
+        let result = watch.observe(&s, start + Duration::from_secs(20)).unwrap();
+        assert_eq!(result["online"], false);
+        assert_eq!(watch.interval(&s, start), NORMAL_POLL);
+    }
+
+    #[test]
+    fn wake_observes_radio_restore_without_scanning_or_writing_settings() {
+        let fake = Supplicant::new(HEADER.into());
+        fs::write(&fake.paths.preference, "1\n").unwrap();
+        let log = Observer::new(&fake.root.join("logs")).unwrap();
+        let (tx, rx) = sync_channel(8);
+        let (et, er) = sync_channel(2);
+        let paths = fake.paths.clone();
+        let worker = thread::spawn(move || run(log, rx, et, paths));
+        wait_for(&er, |s| s.state == "OFF");
+        tx.send(Command::Wake).unwrap();
+        assert_eq!(
+            er.recv_timeout(Duration::from_secs(2)).unwrap().state,
+            "OFF"
+        );
+        fake.paths.radio(true, false).unwrap();
+        assert_eq!(
+            er.recv_timeout(Duration::from_secs(2)).unwrap().state,
+            "DISCONNECTED"
+        );
+        tx.send(Command::Stop).unwrap();
+        worker.join().unwrap();
+        assert_eq!(fake.scans.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read_to_string(&fake.paths.preference).unwrap(), "1\n");
+    }
+
     #[test]
     fn disabled_radio_is_off_and_healthy_without_an_interface() {
         let fake = Supplicant::new(HEADER.into());

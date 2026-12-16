@@ -54,9 +54,8 @@ impl Runtime {
             || self.navidrome_syncing()
             || self.any_casting_active()
             || self.web_setup.is_running()
-            || self.ui.wifi_ssh.enabled
-            || reborn_platform::wifi_ssh::ssh_connected();
-        if streaming && self.wifi_idle_off {
+            || self.ui.wifi_ssh.enabled;
+        if self.wifi_idle_off && (streaming || reborn_platform::wifi_ssh::ssh_connected()) {
             return self.wifi_idle_restore();
         }
         if self.headless || self.wifi_idle_off || self.wifi_idle_failed {
@@ -74,7 +73,8 @@ impl Runtime {
             streaming || headphones,
             on_battery,
             busy,
-        ) {
+        ) || reborn_platform::wifi_ssh::ssh_connected()
+        {
             return;
         }
         match wifi::radio(false, false) {
@@ -217,7 +217,6 @@ impl Runtime {
             || self.any_casting_active()
             || self.web_setup.is_running()
             || self.ui.wifi_ssh.enabled
-            || reborn_platform::wifi_ssh::ssh_connected()
             || self.query.is_some();
         // Headphones connected: a pause stays awake a while, so their own
         // play button can continue (asleep, the radio is off). The hold
@@ -237,7 +236,7 @@ impl Runtime {
             self.paused_at,
             Instant::now(),
         );
-        if playing || busy || !self.model.screen_off {
+        if playing || busy || !self.model.screen_off || reborn_platform::wifi_ssh::ssh_connected() {
             self.sleep_attempt = Some(Instant::now());
             return self.publish_awake(if !self.model.screen_off {
                 AwakeReason::ScreenOn
@@ -324,6 +323,14 @@ impl Runtime {
                 None,
                 json!({"error":error}),
             );
+        } else {
+            self.watch_wifi_restore();
+        }
+    }
+
+    pub(crate) fn watch_wifi_restore(&self) {
+        if let Some(service) = &self.wifi {
+            let _ = service.commands.try_send(wifi::Command::Wake);
         }
     }
 
