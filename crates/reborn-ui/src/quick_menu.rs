@@ -72,8 +72,10 @@ impl Ui {
             let level = format!("{}%", m.settings.brightness);
             rows.push(Item::new("Brightness", "quick:brightness").with_secondary(level));
         }
-        // Where the music plays: This Player, or the receiver the Cast page chose.
-        rows.push(Item::new("Cast", "quick:cast").with_secondary(m.cast_target.name()));
+        let output = self
+            .cast_receiver(m)
+            .map_or("This Player", |device| device.name.as_str());
+        rows.push(Item::new("Cast", "quick:cast").with_secondary(output));
         let timer = match (m.sleep_timer, sleep_minutes_left(m)) {
             (None, _) => "Off".to_owned(),
             (Some(_), Some(left)) => format!("{} left", minutes_label(left)),
@@ -127,7 +129,11 @@ impl Ui {
             Some("quick:bluetooth") => Screen::Bluetooth,
             Some("quick:brightness") => Screen::SettingsDisplay,
             Some("quick:buttons") => Screen::Customize,
-            Some("quick:cast") => Screen::Cast,
+            Some("quick:cast") => {
+                self.adjusting_brightness = false;
+                self.open_cast(m);
+                return true;
+            }
             _ => return true,
         };
         self.adjusting_brightness = false;
@@ -155,8 +161,7 @@ impl Ui {
                 self.run_command(m, &[], reborn_core::buttons::Command::RebornDefault)
             }
             "quick:cast" => {
-                Self::close_modal(m);
-                Self::go(m, Screen::Cast, "");
+                self.open_cast(m);
                 Effect::None
             }
             "quick:sleep" => {

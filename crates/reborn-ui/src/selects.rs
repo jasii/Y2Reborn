@@ -424,6 +424,14 @@ impl Ui {
             }
             k if k.starts_with("cast_set:") => {
                 let id = &k["cast_set:".len()..];
+                // Selecting the checked video receiver must not reroute audio and stop the film.
+                if self
+                    .video_output
+                    .as_ref()
+                    .is_some_and(|device| device.id == id)
+                {
+                    return Some(Effect::None);
+                }
                 let entry = self.cast.devices.iter().find(|e| e.device.id == id)?;
                 if !entry.found {
                     return Some(match self.cast.phase {

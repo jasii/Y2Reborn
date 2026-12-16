@@ -1028,6 +1028,10 @@ impl Ui {
             return Effect::WifiSshPasswordToggle;
         }
         if let Some(screen) = route(key) {
+            if screen == Screen::Cast {
+                self.open_cast(m);
+                return Effect::None;
+            }
             Self::go(m, screen, "");
             if screen == Screen::Balance {
                 // 21 rows: open on the current balance, not Left +10 dB.

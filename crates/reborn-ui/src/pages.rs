@@ -1247,11 +1247,9 @@ fn playback_summary(m: &AppModel) -> String {
     }
 }
 
-/// Quick Menu > Cast: This Player and the receivers found on the network, the one the music
-/// goes to checked. The last-used receiver stands first (greyed while no scan has seen it);
-/// what the scan is doing is the last row.
+/// Keep the chosen output checked even while discovery is refreshing.
 fn cast(ui: &Ui, m: &AppModel) -> Page {
-    let chosen = m.cast_target.device().or(ui.video_output.as_ref());
+    let chosen = ui.cast_receiver(m);
     let mut rows = Vec::new();
     let active_cast: Option<(&str, &str)> = if ui.cast_video.active {
         let app = match ui.cast_video.service {
@@ -1297,6 +1295,16 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
             if searching { "Searching…" } else { "" },
         )
     });
+    if let Some(device) = chosen.filter(|d| !ui.cast.devices.iter().any(|e| e.device.id == d.id)) {
+        rows.push(
+            row(
+                &device.name,
+                &format!("cast_set:{}", device.id),
+                device.kind.label(),
+            )
+            .with_kind(RowKind::Check(true)),
+        );
+    }
     rows.extend(ui.cast.devices.iter().map(|entry| {
         let device = &entry.device;
         let current = chosen.is_some_and(|d| d.id == device.id);
@@ -1333,6 +1341,23 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
 }
 
 impl Ui {
+    pub(crate) fn cast_receiver<'a>(
+        &'a self,
+        m: &'a AppModel,
+    ) -> Option<&'a reborn_core::CastDevice> {
+        m.cast_target.device().or(self.video_output.as_ref())
+    }
+
+    pub(crate) fn open_cast(&self, m: &mut AppModel) {
+        Self::go(m, Screen::Cast, "");
+        // Stop Casting and the scan controls can change the position of the checked row.
+        m.navigation.focus = cast(self, m)
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, RowKind::Check(true)))
+            .unwrap_or(0);
+    }
+
     /// Discovery can insert rows above the wheel selection between a turn and Select.
     pub fn update_cast(&mut self, m: &mut AppModel, view: CastView) {
         if m.screen != Screen::Cast {
