@@ -1519,8 +1519,7 @@ pub struct Settings {
     /// Plex media lists show each item's poster beside its row (Plex > Customize).
     #[serde(default)]
     pub plex_cover_view: bool,
-    /// How Plex media lists are drawn (Plex > Customize > View); unset: from
-    /// `plex_cover_view`, which older settings files carry.
+    /// Plex > Customize > View. Older files lack an explicit choice and use Cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plex_view: Option<VideoView>,
     /// Rows the listener took off the Jellyfin main screen (`RecentList` keys).
@@ -2008,8 +2007,7 @@ impl Settings {
 
     /// How Plex media lists are drawn.
     pub fn plex_view(&self) -> VideoView {
-        self.plex_view
-            .unwrap_or(VideoView::from_cover(self.plex_cover_view))
+        self.plex_view.unwrap_or(VideoView::Cover)
     }
 
     /// Choose how Plex media lists are drawn; `plex_cover_view` follows for older builds.
@@ -3539,6 +3537,12 @@ mod tests {
 
     #[test]
     fn video_view_migrates_from_cover_view_and_persists() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.plex_view(), VideoView::Cover);
+        settings.set_plex_view(VideoView::List);
+        let saved = serde_json::to_value(settings).expect("value");
+        let restored: Settings = serde_json::from_value(saved).expect("settings");
+        assert_eq!(restored.plex_view(), VideoView::List);
         let mut old = serde_json::to_value(Settings::default()).expect("value");
         if let Some(map) = old.as_object_mut() {
             assert!(!map.contains_key("plex_view"), "unset view is not written");
