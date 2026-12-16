@@ -1495,7 +1495,7 @@ fn the_quick_menu_switches_radios_sets_brightness_and_turns_off() {
             "quick:power_off"
         ]
     );
-    assert_eq!(m.navigation.modal_focus, 2, "it opens on Brightness");
+    assert_eq!(m.navigation.modal_focus, 3, "it opens on Cast");
     assert_eq!(row("quick:cast").secondary, "This Player");
     assert_eq!(row("quick:brightness").secondary, "60%");
     assert_eq!(row("quick:wifi").secondary, "Home");
@@ -1579,7 +1579,6 @@ fn the_quick_menu_cast_row_shows_the_target_and_opens_the_cast_page() {
     assert_eq!(row(&ui, &m).secondary, "Den");
     assert!(drawn_text(&ui.draw(&m, &m.library.tracks, false)).contains("Den"));
     // Select leaves the menu for the page; Back returns to the screen it was opened on.
-    m.navigation.modal_focus = 3;
     assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
     assert_eq!(m.navigation.modal, None);
     assert_eq!(m.screen, Screen::Cast);
@@ -1587,7 +1586,6 @@ fn the_quick_menu_cast_row_shows_the_target_and_opens_the_cast_page() {
     assert_eq!(m.screen, Screen::Albums);
     // Holding Select on the row opens the page as well.
     ui.model_action(&mut m, Action::PowerHold);
-    m.navigation.modal_focus = 3;
     ui.model_action(&mut m, Action::ContextMenu);
     assert_eq!(m.screen, Screen::Cast);
     assert_eq!(cast_page_rows(&ui, &m)[m.navigation.focus].label, "Den");
