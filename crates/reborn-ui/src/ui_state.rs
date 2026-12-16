@@ -368,6 +368,15 @@ impl Ui {
         )
     }
 
+    pub fn nd_online(&self) -> bool {
+        self.online() && !self.navidrome.downloaded_only && self.navidrome.unavailable.is_none()
+    }
+    pub fn abs_online(&self) -> bool {
+        self.online()
+            && !self.audiobookshelf.downloaded_only
+            && self.audiobookshelf.unavailable.is_none()
+    }
+
     /// Album covers get rounded corners: Reborn's own look and most skins; a skin with
     /// `"cover_shape": "square"` keeps them square (Y2Reborn #100). The covers arrive square
     /// from the artwork worker and are shaped when they are uploaded.

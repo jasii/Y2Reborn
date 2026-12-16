@@ -126,6 +126,7 @@ impl Rig {
     }
     fn engine(&self) -> Engine {
         let online = Arc::clone(&self.online);
+        let epoch = *super::generation();
         Engine::new(
             Box::new(self.fake.clone()),
             &self.music(),
@@ -133,6 +134,7 @@ impl Rig {
             Box::new(move || online.load(Ordering::Relaxed)),
             Arc::clone(&self.cancel),
             self.outbox.clone(),
+            epoch,
         )
         .with_free(Box::new(|_| Some(10_000_000_000)))
     }
@@ -209,6 +211,7 @@ fn the_manifest_survives_a_round_trip() {
         Copied {
             path: "A/B/01 C.flac".into(),
             size: 5,
+            metadata: None,
         },
     );
     manifest.groups.insert(
@@ -219,6 +222,7 @@ fn the_manifest_survives_a_round_trip() {
             artist: "A".into(),
             songs: vec!["s1".into()],
             complete: true,
+            synced_at: 42,
             playlist_file: None,
         },
     );
@@ -640,4 +644,60 @@ fn a_synced_song_plays_from_its_file_and_counts_as_cached() {
     }
     engine.remove("album:al1");
     assert!(!setup.is_cached(&id), "gone with its album");
+}
+
+#[test]
+fn replaced_worker_cannot_publish_a_late_song() {
+    let rig = Rig::new("retired");
+    let target = playlist("p", "Playlist");
+    rig.fake
+        .clone()
+        .with(&target, "", vec![song("s", "Artist", "Album", 1, "Song")]);
+    let mut old = rig.engine();
+    super::claim_index();
+    old.enqueue(vec![target]);
+    run_all(&mut old);
+    assert!(old.manifest().songs.contains_key("s"));
+    assert!(local_path("s").is_none());
+}
+#[test]
+fn reboot_offline_recovers_playlist_metadata_and_skips_missing_files() {
+    let rig = Rig::new("offline-restart");
+    let target = playlist("mix", "Mix");
+    rig.fake.clone().with(
+        &target,
+        "",
+        vec![
+            song("s2", "Artist", "Album", 2, "Second"),
+            song("s1", "Artist", "Album", 1, "First"),
+        ],
+    );
+    let mut engine = rig.engine();
+    engine.enqueue(vec![target]);
+    run_all(&mut engine);
+    let path = engine.dir().join(&engine.manifest().songs["s1"].path);
+    engine.favorite("s2", true);
+    drop(engine);
+    rig.events.try_iter().for_each(drop);
+    rig.online.store(false, Ordering::Relaxed);
+    let _engine = rig.engine();
+    let Event::Index(list) = rig.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(list[0].tracks[0].1.title, "Second");
+    assert_eq!(list[0].tracks[1].1.title, "First");
+    assert!(list[0].complete && list[0].synced_at > 0);
+    assert!(list[0].tracks[0].1.links.starred);
+    fs::write(&path, []).unwrap();
+    let mut again = rig.engine();
+    let Event::Index(list) = rig.events.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(list[0].tracks.len(), 1);
+    assert_eq!(list[0].tracks[0].1.id, "s2");
+    assert!(!list[0].complete);
+    rig.online.store(true, Ordering::Relaxed);
+    again.enqueue(vec![playlist("mix", "Mix")]);
+    run_all(&mut again);
+    assert!(path.metadata().unwrap().len() > 0);
 }

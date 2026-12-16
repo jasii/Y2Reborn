@@ -62,10 +62,16 @@ impl Ui {
 
     /// Resume an offline page on connection or when returning from Wi-Fi settings.
     pub fn abs_resume_online(&mut self, m: &AppModel) -> Option<(String, AbsRead)> {
-        if !self.online() {
+        let read = self.abs_read(m)?;
+        if self.abs.entry(&read.key()).is_none() {
+            let library = self.abs.library()?.id.clone();
+            self.abs.asking(&read);
+            return Some((library, read));
+        }
+        if !self.abs_online() {
             return None;
         }
-        self.abs.resume(self.abs_read(m)?)
+        self.abs.resume(read)
     }
 
     /// Ask for a read and note that the page waits for it.
@@ -90,7 +96,9 @@ impl Ui {
         let Some((book, _)) = m.book_part() else {
             return Effect::None;
         };
-        let Some(item) = audiobookshelf_play::item_of_key(&book.key) else {
+        let Some(item) =
+            audiobookshelf_play::item_of_key(&book.key).or(self.abs.playing_download.as_deref())
+        else {
             return Effect::None;
         };
         let (id, episode) = reborn_core::audiobookshelf_episode::split_item(item);
@@ -197,7 +205,12 @@ impl Ui {
 
     /// Play a book from the server: the player takes it from here (`Effect::PlayBook` with the
     /// book's key). `row`: the book of a menu's row; else the book page on screen.
-    fn abs_play(&mut self, m: &mut AppModel, row: Option<&str>, start: BookStart) -> Effect {
+    pub(crate) fn abs_play(
+        &mut self,
+        m: &mut AppModel,
+        row: Option<&str>,
+        start: BookStart,
+    ) -> Effect {
         let id = row
             .and_then(book_id_of_key)
             .or_else(|| book_id(&m.navigation.filter));
@@ -206,11 +219,34 @@ impl Ui {
         };
         // A book on the player plays without the network.
         let on_player = self.abs.downloads.state(&item) == DownloadState::Done;
-        if !on_player && !self.online() {
+        if !on_player && !self.abs_online() {
             self.flash(OFFLINE);
             return Effect::None;
         }
+        // Retain the playlist or collection through a book's detail and chapter pages.
+        let list_filter = if m.screen == Screen::AudiobookshelfList {
+            Some(&m.navigation.filter)
+        } else {
+            m.navigation
+                .history
+                .iter()
+                .rev()
+                .find(|f| {
+                    !matches!(
+                        f.screen,
+                        Screen::AudiobookshelfBook | Screen::AudiobookshelfChapters
+                    )
+                })
+                .filter(|f| f.screen == Screen::AudiobookshelfList)
+                .map(|f| &f.filter)
+        };
+        let list = list_filter
+            .and_then(|filter| AbsRead::from_filter(filter))
+            .and_then(|r| crate::audiobookshelf_lists::list_of(&r));
         Self::go(m, Screen::NowPlaying, "");
+        if let Some(list) = list {
+            return Effect::Audiobookshelf(Request::PlayFrom { list, item, start });
+        }
         Effect::PlayBook(audiobookshelf_play::book_key(&item), start)
     }
 

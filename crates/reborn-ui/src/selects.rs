@@ -499,6 +499,12 @@ impl Ui {
             "navidrome_sync_format" => {
                 Effect::Navidrome(reborn_core::NavidromeRequest::NextSyncFormat)
             }
+            "navidrome_auto_refresh" => {
+                Effect::Navidrome(reborn_core::NavidromeRequest::ToggleAutoRefresh)
+            }
+            "navidrome_downloaded_only" => {
+                Effect::Navidrome(reborn_core::NavidromeRequest::ToggleDownloadedOnly)
+            }
             "navidrome_send_plays" => {
                 Effect::Navidrome(reborn_core::NavidromeRequest::ToggleSendPlays)
             }
@@ -545,6 +551,9 @@ impl Ui {
             }
             "audiobookshelf_collapse_series" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleCollapseSeries)
+            }
+            "audiobookshelf_downloaded_only" => {
+                Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleDownloadedOnly)
             }
             "audiobookshelf_smart_continue" => {
                 Effect::Audiobookshelf(reborn_core::AudiobookshelfRequest::ToggleSmartContinue)

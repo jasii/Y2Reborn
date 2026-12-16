@@ -37,6 +37,8 @@ fn type_and_accept(ui: &mut Ui, m: &mut AppModel, text: &str) -> Effect {
 fn signed_in() -> Ui {
     Ui {
         audiobookshelf: AudiobookshelfView {
+            downloaded_only: false,
+            unavailable: None,
             signed_in: true,
             server: "https://abs.example.com".into(),
             alt_server: String::new(),
@@ -141,6 +143,7 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
             "audiobookshelf_clear_cache",
             "audiobookshelf_location",
             "audiobookshelf_keep_next",
+            "audiobookshelf_downloaded_only",
             "audiobookshelf_smart_continue",
             "audiobookshelf_auto_podcasts",
             "audiobookshelf_collapse_series",
@@ -151,9 +154,14 @@ fn a_signed_in_account_has_its_rows_and_each_does_its_thing() {
     assert_eq!(rows[3].secondary, "OK, Audiobookshelf 2.26.0");
     assert_eq!(rows[4].secondary, "1 of 2");
     assert_eq!(rows[1].secondary, "None");
-    assert_eq!(rows[14].kind, RowKind::Toggle(true));
+    assert_eq!(rows[14].kind, RowKind::Toggle(false));
+    assert_eq!(rows[16].kind, RowKind::Toggle(true));
     assert_eq!(rows[15].kind, RowKind::Toggle(true));
     for (key, request) in [
+        (
+            "audiobookshelf_downloaded_only",
+            Request::ToggleDownloadedOnly,
+        ),
         ("audiobookshelf_test", Request::TestConnection),
         ("audiobookshelf_cache_size", Request::NextCacheSize),
         ("audiobookshelf_clear_cache", Request::ClearCache),

@@ -194,6 +194,19 @@ undoes it. Song rows on an album or playlist page sync the whole page. The root 
 synced, with Remove in its menu), a progress line such as "Syncing 3 of 12 · Night Drive", and "Cancel Sync".
 Synced albums and playlists carry a check mark and "On this player" in browse lists.
 
+Open **Navidrome → On This Player** to play saved copies even on Wi-Fi. You can hide the
+Music app and still use this library. Turn on **Downloaded Only** in Navidrome settings to
+limit browsing and search to saved music. The player also switches to saved music if it
+loses Wi-Fi or detects that the server is unreachable. A streamed song can still stop
+if the connection drops before the file is available locally.
+
+With Downloaded Only off and the server available, hold Select on a saved item and choose
+**Update Download** or **Repair Download**. **Sync All Downloads** checks all saved albums
+and playlists. **Update Downloads Daily** is optional and off by default. The player checks
+for downloads at least a day old while it is awake, online and free to sync. A missing or
+truncated file makes the group incomplete. A repair fetches the missing music and reuses
+valid copies.
+
 - Code: `reborn_platform::navidrome_sync` (`engine.rs` the job engine, `manifest.rs` names, manifest and index),
   a worker thread driven from `app/reborn/src/navidrome.rs`.
 - Layout: `<Internal Storage>/Navidrome/<Artist>/<Album>/<NN Title>.<ext>` (disc 2+ is `2-03 Title`) and

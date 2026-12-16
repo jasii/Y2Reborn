@@ -810,6 +810,10 @@ fn navidrome(ui: &Ui, filter: &str) -> Page {
             "navidrome_sync_format",
             n.sync_format.clone(),
         ),
+        row("Downloaded Only", "navidrome_downloaded_only", "")
+            .with_kind(RowKind::Toggle(n.downloaded_only)),
+        row("Update Downloads Daily", "navidrome_auto_refresh", "")
+            .with_kind(RowKind::Toggle(n.auto_refresh)),
         row("Send plays to Navidrome", "navidrome_send_plays", "")
             .with_kind(RowKind::Toggle(n.send_plays)),
         row("Cache Size", "navidrome_cache_size", n.cache_size.clone()),
@@ -893,6 +897,8 @@ fn audiobookshelf(ui: &Ui, m: &AppModel) -> Page {
             "audiobookshelf_keep_next",
             a.keep_next.to_string(),
         ),
+        row("Downloaded Only", "audiobookshelf_downloaded_only", "")
+            .with_kind(RowKind::Toggle(a.downloaded_only)),
         row("Continue to Next Book", "audiobookshelf_smart_continue", "")
             .with_kind(RowKind::Toggle(a.smart_continue)),
         row("Auto-download Podcasts", "audiobookshelf_auto_podcasts", "")

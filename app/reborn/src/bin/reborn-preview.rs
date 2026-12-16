@@ -29,12 +29,15 @@ const SUBWAVE_COVER: &str = "https://radio.example.com/api/cover/song-1";
 
 fn signed_in_navidrome() -> reborn_ui::NavidromeView {
     reborn_ui::NavidromeView {
+        downloaded_only: false,
+        unavailable: None,
         signed_in: true,
         server: "https://music.example.com".into(),
         user: "luca".into(),
         quality: "Original".into(),
         sync_format: "Opus 192".into(),
         send_plays: true,
+        auto_refresh: false,
         cache_size: "1 GB".into(),
         status: None,
         busy: false,
@@ -2280,6 +2283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             artist: artist.into(),
             songs,
             complete,
+            synced_at: 0,
         }
     }
     fn nd_with_synced(ui: &mut Ui, m: &mut AppModel) {

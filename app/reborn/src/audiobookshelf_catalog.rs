@@ -31,7 +31,14 @@ fn scope(client: &Client, library: &str, read: &AbsRead) -> String {
     use std::hash::{Hash, Hasher};
     let mut key = std::collections::hash_map::DefaultHasher::new();
     (c.url, c.user_id, c.user, library, read.key()).hash(&mut key);
-    format!("{:016x}", key.finish())
+    let prefix = if matches!(read, AbsRead::Collections | AbsRead::Playlists) {
+        "groups-"
+    } else if listening::is(read) {
+        "listening-"
+    } else {
+        ""
+    };
+    format!("{prefix}{:016x}", key.finish())
 }
 
 fn now() -> u64 {
@@ -61,6 +68,7 @@ fn store(db: &mut Connection, key: &str, page: &AbsDelivered) -> rusqlite::Resul
     let bytes = match &page.data {
         AbsData::Books(rows) => serde_json::to_vec(rows),
         AbsData::Authors(rows) => serde_json::to_vec(rows),
+        AbsData::Groups(rows) => serde_json::to_vec(rows),
         AbsData::Series(rows) => serde_json::to_vec(rows),
         _ => return Err(rusqlite::Error::InvalidQuery),
     }
@@ -114,10 +122,13 @@ fn batch(db: &Connection, key: &str, read: &AbsRead) -> Option<(AbsDelivered, bo
         .optional()
         .ok()??;
     let data = match read {
-        AbsRead::Books { .. } | AbsRead::Series(_) => {
+        AbsRead::Books { .. } | AbsRead::Series(_) | AbsRead::Shelf(_) => {
             AbsData::Books(serde_json::from_slice(&body).ok()?)
         }
         AbsRead::SeriesList => AbsData::Series(serde_json::from_slice(&body).ok()?),
+        AbsRead::Playlists | AbsRead::Collections => {
+            AbsData::Groups(serde_json::from_slice(&body).ok()?)
+        }
         AbsRead::Authors => AbsData::Authors(serde_json::from_slice(&body).ok()?),
         _ => return None,
     };
@@ -214,8 +225,43 @@ impl Catalog {
 
     pub(super) fn clear(&mut self) {
         self.scan = None;
-        self.db = None;
-        let _ = std::fs::remove_file(&self.path);
+        // Membership is part of the downloaded library, even after clearing browse data.
+        if self.db.is_none() && self.path.exists() {
+            self.db = open(&self.path);
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "DELETE FROM lists WHERE scope NOT LIKE 'groups-%'
+                 AND scope NOT LIKE 'listening-%'",
+                [],
+            );
+        }
+    }
+
+    // Unlike the catalog, listening positions refresh on every online visit.
+    pub(super) fn snapshot(
+        &mut self,
+        client: &Client,
+        library: &str,
+        read: &AbsRead,
+    ) -> Option<AbsDelivered> {
+        if self.db.is_none() {
+            self.db = open(&self.path);
+        }
+        let db = self.db.as_ref()?;
+        let key = scope(client, library, read);
+        lookup(db, &key, read)
+            .or_else(|| lookup(db, key.strip_prefix("listening-")?, read))
+            .map(|(page, _)| page)
+    }
+
+    pub(super) fn save_snapshot(&mut self, client: &Client, library: &str, page: &AbsDelivered) {
+        if self.db.is_none() {
+            self.db = open(&self.path);
+        }
+        if let Some(db) = &mut self.db {
+            let _ = store(db, &scope(client, library, &page.read), page);
+        }
     }
 
     pub(super) fn syncing(&self) -> bool {
@@ -283,10 +329,11 @@ impl Catalog {
     }
 
     /// One batch between foreground requests. A failure leaves the old copy intact.
-    pub(super) fn step(&mut self) {
+    pub(super) fn step(&mut self) -> Result<(), Error> {
         if let Some(scan) = self.scan.take() {
-            let _ = self.advance(scan);
+            self.advance(scan)?;
         }
+        Ok(())
     }
 }
 
@@ -386,6 +433,28 @@ mod tests {
     }
 
     #[test]
+    fn listening_snapshots_are_library_specific_and_empty_refresh_replaces_old_rows() {
+        let client = Client::new("https://abs.example", None).unwrap();
+        let read = AbsRead::Shelf(reborn_ui::audiobookshelf_browse::CONTINUE_LISTENING.into());
+        let mut cache = Catalog::new(PathBuf::from(":memory:"), channel().0);
+        assert!(cache.snapshot(&client, "one", &read).is_none());
+        let first = whole_page(
+            &read,
+            AbsData::Books(vec![AbsBook {
+                id: "b1".into(),
+                ..AbsBook::default()
+            }]),
+        );
+        cache.save_snapshot(&client, "one", &first);
+        cache.clear();
+        assert!(cache.snapshot(&client, "two", &read).is_none());
+        assert_eq!(cache.snapshot(&client, "one", &read), Some(first));
+        let empty = whole_page(&read, AbsData::Books(Vec::new()));
+        cache.save_snapshot(&client, "one", &empty);
+        assert_eq!(cache.snapshot(&client, "one", &read), Some(empty));
+    }
+
+    #[test]
     fn offline_books_open_with_all_cached_batches_and_no_network() {
         let client = Client::new("https://abs.example", None).unwrap();
         let first = page("one", 0, true);
@@ -456,8 +525,19 @@ mod tests {
             Ok(Answer::Offline)
         ));
         assert!(!cache.syncing());
+        let groups = whole_page(&AbsRead::Playlists, AbsData::Groups(vec![]));
+        cache.save_snapshot(&client, "a", &groups);
         cache.clear();
-        assert!(!path.exists());
+        drop(cache);
+        let mut cache = Catalog::new(path.clone(), channel().0);
+        assert_eq!(
+            cache.snapshot(&client, "a", &AbsRead::Playlists),
+            Some(groups)
+        );
+        assert!(cache.snapshot(&client, "b", &AbsRead::Playlists).is_none());
+        assert!(cache.snapshot(&client, "a", &AbsRead::Authors).is_none());
+        drop(cache);
+        let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir(dir);
     }
 }

@@ -23,6 +23,32 @@ pub use manifest::{
 };
 
 use crate::navidrome::SyncFormat;
+use reborn_core::NavidromeSong as NdSong;
+
+/// Metadata shared by streaming and offline queues.
+pub fn song(s: &Song) -> NdSong {
+    NdSong {
+        links: reborn_core::NavidromeLinks {
+            starred: s.starred.is_some(),
+            album: s.album_id.clone(),
+            artist: s.artist_id.clone(),
+        },
+        cover_art: s.cover_art.clone().filter(|id| !id.is_empty()),
+        id: s.id.clone(),
+        title: s.title.clone(),
+        artist: s.artist.clone(),
+        album: s.album.clone(),
+        album_artist: s.artist.clone(),
+        track: s.track,
+        disc: s.disc_number,
+        year: s.year,
+        genre: s.genre.clone().unwrap_or_default(),
+        suffix: s.suffix.clone().unwrap_or_default(),
+        size: s.size,
+        bit_rate: s.bit_rate.unwrap_or(0),
+        seconds: s.duration,
+    }
+}
 use crate::navidrome_stream::{self, Network, Setup};
 use crate::subsonic::{Client, Error, Song, StreamOptions};
 use std::path::{Path, PathBuf};
@@ -139,6 +165,7 @@ pub enum Command {
     /// The account or format changed (`None`: signed out).
     Configure(Option<Box<Config>>),
     Enqueue(Vec<Target>),
+    Favorite(String, bool),
     /// Take an album or playlist (by manifest key) off the player.
     Remove(String),
     /// Drop every job.
@@ -153,13 +180,32 @@ pub struct Handle {
     active: Arc<AtomicBool>,
 }
 
+// The playback index is global. Revoke the previous writer synchronously,
+// including when its last transfer has not yet returned.
+static GENERATION: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+fn generation() -> std::sync::MutexGuard<'static, u64> {
+    GENERATION.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn claim_index() -> u64 {
+    let mut epoch = generation();
+    *epoch = epoch.wrapping_add(1);
+    publish(&Manifest::default(), std::path::Path::new(""));
+    *epoch
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 impl Handle {
     pub fn spawn() -> Option<Handle> {
+        let epoch = claim_index();
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let worker = Worker {
+            epoch,
             inbox,
             outbox,
             cancel: Arc::clone(&cancel),
@@ -195,6 +241,7 @@ impl Handle {
 }
 
 struct Worker {
+    epoch: u64,
     inbox: Receiver<Command>,
     outbox: Sender<Event>,
     cancel: Arc<AtomicBool>,
@@ -208,8 +255,15 @@ impl Worker {
             // The flag goes down before the commands are read: a command sent after this point
             // is either read now or comes with a flag that is still up.
             self.cancel.store(false, Ordering::Relaxed);
-            while let Ok(command) = self.inbox.try_recv() {
-                self.apply(command);
+            loop {
+                if *generation() != self.epoch {
+                    return;
+                }
+                match self.inbox.try_recv() {
+                    Ok(command) => self.apply(command),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
             self.update_active();
             let step = match self.engine.as_mut() {
@@ -249,8 +303,14 @@ impl Worker {
                         Box::new(|| navidrome_stream::network() == Network::Online),
                         Arc::clone(&self.cancel),
                         self.outbox.clone(),
+                        self.epoch,
                     )
                 });
+            }
+            Command::Favorite(id, value) => {
+                if let Some(engine) = self.engine.as_mut() {
+                    engine.favorite(&id, value);
+                }
             }
             Command::Enqueue(targets) => {
                 if let Some(engine) = self.engine.as_mut() {

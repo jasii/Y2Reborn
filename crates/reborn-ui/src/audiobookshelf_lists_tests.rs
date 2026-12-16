@@ -302,6 +302,26 @@ fn list_page(read: AbsRead, books: Vec<AbsBook>) -> (Ui, AppModel) {
 }
 
 #[test]
+fn playing_from_book_details_preserves_playlist_order() {
+    let (mut ui, mut m) = list_page(
+        AbsRead::Playlist("pl_1".into()),
+        vec![book_with("b1", false)],
+    );
+    Ui::go(
+        &mut m,
+        Screen::AudiobookshelfBook,
+        named(&AbsRead::Book("b1".into()).key(), "One"),
+    );
+    assert!(matches!(
+        ui.abs_play(&mut m, None, reborn_core::BookStart::Beginning),
+        Effect::Audiobookshelf(Request::PlayFrom {
+            start: reborn_core::BookStart::Beginning,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_playlist_plays_from_its_first_book_not_finished() {
     let (mut ui, mut m) = list_page(
         AbsRead::Playlist("pl_1".into()),
@@ -319,6 +339,7 @@ fn a_playlist_plays_from_its_first_book_not_finished() {
     assert_eq!(
         the_request(effect),
         Request::PlayFrom {
+            start: reborn_core::BookStart::Resume,
             list: AbsListRef {
                 kind: AbsListKind::Playlist,
                 id: "pl_1".into()
@@ -338,6 +359,7 @@ fn a_collection_of_finished_books_plays_from_the_first() {
     assert_eq!(
         the_request(effect),
         Request::PlayFrom {
+            start: reborn_core::BookStart::Resume,
             list: AbsListRef {
                 kind: AbsListKind::Collection,
                 id: "c1".into()

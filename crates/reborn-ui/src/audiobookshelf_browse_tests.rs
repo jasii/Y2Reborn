@@ -137,8 +137,10 @@ fn selecting_the_home_entry_opens_the_root() {
 
 #[test]
 fn a_book_library_root_lists_the_shelves_and_the_lists() {
-    let ui = signed_in(vec![library("l1", "Books", false)]);
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let m = at(Screen::AudiobookshelfRoot, "");
+    assert_eq!(labels(&ui, &m)[..2], ["Continue Listening", "Downloaded"]);
+    ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         labels(&ui, &m),
         [
@@ -160,12 +162,24 @@ fn a_book_library_root_lists_the_shelves_and_the_lists() {
 
 #[test]
 fn a_podcast_library_root_lists_podcasts_and_latest_episodes() {
-    let ui = signed_in(vec![library("l2", "Shows", true)]);
+    let mut ui = signed_in(vec![library("l2", "Shows", true)]);
+    ui.wifi.status = WifiStatus::Connected("Home".into());
     let m = at(Screen::AudiobookshelfRoot, "");
     assert_eq!(
         labels(&ui, &m),
-        ["Podcasts", "Latest Episodes", "Stats", "Search"]
+        [
+            "Podcasts",
+            "Latest Episodes",
+            "Downloaded",
+            "Stats",
+            "Search"
+        ]
     );
+    ui.audiobookshelf.downloaded_only = true;
+    assert_eq!(labels(&ui, &m), ["Downloaded"]);
+    ui.audiobookshelf.downloaded_only = false;
+    ui.wifi.status = WifiStatus::Disconnected;
+    assert_eq!(labels(&ui, &m), ["Downloaded"]);
 }
 
 #[test]
@@ -181,6 +195,8 @@ fn a_second_library_adds_a_switcher_that_changes_the_pages() {
     assert_eq!(keys(&ui, &m), ["abs_pick:l1", "abs_pick:l2"]);
     select(&mut ui, &mut m, "abs_pick:l2");
     assert_eq!(m.screen, Screen::AudiobookshelfRoot);
+    assert_eq!(labels(&ui, &m)[1], "Downloaded");
+    ui.wifi.status = WifiStatus::Connected("Home".into());
     assert_eq!(labels(&ui, &m)[1], "Podcasts");
 }
 
@@ -253,6 +269,29 @@ fn a_failed_read_says_why_and_offers_a_retry_or_wi_fi() {
 }
 
 #[test]
+fn offline_listening_keeps_downloads_during_one_reconnect_refresh() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let read = AbsRead::Shelf(CONTINUE_LISTENING.into());
+    let m = at(
+        Screen::AudiobookshelfList,
+        &continue_listening_filter_for_test(),
+    );
+    deliver(
+        &mut ui,
+        read.clone(),
+        AbsData::Books(vec![book("b1", "The Hobbit", 45)]),
+        false,
+        1,
+    );
+    ui.abs.refresh_on_connect(&read);
+    assert!(ui.abs_resume_online(&m).is_none());
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    assert_eq!(ui.abs_resume_online(&m), Some(("l1".into(), read)));
+    assert!(ui.abs_resume_online(&m).is_none());
+    assert_eq!(rows(&ui, &m)[0].label, "The Hobbit");
+}
+
+#[test]
 fn offline_books_resume_once_when_visible_on_wifi() {
     for status in [
         WifiStatus::Connected("home".into()),
@@ -282,6 +321,7 @@ fn a_book_list_has_sorts_and_reads_in_batches_as_the_listener_nears_the_end() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let mut m = at(Screen::AudiobookshelfRoot, "");
     select(&mut ui, &mut m, "abs_sorts");
+    ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         labels(&ui, &m),
         ["Title", "Author", "Recently Added", "Longest First"]

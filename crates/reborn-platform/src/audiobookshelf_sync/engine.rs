@@ -32,6 +32,8 @@ pub struct Resolved {
     pub narrator: String,
     pub series: String,
     pub sequence: String,
+    pub author_id: String,
+    pub series_id: String,
     pub seconds: f64,
     pub library_id: String,
     pub chapters: Vec<Chapter>,
@@ -158,6 +160,7 @@ pub struct Engine {
     remote: Box<dyn Remote>,
     /// The storage new books go to.
     root: PathBuf,
+    epoch: u64,
     manifest_path: PathBuf,
     manifest: Manifest,
     online: Box<dyn Fn() -> bool + Send>,
@@ -175,8 +178,10 @@ impl Engine {
         online: Box<dyn Fn() -> bool + Send>,
         cancel: Arc<AtomicBool>,
         outbox: Sender<Event>,
+        epoch: u64,
     ) -> Engine {
         let mut engine = Engine {
+            epoch,
             remote,
             root: root.to_path_buf(),
             manifest_path: manifest_path.to_path_buf(),
@@ -194,7 +199,11 @@ impl Engine {
                 "The download list was damaged; kept as audiobookshelf-sync.json.bad".into(),
             ));
         }
-        publish(&engine.manifest);
+        let owner = super::generation();
+        if *owner == engine.epoch {
+            publish(&engine.manifest);
+        }
+        drop(owner);
         engine.announce_index();
         engine
     }
@@ -220,7 +229,10 @@ impl Engine {
                 "Couldn't save the download list: {e}"
             )));
         }
-        publish(&self.manifest);
+        let owner = super::generation();
+        if *owner == self.epoch {
+            publish(&self.manifest);
+        }
     }
 
     fn announce_index(&mut self) {
@@ -230,7 +242,10 @@ impl Engine {
             .iter()
             .map(|(item, book)| Downloaded {
                 item: item.clone(),
-                book: book.clone(),
+                book: Book {
+                    complete: book.present(),
+                    ..book.clone()
+                },
             })
             .collect();
         let queue = self.manifest.queue.iter().map(|j| j.item.clone()).collect();
@@ -580,6 +595,8 @@ impl Engine {
                 narrator: resolved.narrator.clone(),
                 series: resolved.series.clone(),
                 sequence: resolved.sequence.clone(),
+                author_id: resolved.author_id.clone(),
+                series_id: resolved.series_id.clone(),
                 seconds: resolved.seconds,
                 library_id: resolved.library_id.clone(),
                 root,

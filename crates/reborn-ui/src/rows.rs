@@ -35,7 +35,9 @@ impl Ui {
         // A book: its chapters; shuffle and repeat do not apply to it.
         if let Some((book, _)) = m.book_part() {
             let mut rows = playing_book_rows(m, book);
-            if let Some(id) = reborn_core::audiobookshelf_play::item_of_key(&book.key) {
+            if let Some(id) = reborn_core::audiobookshelf_play::item_of_key(&book.key)
+                .or(self.abs.playing_download.as_deref())
+            {
                 let label = if reborn_core::audiobookshelf_episode::is_episode(id) {
                     "Go to Podcast"
                 } else {

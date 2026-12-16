@@ -139,6 +139,8 @@ enum Check {
 }
 
 pub struct Audiobookshelf {
+    pub(crate) storage: crate::service_storage::Storage,
+    pub(crate) availability: crate::service_storage::Availability,
     pub(crate) state: State,
     pub(crate) path: PathBuf,
     /// The worker the browse pages read through.
@@ -157,6 +159,19 @@ pub struct Audiobookshelf {
     /// An import file is waiting for Wi-Fi.
     import_waiting: bool,
     importing: Option<ImportStamp>,
+}
+
+fn identity(state: &State) -> u64 {
+    state.credentials.as_ref().map_or(0, |c| {
+        crate::service_storage::Storage::identity(
+            &c.url,
+            if c.user_id.is_empty() {
+                &c.user
+            } else {
+                &c.user_id
+            },
+        )
+    })
 }
 
 impl Audiobookshelf {
@@ -179,8 +194,14 @@ impl Audiobookshelf {
             })
             .ok()
             .map(|_| jobs);
+        let state = State::load(&path);
+        let storage =
+            crate::service_storage::Storage::new(root, "audiobookshelf", identity(&state));
+        let root = &storage.root;
         Audiobookshelf {
-            state: State::load(&path),
+            state,
+            storage: storage.clone(),
+            availability: Default::default(),
             path,
             browser: Browser::start(root),
             bookmarks: Bookmarks::load(root),
@@ -228,11 +249,28 @@ pub(crate) use reborn_ui::audiobookshelf_browse::OFFLINE;
 
 impl Runtime {
     pub(crate) fn abs_online(&self) -> bool {
-        self.ui.online()
+        self.ui.abs_online()
     }
 
     /// What Settings > Audiobookshelf shows.
     pub(crate) fn audiobookshelf_view(&mut self) {
+        let owner = identity(&self.audiobookshelf.state);
+        if self.audiobookshelf.storage.identity != owner {
+            self.abs_write(true);
+            self.abs_local_detach();
+            self.abs_continue.forget();
+            let storage = crate::service_storage::Storage::new(&self.root, "audiobookshelf", owner);
+            let a = &mut self.audiobookshelf;
+            a.browser.forget();
+            a.bookmarks = Bookmarks::load(&storage.root);
+            a.podcasts = AutoPodcasts::load(&storage.root);
+            a.downloads = Downloads::start();
+            self.abs_play = crate::audiobookshelf_play::AbsPlay::load(&storage.root);
+            self.abs_local = crate::audiobookshelf_local::AbsLocal::load(&storage.root);
+            a.storage = storage;
+            a.availability = Default::default();
+            self.ui.abs.clear();
+        }
         let a = &self.audiobookshelf;
         let settings = &a.state.settings;
         let credentials = a.state.credentials.as_ref();
@@ -258,6 +296,8 @@ impl Runtime {
             location: settings.download_location.label().to_owned(),
             keep_next: settings.keep_next,
             auto_podcasts: settings.auto_podcasts,
+            downloaded_only: settings.downloaded_only,
+            unavailable: self.audiobookshelf.availability.reason,
             smart_continue: settings.smart_continue,
             collapse_series: settings.collapse_series,
             status: match &a.check {
@@ -312,7 +352,7 @@ impl Runtime {
         self.abs_bookmarks_flush();
         self.abs_downloads_tick();
         self.abs_podcasts_tick();
-        if self.audiobookshelf.import_waiting && self.abs_online() {
+        if self.audiobookshelf.import_waiting && self.ui.online() {
             self.audiobookshelf_import();
         }
     }
@@ -353,6 +393,7 @@ impl Runtime {
             self.ui.abs.clear();
         }
         let a = &mut self.audiobookshelf;
+        a.availability = Default::default();
         a.state.adopt(found.credentials, &found.libraries);
         a.check = Check::Said(found.said.clone());
         if let Err(e) = a.state.save(&a.path) {
@@ -392,7 +433,7 @@ impl Runtime {
         let Some(credentials) = self.audiobookshelf.state.credentials.clone() else {
             return;
         };
-        if !self.abs_online() {
+        if !self.ui.online() {
             self.audiobookshelf.forget();
             self.audiobookshelf.check = Check::Said(OFFLINE.into());
             return;
@@ -442,7 +483,7 @@ impl Runtime {
                 }
             }
         }
-        if !self.abs_online() {
+        if !self.ui.online() {
             self.audiobookshelf.import_waiting = true;
             return;
         }
@@ -481,7 +522,7 @@ impl Runtime {
             } => {
                 // The addresses are checked before the network is.
                 Client::new(&url, alt_url.as_deref()).map_err(|e| e.to_string())?;
-                if !self.abs_online() {
+                if !self.ui.online() {
                     return Err(OFFLINE.into());
                 }
                 self.audiobookshelf.send(Call::SignIn {
@@ -529,13 +570,13 @@ impl Runtime {
             AudiobookshelfRequest::TestConnection => self.audiobookshelf_test(),
             AudiobookshelfRequest::SignOut => {
                 self.abs_signing_out();
-                self.abs_local_forget();
+
                 self.abs_podcasts_forget();
                 self.abs_continue.forget();
                 let a = &mut self.audiobookshelf;
                 a.state.sign_out();
                 a.forget();
-                a.bookmarks.clear();
+
                 self.audiobookshelf_forget_covers();
                 let a = &mut self.audiobookshelf;
                 a.check = Check::Untested;
@@ -577,6 +618,11 @@ impl Runtime {
                 settings.collapse_series = !settings.collapse_series;
                 self.audiobookshelf_saved("Couldn't save the setting")?;
             }
+            AudiobookshelfRequest::ToggleDownloadedOnly => {
+                let settings = &mut self.audiobookshelf.state.settings;
+                settings.downloaded_only = !settings.downloaded_only;
+                self.audiobookshelf_saved("Couldn't save the setting")?;
+            }
             AudiobookshelfRequest::ToggleSmartContinue => {
                 let settings = &mut self.audiobookshelf.state.settings;
                 settings.smart_continue = !settings.smart_continue;
@@ -587,10 +633,17 @@ impl Runtime {
                 self.audiobookshelf_browse(library, read);
             }
             AudiobookshelfRequest::SetFinished { item, finished } => {
-                self.audiobookshelf_progress(BrowseCall::Finish { item, finished })?;
+                self.audiobookshelf_progress(BrowseCall::Finish {
+                    item,
+                    finished,
+                    since: None,
+                })?;
             }
             AudiobookshelfRequest::HideFromContinue { progress } => {
-                self.audiobookshelf_progress(BrowseCall::Hide { progress })?;
+                self.audiobookshelf_progress(BrowseCall::Hide {
+                    progress,
+                    since: None,
+                })?;
             }
             AudiobookshelfRequest::AddBookmark { item, time, title } => {
                 self.abs_bookmark_request(BookmarkCall::Add { item, time, title })?;
@@ -621,7 +674,9 @@ impl Runtime {
                 };
                 self.abs_list_request(call)?;
             }
-            AudiobookshelfRequest::PlayFrom { list, item } => self.abs_play_from(list, item)?,
+            AudiobookshelfRequest::PlayFrom { list, item, start } => {
+                self.abs_play_from(list, item, start)?
+            }
             AudiobookshelfRequest::Download { item, title } => self.abs_download(item, title)?,
             AudiobookshelfRequest::RemoveDownload { item } => self.abs_remove_download(item)?,
             AudiobookshelfRequest::CancelDownloads => self.abs_cancel_downloads()?,
@@ -633,7 +688,11 @@ impl Runtime {
 
     fn audiobookshelf_clear_cache(&mut self) {
         self.audiobookshelf.browser.clear_catalog();
-        let dir = self.model.settings.music_directory.join(account::CACHE_DIR);
+        let dir = self
+            .audiobookshelf
+            .storage
+            .media(&self.model.settings.music_directory)
+            .join(account::CACHE_DIR);
         let freed = account::clear_cache(&dir).unwrap_or(0);
         self.ui.flash(if freed == 0 {
             "Catalog cache reset".to_owned()

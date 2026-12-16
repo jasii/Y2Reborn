@@ -342,14 +342,16 @@ fn the_row_menu_renames_and_deletes() {
 }
 
 #[test]
-fn renaming_and_deleting_need_wi_fi_unless_the_bookmark_still_waits() {
+fn deletion_is_queued_offline_for_server_and_waiting_bookmarks() {
     let mut waiting = bookmark(300, "Queued", 2);
     waiting.waiting = true;
     let (mut ui, mut m) = page_of(vec![bookmark(125, "Here", 1), waiting]);
     let effect = ui.abs_context_action(&mut m, "abs_bookmark:125", "abs_bookmark_delete");
-    assert_eq!(effect, Effect::None);
-    assert_eq!(ui.notice, OFFLINE);
-    assert!(ui.abs.bookmarks_mut("b1").expect("list").len() == 2);
+    assert!(matches!(
+        the_request(effect),
+        Request::DeleteBookmark { time: 125, .. }
+    ));
+    assert_eq!(ui.abs.bookmarks_mut("b1").expect("list").len(), 1);
 
     let effect = ui.abs_context_action(&mut m, "abs_bookmark:300", "abs_bookmark_delete");
     assert!(matches!(

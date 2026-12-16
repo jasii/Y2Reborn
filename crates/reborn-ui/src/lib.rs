@@ -384,6 +384,8 @@ pub struct LastFmView {
 /// Settings > Navidrome as the player knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NavidromeView {
+    pub downloaded_only: bool,
+    pub unavailable: Option<&'static str>,
     pub signed_in: bool,
     pub server: String,
     pub user: String,
@@ -392,6 +394,7 @@ pub struct NavidromeView {
     pub sync_format: String,
     /// Send plays to the server (Settings > Navidrome > Send plays to Navidrome).
     pub send_plays: bool,
+    pub auto_refresh: bool,
     pub cache_size: String,
     /// The outcome of the last Test Connection, or why it could not run.
     pub status: Option<String>,
@@ -404,6 +407,8 @@ pub struct NavidromeView {
 /// Settings > Audiobookshelf as the player knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudiobookshelfView {
+    pub downloaded_only: bool,
+    pub unavailable: Option<&'static str>,
     pub signed_in: bool,
     pub server: String,
     /// The alternate address, empty for none.
@@ -1530,3 +1535,63 @@ pub(crate) fn timeout_label(seconds: u32) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Keep the visible service row stable across replacement of its backing list.
+pub struct ServiceSelection {
+    screen: Screen,
+    filter: String,
+    key: String,
+    position: usize,
+    above: usize,
+}
+
+impl Ui {
+    pub fn service_selection(&self, m: &AppModel) -> Option<ServiceSelection> {
+        let position = m.navigation.focus;
+        let row = if let Some(rows) = self.window(m) {
+            rows.get(position)
+        } else {
+            self.abs_rows(m)?.get(position)
+        }?;
+        Some(ServiceSelection {
+            screen: m.screen,
+            filter: m.navigation.filter.clone(),
+            key: row.key,
+            position,
+            above: position.saturating_sub(m.navigation.scroll),
+        })
+    }
+    pub fn restore_service_selection(
+        &self,
+        m: &mut AppModel,
+        saved: &mut Option<ServiceSelection>,
+    ) {
+        let Some(s) = saved.as_ref() else { return };
+        if m.screen != s.screen || m.navigation.filter != s.filter {
+            *saved = None;
+            return;
+        }
+        let find = |len: usize, get: &dyn Fn(usize) -> Option<Item>| {
+            let at = s.position.min(len.saturating_sub(1));
+            let same = |i| {
+                get(i).is_some_and(|row| {
+                    row.key.split('\u{1f}').next() == s.key.split('\u{1f}').next()
+                })
+            };
+            if same(at) {
+                return at;
+            }
+            (0..len).find(|i| same(*i)).unwrap_or(at)
+        };
+        let index = if let Some(rows) = self.window(m) {
+            find(rows.len(), &|i| rows.get(i))
+        } else if let Some(rows) = self.abs_rows(m) {
+            find(rows.len(), &|i| rows.get(i))
+        } else {
+            return;
+        };
+        m.navigation.focus = index;
+        m.navigation.scroll = index.saturating_sub(s.above);
+        *saved = None;
+    }
+}

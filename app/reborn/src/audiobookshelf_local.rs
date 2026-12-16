@@ -227,7 +227,7 @@ impl Runtime {
             return;
         }
         let now = Instant::now();
-        if !self.abs_online() {
+        if !self.ui.online() || self.audiobookshelf.availability.reason.is_some() {
             return;
         }
         let Some(report) = self
@@ -285,13 +285,11 @@ impl Runtime {
         }
     }
 
-    /// Signing out: the sessions of the old account go.
-    pub(crate) fn abs_local_forget(&mut self) {
-        self.abs_local.local = Local::default();
+    /// Flush this listener before detaching the account's storage.
+    pub(crate) fn abs_local_detach(&mut self) {
+        self.abs_local.unwritten |= self.abs_local.local.close();
+        self.abs_local_write(true);
         self.abs_local.sending = None;
-        self.abs_local.retry_at = None;
-        let _ = std::fs::remove_file(&self.abs_local.file);
-        self.abs_local.unwritten = false;
     }
 }
 

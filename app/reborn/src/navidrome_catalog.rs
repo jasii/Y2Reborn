@@ -466,7 +466,11 @@ impl Catalog {
                     result: Ok(Answer::Removed(scan.next)),
                 })
             }
-            Err(_) => None,
+            Err(error) => Some(Reply {
+                sequence: scan.sequence,
+                key: Key::Refresh,
+                result: Err(error),
+            }),
         }
     }
 

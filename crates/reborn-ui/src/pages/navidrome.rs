@@ -139,6 +139,7 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
         Screen::NavidromeAlbums => Page::rows(
             AlbumKind::ALL
                 .iter()
+                .filter(|kind| ui.nd_online() || **kind == AlbumKind::AlphabeticalByName)
                 .map(|k| {
                     row(k.label(), &format!("nd_list:{}", k.key()), "").with_kind(RowKind::Chevron)
                 })
@@ -206,6 +207,22 @@ fn root(ui: &Ui) -> Page {
         row("Search", "nd_search", ui.nd.query.clone()).with_kind(RowKind::Chevron),
         row("On This Player", "nd_synced", on_player_count(ui)).with_kind(RowKind::Chevron),
     ];
+    if !ui.nd_online() {
+        rows.rotate_right(1);
+        let status = if ui.navidrome.downloaded_only {
+            "Downloaded Only"
+        } else {
+            ui.navidrome.unavailable.unwrap_or("Offline")
+        };
+        rows[0].secondary = if rows[0].secondary.is_empty() {
+            status.into()
+        } else {
+            format!("{status} · {}", rows[0].secondary)
+        };
+    }
+    if ui.nd_online() && !sync.items.is_empty() && !sync.active {
+        rows.push(row("Sync All Downloads", "nd_sync_all", ""));
+    }
     if let Some(line) = &sync.line {
         let mut progress = row(line, "nd_sync_line", "");
         progress.enabled = false;
@@ -254,6 +271,18 @@ fn synced_row(i: &crate::navidrome_browse::SyncedItem) -> Item {
     detail.push(crate::components::count(i.songs, "song", "songs"));
     if !i.complete {
         detail.push("Incomplete".to_owned());
+    } else if i.synced_at != 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Some(age) = now.checked_sub(i.synced_at) {
+            detail.push(match age / 3600 {
+                0 => "Updated <1h ago".to_owned(),
+                hours @ 1..=23 => format!("Updated {hours}h ago"),
+                hours => format!("Updated {}d ago", hours / 24),
+            });
+        }
     }
     row(
         &i.name,

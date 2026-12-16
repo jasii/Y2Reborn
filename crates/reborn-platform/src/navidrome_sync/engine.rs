@@ -98,7 +98,9 @@ pub struct Synced {
     pub name: String,
     pub artist: String,
     pub songs: usize,
+    pub tracks: Vec<(PathBuf, reborn_core::NavidromeSong)>,
     pub complete: bool,
+    pub synced_at: u64,
 }
 
 pub enum Event {
@@ -137,6 +139,7 @@ pub struct Engine {
     remote: Box<dyn Remote>,
     /// The music folder of Internal Storage.
     music: PathBuf,
+    epoch: u64,
     manifest_path: PathBuf,
     manifest: Manifest,
     online: Box<dyn Fn() -> bool + Send>,
@@ -154,9 +157,11 @@ impl Engine {
         online: Box<dyn Fn() -> bool + Send>,
         cancel: Arc<AtomicBool>,
         outbox: std::sync::mpsc::Sender<Event>,
+        epoch: u64,
     ) -> Engine {
         let manifest = Manifest::load(manifest_path);
         let mut engine = Engine {
+            epoch,
             remote,
             music: music.to_path_buf(),
             manifest_path: manifest_path.to_path_buf(),
@@ -167,7 +172,11 @@ impl Engine {
             status: Status::default(),
             outbox,
         };
-        publish(&engine.manifest, &engine.dir());
+        let owner = super::generation();
+        if *owner == engine.epoch {
+            publish(&engine.manifest, &engine.dir());
+        }
+        drop(owner);
         engine.announce_index();
         engine
     }
@@ -195,10 +204,14 @@ impl Engine {
         if let Err(e) = self.manifest.save(&self.manifest_path) {
             self.emit(Event::Notice(format!("Couldn't save the sync list: {e}")));
         }
-        publish(&self.manifest, &self.dir());
+        let owner = super::generation();
+        if *owner == self.epoch {
+            publish(&self.manifest, &self.dir());
+        }
     }
 
     fn announce_index(&mut self) {
+        let dir = self.dir();
         let list = self
             .manifest
             .groups
@@ -210,7 +223,30 @@ impl Engine {
                 name: g.name.clone(),
                 artist: g.artist.clone(),
                 songs: g.songs.len(),
+                tracks: g
+                    .songs
+                    .iter()
+                    .filter_map(|id| {
+                        let saved = self.manifest.songs.get(id)?;
+                        let path = dir.join(&saved.path);
+                        let meta = path.metadata().ok()?;
+                        if !meta.is_file()
+                            || meta.len() == 0
+                            || (saved.size != 0 && meta.len() != saved.size)
+                        {
+                            return None;
+                        }
+                        let mut row = saved.metadata.as_deref().cloned().unwrap_or_default();
+                        row.id.clone_from(id);
+                        Some((path, row))
+                    })
+                    .collect(),
                 complete: g.complete,
+                synced_at: g.synced_at,
+            })
+            .map(|mut item| {
+                item.complete &= item.tracks.len() == item.songs;
+                item
             })
             .collect();
         self.emit(Event::Index(list));
@@ -230,6 +266,19 @@ impl Engine {
 
     fn queued_after(&self) -> usize {
         self.manifest.queue.len().saturating_sub(1)
+    }
+
+    pub(super) fn favorite(&mut self, id: &str, value: bool) {
+        if let Some(song) = self
+            .manifest
+            .songs
+            .get_mut(id)
+            .and_then(|s| s.metadata.as_deref_mut())
+        {
+            song.links.starred = value;
+            self.save();
+            self.announce_index();
+        }
     }
 
     /// Add jobs; one already waiting or running is not added twice.
@@ -379,6 +428,9 @@ impl Engine {
                 queued: self.queued_after(),
             });
             if self.manifest.present(&song.id, &dir) {
+                if let Some(saved) = self.manifest.songs.get_mut(&song.id) {
+                    saved.metadata = Some(Box::new(super::song(song)));
+                }
                 continue;
             }
             if !(self.online)() {
@@ -393,6 +445,12 @@ impl Engine {
         let complete = failed == 0;
         if let Some(group) = self.manifest.groups.get_mut(&key) {
             group.complete = complete;
+            if complete {
+                group.synced_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+            }
         }
         if target.kind == Kind::Playlist {
             changed |= self.write_playlist(&key, &resolved);
@@ -438,6 +496,7 @@ impl Engine {
                 artist: resolved.artist.clone(),
                 songs: ids.to_vec(),
                 complete: false,
+                synced_at: 0,
                 playlist_file,
             },
         );
@@ -499,9 +558,14 @@ impl Engine {
                 Err(error) => return Err(self.wait_or_fail(&error)),
             },
         };
-        self.manifest
-            .songs
-            .insert(song.id.clone(), Copied { path: rel, size });
+        self.manifest.songs.insert(
+            song.id.clone(),
+            Copied {
+                path: rel,
+                size,
+                metadata: Some(Box::new(super::song(song))),
+            },
+        );
         self.save();
         self.cover_for(song, &dest);
         Ok(())

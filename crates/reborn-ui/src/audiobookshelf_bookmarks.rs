@@ -15,7 +15,7 @@ const ROW: &str = "abs_bookmark:";
 const SORT: &str = "abs_bookmark_sort";
 
 /// One bookmark of a book.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AbsBookmark {
     /// Whole seconds into the book; the server keeps one bookmark per second.
     pub time: u32,
@@ -135,7 +135,10 @@ impl Ui {
         let Some((book, part)) = m.book_part() else {
             return Effect::None;
         };
-        let Some(item) = audiobookshelf_play::item_of_key(&book.key).map(str::to_owned) else {
+        let Some(item) = audiobookshelf_play::item_of_key(&book.key)
+            .or(self.abs.playing_download.as_deref())
+            .map(str::to_owned)
+        else {
             return Effect::None;
         };
         let at_ms = audiobookshelf_play::book_ms(&book.part_ms, part, m.position_ms);
@@ -212,7 +215,7 @@ impl Ui {
         let Some(item) = page_item(m) else {
             return Effect::None;
         };
-        if !self.online() {
+        if !self.abs_online() && !self.abs.downloads.ids.contains(&item) {
             self.flash(OFFLINE);
             return Effect::None;
         }
@@ -229,17 +232,8 @@ impl Ui {
     ) -> Option<Effect> {
         let time = row_time(key)?;
         let item = page_item(m)?;
-        let waiting = self
-            .abs
-            .bookmarks_mut(&item)
-            .and_then(|l| l.iter().find(|b| b.time == time).map(|b| b.waiting))
-            .unwrap_or(false);
         Some(match choice {
             "abs_bookmark_play" => self.abs_bookmark_play(m, time),
-            "abs_bookmark_rename" | "abs_bookmark_delete" if !waiting && !self.online() => {
-                self.flash(OFFLINE);
-                Effect::None
-            }
             "abs_bookmark_rename" => {
                 let title = self
                     .abs

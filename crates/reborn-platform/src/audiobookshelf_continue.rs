@@ -145,7 +145,11 @@ pub fn next_on_player(books: &[Downloaded], item: &str) -> Option<String> {
     }
     let mut series: Vec<&Downloaded> = books
         .iter()
-        .filter(|d| d.book.complete && d.book.series == this.book.series)
+        .filter(|d| {
+            d.book.complete
+                && d.book.library_id == this.book.library_id
+                && d.book.series == this.book.series
+        })
         .collect();
     series.sort_by(|a, b| {
         order(

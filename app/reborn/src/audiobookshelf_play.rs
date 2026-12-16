@@ -143,6 +143,9 @@ impl Runtime {
             };
             return self.abs_start_local(item, &local, start);
         }
+        if self.audiobookshelf.downloads.whole(item).is_some() {
+            return self.abs_start_manifest(item, start);
+        }
         if same_stream
             && !matches!(
                 self.model.playback,
@@ -277,7 +280,7 @@ impl Runtime {
 
     /// Tell the server the session is over, with what was not told yet. `finished` marks the
     /// book finished there too.
-    fn abs_end_session(&mut self, finished: bool) {
+    pub(crate) fn abs_end_session(&mut self, finished: bool) {
         let Some(session) = self.abs_play.session.take() else {
             return;
         };
@@ -341,17 +344,14 @@ impl Runtime {
         self.abs_send_close(None, None, Some(item));
     }
 
-    /// Signing out: the session ends while the tokens are still there, and what the player
-    /// remembered of the listener goes.
+    /// End the session while signed in. Retain offline places for this listener.
     pub(crate) fn abs_signing_out(&mut self) {
         self.abs_end_session(false);
         let play = &mut self.abs_play;
         play.starting = None;
         play.reopening = None;
         play.carry = None;
-        play.progress = Progress::default();
-        let _ = std::fs::remove_file(&play.progress_file);
-        play.unwritten = false;
+        self.abs_write(true);
     }
 
     // ------------------------------------------------------- local progress
@@ -385,6 +385,7 @@ impl Runtime {
                 json!({}),
             );
         }
+        self.abs_update_listening();
     }
 
     // ----------------------------------------------------------------- tick
@@ -551,7 +552,11 @@ impl Runtime {
         let waiting = play.reopening.is_some()
             || play.starting.is_some()
             || play.reopen_not_before.is_some_and(|at| now < at);
-        if !playing || waiting || !self.abs_online() {
+        if !playing
+            || waiting
+            || !self.ui.online()
+            || self.audiobookshelf.availability.reason.is_some()
+        {
             return;
         }
         let state = &self.audiobookshelf.state;
@@ -673,7 +678,11 @@ impl Runtime {
         let now = Configured {
             credentials: state.credentials.clone(),
             cache_mb: state.settings.cache_mb,
-            directory: self.model.settings.music_directory.join(account::CACHE_DIR),
+            directory: self
+                .audiobookshelf
+                .storage
+                .media(&self.model.settings.music_directory)
+                .join(account::CACHE_DIR),
         };
         if self.abs_play.configured.as_ref() == Some(&now) {
             // Range requests from the decoder or cast proxy may have refreshed this client.
