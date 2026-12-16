@@ -505,7 +505,12 @@ pub(crate) struct VideoControl {
     keys: Keys,
     address: Ipv4Addr,
     ntp: Option<TimingOwner>,
+    ptp: Option<Master>,
+    port: u16,
+    pairing: Option<Pairing>,
     recovery: Option<Client>,
+    pub(crate) info: Info,
+    uri: String,
     pub(crate) id: String,
 }
 
@@ -515,10 +520,35 @@ impl VideoControl {
     }
 
     pub(crate) fn begin(&mut self) -> Result<(), Error> {
-        let uri = format!("rtsp://{}/{}", self.conn.local, random_u32()?);
-        self.ntp = start_session(&mut self.conn, self.address, Timing::Ntp, &self.keys, &uri)?;
+        match self.begin_with(Timing::Ntp) {
+            Err(Error::TimingUnsupported(_)) => {
+                // Only initial timing negotiation can retry. No URL has been sent.
+                self.conn.client.shutdown();
+                *self = video_control(self.address, self.port, self.pairing.as_ref())?;
+                self.begin_with(Timing::Ptp)
+            }
+            result => result,
+        }
+    }
+
+    fn begin_with(&mut self, timing: Timing) -> Result<(), Error> {
+        let local = self.conn.local;
+        let uri = format!("rtsp://{local}/{}", random_u32()?);
+        self.ntp = start_session(&mut self.conn, self.address, timing, &self.keys, &uri)?;
+        if timing == Timing::Ptp {
+            self.ptp = Some(Master::start(local, self.address)?);
+        }
+        self.uri = uri.clone();
         self.feedback()?;
-        record(self.client(), &uri, Vec::new())
+        record(self.client(), &uri, Vec::new())?;
+        if timing == Timing::Ptp {
+            call_peers(&mut self.conn.client, &uri, local, self.address)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn video_stream(&mut self, request: &Value) -> Result<Value, Error> {
+        call_plist(&mut self.conn.client, "SETUP", &self.uri, request)
     }
 
     pub(crate) fn reconnect(&mut self, port: u16, pairing: Option<&Pairing>) -> Result<(), Error> {
@@ -571,7 +601,12 @@ pub(crate) fn video_control(
         keys,
         address,
         ntp: None,
+        ptp: None,
+        port,
+        pairing: pairing.cloned(),
         recovery: None,
+        info,
+        uri: String::new(),
         id: pairing::uuid()?,
     })
 }

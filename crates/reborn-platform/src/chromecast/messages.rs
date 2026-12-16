@@ -60,7 +60,7 @@ impl Media {
                 },
             });
         }
-        let mut metadata = if self.is_video() {
+        let mut metadata = if !self.live && self.is_video() {
             json!({
                 "metadataType": 0,
                 "title": self.title,
@@ -94,9 +94,12 @@ impl Media {
             "metadata": metadata,
         });
         // A playlist alone doesn't tell Cast whether AAC is packed in MPEG-TS.
-        if self
+        if (self
             .content_type
             .eq_ignore_ascii_case("application/x-mpegurl")
+            || self
+                .content_type
+                .eq_ignore_ascii_case("application/vnd.apple.mpegurl"))
             && self.url.split_once('?').is_some_and(|(_, query)| {
                 query
                     .split('&')
@@ -330,6 +333,9 @@ pub struct MediaStatus {
     pub media_session_id: i64,
     #[serde(default)]
     pub player_state: String,
+    pub extended_status: Option<ExtendedStatus>,
+    pub playback_rate: Option<f64>,
+    pub supported_media_commands: Option<u64>,
     #[serde(default)]
     pub idle_reason: Option<String>,
     #[serde(default)]
@@ -338,6 +344,13 @@ pub struct MediaStatus {
     pub current_item_id: Option<i64>,
     #[serde(default)]
     pub media: Option<MediaInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtendedStatus {
+    #[serde(default)]
+    pub player_state: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -376,6 +389,18 @@ pub fn media_statuses(payload: &str) -> Vec<MediaStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_hls_uses_audio_metadata() {
+        let radio = Media {
+            live: true,
+            content_type: "application/vnd.apple.mpegurl".into(),
+            artist: "Station".into(),
+            ..Default::default()
+        };
+        assert_eq!(radio.json()["metadata"]["metadataType"], 3);
+        assert_eq!(radio.json()["metadata"]["artist"], "Station");
+    }
 
     #[test]
     fn hls_load_identifies_transport_streams_and_seeks_in_seconds() {

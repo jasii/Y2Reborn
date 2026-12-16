@@ -214,6 +214,11 @@ impl Runtime {
         if let Some(book) = &mut self.model.book {
             book.speed = speed;
         }
+        if self.casting() {
+            self.cast_book_speed(speed);
+            self.checkpoint();
+            return Ok(());
+        }
         // Applied at once, from where it is (the place is kept).
         if matches!(
             self.model.playback,

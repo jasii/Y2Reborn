@@ -1,4 +1,4 @@
-//! Restore an existing receiver session without launching an app or loading media.
+//! Verify the running session before reconciling any outstanding queue change.
 use super::*;
 
 fn check_media(queue: &VecDeque<Item>, expected: i64, status: &MediaStatus) -> Result<(), Loss> {
@@ -63,15 +63,16 @@ impl Session {
         let next_changed = next.as_mut().is_some_and(|item| move_media(item, old, new));
         let mut current = self.queue[0].clone();
         if move_media(&mut current, old, new) {
-            let autoplay = self
-                .want_playing
-                .unwrap_or_else(|| self.seen.is_some_and(|s| s.state != PlayerState::Paused));
+            let autoplay = self.want_playing.unwrap_or(self.autoplay);
+            let rate = self.desired_rate;
             self.load(Load {
                 current,
                 next,
                 start_ms: self.position_ms(),
                 autoplay,
-            })
+            })?;
+            self.restore_rate = rate;
+            Ok(())
         } else if next_changed {
             self.set_next(next)
         } else {
@@ -142,10 +143,29 @@ impl Session {
                 if msg::header(&text).kind != "MEDIA_STATUS" {
                     continue;
                 }
-                let status = msg::media_statuses(&text)
+                let statuses = msg::media_statuses(&text);
+                if statuses.is_empty() {
+                    return Err(Loss::Unreachable);
+                }
+                let status = statuses
                     .into_iter()
-                    .next()
-                    .ok_or(Loss::AppClosed)?;
+                    .find(|s| {
+                        media_id.map_or_else(
+                            || {
+                                self.answers_load(s, 0)
+                                    && !self.retired.contains(&s.media_session_id)
+                            },
+                            |id| s.media_session_id == id,
+                        )
+                    })
+                    .ok_or(Loss::TakenOver)?;
+                if status
+                    .extended_status
+                    .as_ref()
+                    .is_some_and(|s| s.player_state == "LOADING")
+                {
+                    return Err(Loss::Unreachable);
+                }
                 if let Some(id) = media_id {
                     check_media(&self.queue, id, &status)?;
                 } else if !self.load_in_flight
@@ -167,12 +187,19 @@ impl Session {
                 self.heard = true;
                 self.missed = 0;
                 self.last_ping = Instant::now();
-                self.queue_edit = None;
-                self.pending_next = None;
-                self.want_seek = None;
-                self.pending_seek = None;
-                self.want_playing = None;
+                if status.idle_reason.as_deref() != Some("ERROR") {
+                    self.pending_seek = None;
+                }
+                let before = events.len();
                 self.media_status(status, 0, &mut events)?;
+                // Receiver volume alone never confirms a media session. An idle
+                // seek error may already have started our single recovery load.
+                if events.len() == before && !self.load_in_flight {
+                    return Err(Loss::Unreachable);
+                }
+                if !self.load_in_flight && self.idle_since.is_none() {
+                    self.reconcile_edit()?;
+                }
                 return Ok(events);
             }
             fresh.handle(message, &mut events)?;

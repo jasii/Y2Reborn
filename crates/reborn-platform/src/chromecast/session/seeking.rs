@@ -45,7 +45,7 @@ impl Session {
             self.pending_seek = Some(PendingSeek {
                 request,
                 target,
-                autoplay: self.seen.is_none_or(|s| s.state != PlayerState::Paused),
+                autoplay: self.autoplay,
                 sent: Instant::now(),
             });
         }
@@ -57,7 +57,6 @@ impl Session {
         &mut self,
         status: &MediaStatus,
         state: PlayerState,
-        request: u64,
     ) -> bool {
         let Some(seek) = &self.pending_seek else {
             return false;
@@ -65,10 +64,7 @@ impl Session {
         let near = status
             .current_time
             .is_some_and(|s| ((s * 1000.0) as u64).abs_diff(seek.target) <= 5000);
-        if state == PlayerState::Buffering
-            || status.current_time.is_none()
-            || (request != seek.request && !near)
-        {
+        if state == PlayerState::Buffering || status.current_time.is_none() || !near {
             return true;
         }
         self.pending_seek = None;
@@ -96,6 +92,7 @@ impl Session {
         start_ms: u64,
         autoplay: bool,
     ) -> Result<(), Loss> {
+        let rate = self.desired_rate;
         let next = self.queue.get(1).cloned();
         self.load(Load {
             current,
@@ -103,6 +100,7 @@ impl Session {
             start_ms,
             autoplay,
         })?;
+        self.restore_rate = rate;
         if !self.single_video() {
             self.seek_reload = Some(start_ms);
         }
@@ -118,6 +116,7 @@ impl Session {
             self.clear_media();
             events.push(Event::SeekFailed { entry, position_ms });
         } else {
+            self.clear_media();
             events.push(Event::Failed { entry, message });
         }
     }
@@ -129,7 +128,12 @@ impl Session {
             .is_some_and(|s| now.duration_since(s.sent) >= Duration::from_secs(10))
         {
             self.pending_seek = None;
-            self.flush_wants()?;
+            if self.want_seek.is_some() {
+                self.flush_wants()?;
+            } else {
+                let request = self.next_request();
+                self.send_app(super::msg::NS_MEDIA, super::msg::get_status(request))?;
+            }
         }
         Ok(())
     }

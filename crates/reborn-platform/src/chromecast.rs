@@ -7,8 +7,7 @@
 //! receiver moves on, [`Event::Advanced`] tells the player to move on too.
 //!
 //! * [`proto`]: the length-prefixed protobuf `CastMessage`, written by hand.
-//! * [`connection`]: TLS through the system OpenSSL, no certificate check (receivers are
-//!   self-signed; the connection stays on the local network).
+//! * TLS with a signed Cast device challenge before any media control.
 //! * [`messages`]: the JSON of the connection, heartbeat, receiver and media namespaces.
 //! * [`session`]: the conversation as a state machine.
 //! * [`Worker`]: a thread that owns one session and talks to the player by channels.
@@ -19,6 +18,7 @@ use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod auth;
 pub mod connection;
 pub mod messages;
 pub mod proto;
@@ -69,6 +69,11 @@ pub enum Seek {
 /// What the player asks of the worker.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
+    Chapter {
+        epoch: u64,
+        entry: u64,
+        title: String,
+    },
     /// Connect to a receiver; answers carry `epoch`. A session already open is closed.
     Open {
         epoch: u64,
@@ -125,6 +130,7 @@ pub enum PlayerState {
 pub struct Status {
     pub entry: u64,
     pub state: PlayerState,
+    pub rate_milli: u32,
     pub position_ms: u64,
 }
 
@@ -153,6 +159,10 @@ impl From<Error> for Loss {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Status(Status),
+    /// A receiver stop is distinct from a completed item.
+    Stopped {
+        entry: u64,
+    },
     /// The receiver went on to the queue entry `entry` by itself; its status follows.
     Advanced {
         entry: u64,
@@ -361,7 +371,12 @@ impl Worker {
         match request {
             Request::Load { epoch: asked, load } if asked == epoch => session.load(*load),
             Request::Next { epoch: asked, next } if asked == epoch => session.set_next(next),
-            Request::Load { .. } | Request::Next { .. } => Ok(()),
+            Request::Chapter {
+                epoch: asked,
+                entry,
+                title,
+            } if asked == epoch => session.chapter(entry, title),
+            Request::Chapter { .. } | Request::Load { .. } | Request::Next { .. } => Ok(()),
             Request::Rebind {
                 epoch: asked,
                 entry,

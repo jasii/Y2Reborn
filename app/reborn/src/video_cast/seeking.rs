@@ -8,6 +8,8 @@ pub(super) struct Timeline {
     target: Option<u64>,
     sent: Option<u64>,
     retried: bool,
+    stale: u8,
+    acknowledged: bool,
     grace: u8,
 }
 
@@ -20,6 +22,8 @@ impl Timeline {
             target: None,
             sent: None,
             retried: false,
+            stale: 0,
+            acknowledged: false,
             grace: 0,
         }
     }
@@ -67,6 +71,8 @@ impl Timeline {
             target.min(duration.saturating_sub(1000))
         });
         self.retried = false;
+        self.stale = 0;
+        self.acknowledged = false;
         self.grace = 4;
         true
     }
@@ -74,6 +80,7 @@ impl Timeline {
     pub(super) fn send(&mut self, client: &mut AirPlayVideo) -> Result<(), String> {
         if let Some(target) = self.target {
             self.sent = Some(target);
+            self.stale = 0;
             self.at = Instant::now();
             client.scrub(target)?;
         }
@@ -95,10 +102,27 @@ impl Timeline {
         client: &mut AirPlayVideo,
         mut info: PlaybackInfo,
     ) -> Result<Option<PlaybackInfo>, String> {
+        if !info.has_rate {
+            info.paused = self.paused;
+        }
+        if !info.has_position {
+            info.position_ms = self.position;
+        }
         if let Some(target) = self.target {
             if self.sent != Some(target) {
                 self.send(client)?;
                 return Ok(None);
+            }
+            self.acknowledged |= info
+                .seek_ack_ms
+                .is_some_and(|ms| ms.abs_diff(target) <= 2500);
+            if !info.has_position {
+                if self.buffering() {
+                    return Ok(None);
+                }
+                self.target = None;
+                self.sent = None;
+                return Err("AirPlay did not confirm the seek".into());
             }
             let elapsed = if self.paused {
                 0
@@ -107,7 +131,16 @@ impl Timeline {
             };
             let reached = info.position_ms.saturating_add(2500) >= target
                 && info.position_ms <= target.saturating_add(elapsed).saturating_add(2500);
-            if !reached && !self.retried {
+            // An accepted command may still be settling. Wait for a second
+            // fresh sample before resending. Never repeat an acknowledged seek.
+            if !reached {
+                self.stale += 1;
+                let limit = if self.acknowledged { 3 } else { 2 };
+                if self.stale < limit {
+                    return Ok(None);
+                }
+            }
+            if !reached && !self.retried && !self.acknowledged {
                 self.retried = true;
                 self.send(client)?;
                 return Ok(None);

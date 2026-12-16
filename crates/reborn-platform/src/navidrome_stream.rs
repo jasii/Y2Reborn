@@ -735,7 +735,11 @@ impl<T: std::io::Read + std::io::Seek + Send> SeekRead for T {}
 /// A song ready to decode.
 pub enum Opened {
     /// A complete file: seekable, as any local song.
-    File { path: PathBuf, keep: Protect },
+    File {
+        path: PathBuf,
+        keep: Protect,
+        disposable: bool,
+    },
     /// A song still arriving. `base_ms`: where in the song it starts (a transcoded stream
     /// restarted at a seek); the decoder's own positions count from there.
     Pipe { stream: Stream, base_ms: u64 },
@@ -767,7 +771,13 @@ pub(crate) fn whole(
 ) -> Result<Opened, OpenError> {
     loop {
         match lease.phase() {
-            Phase::Done => return Ok(Opened::File { path, keep }),
+            Phase::Done => {
+                return Ok(Opened::File {
+                    path,
+                    keep,
+                    disposable: true,
+                })
+            }
             Phase::Failed(why) => return Err(OpenError(why)),
             Phase::Running => {}
         }
@@ -808,12 +818,20 @@ impl Setup {
     ) -> Result<Opened, OpenError> {
         let keep = Protect::new(&song.id);
         if let Some(path) = self.synced_file(song) {
-            return Ok(Opened::File { path, keep });
+            return Ok(Opened::File {
+                path,
+                keep,
+                disposable: false,
+            });
         }
         if self.is_cached(song) {
             let path = self.cache_path(song);
             touch(&path);
-            return Ok(Opened::File { path, keep });
+            return Ok(Opened::File {
+                path,
+                keep,
+                disposable: true,
+            });
         }
         await_network(cancelled)?;
         self.fetch_cover(song);

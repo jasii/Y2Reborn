@@ -81,7 +81,54 @@ pub struct CastDevice {
     pub txt: Vec<(String, String)>,
 }
 
+/// Video capabilities are independent of the RAOP audio protocol.
+#[derive(Clone, Default)]
+pub struct VideoHints {
+    pub features: u64,
+    pub device_id: Option<String>,
+}
+
 impl CastDevice {
+    fn video_flags(&self) -> u64 {
+        ["features", "ft"]
+            .iter()
+            .filter_map(|k| txt_value(&self.txt, k))
+            .map(features)
+            .fold(0, |a, b| a | b)
+    }
+
+    pub fn video_endpoint(&self) -> (Ipv4Addr, u16) {
+        self.airplay_video.unwrap_or((
+            self.address,
+            if self.kind == Kind::AirPlay2 {
+                self.port
+            } else {
+                7000
+            },
+        ))
+    }
+
+    pub fn video_hints(&self) -> VideoHints {
+        let features = self.video_flags();
+        let device_id = txt_value(&self.txt, "deviceid")
+            .and_then(mac_of)
+            .or_else(|| mac_of(&self.id))
+            .map(|s| {
+                (0..6)
+                    .map(|i| s[2 * i..2 * i + 2].to_ascii_uppercase())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            });
+        VideoHints {
+            features,
+            device_id,
+        }
+    }
+
+    pub fn paired_video(&self) -> bool {
+        self.kind == Kind::AirPlay2 || self.video_flags() & (1 << 49) != 0
+    }
+
     /// Keep legacy receivers with no usable capabilities. Only hide known speakers.
     pub fn can_show_video(&self) -> bool {
         match self.kind {
@@ -94,11 +141,7 @@ impl CastDevice {
             }
             Kind::AirPlay1 | Kind::AirPlay2 => {
                 // Video, HLS or VideoV2 take precedence over the audio bit.
-                let flags = ["features", "ft"]
-                    .iter()
-                    .filter_map(|key| txt_value(&self.txt, key))
-                    .map(features)
-                    .fold(0, |a, b| a | b);
+                let flags = self.video_flags();
                 flags & (1 | (1 << 4) | (1 << 49)) != 0 || flags & (1 << 9) == 0
             }
         }
@@ -950,7 +993,16 @@ mod tests {
         device.kind = Kind::AirPlay2;
         device.txt = vec![("ft".into(), "0x200".into())];
         assert!(!device.can_show_video());
+        device.kind = Kind::AirPlay1;
+        assert!(!device.paired_video());
         device.txt.push(("features".into(), "0x200,0x20000".into()));
+        device.txt.push(("deviceid".into(), "aabbccddeeff".into()));
+        assert!(device.paired_video());
+        assert_eq!(
+            device.video_hints().device_id.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        assert_eq!(device.kind, Kind::AirPlay1);
         assert!(device.can_show_video());
         device.txt = vec![("features".into(), "0x201".into())];
         assert!(device.can_show_video());
@@ -1017,6 +1069,13 @@ mod tests {
         assert_eq!(tv.kind, Kind::AirPlay1);
         assert_eq!(tv.port, 5000);
         assert_eq!(tv.airplay_video, Some((Ipv4Addr::LOCALHOST, 7002)));
+        let mut video = service(7002);
+        video.features = 1 << 49;
+        video.txt.push(("features".into(), "0,20000".into()));
+        let tv = merge("tv".into(), Some(service(5000)), Some(video)).unwrap();
+        assert!(tv.paired_video());
+        assert_eq!(tv.video_endpoint(), (Ipv4Addr::LOCALHOST, 7002));
+        assert_eq!(tv.port, 5000);
     }
 
     #[test]

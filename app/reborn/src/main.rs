@@ -401,7 +401,8 @@ struct Runtime {
     /// The AirPlay 1 receiver that is the output, shared with the sink thread.
     airplay: airplay::Link,
     /// When the AirPlay receiver was last told where the song is.
-    airplay_progress: Option<Instant>,
+    airplay_progress: Option<(Instant, u64, u64, bool)>,
+    art_revision: u64,
     /// An AirPlay 2 receiver showing a code to pair with.
     airplay_pin: airplay_pin::Pairer,
     radio_sequence: u64,

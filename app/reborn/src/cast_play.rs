@@ -55,6 +55,7 @@ pub(crate) struct Remote {
     /// The last Play (true) or Pause (false) sent.
     asked: Option<(bool, Instant)>,
     volume_sent: Option<Instant>,
+    chapter: Option<(u64, usize)>,
     reconnecting: bool,
     /// Gives the receiver the local songs; not running without a Wi-Fi address.
     server: Option<Server>,
@@ -86,6 +87,7 @@ impl Remote {
             loaded: false,
             asked: None,
             volume_sent: None,
+            chapter: None,
             reconnecting: false,
             server: reborn_platform::share::own_address().and_then(|host| Server::start(host).ok()),
         })
@@ -96,7 +98,7 @@ impl Remote {
         let (status, at) = self.seen.as_ref()?;
         let moving = status.state == PlayerState::Playing;
         let elapsed = if moving {
-            at.elapsed().as_millis() as u64
+            (at.elapsed().as_millis() as u64).saturating_mul(u64::from(status.rate_milli)) / 1000
         } else {
             0
         };
@@ -169,6 +171,10 @@ impl Runtime {
             self.cast_lost(Loss::Disconnected("the cast worker stopped".into()));
         }
         self.remote.is_some()
+    }
+
+    pub(crate) fn cast_book_speed(&mut self, speed: f32) {
+        self.cast_send(Request::Rate(speed));
     }
 
     /// The receiver `device` is chosen: stop here, connect, and carry on there.
@@ -283,7 +289,7 @@ impl Runtime {
             Level::Warn,
             "cast",
             "cast_lost",
-            &format!("{loss:?}"),
+            &reborn_platform::subsonic::redact(&format!("{loss:?}")),
             None,
             json!({"name":name, "network":self.cast_network_snapshot()}),
         );
@@ -332,7 +338,72 @@ impl Runtime {
         } else {
             self.cast_local(track, entry, &mut media)?;
         }
+        if media.artist.is_empty() {
+            media.artist.clone_from(&track.album_artist);
+        }
+        if let Some(book) = &self.model.book {
+            if let Some(part) = book.part_of(track) {
+                let pos = if entry == self.cast_entry(self.model.queue_position) {
+                    self.model.position_ms
+                } else {
+                    0
+                };
+                media.album.clone_from(&book.title);
+                if !book.author.is_empty() {
+                    media.artist.clone_from(&book.author);
+                }
+                media.title = book
+                    .chapter_at(part, pos)
+                    .and_then(|i| book.chapters.get(i))
+                    .map(|c| &c.title)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&book.title)
+                    .clone();
+            }
+        }
+        if !track.is_radio() && media.images.is_empty() {
+            if let Some(server) = self.remote.as_ref().and_then(|r| r.server.as_ref()) {
+                let cover = self.cast_cover(track);
+                media
+                    .images
+                    .push(server.url(COVER | entry, &cover.playable));
+                server.add(COVER | entry, cover);
+            }
+        }
         Ok(Item { entry, media })
+    }
+
+    fn cast_cover(&self, track: &Track) -> Served {
+        use crate::artwork::{Art, Key};
+        use reborn_graphics::ART_SIZE;
+        let art = if track.is_streamed() {
+            Art::Stream(Box::new(track.clone()))
+        } else {
+            let mount = self
+                .model
+                .sources
+                .iter()
+                .find(|s| s.id == track.source_id)
+                .and_then(|s| s.mount_id);
+            Art::Track(Key::new(track, mount, &self.model.settings.music_directory))
+        };
+        let abs = track.audiobookshelf_item().and_then(|id| {
+            Some((
+                reborn_platform::audiobookshelf_stream::setup()?,
+                id.to_owned(),
+            ))
+        });
+        Served::cover(ART_SIZE, move || {
+            if let Some((setup, id)) = &abs {
+                if let Some(rgba) = setup
+                    .cast_cover(id)
+                    .and_then(|p| reborn_media::external_artwork(&p, ART_SIZE as u32).ok())
+                {
+                    return Some(rgba);
+                }
+            }
+            art.load(ART_SIZE, &reborn_media::Cancel::new().ok()?)
+        })
     }
 
     fn cast_station(&self, track: &Track, entry: u64, media: &mut Media) -> Result<(), String> {
@@ -521,6 +592,7 @@ impl Runtime {
             remote.epoch = epoch;
             remote.reconnecting = false;
         }
+        remote.chapter = None;
         remote.current = Some(load.current.entry);
         remote.next = load.next.as_ref().map(|item| item.entry);
         remote.loaded = true;
@@ -537,6 +609,11 @@ impl Runtime {
             load: Box::new(load),
         });
         if sent {
+            if let Some((book, _)) = self.model.book_part() {
+                if book.speed != 1.0 && !self.cast_send(Request::Rate(book.speed)) {
+                    return Ok(());
+                }
+            }
             self.model.playback = if autoplay {
                 PlaybackState::Buffering
             } else {
@@ -660,7 +737,40 @@ impl Runtime {
     pub(crate) fn cast_play_tick(&mut self) {
         if self.remote.is_some() {
             self.cast_interpolate();
+            self.cast_chapter();
         }
+    }
+
+    fn cast_chapter(&mut self) {
+        let Some((book, part)) = self.model.book_part() else {
+            return;
+        };
+        let Some(index) = book.chapter_at(part, self.model.position_ms) else {
+            return;
+        };
+        let Some(remote) = self
+            .remote
+            .as_mut()
+            .filter(|r| r.loaded && r.seen.is_some())
+        else {
+            return;
+        };
+        let Some(entry) = remote.current else { return };
+        if remote.chapter == Some((entry, index)) {
+            return;
+        }
+        remote.chapter = Some((entry, index));
+        let title = book
+            .chapters
+            .get(index)
+            .map(|c| &c.title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&book.title);
+        let _ = remote.requests.send(Request::Chapter {
+            epoch: remote.epoch,
+            entry,
+            title: title.clone(),
+        });
     }
 
     pub(crate) fn cast_reply(&mut self, reply: Reply) {
@@ -678,6 +788,19 @@ impl Runtime {
             CastEvent::Status(status) => self.cast_status(status),
             CastEvent::Advanced { entry } => self.cast_advanced(entry),
             CastEvent::Ended { entry } => self.cast_ended(entry),
+            CastEvent::Stopped { entry } => {
+                if let Some(remote) = self.remote.as_mut().filter(|r| r.current == Some(entry)) {
+                    self.model.position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
+                    remote.seen = None;
+                    remote.loaded = false;
+                    remote.next = None;
+                    self.model.playback = PlaybackState::Paused;
+                    self.seek_until = None;
+                    self.paused_at = Some(Instant::now());
+                    self.checkpoint();
+                    self.dirty.mark_both();
+                }
+            }
             CastEvent::SeekFailed { entry, position_ms } => {
                 if let Some(remote) = self.remote.as_mut().filter(|r| r.current == Some(entry)) {
                     remote.loaded = false;
@@ -800,7 +923,7 @@ impl Runtime {
             Level::Warn,
             "cast",
             "cast_song_failed",
-            message,
+            &reborn_platform::subsonic::redact(message),
             None,
             json!({"entry":entry}),
         );
@@ -967,6 +1090,7 @@ mod tests {
             loaded: true,
             asked: None,
             volume_sent: None,
+            chapter: None,
             reconnecting: false,
             server: None,
         }
@@ -975,6 +1099,7 @@ mod tests {
     fn status(state: PlayerState, position_ms: u64) -> Status {
         Status {
             entry: 1,
+            rate_milli: 1000,
             state,
             position_ms,
         }

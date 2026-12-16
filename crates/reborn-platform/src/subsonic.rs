@@ -1048,6 +1048,13 @@ impl Client {
         let Some(total) = content_range.as_deref().and_then(parse_content_range_total) else {
             return Ok(None);
         };
+        let expected = format!("bytes {start}-{end_inclusive}/{total}");
+        if end_inclusive >= total
+            || body.len() as u64 != span
+            || !content_range.is_some_and(|v| v.eq_ignore_ascii_case(&expected))
+        {
+            return Ok(None);
+        }
         Ok(Some((body, total)))
     }
 }

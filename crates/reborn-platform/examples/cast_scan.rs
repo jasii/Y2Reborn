@@ -41,6 +41,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let devices = scanner.directory().devices();
     println!("{} device(s)", devices.len());
     for device in devices {
+        if device.airplay_video.is_some() {
+            let hints = device.video_hints();
+            println!(
+                "AirPlay paired video {} features {:#x} device {:?} endpoint {:?}",
+                device.paired_video(),
+                hints.features,
+                hints.device_id,
+                device.video_endpoint()
+            );
+        }
         let raop = device
             .raop_port
             .map_or(String::new(), |port| format!(" raop-port {port}"));

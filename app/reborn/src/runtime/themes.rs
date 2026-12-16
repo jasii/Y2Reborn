@@ -179,6 +179,7 @@ impl Runtime {
     /// `owner`: the song it is the cover of, `None` for a logo (`load` keeps a cover for the
     /// song it belongs to, instead of blanking it until the decoder publishes it again).
     pub(crate) fn show_art(&mut self, rgba: Vec<u8>, owner: Option<ArtOwner>) {
+        self.art_revision = self.art_revision.wrapping_add(1);
         self.art_square = rgba;
         let Some(renderer) = self.graphics.as_mut() else {
             return;

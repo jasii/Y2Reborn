@@ -61,21 +61,28 @@ struct Launch {
     request: u64,
 }
 
-/// The next song is to go from the receiver's queue (and maybe be replaced), once the
-/// receiver has said which item id it is.
+#[derive(Debug, Clone)]
+enum EditStep {
+    List(String),
+    Remove,
+    Insert(Box<Item>),
+}
+
+/// Keep confirmed and requested queue state separate until the receiver replies.
 #[derive(Debug, Clone)]
 struct QueueEdit {
-    /// The `requestId` of the QUEUE_GET_ITEM_IDS that is out.
+    /// Only this request may commit the edit.
     request: u64,
     sent: Instant,
-    /// The address of the song to drop (the one held after the current).
-    remove_url: String,
+    step: EditStep,
+    current: u64,
     replacement: Option<Item>,
 }
 
 /// Where the receiver's playback was last seen, to read the position between statuses.
 #[derive(Debug, Clone, Copy)]
 struct Seen {
+    rate_milli: u32,
     state: PlayerState,
     position_ms: u64,
     at: Instant,
@@ -86,7 +93,8 @@ impl Seen {
         match self.state {
             PlayerState::Playing => {
                 let elapsed = at.saturating_duration_since(self.at).as_millis() as u64;
-                self.position_ms.saturating_add(elapsed)
+                self.position_ms
+                    .saturating_add(elapsed.saturating_mul(u64::from(self.rate_milli)) / 1000)
             }
             PlayerState::Buffering | PlayerState::Paused | PlayerState::Idle => self.position_ms,
         }
@@ -139,6 +147,11 @@ pub struct Session {
     want_seek: Option<u64>,
     pending_seek: Option<seeking::PendingSeek>,
     seek_reload: Option<u64>,
+    commands: Option<u64>,
+    autoplay: bool,
+    empty_count: u8,
+    restore_rate: Option<f64>,
+    desired_rate: Option<f64>,
 }
 
 impl Session {
@@ -185,6 +198,11 @@ impl Session {
             want_seek: None,
             pending_seek: None,
             seek_reload: None,
+            commands: None,
+            autoplay: true,
+            empty_count: 0,
+            restore_rate: None,
+            desired_rate: None,
         };
         session.send(msg::NS_CONNECTION, msg::RECEIVER, msg::connect())?;
         let request = session.next_request();
@@ -234,6 +252,10 @@ impl Session {
                 self.retired.pop_front();
             }
         }
+        self.commands = None;
+        self.restore_rate = None;
+        self.desired_rate = None;
+        self.empty_count = 0;
         self.queue.clear();
         self.pending_next = None;
         self.queue_edit = None;
@@ -254,11 +276,13 @@ impl Session {
 
     pub fn load(&mut self, load: Load) -> Result<(), Loss> {
         self.clear_media();
+        self.autoplay = load.autoplay;
         self.queue.push_back(load.current.clone());
         self.queue.extend(load.next.clone());
         self.seek_modes
             .retain(|entry, _| self.queue.iter().any(|item| item.entry == *entry));
         self.seen = Some(Seen {
+            rate_milli: 1000,
             state: if load.autoplay {
                 PlayerState::Buffering
             } else {
@@ -373,7 +397,13 @@ impl Session {
             };
             let request = self.next_request();
             let item = msg::queue_insert(request, media_session, vec![item_json(&next)]);
-            self.queue.push_back(next);
+            self.queue_edit = Some(QueueEdit {
+                request,
+                sent: Instant::now(),
+                step: EditStep::Insert(Box::new(next.clone())),
+                current: self.queue[0].entry,
+                replacement: Some(next),
+            });
             return self.send_app(msg::NS_MEDIA, item);
         }
         let editable = self
@@ -387,7 +417,8 @@ impl Session {
         self.queue_edit = Some(QueueEdit {
             request,
             sent: Instant::now(),
-            remove_url,
+            step: EditStep::List(remove_url),
+            current: self.queue[0].entry,
             replacement: next,
         });
         self.send_app(
@@ -401,27 +432,31 @@ impl Session {
         let Some(current) = self.queue.front().cloned() else {
             return Ok(());
         };
-        let playing = self
-            .seen
-            .is_none_or(|seen| seen.state != PlayerState::Paused);
+        let playing = self.autoplay;
+        let rate = self.desired_rate;
         self.load(Load {
             current,
             next,
             start_ms: self.position_ms(),
             autoplay: playing,
-        })
+        })?;
+        self.restore_rate = rate;
+        Ok(())
     }
 
     /// The receiver listed its queue: take the next song out by its id and put the replacement
     /// in.
     fn item_ids_reply(&mut self, request_id: u64, text: &str) -> Result<(), Loss> {
-        let Some(edit) = self.queue_edit.take_if(|edit| edit.request == request_id) else {
+        let Some(edit) = self
+            .queue_edit
+            .take_if(|edit| edit.request == request_id && matches!(edit.step, EditStep::List(_)))
+        else {
             return Ok(());
         };
-        let still_held = self
-            .queue
-            .get(1)
-            .is_some_and(|item| item.media.url == edit.remove_url);
+        let still_held = self.queue.get(1).is_some_and(|item| {
+            matches!(&edit.step,EditStep::List(url) if item.media.url == *url)
+                && self.queue[0].entry == edit.current
+        });
         if !still_held {
             // The queue moved on while the receiver answered: decide again from where it is.
             return self.set_next(edit.replacement);
@@ -435,18 +470,71 @@ impl Session {
             return self.reload_current(edit.replacement);
         };
         let request = self.next_request();
+        self.queue_edit = Some(QueueEdit {
+            request,
+            sent: Instant::now(),
+            step: EditStep::Remove,
+            ..edit
+        });
         self.send_app(
             msg::NS_MEDIA,
             msg::queue_remove(request, media_session, &[id]),
-        )?;
-        self.queue.remove(1);
-        let Some(next) = edit.replacement else {
+        )
+    }
+
+    fn reconcile_edit(&mut self) -> Result<(), Loss> {
+        if let Some(edit) = self.queue_edit.take() {
+            if self.queue.front().is_some_and(|i| i.entry == edit.current) && !self.ended {
+                return self.reload_current(edit.replacement);
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_edit(&mut self, request: u64) -> Result<(), Loss> {
+        let Some(edit) = self
+            .queue_edit
+            .take_if(|e| e.request == request && !matches!(e.step, EditStep::List(_)))
+        else {
             return Ok(());
         };
-        let request = self.next_request();
-        let insert = msg::queue_insert(request, media_session, vec![item_json(&next)]);
-        self.queue.push_back(next);
-        self.send_app(msg::NS_MEDIA, insert)
+        if self.queue.front().is_none_or(|i| i.entry != edit.current) {
+            return Ok(());
+        }
+        match edit.step {
+            EditStep::Insert(item) => self.queue.push_back(*item),
+            EditStep::Remove => {
+                self.queue.remove(1);
+            }
+            EditStep::List(_) => return Ok(()),
+        }
+        self.set_next(edit.replacement)
+    }
+
+    /// Best effort. A receiver rejecting metadata edits must never restart playback.
+    pub fn chapter(&mut self, entry: u64, title: String) -> Result<(), Loss> {
+        let (Some(session), Some(id)) = (self.media_session, self.current_item) else {
+            return Ok(());
+        };
+        let Some(item) = self
+            .queue
+            .front_mut()
+            .filter(|i| i.entry == entry && i.media.title != title)
+        else {
+            return Ok(());
+        };
+        item.media.title = title;
+        let mut media = item.media.clone();
+        if let Some((_, offset)) = self.offset.filter(|(e, _)| *e == entry) {
+            media.url = msg::offset_url(&media.url, offset / 1000);
+        }
+        let message = serde_json::json!({
+            "type": "QUEUE_UPDATE",
+            "requestId": self.next_request(),
+            "mediaSessionId": session,
+            "items": [{"itemId": id, "media": media.json()}]
+        });
+        self.send_app(msg::NS_MEDIA, message.to_string())
     }
 
     pub fn play(&mut self) -> Result<(), Loss> {
@@ -461,6 +549,7 @@ impl Session {
         if let Some(seek) = &mut self.pending_seek {
             seek.autoplay = playing;
         }
+        self.autoplay = playing;
         self.want_playing = Some(playing);
         let Some(media_session) = self.media_session else {
             return Ok(());
@@ -473,6 +562,10 @@ impl Session {
 
     /// SET_PLAYBACK_RATE of the media session; nothing before one exists.
     pub fn set_rate(&mut self, rate: f64) -> Result<(), Loss> {
+        self.desired_rate = Some(rate);
+        if self.media_session.is_none() {
+            self.restore_rate = Some(rate);
+        }
         let Some(media_session) = self.media_session else {
             return Ok(());
         };
@@ -490,6 +583,13 @@ impl Session {
             .and_then(|item| self.seek_modes.get(&item.entry))
             .copied()
             .unwrap_or_default();
+        let mode = if front.is_some_and(is_live)
+            || (mode == Seek::Receiver && self.commands.is_some_and(|mask| mask & 2 == 0))
+        {
+            Seek::Unavailable
+        } else {
+            mode
+        };
         match mode {
             Seek::Receiver => {}
             // Nothing moves: the position stays the receiver's, and a status of it is asked
@@ -507,9 +607,7 @@ impl Session {
                 let Some(current) = self.queue.front().cloned() else {
                     return Ok(());
                 };
-                let playing = self
-                    .seen
-                    .is_none_or(|seen| seen.state != PlayerState::Paused);
+                let playing = self.autoplay;
                 return self.reload_seek(current, to_ms, playing);
             }
             Seek::Offset => {}
@@ -525,13 +623,6 @@ impl Session {
         let request = self.next_request();
         self.want_seek = None;
         self.track_pending_seek(request, to_ms);
-        if let Some(seen) = &mut self.seen {
-            *seen = Seen {
-                position_ms: to_ms,
-                at: Instant::now(),
-                ..*seen
-            };
-        }
         self.send_app(msg::NS_MEDIA, msg::seek(request, media_session, to_ms))
     }
 
@@ -619,10 +710,8 @@ impl Session {
         if self.queue_edit.as_ref().is_some_and(|edit| {
             now.saturating_duration_since(edit.sent) >= self.timing.load_timeout
         }) {
-            // The receiver never listed its queue: start it again rather than wait.
-            if let Some(edit) = self.queue_edit.take() {
-                self.reload_current(edit.replacement)?;
-            }
+            // A queue command timed out. Reconcile the latest requested next item.
+            self.reconcile_edit()?;
         }
         if self.idle_since.is_some_and(|since| {
             now.saturating_duration_since(since) >= self.timing.advance_timeout
@@ -735,7 +824,45 @@ impl Session {
     ) -> Result<(), Loss> {
         match header.kind.as_str() {
             "MEDIA_STATUS" => {
-                for status in msg::media_statuses(text) {
+                let statuses = msg::media_statuses(text);
+                if statuses.is_empty() {
+                    if self.media_session.is_some()
+                        && !self.load_in_flight
+                        && self.pending_seek.is_none()
+                        && (header.request_id == 0 || header.request_id >= self.load_request)
+                        && serde_json::from_str::<serde_json::Value>(text)
+                            .ok()
+                            .and_then(|v| v.get("status")?.as_array().map(Vec::is_empty))
+                            == Some(true)
+                    {
+                        self.empty_count += 1;
+                        if self.empty_count >= 2 {
+                            self.stopped(events);
+                        }
+                    }
+                    return Ok(());
+                }
+                self.empty_count = 0;
+                if let Some(active) = self.media_session {
+                    if statuses.iter().any(|s| s.media_session_id == active) {
+                        for status in statuses
+                            .into_iter()
+                            .filter(|s| s.media_session_id == active)
+                        {
+                            self.media_status(status, header.request_id, events)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                if self.load_in_flight && statuses.len() > 1 {
+                    if let Some(status) = statuses.into_iter().find(|s| {
+                        self.answers_load(s, 0) && !self.retired.contains(&s.media_session_id)
+                    }) {
+                        self.media_status(status, header.request_id, events)?;
+                    }
+                    return Ok(());
+                }
+                for status in statuses {
                     self.media_status(status, header.request_id, events)?;
                 }
                 Ok(())
@@ -747,13 +874,25 @@ impl Session {
             {
                 self.retry_pending_seek()
             }
+            "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR" | "LOAD_FAILED"
+                if self
+                    .queue_edit
+                    .as_ref()
+                    .is_some_and(|e| e.request == header.request_id) =>
+            {
+                self.reconcile_edit()
+            }
             "ITEM_IDS" => self.item_ids_reply(header.request_id, text),
             "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" | "ERROR"
                 if header.request_id == self.load_request && self.load_in_flight =>
             {
                 self.load_in_flight = false;
                 let mut why = header.kind.clone();
-                if let Some(reason) = &header.reason {
+                if let Some(reason) = header.reason.as_deref().filter(|s| {
+                    s.len() <= 64
+                        && s.bytes()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                }) {
                     why = format!("{why}: {reason}");
                 }
                 if let Some(code) = header.detailed_error_code {
@@ -801,14 +940,67 @@ impl Session {
         {
             return Ok(());
         }
+        if status
+            .extended_status
+            .as_ref()
+            .is_some_and(|s| s.player_state == "LOADING")
+        {
+            return Ok(());
+        }
         let state = match status.player_state.as_str() {
             "PLAYING" => PlayerState::Playing,
             "PAUSED" => PlayerState::Paused,
             "BUFFERING" => PlayerState::Buffering,
-            _ => PlayerState::Idle,
+            "IDLE" => PlayerState::Idle,
+            _ => return Ok(()),
         };
+        if state != PlayerState::Idle
+            && self.media_session == Some(status.media_session_id)
+            && status
+                .current_item_id
+                .is_none_or(|id| Some(id) == self.current_item)
+            && status.media.as_ref().is_none_or(|m| {
+                m.content_id.is_empty()
+                    || self
+                        .queue
+                        .front()
+                        .is_some_and(|i| i.media.url == msg::base_url(&m.content_id))
+            })
+        {
+            self.confirm_edit(request_id)?;
+        }
+        // A queue advance can omit media. Ask for its identity before attributing progress.
+        if self.current_item.is_some()
+            && status.current_item_id.is_some_and(|id| {
+                Some(id) != self.current_item && !self.item_entries.contains_key(&id)
+            })
+            && status
+                .media
+                .as_ref()
+                .is_none_or(|m| m.content_id.is_empty())
+        {
+            if request_id == 0 {
+                let request = self.next_request();
+                self.send_app(msg::NS_MEDIA, msg::get_status(request))?;
+            }
+            return Ok(());
+        }
         let reason = status.idle_reason.as_deref().unwrap_or("");
+        if self.media_session.is_some()
+            && status.media.as_ref().is_some_and(|m| {
+                !m.content_id.is_empty()
+                    && !self
+                        .queue
+                        .iter()
+                        .any(|i| i.media.url == msg::base_url(&m.content_id))
+            })
+        {
+            return Err(Loss::TakenOver);
+        }
         if state == PlayerState::Idle {
+            if reason.is_empty() {
+                return Ok(());
+            }
             if self.pending_seek.is_some() && reason == "ERROR" {
                 return self.retry_pending_seek();
             }
@@ -826,10 +1018,21 @@ impl Session {
         self.ended = false;
         self.retired.retain(|id| *id != status.media_session_id);
         self.media_session = Some(status.media_session_id);
+        let previous = self.queue.front().map(|i| i.entry);
         let Some(entry) = self.entry_of(&status, events) else {
             return Ok(());
         };
-        if self.awaiting_pending_seek(&status, state, request_id) {
+        let changed = previous != Some(entry);
+        if changed {
+            self.commands = None;
+            self.pending_seek = None;
+            self.want_seek = None;
+            self.restore_rate = self.desired_rate;
+        }
+        if let Some(mask) = status.supported_media_commands {
+            self.commands = Some(mask);
+        }
+        if self.awaiting_pending_seek(&status, state) {
             return Ok(());
         }
         if state != PlayerState::Buffering {
@@ -839,23 +1042,42 @@ impl Session {
             .offset
             .filter(|(offset_entry, _)| *offset_entry == entry)
             .map_or(0, |(_, base)| base);
+        let rate_milli = status
+            .playback_rate
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|r| (r.min(16.0) * 1000.0) as u32)
+            .unwrap_or_else(|| {
+                self.seen
+                    .filter(|_| !changed)
+                    .map_or(1000, |s| s.rate_milli)
+            });
+        if state != PlayerState::Buffering && self.want_playing.is_none() {
+            self.autoplay = state == PlayerState::Playing;
+        }
         let position_ms = match status.current_time {
             Some(seconds) => base_ms.saturating_add((seconds.max(0.0) * 1000.0) as u64),
-            None if self.single_video() || self.seek_reload.is_some() => self.position_ms(),
+            None if !changed => self.position_ms(),
             None => 0,
         };
         let live = self.queue.front().is_some_and(is_live);
         let position_ms = if live { 0 } else { position_ms };
         self.seen = Some(Seen {
+            rate_milli,
             state,
             position_ms,
             at: Instant::now(),
         });
         events.push(Event::Status(Status {
+            rate_milli,
             entry,
             state,
             position_ms,
         }));
+        if state != PlayerState::Buffering {
+            if let Some(rate) = self.restore_rate.take() {
+                self.set_rate(rate)?;
+            }
+        }
         self.flush_wants()?;
         match self.pending_next.take() {
             Some(next) => self.set_next(Some(next)),
@@ -868,7 +1090,13 @@ impl Session {
     /// the media before the LOAD.
     fn answers_load(&self, status: &MediaStatus, request_id: u64) -> bool {
         if request_id != 0 && request_id == self.load_request {
-            return true;
+            return status.media.as_ref().is_none_or(|m| {
+                m.content_id.is_empty()
+                    || self
+                        .queue
+                        .front()
+                        .is_some_and(|i| i.media.url == msg::base_url(&m.content_id))
+            });
         }
         // A reload or offset seek can use the same content ID twice.
         if self.retired.contains(&status.media_session_id) {
@@ -904,7 +1132,11 @@ impl Session {
         // The same song twice in a row: a new item id is the next one.
         let repeated = index == 0 && known.is_none() && item.is_some();
         let changed = self.current_item.is_some() && item != self.current_item;
-        if repeated && changed && self.queue.len() > 1 {
+        if repeated
+            && changed
+            && self.queue.len() > 1
+            && self.queue[0].media.url == self.queue[1].media.url
+        {
             index = 1;
         }
         let entry = self.queue.get(index).map_or(front, |i| i.entry);
@@ -954,9 +1186,20 @@ impl Session {
                 self.media_failed(events, "The receiver couldn't play this".into());
                 Ok(())
             }
+            "CANCELLED" if !self.load_in_flight => {
+                self.stopped(events);
+                Ok(())
+            }
             "INTERRUPTED" if !self.load_in_flight => Err(Loss::TakenOver),
             _ => Ok(()),
         }
+    }
+
+    fn stopped(&mut self, events: &mut Vec<Event>) {
+        if let Some(item) = self.queue.front().filter(|_| !self.ended) {
+            events.push(Event::Stopped { entry: item.entry });
+        }
+        self.clear_media();
     }
 
     fn end(&mut self, events: &mut Vec<Event>) {

@@ -24,6 +24,8 @@ use stream::{Setup, Wire};
 pub mod airplay2;
 pub mod alac;
 pub mod crypto;
+mod metadata;
+pub(crate) use metadata::png;
 pub mod rtp;
 pub mod rtsp;
 pub mod sdp;

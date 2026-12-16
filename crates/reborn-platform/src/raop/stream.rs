@@ -14,7 +14,7 @@
 //! socket's (timing requests).
 
 use super::airplay2::{crypto as ap2_crypto, ptp::Master};
-use super::{alac, crypto::StreamKey, rtp, rtsp, FRAMES, SAMPLE_RATE};
+use super::{alac, crypto::StreamKey, metadata, rtp, rtsp, FRAMES, SAMPLE_RATE};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -69,6 +69,7 @@ const HISTORY_LIMIT: usize = 700;
 pub(super) enum Command {
     Volume(u8),
     Progress(String),
+    Metadata,
     /// Flush up to the packet `seq` / `timestamp`; `done` is told when the receiver answered.
     Flush {
         seq: u16,
@@ -442,6 +443,8 @@ pub(super) struct Inner {
     wake: Condvar,
     space: Condvar,
     commands: Mutex<Sender<Command>>,
+    capabilities: metadata::Capabilities,
+    metadata: Mutex<super::metadata::Latest>,
     wire: Wire,
     setup: Setup,
     lost: Mutex<Option<String>>,
@@ -547,6 +550,8 @@ impl Stream {
             wake: Condvar::new(),
             space: Condvar::new(),
             commands: Mutex::new(sender),
+            capabilities: Default::default(),
+            metadata: Mutex::default(),
             wire,
             setup,
             lost: Mutex::new(None),
@@ -652,8 +657,54 @@ impl Stream {
         self.inner.command(Command::Volume(percent));
     }
 
+    /// Apply the receiver's DNS-SD metadata list before publishing this stream.
+    pub fn configure_metadata(&self, txt: &[(String, String)]) {
+        self.inner.capabilities.configure(txt);
+    }
+
+    /// Publish only changed tags and the matching square RGBA cover.
+    pub fn now_playing(
+        &self,
+        entry: u64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        art: Option<(&[u8], usize)>,
+    ) {
+        let caps = &self.inner.capabilities;
+        if !caps.supports(metadata::TEXT | metadata::IMAGE) {
+            return;
+        }
+        let art = art.filter(|_| caps.supports(metadata::IMAGE));
+        if locked(&self.inner.metadata).update(entry, title, artist, album, art) {
+            self.inner.command(Command::Metadata);
+        }
+    }
+
+    /// The UI already knows when the decoded pixels change. Avoid rescanning them every tick.
+    pub fn now_playing_revision(
+        &self,
+        entry: u64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        art: Option<(&[u8], usize, u64)>,
+    ) {
+        let caps = &self.inner.capabilities;
+        if !caps.supports(metadata::TEXT | metadata::IMAGE) {
+            return;
+        }
+        let art = art.filter(|_| caps.supports(metadata::IMAGE));
+        if locked(&self.inner.metadata).publish(entry, title, artist, album, art) {
+            self.inner.command(Command::Metadata);
+        }
+    }
+
     /// Tell the receiver where the song is (for the display on a receiver that shows it).
     pub fn progress(&self, position_ms: u64, duration_ms: u64) {
+        if !self.inner.capabilities.supports(metadata::PROGRESS) {
+            return;
+        }
         let now = {
             let core = self.inner.core();
             core.next_timestamp
@@ -835,6 +886,7 @@ fn conduct(
             Some(Command::Close) => "close",
             Some(Command::Volume(_)) => "volume",
             Some(Command::Progress(_)) => "progress",
+            Some(Command::Metadata) => "metadata",
             Some(Command::Flush { .. }) => "flush",
             None => "keepalive",
         };
@@ -853,9 +905,28 @@ fn conduct(
                 let text = format!("volume: {:.6}\r\n", volume_db(percent));
                 parameter(&mut client, uri, "text/parameters", text.into_bytes())
             }
-            Some(Command::Progress(text)) => {
-                parameter(&mut client, uri, "text/parameters", text.into_bytes())
+            Some(Command::Metadata) => {
+                let Some(tags) = locked(&inner.metadata).take() else {
+                    continue;
+                };
+                let (seq, time) = {
+                    let core = inner.core();
+                    (core.next_seq, core.next_timestamp as u32)
+                };
+                tags.send(&mut client, uri, seq, time, &inner.capabilities)
             }
+            Some(Command::Progress(text)) => client
+                .call(rtsp::Request {
+                    method: "SET_PARAMETER",
+                    uri,
+                    headers: Vec::new(),
+                    body: Some(("text/parameters", text.into_bytes())),
+                })
+                .map(|reply| {
+                    inner
+                        .capabilities
+                        .response(metadata::PROGRESS, reply.status)
+                }),
             Some(Command::Flush {
                 seq,
                 timestamp,
@@ -868,7 +939,18 @@ fn conduct(
                         headers: vec![("RTP-Info", format!("seq={seq};rtptime={timestamp}"))],
                         body: None,
                     })
-                    .map(|_| ());
+                    .and_then(|reply| {
+                        if (200..300).contains(&reply.status) {
+                            return Ok(());
+                        }
+                        // Continuing this stream can play pre-seek samples. A fresh stream
+                        // is safe under the same bounded restart budget as a lost socket.
+                        inner.retryable.store(true, Ordering::Release);
+                        Err(std::io::Error::other(format!(
+                            "FLUSH refused ({})",
+                            reply.status
+                        )))
+                    });
                 if let Some(done) = done {
                     let _ = done.send(());
                 }

@@ -6,8 +6,10 @@
 //!   `raop::airplay2::session::video_control`, sending binary-plist `/play` and `/scrub` /
 //!   `/rate` / `/stop` / `/playback-info`.
 
+mod remote;
 use crate::raop::airplay2::session::VideoControl;
 use crate::raop::airplay2::{self, bplist, Pairing};
+pub(crate) use remote::terminal_for;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
@@ -24,9 +26,15 @@ pub enum Mode {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackInfo {
     pub position_ms: u64,
+    pub has_position: bool,
+    pub has_rate: bool,
+    pub seek_ack_ms: Option<u64>,
     pub duration_ms: u64,
     pub paused: bool,
     pub active: bool,
+    pub ended: bool,
+    pub stopped: bool,
+    pub empty: bool,
 }
 
 pub struct AirPlayVideo {
@@ -36,6 +44,7 @@ pub struct AirPlayVideo {
     hap: Option<VideoControl>,
     session_id: String,
     started: bool,
+    remote: Option<remote::Remote>,
 }
 
 impl AirPlayVideo {
@@ -66,6 +75,7 @@ impl AirPlayVideo {
         Ok(Self {
             session_id,
             started: false,
+            remote: None,
             mode,
             address,
             port,
@@ -82,6 +92,7 @@ impl AirPlayVideo {
     /// probe can safely reconnect because no new /play has been sent.
     pub fn ready_for_replacement(&mut self) -> bool {
         self.started
+            && self.remote.is_none()
             && self
                 .hap
                 .as_mut()
@@ -89,6 +100,17 @@ impl AirPlayVideo {
     }
 
     pub fn play(&mut self, url: &str, start_ms: u64, duration_ms: u64) -> Result<(), String> {
+        self.play_discovered(url, start_ms, duration_ms, &Default::default())
+    }
+
+    /// Prefer live receiver information and fill missing fields from DNS-SD.
+    pub fn play_discovered(
+        &mut self,
+        url: &str,
+        start_ms: u64,
+        duration_ms: u64,
+        hints: &crate::cast_discovery::VideoHints,
+    ) -> Result<(), String> {
         let start_fraction = if duration_ms > 0 {
             (start_ms as f64 / duration_ms as f64).clamp(0.0, 0.99)
         } else {
@@ -104,6 +126,16 @@ impl AirPlayVideo {
                 let control = self.hap.as_mut().ok_or("AirPlay 2 session closed")?;
                 if !self.started {
                     control.begin().map_err(|e| e.text())?;
+                    self.session_id.clone_from(&control.id);
+                }
+                if control.info.device_id.is_empty() {
+                    control.info.device_id = hints.device_id.clone().unwrap_or_default();
+                }
+                if !control.info.has(49) && !control.info.has(0) {
+                    control.info.features |= hints.features & ((1 << 49) | 1);
+                }
+                if control.info.has(49) && !control.info.has(0) {
+                    return self.start_remote(url, start_ms, duration_ms);
                 }
                 let plist = bplist::encode(&bplist::Value::Dict(vec![
                     (
@@ -119,11 +151,16 @@ impl AirPlayVideo {
                     ("mediaType".into(), bplist::Value::text("file")),
                     ("rate".into(), bplist::Value::Real(1.0)),
                 ]));
-                self.hap_request(
+                let response = self.hap_exchange(
                     "POST",
                     "/play",
                     Some(("application/x-apple-binary-plist", &plist)),
                 )?;
+                // Only an explicit unsupported endpoint permits a second start.
+                if matches!(response.status, 404 | 405 | 501) {
+                    return self.start_remote(url, start_ms, duration_ms);
+                }
+                check_status("/play", response)?;
                 self.set_rate(true)?;
             }
         }
@@ -132,6 +169,9 @@ impl AirPlayVideo {
     }
 
     pub fn set_rate(&mut self, playing: bool) -> Result<(), String> {
+        if let Some(remote) = &mut self.remote {
+            return remote.rate(self.hap.as_mut().ok_or("AirPlay session closed")?, playing);
+        }
         let rate = if playing { "1.000000" } else { "0.000000" };
         let path = format!("/rate?value={rate}");
         self.send("POST", &path, None)?;
@@ -139,6 +179,12 @@ impl AirPlayVideo {
     }
 
     pub fn scrub(&mut self, position_ms: u64) -> Result<(), String> {
+        if let Some(remote) = &mut self.remote {
+            return remote.seek(
+                self.hap.as_mut().ok_or("AirPlay session closed")?,
+                position_ms,
+            );
+        }
         let secs = position_ms as f64 / 1000.0;
         let path = format!("/scrub?position={secs:.3}");
         self.send("POST", &path, None)?;
@@ -146,6 +192,11 @@ impl AirPlayVideo {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        if self.remote.take().is_some() {
+            self.hap = None;
+            self.started = false;
+            return Ok(());
+        }
         self.send("POST", "/stop", None)?;
         Ok(())
     }
@@ -161,6 +212,10 @@ impl AirPlayVideo {
         &mut self,
         pairing: Option<&Pairing>,
     ) -> Result<PlaybackInfo, String> {
+        if self.remote.is_some() {
+            // A type 130 stream belongs to the original connection.
+            return self.playback_info();
+        }
         if let Some(control) = self.hap.as_mut() {
             control
                 .reconnect(self.port, pairing)
@@ -170,6 +225,24 @@ impl AirPlayVideo {
     }
 
     pub fn playback_info(&mut self) -> Result<PlaybackInfo, String> {
+        if let Some(remote) = &mut self.remote {
+            let control = self.hap.as_mut().ok_or("AirPlay session closed")?;
+            let finished = |ended: bool| {
+                Ok(PlaybackInfo {
+                    ended,
+                    stopped: !ended,
+                    ..Default::default()
+                })
+            };
+            if let Some(end) = control.client().terminal() {
+                return finished(end);
+            }
+            let result = control
+                .feedback()
+                .map_err(|e| e.text())
+                .and_then(|_| remote.poll(control));
+            return control.client().terminal().map_or(result, finished);
+        }
         if let Some(control) = self.hap.as_mut() {
             control.feedback().map_err(|e| e.text())?;
         }
@@ -185,16 +258,23 @@ impl AirPlayVideo {
     ) -> Result<Vec<u8>, String> {
         match self.mode {
             Mode::AirPlay1 => self.http_plain(method, path, body),
-            Mode::AirPlay2 => self.hap_request(method, path, body),
+            Mode::AirPlay2 => check_status(path, self.hap_exchange(method, path, body)?),
         }
     }
 
-    fn hap_request(
+    fn start_remote(&mut self, url: &str, start: u64, duration: u64) -> Result<(), String> {
+        let control = self.hap.as_mut().ok_or("AirPlay session closed")?;
+        self.remote = Some(remote::Remote::start(control, url, start, duration)?);
+        self.started = true;
+        Ok(())
+    }
+
+    fn hap_exchange(
         &mut self,
         method: &str,
         path: &str,
         body: Option<(&str, &[u8])>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<crate::raop::rtsp::Response, String> {
         let client = self
             .hap
             .as_mut()
@@ -219,10 +299,7 @@ impl AirPlayVideo {
             client.client().call(req)
         }
         .map_err(|e| format!("AirPlay 2 {stage}: {e}"))?;
-        if !(200..300).contains(&reply.status) {
-            return Err(format!("AirPlay 2 {stage} refused ({})", reply.status));
-        }
-        Ok(reply.body)
+        Ok(reply)
     }
 
     fn http_plain(
@@ -234,6 +311,14 @@ impl AirPlayVideo {
         let addr = SocketAddr::new(std::net::IpAddr::V4(self.address), self.port);
         plain_exchange(addr, &self.session_id, method, path, body)
     }
+}
+
+fn check_status(path: &str, reply: crate::raop::rtsp::Response) -> Result<Vec<u8>, String> {
+    let stage = path.split('?').next().unwrap_or("video");
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("AirPlay 2 {stage} refused ({})", reply.status));
+    }
+    Ok(reply.body)
 }
 
 /// Largest AirPlay 1 reply body read.
@@ -331,20 +416,65 @@ pub fn parse_playback_info(raw: &[u8]) -> PlaybackInfo {
         Some(bplist::Value::Real(n)) if n.is_finite() => Some(*n),
         _ => plist_real(&text, key).filter(|n| n.is_finite()),
     };
-    let position_s = number("position").unwrap_or(0.0);
+    let position = number("position").filter(|p| *p >= 0.0);
+    let position_s = position.unwrap_or_default();
     let duration_s = number("duration").unwrap_or(0.0);
-    let rate = number("rate").unwrap_or(1.0);
+    let rate = number("rate");
     let ready = match binary {
-        Some(ref dict) => dict.get("readyToPlay").and_then(bplist::Value::as_bool) == Some(true),
+        Some(ref dict) => dict.get("readyToPlay").and_then(bplist::Value::as_bool),
         None => text
             .split_once("<key>readyToPlay</key>")
-            .is_some_and(|(_, value)| value.trim_start().starts_with("<true")),
+            .and_then(|(_, value)| {
+                let value = value.trim_start();
+                if value.starts_with("<true") {
+                    Some(true)
+                } else if value.starts_with("<false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            }),
     };
+    let string = |key: &str| {
+        if let Some(v) = binary.as_ref() {
+            return v.get(key).and_then(bplist::Value::as_str);
+        }
+        let (_, tail) = text.split_once(&format!("<key>{key}</key>"))?;
+        Some(
+            tail.trim_start()
+                .strip_prefix("<string>")?
+                .split_once("</string>")?
+                .0,
+        )
+    };
+    let state = string("playbackState").or_else(|| string("state"));
+    let stopped = matches!(state, Some("stopped" | "failed" | "error"));
+    let ended = stopped && string("reason") == Some("ended");
+    let empty = matches!(&binary,Some(bplist::Value::Dict(items)) if items.is_empty())
+        || text.split_once("<dict").is_some_and(|(_, tail)| {
+            let tail = tail.trim_start();
+            tail.starts_with("/>")
+                || tail
+                    .strip_prefix('>')
+                    .is_some_and(|inner| inner.trim_start().starts_with("</dict>"))
+        });
     PlaybackInfo {
         position_ms: (position_s.max(0.0) * 1000.0) as u64,
         duration_ms: (duration_s.max(0.0) * 1000.0) as u64,
-        paused: rate == 0.0,
-        active: ready || duration_s > 0.0 || position_s > 0.0,
+        has_position: position.is_some(),
+        has_rate: rate.is_some() || matches!(state, Some("playing" | "paused")),
+        paused: state == Some("paused") || rate == Some(0.0),
+        seek_ack_ms: None,
+        ended,
+        stopped: stopped && !ended,
+        empty,
+        active: !stopped
+            && ready != Some(false)
+            && !matches!(state, Some("loading" | "buffering"))
+            && (ready == Some(true)
+                || position.is_some()
+                || (duration_s > 0.0 && rate.is_some())
+                || matches!(state, Some("playing" | "paused"))),
     }
 }
 
@@ -379,6 +509,21 @@ mod tests {
         assert_eq!(info.position_ms, 12_250);
         assert_eq!(info.duration_ms, 600_000);
         assert!(!parse_playback_info(b"<key>readyToPlay</key><false/>").active);
+    }
+
+    #[test]
+    fn legacy_completion_requires_a_reason() {
+        for (reason, ended) in [("ended", true), ("interrupted", false)] {
+            let xml = format!(
+                "<key>state</key><string>stopped</string>\
+                 <key>reason</key><string>{reason}</string>"
+            );
+            let status = parse_playback_info(xml.as_bytes());
+            assert_eq!((status.ended, status.stopped), (ended, !ended));
+        }
+        assert!(!parse_playback_info(b"<dict/>").ended);
+        assert!(!parse_playback_info(b"invalid").empty);
+        assert!(!parse_playback_info(b"<dict><key>metadata</key><dict/></dict>").empty);
     }
 
     #[test]

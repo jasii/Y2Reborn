@@ -426,6 +426,13 @@ struct Config {
     /// Refuse a SETUP that asks for NTP timing.
     refuse_ntp: bool,
     setup_error: Option<u16>,
+    video_v2: bool,
+    play_404: bool,
+    no_events: bool,
+    reject_flush: bool,
+    reject_image: bool,
+    finish: Option<bool>,
+    sparse: bool,
 }
 
 impl Default for Config {
@@ -436,6 +443,13 @@ impl Default for Config {
             controller: None,
             refuse_ntp: false,
             setup_error: None,
+            video_v2: false,
+            play_404: false,
+            no_events: false,
+            reject_flush: false,
+            reject_image: false,
+            finish: None,
+            sparse: false,
         }
     }
 }
@@ -535,9 +549,19 @@ fn info_plist(config: &Config) -> Vec<u8> {
         1 << 46 | 1 << 41
     };
     bplist::encode(&Value::dict(vec![
-        ("features", Value::Int(features)),
+        (
+            "features",
+            Value::Int(features | (i64::from(config.video_v2 && !config.sparse) << 49)),
+        ),
         ("statusFlags", Value::Int(4)),
-        ("deviceID", Value::text("AA:BB:CC:DD:EE:FF")),
+        (
+            "deviceID",
+            Value::text(if config.sparse {
+                ""
+            } else {
+                "AA:BB:CC:DD:EE:FF"
+            }),
+        ),
         ("name", Value::text("Test")),
         ("model", Value::text("Fake1,1")),
         ("pi", Value::text("0000")),
@@ -560,8 +584,36 @@ fn require_clock(port: i64) {
     assert_eq!(reply[..4], [0x80, 0xd3, 0, 7]);
 }
 
-/// Hold the RECORD response until an encrypted notification is acknowledged.
-fn require_event(listener: &TcpListener, secret: &[u8]) -> TcpStream {
+struct Events {
+    writer: Sealer<TcpStream>,
+    reader: BufReader<Opener<TcpStream>>,
+    seq: u32,
+}
+impl Events {
+    fn send(&mut self, path: &str, body: &[u8]) {
+        self.seq += 1;
+        let mut request = format!(
+            "POST /{path} RTSP/1.0\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+            self.seq,
+            body.len()
+        )
+        .into_bytes();
+        request.extend(body);
+        self.writer.write_all(&request).unwrap();
+        let reply = crate::raop::rtsp::read_response(&mut self.reader).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("CSeq"), Some(self.seq.to_string().as_str()));
+    }
+
+    fn command(&mut self, command: Value) {
+        let data = Value::Data(bplist::encode(&command));
+        let payload = Value::dict(vec![("params", Value::dict(vec![("data", data)]))]);
+        self.send("command", &bplist::encode(&payload));
+    }
+}
+
+/// Hold RECORD for a generic event ACK. Playback status only follows a matching request.
+fn require_event(listener: &TcpListener, secret: &[u8]) -> Events {
     listener.set_nonblocking(true).unwrap();
     let (socket, _) = listener.accept().unwrap();
     socket
@@ -569,14 +621,111 @@ fn require_event(listener: &TcpListener, secret: &[u8]) -> TcpStream {
         .unwrap();
     let send = crypto::derive_key(secret, "Events-Salt", "Events-Write-Encryption-Key").unwrap();
     let receive = crypto::derive_key(secret, "Events-Salt", "Events-Read-Encryption-Key").unwrap();
-    Sealer::new(&socket, send)
-        .write_all(b"POST /event RTSP/1.0\r\nCSeq: 42\r\nContent-Length: 3\r\n\r\nabc")
-        .unwrap();
-    let mut reader = BufReader::new(Opener::new(&socket, receive));
-    let reply = crate::raop::rtsp::read_response(&mut reader).unwrap();
-    assert_eq!(reply.status, 200);
-    assert_eq!(reply.header("CSeq"), Some("42"));
-    socket
+    let mut events = Events {
+        writer: Sealer::new(socket.try_clone().unwrap(), send),
+        reader: BufReader::new(Opener::new(socket, receive)),
+        seq: 41,
+    };
+    events.send("event", b"abc");
+    events
+}
+
+#[derive(Default)]
+struct Player {
+    stream: bool,
+    item: Option<String>,
+    property: bool,
+    message: i64,
+    paused: bool,
+    position: i64,
+}
+
+impl Player {
+    fn command(&mut self, req: &Seen, events: &mut Events) -> Option<()> {
+        if !self.stream || req.header("X-Apple-StreamID") != Some("7") || req.protocol != "RTSP/1.0"
+        {
+            return None;
+        }
+        let outer = req.plist();
+        let command = bplist::decode(outer.get("params")?.get("data")?.as_data()?).ok()?;
+        let kind = command.get("type")?.as_str()?;
+        if matches!(kind, "seek" | "playbackInfo") {
+            if command.get("kind")?.as_str()? != "request"
+                || command.get("messageID")?.as_int()? != self.message + 1
+            {
+                return None;
+            }
+            self.message += 1;
+        }
+        match kind {
+            "insertPlayQueueItem" if self.item.is_none() => {
+                let item = command.get("item")?;
+                let url = item.get("Content-Location")?.as_str()?;
+                let expected = if url.contains(".m3u8") {
+                    "streaming"
+                } else {
+                    "file"
+                };
+                if item.get("mediaType")?.as_str()? != expected {
+                    return None;
+                }
+                self.item = Some(item.get("uuid")?.as_str()?.to_owned());
+                if let Some(start) = item.get("Start-Position") {
+                    self.position = start.get("value")?.as_int()?
+                        / (start.get("timescale")?.as_int()? / 1000).max(1);
+                }
+            }
+            "setProperty"
+                if self.item.is_some()
+                    && command.get("property")?.as_str()? == "actionAtItemEnd"
+                    && command.get("value")?.as_int()? == 1 =>
+            {
+                self.property = true
+            }
+            "setRate" if self.property => {
+                self.paused = match command.get("rate")? {
+                    Value::Real(0.0) => true,
+                    Value::Real(1.0) => false,
+                    _ => return None,
+                }
+            }
+            "seek" if self.property => {
+                if self.item.as_deref() != command.get("item")?.get("uuid")?.as_str() {
+                    return None;
+                }
+                let time = command.get("time")?;
+                if time.get("timescale")?.as_int()? != 1000 {
+                    return None;
+                }
+                self.position = time.get("value")?.as_int()?;
+                events.command(Value::dict(vec![
+                    ("type", Value::text("seek")),
+                    ("kind", Value::text("response")),
+                    ("messageID", Value::Int(self.message)),
+                    ("position", time.clone()),
+                ]));
+            }
+            "playbackInfo" if self.property => {
+                let position = Value::dict(vec![
+                    ("value", Value::Int(self.position)),
+                    ("timescale", Value::Int(1000)),
+                ]);
+                let state = if self.paused { "paused" } else { "playing" };
+                let info = Value::dict(vec![
+                    ("playbackState", Value::text(state)),
+                    ("position", position),
+                ]);
+                events.command(Value::dict(vec![
+                    ("type", Value::text("playbackInfo")),
+                    ("kind", Value::text("response")),
+                    ("messageID", Value::Int(self.message)),
+                    ("info", info),
+                ]));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
 }
 
 fn setup_answer(request: &Seen, config: &Config, ports: Ports, event_port: u16) -> (u16, Vec<u8>) {
@@ -638,7 +787,8 @@ fn serve(
     let mut writer: Box<dyn Write + Send> = Box::new(stream.try_clone().unwrap());
     let events = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut secret_for_events = None;
-    let mut _event_socket = None;
+    let mut socket = None;
+    let mut player = Player::default();
     while let Some(request) = read_request(&mut reader, conn) {
         let cseq = request.header("CSeq").unwrap_or("0").to_owned();
         let name = request.name();
@@ -655,12 +805,29 @@ fn serve(
                 }
                 (200, answer)
             }
-            "RECORD" if config.controller.is_some() => {
-                _event_socket = Some(require_event(
+            "POST /play" if config.play_404 => (404, Vec::new()),
+            "RECORD"
+                if !config.no_events
+                    && (config.controller.is_some() || config.video_v2 || config.play_404) =>
+            {
+                socket = Some(require_event(
                     &events,
                     secret_for_events.as_deref().unwrap(),
                 ));
                 (200, Vec::new())
+            }
+            "FLUSH" if config.reject_flush => (455, Vec::new()),
+            "POST /command" => {
+                let accepted = socket
+                    .as_mut()
+                    .and_then(|events| player.command(&request, events))
+                    .is_some();
+                (if accepted { 200 } else { 400 }, Vec::new())
+            }
+            "SET_PARAMETER"
+                if config.reject_image && request.header("Content-Type") == Some("image/png") =>
+            {
+                (415, Vec::new())
             }
             "GET /playback-info" => (
                 200,
@@ -670,6 +837,32 @@ fn serve(
                     ("rate", Value::Real(1.0)),
                 ])),
             ),
+            "SETUP"
+                if request
+                    .plist()
+                    .get("streams")
+                    .and_then(Value::as_array)
+                    .and_then(|s| s.first())
+                    .and_then(|s| s.get("type"))
+                    .and_then(Value::as_int)
+                    == Some(130) =>
+            {
+                let setup = request.plist();
+                let channel = &setup.get("streams").unwrap().as_array().unwrap()[0];
+                assert_eq!(channel.get("controlType").unwrap().as_int(), Some(1));
+                assert_eq!(
+                    channel.get("channelID").unwrap().as_str(),
+                    Some("AA:BB:CC:DD:EE:FF-RCS-2")
+                );
+                assert!(socket.is_some());
+                player.stream = true;
+                let stream =
+                    Value::dict(vec![("streamID", Value::Int(7)), ("type", Value::Int(130))]);
+                (
+                    200,
+                    bplist::encode(&Value::dict(vec![("streams", Value::Array(vec![stream]))])),
+                )
+            }
             "SETUP" => {
                 if let Some(streams) = request.plist().get("streams") {
                     let key = streams.as_array().unwrap()[0]
@@ -678,15 +871,46 @@ fn serve(
                         .unwrap();
                     *shk.lock().unwrap() = <[u8; 32]>::try_from(key).ok();
                 }
-                let port = if config.controller.is_some() {
+                let port = if !config.no_events
+                    && (config.controller.is_some() || config.video_v2 || config.play_404)
+                {
                     events.local_addr().unwrap().port()
                 } else {
                     0
                 };
                 setup_answer(&request, &config, ports, port)
             }
-            _ => (200, Vec::new()),
+            "RECORD"
+            | "POST /feedback"
+            | "POST /play"
+            | "POST /stop"
+            | "POST /rate?value=1.000000"
+            | "SETPEERS"
+            | "SET_PARAMETER"
+            | "FLUSH"
+            | "TEARDOWN" => (200, Vec::new()),
+            _ => (501, Vec::new()),
         };
+        if let Some(ended) = config
+            .finish
+            .filter(|_| player.message == 1 && name == "POST /command")
+        {
+            let events = socket.as_mut().unwrap();
+            for _ in 0..15 {
+                events.command(Value::dict(vec![
+                    ("type", Value::text("playbackState")),
+                    ("name", Value::text("loading")),
+                ]));
+            }
+            let reason = if ended { "ended" } else { "interrupted" };
+            events.command(Value::dict(vec![
+                ("type", Value::text("playbackState")),
+                ("name", Value::text("stopped")),
+                ("reason", Value::text(reason)),
+            ]));
+            // Close both channels immediately after the last ACK, without answering the poll.
+            return;
+        }
         if !respond(&mut writer, &cseq, status, &body) {
             return;
         }
@@ -814,8 +1038,38 @@ fn play(stream: &Stream, pcm: &[u8]) {
 }
 
 #[test]
-fn a_session_is_paired_encrypted_set_up_and_carries_sealed_music() {
+fn text_only_receivers_get_no_art_or_progress() {
     let receiver = Receiver::start(Config::default());
+    let stream = connect(&receiver.target(), None).unwrap();
+    stream.configure_metadata(&[("md".into(), "0".into())]);
+    stream.now_playing(1, "Song", "Artist", "Album", Some((&[1, 2, 3, 255], 1)));
+    stream.progress(1000, 30000);
+    stream.set_volume(60);
+    wait_for("volume", || {
+        receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.body.starts_with(b"volume: -12."))
+    });
+    assert_eq!(
+        receiver.request("SET_PARAMETER", 1).header("Content-Type"),
+        Some("application/x-dmap-tagged")
+    );
+    assert!(receiver
+        .request("SET_PARAMETER", 2)
+        .body
+        .starts_with(b"volume:"));
+    stream.close();
+}
+
+#[test]
+fn a_session_is_paired_encrypted_set_up_and_carries_sealed_music() {
+    let receiver = Receiver::start(Config {
+        reject_image: true,
+        ..Default::default()
+    });
     let stream = connect(&receiver.target(), None).unwrap();
     assert_eq!(stream.latency_ms(), 1750);
 
@@ -876,6 +1130,45 @@ fn a_session_is_paired_encrypted_set_up_and_carries_sealed_music() {
         "volume: -24.000000\r\n"
     );
 
+    stream.now_playing(1, "Chapter", "Author", "Book", Some((&[1, 2, 3, 255], 1)));
+    wait_for("artwork", || {
+        receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.header("Content-Type") == Some("image/png"))
+    });
+    let tags = receiver.request("SET_PARAMETER", 1);
+    assert_eq!(
+        tags.header("Content-Type"),
+        Some("application/x-dmap-tagged")
+    );
+    assert!(tags.body.windows(7).any(|s| s == b"Chapter"));
+    let image = receiver.request("SET_PARAMETER", 2);
+    assert!(image.body.starts_with(b"\x89PNG"));
+    assert!(image.header("RTP-Info").unwrap().contains(";rtptime="));
+    assert_eq!(image.header("RTP-Info"), tags.header("RTP-Info"));
+
+    // A 415 for artwork disables just the artwork, while text, volume and music continue.
+    stream.now_playing(2, "Second", "Author", "Book", Some((&[9, 8, 7, 255], 1)));
+    stream.set_volume(60);
+    wait_for("volume after cover refusal", || {
+        receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body.starts_with(b"volume: -12."))
+    });
+    assert_eq!(
+        receiver.request("SET_PARAMETER", 3).header("Content-Type"),
+        Some("application/x-dmap-tagged")
+    );
+    assert_eq!(
+        receiver.request("SET_PARAMETER", 4).header("Content-Type"),
+        Some("text/parameters")
+    );
     let pcm = music(352 * 12);
     play(&stream, &pcm);
     wait_for("the music", || receiver.packets().len() >= 12);
@@ -1009,6 +1302,131 @@ fn a_receiver_that_wants_another_code_than_3939_asks_for_one_too() {
 }
 
 #[test]
+fn a_terminal_event_survives_a_full_queue_and_immediate_disconnect() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    for ended in [true, false] {
+        let tv = Receiver::start(Config {
+            video_v2: true,
+            finish: Some(ended),
+            ..Default::default()
+        });
+        let target = tv.target();
+        let mut client =
+            AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, None).unwrap();
+        client
+            .play("https://media.example/movie.mp4", 0, 90000)
+            .unwrap();
+        let status = client.playback_info().unwrap();
+        assert_eq!((status.ended, status.stopped), (ended, !ended));
+    }
+}
+
+#[test]
+fn video_setup_retries_only_clock_refusal_and_requires_remote_events() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    for (refuse_ntp, no_events) in [(true, false), (false, true), (false, false)] {
+        let tv = Receiver::start(Config {
+            video_v2: true,
+            refuse_ntp,
+            no_events,
+            setup_error: (!refuse_ntp && !no_events).then_some(403),
+            ..Default::default()
+        });
+        let target = tv.target();
+        let mut client =
+            AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, None).unwrap();
+        let result = client.play("https://media.example/movie.mp4", 0, 90000);
+        assert!(!tv
+            .names(0)
+            .iter()
+            .any(|n| n == "POST /command" || n == "POST /play"));
+        if refuse_ntp {
+            let ptp = tv.request("SETUP", 1).plist();
+            assert_eq!(ptp.get("timingProtocol").unwrap().as_str(), Some("PTP"));
+            match result {
+                Ok(()) => assert!(tv.names(1).iter().any(|n| n == "SETPEERS")),
+                Err(reason) => assert!(reason.contains("PTP port"), "{reason}"),
+            }
+        } else {
+            assert!(result
+                .unwrap_err()
+                .contains(if no_events { "event channel" } else { "403" }));
+            assert!(tv.names(1).is_empty());
+        }
+    }
+}
+
+#[test]
+fn tv_remote_video_uses_commands_on_v2_or_legacy_404() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    for video_v2 in [true, false] {
+        let tv = Receiver::start(Config {
+            video_v2,
+            play_404: !video_v2,
+            ..Default::default()
+        });
+        let target = tv.target();
+        let mut video =
+            AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, None).unwrap();
+        video
+            .play("https://media.example/movie.m3u8?key=x", 10000, 90000)
+            .unwrap();
+        assert_eq!(tv.names(0).iter().any(|s| s == "POST /play"), !video_v2);
+        let status = video.playback_info().unwrap();
+        assert!(status.active);
+        assert_eq!(status.position_ms, 10000);
+        video.set_rate(false).unwrap();
+        video.scrub(42500).unwrap();
+        let after = video.playback_info().unwrap();
+        assert!(after.paused);
+        assert_eq!(after.position_ms, 42500);
+        assert_eq!(after.seek_ack_ms, Some(42500));
+        video.set_rate(true).unwrap();
+        assert!(!video.playback_info().unwrap().paused);
+        let command = |n| {
+            let req = tv.request("POST /command", n);
+            assert_eq!(req.header("X-Apple-StreamID"), Some("7"));
+            bplist::decode(
+                req.plist()
+                    .get("params")
+                    .unwrap()
+                    .get("data")
+                    .unwrap()
+                    .as_data()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let queue = command(0);
+        assert_eq!(
+            queue.get("type").unwrap().as_str(),
+            Some("insertPlayQueueItem")
+        );
+        let item = queue.get("item").unwrap();
+        assert_eq!(item.get("mediaType").unwrap().as_str(), Some("streaming"));
+        assert_eq!(
+            item.get("Start-Position")
+                .unwrap()
+                .get("value")
+                .unwrap()
+                .as_int(),
+            Some(10000000000)
+        );
+        assert_eq!(command(4).get("rate"), Some(&Value::Real(0.0)));
+        assert_eq!(
+            command(5)
+                .get("time")
+                .unwrap()
+                .get("value")
+                .unwrap()
+                .as_int(),
+            Some(42500)
+        );
+        video.stop().unwrap();
+    }
+}
+
+#[test]
 fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
     use crate::airplay_video::{AirPlayVideo, Mode};
     let config = Config {
@@ -1025,7 +1443,7 @@ fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
         .unwrap()
         .finish(&config.pin)
         .unwrap();
-    let known = Receiver::start(Config {
+    let paired = Config {
         controller: Some((
             Identity::from_seed(&pairing.seed)
                 .unwrap()
@@ -1034,7 +1452,25 @@ fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
             pairing.identifier.as_bytes().to_vec(),
         )),
         ..config
+    };
+    let remote = Receiver::start(Config {
+        video_v2: true,
+        sparse: true,
+        ..paired.clone()
     });
+    let target = remote.target();
+    let mut v2 =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    let hints = crate::cast_discovery::VideoHints {
+        features: 1 << 49,
+        device_id: Some("AA:BB:CC:DD:EE:FF".into()),
+    };
+    v2.play_discovered("https://media.example/file.mp4", 8000, 90000, &hints)
+        .unwrap();
+    assert_eq!(v2.playback_info().unwrap().position_ms, 8000);
+    assert!(!remote.names(0).iter().any(|n| n == "POST /play"));
+    v2.stop().unwrap();
+    let known = Receiver::start(paired);
     let target = known.target();
     let mut client =
         AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
@@ -1147,4 +1583,30 @@ fn a_pin_session_pairs_with_the_code_and_a_kept_pairing_verifies() {
         connect(&stranger.target(), Some(&pairing)).err(),
         Some(Error::Unpaired)
     );
+}
+
+#[test]
+fn review_ap_flush_refused() {
+    let receiver = Receiver::start(Config {
+        reject_flush: true,
+        ..Default::default()
+    });
+    let stream = connect(&receiver.target(), None).unwrap();
+    let pipe = stream.pipe();
+    play(&stream, &music(44100));
+    wait_for("audio", || !receiver.packets().is_empty());
+    pipe.pause(true);
+    wait_for("flush", || {
+        receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.name() == "FLUSH")
+    });
+    wait_for("rejected flush", || stream.lost().is_some());
+    assert!(stream.retryable_loss());
+    let loss = stream.lost();
+    stream.close();
+    assert!(loss.is_some(), "rejected FLUSH left stream healthy");
 }

@@ -1,9 +1,6 @@
 //! The TLS connection to a receiver's port 8009.
 //!
-//! Receivers present a self-signed certificate that no authority vouches for, so nothing is
-//! verified: the connection is for the local network only and carries no secret (the
-//! messages are playback commands and addresses of songs). OpenSSL does the TLS
-//! (`openssl` crate, the system library).
+//! Bind the ephemeral TLS certificate to the receiver identity before sending URLs.
 use super::proto::{take_frame, CastMessage, DecodeError};
 use openssl::ssl::{ErrorCode, HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
 use std::io::{self, Write};
@@ -88,10 +85,17 @@ impl Connection {
             .get_ref()
             .set_write_timeout(Some(WRITE_TIMEOUT))
             .map_err(io)?;
-        Ok(Connection {
+        let mut connection = Connection {
             stream,
             buffer: Vec::new(),
-        })
+        };
+        let peer = connection
+            .stream
+            .ssl()
+            .peer_certificate()
+            .ok_or(Error::Protocol("Missing Cast TLS certificate"))?;
+        super::auth::authenticate(&mut connection, &peer, Instant::now() + remaining()?)?;
+        Ok(connection)
     }
 
     pub fn send(&mut self, message: &CastMessage) -> Result<(), Error> {
