@@ -84,6 +84,22 @@ pub(crate) fn poster(c: &mut Canvas, ui: &Ui, v: &VideoPlayer, x: f32, y: f32, w
         return;
     }
     ui.want_logo(key, &address);
+    // Reuse a resident browser poster until the larger image arrives.
+    let small = match v.service {
+        VideoService::Plex => crate::views_plex::thumb_address,
+        VideoService::Jellyfin => crate::views_jellyfin::thumb_address,
+    };
+    let (thumb, _) = ui.scoped_poster(small(&v.item_id, false));
+    if ui.thumb_resident(thumb) {
+        c.draw.push(Quad {
+            tex: Tex::Thumb(thumb),
+            ..Quad::rect(x, y, w, h, color::TEXT)
+        });
+        return;
+    }
+    if crate::components::service_fallback(c, ui, Some(key), (x, y, w, h)) {
+        return;
+    }
     c.rrect(x, y, w, h, 6., 0xFFFFFF18);
     c.icon(Icon::Play, x + w / 2., y + h / 2., w * 0.25, color::MUTED);
 }

@@ -74,6 +74,7 @@ mod search;
 mod search_flow;
 mod search_media;
 mod selects;
+mod service_focus;
 mod settings_help;
 pub mod skin;
 mod storage_use;
@@ -793,6 +794,7 @@ pub struct Ui {
     pub volume_wheel: bool,
     /// Now Playing's seek screen while it shows (`scrub`).
     scrub: Option<scrub::Scrub>,
+    video_preview: Option<scrub::VideoPreview>,
     /// The skin's last frame showed a sprite sheet, so the next one differs (Y2Reborn #141).
     pub(crate) skin_animated: std::cell::Cell<bool>,
     /// The playing position last read and when: a skin's spinning cover turns smoothly between
@@ -876,6 +878,7 @@ pub struct Ui {
     queue_moving: std::cell::Cell<Option<reborn_core::QueueEntryId>>,
     /// Up Next's focused row and its key as last seen: the focus follows
     /// that song when the rows move under it.
+    active_list: RefCell<Option<(Screen, String)>>,
     up_next_focus: RefCell<Option<(usize, String)>>,
     /// The music's loudness as heard now (the player measures it) and the
     /// smoothed levels the wave last showed, when.
@@ -1543,6 +1546,7 @@ pub(crate) fn timeout_label(seconds: u32) -> String {
 mod tests;
 
 /// Keep the visible service row stable across replacement of its backing list.
+#[derive(Clone, Debug)]
 pub struct ServiceSelection {
     screen: Screen,
     filter: String,
@@ -1562,7 +1566,7 @@ impl Ui {
         Some(ServiceSelection {
             screen: m.screen,
             filter: m.navigation.filter.clone(),
-            key: row.key,
+            key: self.list_id(row)?,
             position,
             above: position.saturating_sub(m.navigation.scroll),
         })
@@ -1579,11 +1583,7 @@ impl Ui {
         }
         let find = |len: usize, get: &dyn Fn(usize) -> Option<Item>| {
             let at = s.position.min(len.saturating_sub(1));
-            let same = |i| {
-                get(i).is_some_and(|row| {
-                    row.key.split('\u{1f}').next() == s.key.split('\u{1f}').next()
-                })
-            };
+            let same = |i| get(i).and_then(|row| self.list_id(row)).as_ref() == Some(&s.key);
             if same(at) {
                 return at;
             }
@@ -1593,6 +1593,9 @@ impl Ui {
             find(rows.len(), &|i| rows.get(i))
         } else if let Some(rows) = self.abs_rows(m) {
             find(rows.len(), &|i| rows.get(i))
+        } else if self.fixed_list(m) {
+            let rows = self.rows(m, &[]);
+            find(rows.len(), &|i| rows.get(i).cloned())
         } else {
             return;
         };

@@ -352,6 +352,7 @@ const KEPT: usize = 32;
 
 #[derive(Clone, Debug, Default)]
 pub struct AbsBrowse {
+    pub(crate) positions: crate::service_focus::Positions,
     pub saved_count: Option<usize>,
     pub playing_download: Option<String>,
     /// Startup or timeout of the current server book, shown on Now Playing.

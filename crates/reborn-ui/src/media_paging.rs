@@ -61,11 +61,16 @@ impl Paging {
         if list.len() != start {
             return;
         }
-        self.letters.entry(key.clone()).or_default().extend(
-            start,
-            crate::Screen::Tracks,
-            page.iter().map(|i| i.title.as_str()),
-        );
+        self.letters
+            .entry(key.clone())
+            .or_default()
+            .extend_initials(
+                start,
+                page.iter().map(|i| {
+                    i.sort_initial
+                        .unwrap_or_else(|| crate::initial(&i.title, crate::Screen::Tracks))
+                }),
+            );
         let stills = self.stills.entry(key.clone()).or_default();
         *stills = (start != 0 && *stills)
             || page

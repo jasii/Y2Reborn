@@ -478,6 +478,21 @@ pub fn skin_picture(c: &mut Canvas, src: [u16; 4], x: f32, y: f32, size: f32) {
     ));
 }
 
+/// Fit a square skin image inside either a cover, an episode still or a poster.
+pub(crate) fn service_fallback(
+    c: &mut Canvas,
+    ui: &Ui,
+    key: Option<u64>,
+    (x, y, w, h): (f32, f32, f32, f32),
+) -> bool {
+    let Some(src) = ui.skin_no_cover(key) else {
+        return false;
+    };
+    let size = w.min(h);
+    skin_picture(c, src, x + (w - size) / 2., y + (h - size) / 2., size);
+    true
+}
+
 /// The calm tint of a missing or loading cover with identity `key`.
 pub fn placeholder_color(key: u64) -> u32 {
     let hue = [
@@ -578,7 +593,11 @@ impl<'a> SheetRow<'a> {
 pub(crate) fn favorite_icon(key: &str, label: &str) -> Option<Icon> {
     let favorite = matches!(
         key,
-        "fav_toggle" | "radio_favorite" | "radio_favorite_current" | "radio_info_favorite"
+        "fav_toggle"
+            | "nd_favorite"
+            | "radio_favorite"
+            | "radio_favorite_current"
+            | "radio_info_favorite"
     );
     favorite.then(|| {
         if label.starts_with("Remove") {

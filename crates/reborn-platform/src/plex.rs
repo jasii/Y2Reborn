@@ -367,6 +367,7 @@ impl Client {
             .into_iter()
             .filter(|d| matches!(d.lib_type.as_str(), "movie" | "show" | "artist"))
             .map(|d| MediaItem {
+                sort_initial: None,
                 id: d.key,
                 title: d.title,
                 subtitle: d.lib_type,
@@ -640,6 +641,7 @@ fn remote_state_from_poll(client: &CompanionClient, text: &str) -> RemoteState {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MetadataRecord {
+    title_sort: Option<String>,
     rating_key: String,
     #[serde(default)]
     title: String,
@@ -694,6 +696,10 @@ impl MetadataRecord {
             _ => String::new(),
         };
         MediaItem {
+            sort_initial: self
+                .title_sort
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| reborn_core::sort::sort_initial(&reborn_core::sort::fold(&s))),
             id: self.rating_key,
             title: self.title,
             subtitle,

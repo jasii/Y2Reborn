@@ -407,3 +407,38 @@ fn virtual_library_preserves_selection_letters_and_page_boundaries() {
     ui.plex.apply_page(&first, Ok((movies(0, 1), Some(1))));
     assert_eq!(ui.row_letter(&m, &[], 100), None);
 }
+
+#[test]
+fn library_place_follows_movie_when_reopened_and_respects_server() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    let first = PlexRead::Library("1".into());
+    ui.plex.apply_page(&first, Ok((movies(0, 100), Some(100))));
+    m.navigation.focus = 64;
+    m.navigation.scroll = 61;
+    ui.normalize(&mut m, &[]);
+    Ui::home(&mut m);
+    ui.normalize(&mut m, &[]);
+    let mut rows = movies(0, 100);
+    rows.swap(64, 80);
+    ui.plex.apply_page(&first, Ok((rows, Some(100))));
+    in_library(&mut m);
+    ui.normalize(&mut m, &[]);
+    assert_eq!((m.navigation.focus, m.navigation.scroll), (80, 77));
+    ui.plex.poster_scope += 1;
+    m.navigation.focus = 0;
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 0);
+}
+
+#[test]
+fn server_sort_initial_wins_over_display_title() {
+    let (mut ui, mut m) = signed_in();
+    in_library(&mut m);
+    let mut rows = movies(0, 2);
+    rows[1].title = "1984".into();
+    rows[1].sort_initial = Some('N');
+    ui.plex
+        .apply_page(&PlexRead::Library("1".into()), Ok((rows, Some(2))));
+    assert_eq!(ui.row_letter(&m, &[], 1), Some('N'));
+}

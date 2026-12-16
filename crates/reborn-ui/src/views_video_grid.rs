@@ -124,6 +124,9 @@ fn poster(
             return;
         }
         ui.want_logo(key, &address);
+        if components::service_fallback(c, ui, Some(key), (x, y, w, h)) {
+            return;
+        }
     }
     // Loading: a dim 2:3 card with the title's initials in the middle.
     c.rrect(x, y, w, h, 6., 0xFFFFFF18);
@@ -161,14 +164,14 @@ pub(crate) fn grid(
             chosen = Some(rect);
         }
         poster(c, ui, items.get(i), &row, rect, thumb);
-        labels(c, g, &row, rect, interactive && i == focus);
+        labels(c, ui, g, &row, rect, interactive && i == focus);
     }
     if let Some((x, y, w, h)) = chosen {
         c.rrect_outline(x - 3., y - 3., w + 6., h + 6., 8., 3., accent);
     }
     if g.labels == 0 {
         if let Some(row) = rows.get(focus) {
-            caption(c, &row);
+            caption(c, ui, &row);
         }
     }
     // One row ahead is asked for (not drawn) so scrolling finds it ready.
@@ -188,23 +191,44 @@ pub(crate) fn grid(
     }
 }
 
-fn labels(c: &mut Canvas, g: GridLayout, row: &Item, (x, y, w, h): Rect, selected: bool) {
+fn labels(c: &mut Canvas, ui: &Ui, g: GridLayout, row: &Item, (x, y, w, h): Rect, selected: bool) {
     if g.labels == 0 {
         return;
     }
     let face = if selected { Face::S13 } else { Face::R11 };
     let tint = if selected { color::TEXT } else { color::MUTED };
     let ty = y + h + LABEL_H / 2. + 2.;
-    c.text_mid(x, ty, w, &row.label, face, tint);
+    crate::skin::service_text(
+        c,
+        selected && !ui.motion_fixed,
+        (x, ty, w),
+        &row.label,
+        face,
+        tint,
+    );
     if g.labels > 1 && !row.secondary.is_empty() {
-        c.text_mid(x, ty + LABEL_H, w, &row.secondary, Face::R11, color::DIM);
+        crate::skin::service_text(
+            c,
+            selected && !ui.motion_fixed,
+            (x, ty + LABEL_H, w),
+            &row.secondary,
+            Face::R11,
+            color::DIM,
+        );
     }
 }
 
 /// The focused item's title (and detail) along the bottom, for the Small grid.
-fn caption(c: &mut Canvas, row: &Item) {
+fn caption(c: &mut Canvas, ui: &Ui, row: &Item) {
     let cy = SCREEN_H - CAPTION_H / 2. - 2.;
-    c.text_mid(LEFT, cy, 300., &row.label, Face::S13, color::TEXT);
+    crate::skin::service_text(
+        c,
+        !ui.motion_fixed,
+        (LEFT, cy, 300.),
+        &row.label,
+        Face::S13,
+        color::TEXT,
+    );
     c.text_mid_right(LEFT + AREA_W, cy, &row.secondary, Face::R11, color::MUTED);
 }
 

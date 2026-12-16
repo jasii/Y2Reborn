@@ -271,7 +271,7 @@ fn remote(ui: &Ui) -> Page {
         ticks_clock(r.position_ticks)
     };
     let wheel_mode = if ui.plex.scrub_mode {
-        "Scrub (±15s)"
+        "Scrub"
     } else {
         "Volume"
     };

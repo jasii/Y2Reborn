@@ -13,6 +13,7 @@ const TICKS_PER_MS: u64 = 10_000;
 /// UI state for Plex browsing, Plex Companion remote control and Plezy Remote.
 #[derive(Default)]
 pub struct PlexState {
+    pub(crate) positions: crate::service_focus::Positions,
     pub signed_in: bool,
     pub poster_scope: u64,
     pub target: Option<CastTarget>,
@@ -419,8 +420,7 @@ impl Ui {
         match action {
             Action::WheelClockwise(n) => {
                 if self.plex.scrub_mode {
-                    let delta = i32::from(n.min(4)) * 15;
-                    Some(self.px_cmd(TransportCommand::SkipSeconds(delta)))
+                    Some(self.preview_wheel(crate::scrub::Output::Plex, i32::from(n)))
                 } else {
                     let next = self
                         .plex
@@ -433,8 +433,7 @@ impl Ui {
             }
             Action::WheelCounterClockwise(n) => {
                 if self.plex.scrub_mode {
-                    let delta = -i32::from(n.min(4)) * 15;
-                    Some(self.px_cmd(TransportCommand::SkipSeconds(delta)))
+                    Some(self.preview_wheel(crate::scrub::Output::Plex, -i32::from(n)))
                 } else {
                     let next = self.plex.remote.volume.saturating_sub(n.saturating_mul(3));
                     Some(self.px_cmd(TransportCommand::SetVolume(next)))

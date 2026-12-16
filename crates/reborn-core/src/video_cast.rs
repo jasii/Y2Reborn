@@ -23,6 +23,8 @@ impl MediaKind {
 /// A browsable or playable video item from Jellyfin or Plex.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaItem {
+    /// Initial of the server's sort title, which may differ from the displayed name.
+    pub sort_initial: Option<char>,
     pub id: String,
     pub title: String,
     pub subtitle: String,

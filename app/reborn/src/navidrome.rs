@@ -419,8 +419,9 @@ pub struct Navidrome {
     pub(crate) replies: Receiver<Reply>,
     pending: Pending,
     check: Check,
-    /// Covers being fetched, and those that could not be (not asked for again this session).
+    /// Covers in flight, temporarily unavailable, or rejected by the decoder.
     fetching: HashSet<u64>,
+    pub(crate) retries: crate::artwork::CoverRetries,
     settled: HashSet<u64>,
     /// What the player was last told about how songs play (`None`: never).
     configured: Option<Configured>,
@@ -517,7 +518,8 @@ impl Navidrome {
         if file.exists() {
             return Some(file);
         }
-        if self.settled.contains(&thumb)
+        if self.retries.waiting(thumb)
+            || self.settled.contains(&thumb)
             || self.fetching.len() >= 3
             || self.fetching.contains(&thumb)
         {
@@ -532,7 +534,7 @@ impl Navidrome {
         if self.send(credentials, call) {
             self.fetching.insert(thumb);
         } else {
-            self.settled.insert(thumb);
+            self.retries.defer(thumb);
         }
         None
     }
@@ -594,6 +596,7 @@ impl Navidrome {
             pending: Pending::default(),
             check: Check::Untested,
             fetching: HashSet::new(),
+            retries: Default::default(),
             settled: HashSet::new(),
             configured: None,
             prefetch: None,
@@ -843,16 +846,11 @@ impl Runtime {
                     self.ui.nd.fail(&browse, error.to_string());
                     self.dirty.mark_render();
                 }
-                (Key::Cover(thumb), Ok(Answer::Cover(saved))) => {
-                    if saved {
-                        // The next frame asks again and finds the file.
-                        self.dirty.mark_render();
-                    } else {
-                        self.navidrome.settled.insert(thumb);
-                    }
-                }
+                (Key::Cover(_), Ok(Answer::Cover(true))) => self.dirty.mark_render(),
                 (Key::Cover(thumb), _) => {
-                    self.navidrome.settled.insert(thumb);
+                    self.navidrome.retries.defer(thumb);
+                    self.ui.mark_cover_missing(thumb);
+                    self.dirty.mark_render();
                 }
                 (Key::Songs, Ok(Answer::Songs(play))) => {
                     self.navidrome.pending.fallback = None;
@@ -1522,6 +1520,7 @@ impl Runtime {
         n.reset_catalog(n.state.credentials.is_none());
         n.fetching.clear();
         n.settled.clear();
+        n.retries.clear();
         self.ui.nd.clear();
         let _ = std::fs::remove_dir_all(self.root.join("cache").join(COVER_DIR));
     }

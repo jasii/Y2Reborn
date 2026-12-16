@@ -436,6 +436,17 @@ pub(crate) fn letter_bubble(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Tra
     // The letter the list is ordered by (Albums by artist: the artist's,
     // #56); a list in another order shows its row's first letter.
     let letter = match ui.row_letter(m, tracks, focus) {
+        None if matches!(
+            m.screen,
+            Screen::AudiobookshelfList
+                | Screen::PlexList
+                | Screen::JellyfinList
+                | Screen::NavidromeAlbumList
+                | Screen::NavidromeArtists
+        ) =>
+        {
+            return
+        }
         Some(letter) => letter,
         None => match ui.row_at(m, tracks, focus) {
             Some(row) => crate::initial(&row.label, m.screen),

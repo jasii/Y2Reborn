@@ -14,10 +14,9 @@ use reborn_observability::Level;
 use reborn_platform::subsonic::redact;
 use reborn_platform::{jellyfin, plex};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
 
 const TICKS_PER_MS: u64 = 10_000;
 
@@ -119,7 +118,7 @@ pub(crate) struct VideoPlayerWork {
     load_seq: u64,
     artwork: Sender<Job>,
     posters_fetching: HashSet<u64>,
-    poster_retry: HashMap<u64, Instant>,
+    pub(crate) poster_retry: crate::artwork::CoverRetries,
     /// Local music was playing at the last tick (its start takes Now Playing).
     music_playing: bool,
 }
@@ -147,7 +146,7 @@ impl VideoPlayerWork {
             load_seq: 0,
             artwork,
             posters_fetching: HashSet::new(),
-            poster_retry: HashMap::new(),
+            poster_retry: Default::default(),
             music_playing: false,
         }
     }
@@ -169,11 +168,7 @@ impl VideoPlayerWork {
         if self.posters_fetching.contains(&thumb) {
             return None;
         }
-        if self
-            .poster_retry
-            .get(&thumb)
-            .is_some_and(|until| *until > Instant::now())
-        {
+        if self.poster_retry.waiting(thumb) {
             return None;
         }
         // Keep the queue short when scrolling past rows.
@@ -811,11 +806,9 @@ impl Runtime {
                     self.video_player.posters_fetching.remove(&thumb);
                     // Even a failed poster frees a slot for another visible row.
                     // Avoid immediately requesting the missing picture again.
-                    let retries = &mut self.video_player.poster_retry;
-                    let now = Instant::now();
-                    retries.retain(|_, until| *until > now);
                     if !ok {
-                        retries.insert(thumb, now + Duration::from_secs(30));
+                        self.ui.mark_cover_missing(thumb);
+                        self.video_player.poster_retry.defer(thumb);
                     }
                     self.dirty.mark_render();
                 }

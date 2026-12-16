@@ -190,11 +190,7 @@ fn remote(ui: &Ui) -> Page {
     } else {
         ticks_clock(r.position_ticks)
     };
-    let wheel_mode = if ui.jf.scrub_mode {
-        "Scrub (±15s)"
-    } else {
-        "Volume"
-    };
+    let wheel_mode = if ui.jf.scrub_mode { "Scrub" } else { "Volume" };
     let rows = vec![
         row(
             if r.paused { "Play" } else { "Pause" },

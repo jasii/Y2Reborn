@@ -644,9 +644,49 @@ fn load(key: &Key, source: &PinnedTrack, side: usize, cancel: &Cancel) -> (Optio
     (None, false)
 }
 
+/// Bound negative network results without suppressing a cover for the whole session.
+#[derive(Default)]
+pub(crate) struct CoverRetries(std::collections::HashMap<u64, std::time::Instant>);
+impl CoverRetries {
+    pub(crate) fn defer(&mut self, key: u64) {
+        let now = std::time::Instant::now();
+        if self.0.len() >= 4096 {
+            self.0.retain(|_, until| *until > now);
+        }
+        self.0.insert(key, now + std::time::Duration::from_secs(30));
+    }
+    pub(crate) fn waiting(&self, key: u64) -> bool {
+        self.0
+            .get(&key)
+            .is_some_and(|until| *until > std::time::Instant::now())
+    }
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+    /// Request one redraw when failures expire, even if the wheel hasn't moved.
+    pub(crate) fn expire(&mut self, now: std::time::Instant) -> bool {
+        let before = self.0.len();
+        self.0.retain(|_, until| *until > now);
+        self.0.len() != before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cover_retries_wake_once_and_clear_on_reconnect() {
+        let mut r = CoverRetries::default();
+        r.defer(1);
+        assert!(r.waiting(1));
+        assert!(!r.waiting(2));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(31);
+        assert!(r.expire(later));
+        assert!(!r.expire(later));
+        r.defer(2);
+        r.clear();
+        assert!(!r.waiting(2));
+    }
     /// A 1x1 red PNG: a picture that differs from every fixture's artwork.
     const RED: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,

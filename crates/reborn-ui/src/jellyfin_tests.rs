@@ -281,3 +281,30 @@ fn different_servers_can_share_an_item_id_without_sharing_posters() {
     assert_ne!(a.0, b.0);
     assert_eq!(a.1, b.1);
 }
+
+#[test]
+fn season_selection_keeps_both_series_and_season_ids() {
+    let mut ui = Ui::default();
+    let mut m = AppModel {
+        screen: Screen::JellyfinList,
+        ..Default::default()
+    };
+    let mut rows = movies(0, 4);
+    for item in &mut rows {
+        item.kind = Some(reborn_core::video_cast::MediaKind::Season);
+    }
+    m.navigation.filter = "series:show".into();
+    ui.jf.entries.insert(
+        "series:show".into(),
+        crate::navidrome_browse::Load::Ready(rows.clone()),
+    );
+    m.navigation.focus = 2;
+    ui.normalize(&mut m, &[]);
+    rows.swap(1, 2);
+    ui.jf.entries.insert(
+        "series:show".into(),
+        crate::navidrome_browse::Load::Ready(rows),
+    );
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 1);
+}

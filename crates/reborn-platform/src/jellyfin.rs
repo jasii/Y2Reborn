@@ -486,6 +486,7 @@ struct ItemsPage {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemRecord {
+    sort_name: Option<String>,
     id: String,
     #[serde(default)]
     name: String,
@@ -545,6 +546,10 @@ impl ItemRecord {
             _ => String::new(),
         };
         MediaItem {
+            sort_initial: self
+                .sort_name
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| reborn_core::sort::sort_initial(&reborn_core::sort::fold(&s))),
             id: self.id,
             title: self.name,
             subtitle,
@@ -731,7 +736,7 @@ fn encode_component(s: &str) -> String {
 /// A library page in name order, without image details the rows never read.
 fn library_page_path(user_id: &str, parent_id: &str, start: usize, size: usize) -> String {
     format!(
-        "/Users/{user_id}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending\
+        "/Users/{user_id}/Items?ParentId={}&SortBy=SortName&SortOrder=Ascending&Fields=SortName\
 &Limit={size}&StartIndex={start}&EnableImages=false&ImageTypeLimit=0",
         encode_component(parent_id)
     )
@@ -817,6 +822,7 @@ mod tests {
             Self {
                 id: self.id.clone(),
                 name: self.name.clone(),
+                sort_name: self.sort_name.clone(),
                 item_type: self.item_type.clone(),
                 series_name: self.series_name.clone(),
                 series_id: self.series_id.clone(),

@@ -956,6 +956,28 @@ fn pan_art(c: &mut Canvas, start: usize) {
     c.animated |= panned;
 }
 
+/// Share the skin's synchronized scrolling clock with focused native service rows.
+pub(crate) fn service_text(
+    c: &mut Canvas,
+    moving: bool,
+    (x, y, w): (f32, f32, f32),
+    text: &str,
+    face: Face,
+    color: u32,
+) {
+    if moving {
+        let writer = Writer {
+            font: FontRef::Builtin(face),
+            fonts: &[],
+            tracking: 0.,
+        };
+        if marquee(c, &writer, text, Bx { x, y, w, h: 0. }, color) {
+            return;
+        }
+    }
+    c.text_mid(x, y, w, text, face, color);
+}
+
 /// Moving text (`scroll`, #165): a line wider than its box rests at its start for a moment, then
 /// slides left until the start comes round again after a gap, and rests again. It starts over
 /// whenever it newly appears (another song, another highlighted row). False when it fits.
