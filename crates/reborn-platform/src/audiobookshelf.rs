@@ -726,6 +726,25 @@ impl Client {
         net.current().unwrap_or_else(|| net.first())
     }
 
+    /// Open sessions authorize the receiver for this book without account tokens.
+    /// Keep this URL in memory only. A receiver cannot supply custom headers.
+    pub fn receiver_track(&self, session: &str, index: u32) -> Option<String> {
+        if index == 0
+            || session.is_empty()
+            || !session
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !self.inner.net.headers().is_empty()
+        {
+            return None;
+        }
+        let base = self.base();
+        if base.contains(['@', '?', '#']) || !self.inner.net.all().contains(&base) {
+            return None;
+        }
+        Some(format!("{base}/public/session/{session}/track/{index}"))
+    }
+
     fn access(&self) -> String {
         lock(&self.inner.session).access.clone()
     }
@@ -1085,6 +1104,12 @@ impl Client {
         self.get_json("/api/me".into())
     }
 
+    /// The oldest supported servers expose progress on /api/me only.
+    pub fn browsing_progress(&self) -> Result<Vec<MediaProgress>, Error> {
+        self.get_json::<records::ProgressList>("/api/me".into())
+            .map(|r| r.rows)
+    }
+
     // ---- libraries and browsing
 
     pub fn libraries(&self) -> Result<Vec<Library>, Error> {
@@ -1095,10 +1120,24 @@ impl Client {
 
     /// Continue Listening, Recently Added, Continue Series, Discover, ...
     pub fn personalized(&self, library: &str) -> Result<Vec<Section>, Error> {
-        self.get_json(format!(
-            "/api/libraries/{}/personalized",
-            subsonic::encode(library)
-        ))
+        self.json_call(Self::shelves_request(library))
+    }
+
+    fn shelves_request(library: &str) -> Request {
+        let mut request = Request::new(
+            "GET",
+            format!("/api/libraries/{}/personalized", subsonic::encode(library)),
+        );
+        // The server assembles every home section for this request.
+        request.timeout = 30;
+        request
+    }
+
+    /// Only decode the requested shelf. Other shelves can contain unrelated
+    /// metadata, e.g. series with a different book schema.
+    pub fn personalized_shelf(&self, library: &str, id: &str) -> Result<Option<Shelf>, Error> {
+        let reply = self.send(&Self::shelves_request(library))?;
+        selected_shelf(&reply.body, id).map_err(|e| self.scrub_error(e, &[]))
     }
 
     pub fn items(&self, library: &str, query: &ItemsQuery) -> Result<Page<LibraryItem>, Error> {
@@ -1515,9 +1554,23 @@ impl Client {
     /// Start curl on a file (a track's `content_url`): the body comes out of the child's stdout.
     /// The sign-in stays inside the config on its stdin; the caller kills the child when done.
     pub fn open_stream(&self, path: &str) -> Result<Child, Error> {
+        self.open_cast_stream(path, None)
+    }
+
+    pub(crate) fn open_cast_stream(
+        &self,
+        path: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<Child, Error> {
         self.check_backoff()?;
         let config = self.file_config(path, &self.access())?;
         let mut command = subsonic::curl_command_no_redirects(&self.inner.curl);
+        if let Some((start, end)) = range {
+            command
+                .arg("--include")
+                .arg("--range")
+                .arg(format!("{start}-{end}"));
+        }
         command
             .arg("--fail")
             .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
@@ -1567,6 +1620,28 @@ impl Client {
         subsonic::download_with_config(&self.inner.curl, &config, dest, cancel, progress)
             .map_err(|e| self.scrub_error(from_curl(e, &base), &[]))
     }
+}
+
+/// Borrow each section and decode only the requested shelf's entities.
+fn selected_shelf(body: &[u8], id: &str) -> Result<Option<Shelf>, Error> {
+    #[derive(Deserialize)]
+    struct Header {
+        id: String,
+    }
+    let sections: Vec<&serde_json::value::RawValue> =
+        serde_json::from_slice(body).map_err(|e| Error::BadResponse(e.to_string()))?;
+    for raw in sections {
+        let bytes = raw.get().as_bytes();
+        if parse::<Header>(bytes)?.id == id {
+            let section = parse::<Section>(bytes)?;
+            if matches!(section.shelf, Shelf::Unknown) {
+                return Err(Error::BadResponse("Unsupported shelf type".into()));
+            }
+            return Ok(Some(section.shelf));
+        }
+    }
+    // The server omits empty shelves.
+    Ok(None)
 }
 
 /// A reply body as `T`.

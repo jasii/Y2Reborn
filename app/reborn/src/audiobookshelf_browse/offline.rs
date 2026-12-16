@@ -199,6 +199,7 @@ pub(super) fn worker(done: Sender<Reply>) -> Option<Sender<Projection>> {
                     .unwrap_or(Answer::Offline);
                 if done
                     .send(Reply {
+                        failed_endpoint: None,
                         sequence,
                         key: Key::Browse(library, read),
                         refresh: None,
