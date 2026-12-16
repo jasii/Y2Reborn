@@ -657,8 +657,40 @@ impl Session {
     /// Read at most one message (waiting up to `wait`), keep the heartbeat, and say what
     /// the player should hear of it.
     pub fn step(&mut self, wait: Duration) -> Result<Vec<Event>, Loss> {
+        self.step_with_wake(wait, None)
+    }
+
+    pub(super) fn worker_step(
+        &mut self,
+        wake: Option<&std::os::unix::net::UnixStream>,
+    ) -> Result<Vec<Event>, Loss> {
+        // In steady playback only the next heartbeat has a deadline. Keep
+        // short timer checks during setup, seeks and queue transitions.
+        let wait = if wake.is_some()
+            && self.media_session.is_some()
+            && self.status_pending.is_none()
+            && self.launching.is_none()
+            && !self.load_in_flight
+            && self.pending_seek.is_none()
+            && self.queue_edit.is_none()
+            && self.idle_since.is_none()
+        {
+            self.timing
+                .ping_every
+                .saturating_sub(self.last_ping.elapsed())
+        } else {
+            super::LISTEN
+        };
+        self.step_with_wake(wait, wake)
+    }
+
+    fn step_with_wake(
+        &mut self,
+        wait: Duration,
+        wake: Option<&std::os::unix::net::UnixStream>,
+    ) -> Result<Vec<Event>, Loss> {
         let mut events = Vec::new();
-        if let Some(message) = self.conn.receive(wait)? {
+        if let Some(message) = self.conn.receive_with_wake(wait, wake)? {
             self.heard = true;
             self.handle(message, &mut events)?;
         }

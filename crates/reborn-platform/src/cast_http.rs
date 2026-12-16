@@ -23,9 +23,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -55,9 +57,6 @@ pub const COVER_PLAYABLE: Playable = Playable {
     content_type: "image/jpeg",
     extension: "jpg",
 };
-
-/// How often the accept loop looks at the stop flag.
-const ACCEPT_POLL: Duration = Duration::from_millis(25);
 
 /// The size of one piece of a file sent.
 const CHUNK: usize = 64 * 1024;
@@ -237,7 +236,13 @@ fn with_time_offset(url: &str, seconds: u32) -> String {
     format!("{url}{separator}timeOffset={seconds}")
 }
 
+struct Link {
+    id: String,
+    value: std::sync::OnceLock<Option<crate::subsonic::cast_share::Share>>,
+}
+
 struct Resource {
+    link: Option<Link>,
     song: Served,
     len: std::sync::OnceLock<u64>,
 }
@@ -248,7 +253,7 @@ pub struct Server {
     address: SocketAddr,
     token: String,
     files: Files,
-    stop: Arc<AtomicBool>,
+    stop: UnixStream,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -271,17 +276,17 @@ impl Server {
         let listener = TcpListener::bind((host, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, wake) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
         let shared = Shared {
             token: token.clone(),
             files: Arc::clone(&files),
             active: Arc::new(AtomicUsize::new(0)),
             turned_away: Arc::new(AtomicUsize::new(0)),
         };
-        let flag = Arc::clone(&stop);
         let accept = std::thread::Builder::new()
             .name("cast-http".into())
-            .spawn(move || accept_loop(&listener, &shared, &flag))?;
+            .spawn(move || accept_loop(&listener, &shared, &wake))?;
         Ok(Server {
             address,
             token,
@@ -305,15 +310,50 @@ impl Server {
 
     /// Give out `song` as the queue entry `entry`.
     pub fn add(&self, entry: u64, song: Served) {
+        self.add_song(entry, song, None);
+    }
+
+    /// Resolve a public link lazily on the HTTP worker, only if requested.
+    pub fn add_song(&self, entry: u64, song: Served, share_id: Option<&str>) {
+        let link = share_id.map(|id| Link {
+            id: id.into(),
+            value: Default::default(),
+        });
         if let Ok(mut files) = self.files.lock() {
+            if let Some(old) = files.get(&entry) {
+                if let (
+                    Some(a),
+                    Some(b),
+                    Source::Stream { url: x, .. },
+                    Source::Stream { url: y, .. },
+                ) = (&old.link, &link, &old.song.source, &song.source)
+                {
+                    if a.id == b.id && x == y {
+                        return;
+                    }
+                }
+            }
             files.insert(
                 entry,
                 Arc::new(Resource {
+                    link,
                     song,
                     len: Default::default(),
                 }),
             );
         }
+    }
+
+    pub fn clear_links(&self) {
+        if let Ok(mut files) = self.files.lock() {
+            files.retain(|_, r| r.link.is_none());
+        }
+    }
+
+    /// None until the first receiver request. False means local relay fallback.
+    pub fn link_result(&self, entry: u64) -> Option<bool> {
+        let files = self.files.lock().ok()?;
+        Some(files.get(&entry)?.link.as_ref()?.value.get()?.is_some())
     }
 
     /// Whether the song of `entry` is a server stream (not a file of the player).
@@ -354,7 +394,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.stop.shutdown(std::net::Shutdown::Write);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -378,12 +418,31 @@ impl Drop for Slot {
     }
 }
 
-fn accept_loop(listener: &TcpListener, shared: &Shared, stop: &AtomicBool) {
-    while !stop.load(Ordering::SeqCst) {
+// Sleep through long transfers. Closing the control socket wakes even an
+// idle listener immediately on disconnect or a Wi-Fi address change.
+fn accept_loop(listener: &TcpListener, shared: &Shared, mut wake: &UnixStream) {
+    loop {
+        let fds = [listener.as_fd(), wake.as_fd()];
+        match crate::native::wait_readable(fds.into_iter(), Duration::MAX) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return,
+        }
+        use io::ErrorKind::{Interrupted, WouldBlock};
+        match wake.read(&mut [0]) {
+            Err(e) if matches!(e.kind(), WouldBlock | Interrupted) => {
+                // No shutdown signal. Check the listening socket.
+            }
+            _ => return,
+        }
         match listener.accept() {
             Ok((stream, _)) => connection(stream, shared),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => std::thread::sleep(ACCEPT_POLL),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -639,13 +698,24 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         }
         Source::Stream { client, url } => {
             if !transcoded(url) {
+                if let Some(link) = &resource.link {
+                    if let Some(share) = link.value.get_or_init(|| {
+                        crate::subsonic::cast_share::Share::create(client, &link.id)
+                    }) {
+                        return write_head(
+                            &mut stream,
+                            "302 Found",
+                            &[("Location", &share.url), ("Cache-Control", "no-store")],
+                        );
+                    }
+                }
                 return serve_range_stream(
                     stream,
                     &request,
                     song.playable.content_type,
                     &resource.len,
                     |start, end| client.fetch_range(url, start, end).ok().flatten(),
-                    || client.open_stream(url).ok(),
+                    |range| client.open_cast_stream(url, range).ok(),
                 );
             }
             let url = match request.offset {
@@ -671,7 +741,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             song.playable.content_type,
             &resource.len,
             |start, end| client.fetch_range(address, start, end).ok().flatten(),
-            || client.open_stream(address).ok(),
+            |range| client.open_cast_stream(address, range).ok(),
         ),
     }
 }
@@ -682,14 +752,14 @@ fn serve_range_stream(
     content_type: &str,
     cached: &std::sync::OnceLock<u64>,
     fetch_range: impl Fn(u64, u64) -> Option<(Vec<u8>, u64)>,
-    open_fallback: impl FnOnce() -> Option<std::process::Child>,
+    open: impl FnOnce(Option<(u64, u64)>) -> Option<Child>,
 ) -> io::Result<()> {
     let len = if let Some(len) = cached.get() {
         *len
     } else if let Ok((_, len)) = range_chunk(&fetch_range, 0, 0, None) {
         *cached.get_or_init(|| len)
     } else if matches!(request.range.as_deref(), None | Some("bytes=0-")) {
-        return serve_stream(stream, request, open_fallback, content_type);
+        return serve_stream(stream, request, || open(None), content_type);
     } else {
         return unavailable(&mut stream);
     };
@@ -724,8 +794,18 @@ fn serve_range_stream(
     }
     let mut pos = start;
     let end = start + count - 1;
+    // Use one upstream connection for a long read. If it stops, resume at
+    // the first missing byte with the bounded range retries below.
+    if count > RANGE_CHUNK {
+        if let Some(child) = open(Some((start, end))) {
+            let mut fetch = Fetch(child);
+            if let Some(body) = fetch.0.stdout.take() {
+                pos += forward_range(&mut stream, body, &head, start, end, len)?;
+            }
+        }
+    }
     while pos <= end {
-        let chunk_end = pos.saturating_add(512 * 1024 - 1).min(end);
+        let chunk_end = pos.saturating_add(RANGE_CHUNK - 1).min(end);
         let result = range_chunk(&fetch_range, pos, chunk_end, Some(len));
         if pos == start {
             if result.is_err() {
@@ -738,6 +818,67 @@ fn serve_range_stream(
         pos += bytes.len() as u64;
     }
     Ok(())
+}
+
+const RANGE_CHUNK: u64 = 512 * 1024;
+
+/// Accept only the exact range and length established by the probe. Never
+/// forward upstream headers. Count only bytes written to the receiver.
+fn forward_range(
+    out: &mut impl Write,
+    input: impl Read,
+    head: &str,
+    start: u64,
+    end: u64,
+    len: u64,
+) -> io::Result<u64> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::with_capacity(CHUNK, input);
+    let mut headers = Vec::new();
+    let mut limited = reader.by_ref().take(32 * 1024);
+    while !headers.ends_with(b"\r\n\r\n") {
+        if limited.read_until(b'\n', &mut headers).unwrap_or(0) == 0 {
+            return Ok(0);
+        }
+    }
+    let text = String::from_utf8_lossy(&headers);
+    let mut lines = text.lines();
+    if lines
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        != Some("206")
+    {
+        return Ok(0);
+    }
+    let expected = format!("bytes {start}-{end}/{len}");
+    let mut ranges = lines.filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("Content-Range")
+            .then_some(value.trim())
+    });
+    if !ranges
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case(&expected))
+        || ranges.next().is_some()
+    {
+        return Ok(0);
+    }
+    let mut sent = 0;
+    let count = end - start + 1;
+    while sent < count {
+        let Ok(bytes) = reader.fill_buf() else { break };
+        if bytes.is_empty() {
+            break;
+        }
+        let n = (count - sent).min(bytes.len() as u64) as usize;
+        if sent == 0 {
+            out.write_all(head.as_bytes())?;
+        }
+        out.write_all(&bytes[..n])?;
+        reader.consume(n);
+        sent += n as u64;
+    }
+    Ok(sent)
 }
 
 fn unavailable(stream: &mut TcpStream) -> io::Result<()> {
@@ -944,6 +1085,35 @@ mod tests {
         assert!(ask(&server, "OPTIONS /wrong/7.mp3 HTTP/1.1\r\n\r\n")
             .0
             .contains("404"));
+    }
+
+    #[test]
+    fn continuous_ranges_keep_the_resume_byte_and_hide_upstream_headers() {
+        for (data, count, expected) in [("ab", 2, "TVab"), ("abcde", 4, "TVabcd"), ("", 0, "")] {
+            let upstream = format!(
+                "HTTP/2 206\r\nContent-Range: bytes 7-10/12\r\nX-Private: secret\r\n\r\n{data}"
+            );
+            let mut out = Vec::new();
+            assert_eq!(
+                forward_range(&mut out, upstream.as_bytes(), "TV", 7, 10, 12).unwrap(),
+                count
+            );
+            assert_eq!(out, expected.as_bytes());
+        }
+        for status in [
+            "200 OK",
+            "206\r\nContent-Range: bytes 7-10/13",
+            "206\r\nContent-Range: bytes 0-3/12",
+            "206",
+        ] {
+            let upstream = format!("HTTP/1.1 {status}\r\n\r\nabcd");
+            let mut out = Vec::new();
+            assert_eq!(
+                forward_range(&mut out, upstream.as_bytes(), "TV", 7, 10, 12).unwrap(),
+                0
+            );
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
@@ -1254,6 +1424,94 @@ mod tests {
 
     fn client_of() -> Client {
         Client::new("http://m", "joe", "s", "tok456").unwrap()
+    }
+
+    #[test]
+    fn public_song_reuses_one_link_for_ranges_and_revokes_on_retirement() {
+        use crate::curl_exchange::test_support::{fake_curl, sandbox};
+        let dir = sandbox("cast-song-link");
+        let script = r#"
+        input=$(cat)
+        case "$input" in
+          *"/rest/ping?"*) printf '{"subsonic-response":{"status":"ok","type":"navidrome"}}200' ;;
+          *"/rest/createShare?"*"downloadable=false"*)
+            echo create >> '{dir}/calls'
+            ms=$(echo "$input" | sed -n 's/.*expires=\([0-9]*\).*/\1/p')
+            expiry=$(date -u -d "@$((ms / 1000))" +%FT%TZ)
+            printf '{"subsonic-response":{"status":"ok","shares":{"share":['
+            printf '{"id":"temporary","expires":"%s","entry":[{"id":"song"}]}' "$expiry"
+            printf ']}}}200' ;;
+          *"/share/temporary/m3u"*) printf 'https://music.example/nav/share/s/a.b.c\n200' ;;
+          *"/rest/deleteShare?"*"id=temporary"*) echo delete >> '{dir}/calls';printf '200' ;;
+          *) exit 1 ;;
+        esac
+        "#
+        .replace("{dir}", &dir.to_string_lossy());
+        let client = Client::new("https://music.example/nav", "joe", "salt", "token")
+            .unwrap()
+            .with_curl(&fake_curl(&dir, &script));
+        let url = client.stream_url("song", &crate::subsonic::StreamOptions::default());
+        let server = server();
+        let playable = crate::cast_formats::playable_of("audio/mpeg");
+        for range in ["", "Range: bytes=20-\r\n"] {
+            server.add_song(
+                4,
+                Served::stream(client.clone(), url.clone(), playable),
+                Some("song"),
+            );
+            let (head, _) = get(&server, &path(&server, "4.mp3"), range);
+            assert!(
+                head.contains("Location: https://music.example/nav/share/s/a.b.c\r\n"),
+                "{head}"
+            );
+            assert!(!head.contains("joe"));
+            assert_eq!(server.link_result(4), Some(true));
+        }
+        server.clear_links();
+        let calls = dir.join("calls");
+        for _ in 0..100 {
+            if std::fs::read_to_string(&calls).unwrap().contains("delete") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "create\ndelete\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_navidrome_read_uses_one_transfer_after_the_length_probe() {
+        let (client, dir) = fake_client(
+            "continuous",
+            r#"
+            cat >/dev/null
+            echo call >> '{dir}/calls'
+            case " $* " in
+                *" --range 5-1048580 "*)
+                    printf 'HTTP/1.1 206 Partial Content\r\n'
+                    printf 'Content-Range: bytes 5-1048580/1048581\r\n\r\n'
+                    head -c 1048576 /dev/zero ;;
+                *)
+                    printf 'HTTP/1.1 206 Partial Content\r\n'
+                    printf 'Content-Range: bytes 0-0/1048581\r\n\r\nx\n206' ;;
+            esac
+        "#,
+        );
+        let server = server();
+        let url = client.stream_url("song", &crate::subsonic::StreamOptions::default());
+        let playable = crate::cast_formats::playable_of("audio/mpeg");
+        server.add(11, Served::stream(client, url, playable));
+        let target = path(&server, &format!("11.{}", playable.extension));
+        let (head, body) = get(&server, &target, "Range: bytes=5-\r\n");
+        assert_eq!(status(&head), "HTTP/1.1 206 Partial Content");
+        assert_eq!(body.len(), 1048576);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
     }
 
     #[test]

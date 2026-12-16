@@ -641,6 +641,9 @@ fn parse_reply<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Error> {
     Ok(envelope.response)
 }
 
+#[path = "cast_share.rs"]
+pub(crate) mod cast_share;
+
 impl Client {
     /// An account from its stored parts. `url` is the server root, e.g. `https://music.example`.
     pub fn new(url: &str, user: &str, salt: &str, token: &str) -> Result<Client, Error> {
@@ -952,10 +955,24 @@ impl Client {
     /// address (and the sign-in in it) stays inside the player; the caller kills the child when
     /// it is done with it.
     pub fn open_stream(&self, url: &str) -> Result<Child, Error> {
+        self.open_cast_stream(url, None)
+    }
+
+    pub(crate) fn open_cast_stream(
+        &self,
+        url: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<Child, Error> {
         if !http_url(url) {
             return Err(Error::InvalidUrl);
         }
         let mut command = curl_command(&self.curl);
+        if let Some((start, end)) = range {
+            command
+                .arg("--include")
+                .arg("--range")
+                .arg(format!("{start}-{end}"));
+        }
         command
             .arg("--fail")
             .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])

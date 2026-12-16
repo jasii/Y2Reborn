@@ -607,7 +607,7 @@ fn epoch_ms(n: f64) -> Option<u64> {
 }
 
 /// `2026-12-08T10:15:30.250Z` (or with a `+hh:mm` zone) as epoch milliseconds.
-fn rfc3339_ms(text: &str) -> Option<u64> {
+pub(crate) fn rfc3339_ms(text: &str) -> Option<u64> {
     let (date, time) = text.split_once(['T', 't', ' '])?;
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
     let (year, month, day) = (d.next()??, d.next()??, d.next()??);

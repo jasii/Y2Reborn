@@ -108,9 +108,38 @@ impl Connection {
 
     /// The next message, waiting at most `wait` for bytes: `Ok(None)` when none came whole.
     pub fn receive(&mut self, wait: Duration) -> Result<Option<CastMessage>, Error> {
+        self.receive_with_wake(wait, None)
+    }
+
+    pub(super) fn receive_with_wake(
+        &mut self,
+        wait: Duration,
+        wake: Option<&std::os::unix::net::UnixStream>,
+    ) -> Result<Option<CastMessage>, Error> {
         if let Some(message) = take_frame(&mut self.buffer)? {
             return Ok(Some(message));
         }
+        // Drain buffered frames and decrypted TLS bytes before blocking on the socket.
+        if let Some(mut control) = wake.filter(|_| self.stream.ssl().pending() == 0) {
+            use std::io::Read;
+            use std::os::fd::AsFd;
+            let fds = [control.as_fd(), self.stream.get_ref().as_fd()];
+            if !crate::native::wait_readable(fds.into_iter(), wait)
+                .map_err(|e| Error::Io(e.to_string()))?
+            {
+                return Ok(None);
+            }
+            match control.read(&mut [0; 256]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                _ => return Ok(None),
+            }
+        }
+        // A partial TLS record must not delay a command until the next heartbeat.
+        let wait = if wake.is_some() {
+            wait.min(super::LISTEN)
+        } else {
+            wait
+        };
         self.stream
             .get_ref()
             .set_read_timeout(Some(wait.max(Duration::from_millis(1))))

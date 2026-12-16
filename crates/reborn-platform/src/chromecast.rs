@@ -15,7 +15,9 @@
 //! `examples/cast_status.rs` connects and prints the receiver's status, nothing more.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod auth;
@@ -194,9 +196,51 @@ pub struct Reply {
     pub event: Event,
 }
 
+/// Requests stay in the channel. A nonblocking socket only wakes the
+/// worker if it is waiting for the TV. A full socket is already readable.
+#[derive(Clone)]
+pub struct Commands {
+    tx: Sender<Request>,
+    wake: Option<Arc<UnixStream>>,
+}
+
+impl Commands {
+    pub fn send(&self, request: Request) -> std::io::Result<()> {
+        use std::io::Write;
+        self.tx
+            .send(request)
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        if let Some(socket) = &self.wake {
+            let _ = socket.as_ref().write_all(&[1]);
+        }
+        Ok(())
+    }
+}
+
+pub struct Requests {
+    rx: Receiver<Request>,
+    wake: Option<UnixStream>,
+}
+
+pub fn request_channel() -> (Commands, Requests) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Fall back to the original short listen interval under descriptor pressure.
+    let pair = UnixStream::pair()
+        .ok()
+        .filter(|(a, b)| a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok());
+    let (write, read) = pair.unzip();
+    (
+        Commands {
+            tx,
+            wake: write.map(Arc::new),
+        },
+        Requests { rx, wake: read },
+    )
+}
+
 /// Owns one session at a time on its own thread. Spawn with `move || worker.run()`.
 pub struct Worker {
-    pub requests: Receiver<Request>,
+    pub requests: Requests,
     pub replies: Sender<Reply>,
     pub timing: Timing,
 }
@@ -209,13 +253,13 @@ impl Worker {
             let request = if let Some(request) = deferred.pop_front() {
                 Some(request)
             } else if open.is_some() {
-                match self.requests.try_recv() {
+                match self.requests.rx.try_recv() {
                     Ok(request) => Some(request),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 }
             } else {
-                match self.requests.recv() {
+                match self.requests.rx.recv() {
                     Ok(request) => Some(request),
                     Err(_) => break,
                 }
@@ -230,7 +274,7 @@ impl Worker {
                 continue;
             };
             let epoch = *epoch;
-            match session.step(LISTEN) {
+            match session.worker_step(self.requests.wake.as_ref()) {
                 Ok(events) => {
                     if events
                         .into_iter()
@@ -328,6 +372,7 @@ impl Worker {
                 loop {
                     match self
                         .requests
+                        .rx
                         .recv_timeout(due.saturating_duration_since(Instant::now()))
                     {
                         Ok(request @ (Request::Open { .. } | Request::Close { .. })) => {

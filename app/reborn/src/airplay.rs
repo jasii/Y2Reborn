@@ -230,6 +230,12 @@ impl Link {
     }
 
     /// The id of the receiver that is the output.
+    pub(crate) fn streaming(&self) -> bool {
+        locked(&self.session)
+            .as_ref()
+            .is_some_and(|s| s.stream.is_some())
+    }
+
     pub(crate) fn id(&self) -> Option<String> {
         locked(&self.session)
             .as_ref()

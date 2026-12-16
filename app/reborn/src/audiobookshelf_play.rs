@@ -511,6 +511,7 @@ impl Runtime {
                     let now = Instant::now();
                     self.abs_play.session =
                         Some(Session::new(session, item, duration, carried, now));
+                    self.cast_refresh_book_session();
                 } else {
                     self.abs_send_close(Some(session), None, None);
                 }
@@ -671,6 +672,24 @@ impl Runtime {
     }
 
     // -------------------------------------------------------- the stream
+
+    /// Only hand off tracks belonging to the active book and account.
+    pub(crate) fn abs_receiver_track(
+        &self,
+        track: &Track,
+        client: &reborn_platform::audiobookshelf::Client,
+    ) -> Option<String> {
+        let session = self.abs_play.session.as_ref()?;
+        let credentials = self.audiobookshelf.state.credentials.as_ref()?;
+        let configured = self.abs_play.configured.as_ref()?.credentials.as_ref()?;
+        if track.audiobookshelf_item()? != session.item
+            || credentials.user_id != client.user_id()
+            || credentials.endpoints() != configured.endpoints()
+        {
+            return None;
+        }
+        client.receiver_track(&session.id, track.track)
+    }
 
     /// Tell the player about the account and the cache when either changed.
     fn abs_configure(&mut self) {

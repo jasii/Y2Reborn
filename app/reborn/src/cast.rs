@@ -157,6 +157,7 @@ struct Scan {
 
 /// The receivers found, the last one chosen and the scan.
 pub(crate) struct Cast {
+    pub(crate) routes: crate::cast_play::Routes,
     path: PathBuf,
     requests: Option<Sender<Request>>,
     replies: Receiver<Reply>,
@@ -248,6 +249,7 @@ impl Cast {
             found: Vec::new(),
             selected: None,
             network: None,
+            routes: Default::default(),
             unavailable: false,
         }
     }
@@ -446,11 +448,15 @@ impl Runtime {
             }
             self.cast.follow(false);
             self.cast.network = next_network;
+            self.reset_cast_routes();
             self.cast.selected = None;
             self.cast.found.clear();
             self.ui.video_output = None;
         }
+        // Discovery is only for the visible picker. The active session owns
+        // its receiver and performs its own recovery while the display is off.
         let wanted = online
+            && !self.model.screen_off
             && matches!(
                 self.model.screen,
                 Screen::Cast
@@ -460,6 +466,10 @@ impl Runtime {
             );
         self.cast.follow(wanted);
         self.cast.collect();
+        self.cast_route_tick();
+        if self.model.screen_off && self.cast.scan.is_none() {
+            return;
+        }
         if !online {
             // Receivers heard on a network the player has left cannot be reached.
             self.cast.found.clear();
@@ -721,6 +731,7 @@ mod tests {
             found: Vec::new(),
             selected: None,
             network: None,
+            routes: Default::default(),
             unavailable: false,
             last: None,
         }

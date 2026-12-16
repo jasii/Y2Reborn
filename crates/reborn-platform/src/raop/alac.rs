@@ -16,61 +16,36 @@ pub const PCM_BYTES: usize = FRAMES * 4;
 /// The size of one verbatim frame: 23 header bits, 352 × 2 × 16 sample bits, 3 end bits, padded.
 pub const FRAME_BYTES: usize = (23 + FRAMES * 32 + 3).div_ceil(8);
 
-/// The frame's bits, most significant first.
-struct Bits {
-    bytes: Vec<u8>,
-    /// Bits not yet written out: the low `held` bits of `pending`.
-    pending: u64,
-    held: u32,
+/// Pack into the caller's packet scratch space. The 23-bit header leaves
+/// one bit in the third byte for the high bit of the first sample.
+pub fn pack(pcm: &[u8], frame: &mut [u8; FRAME_BYTES]) {
+    debug_assert_eq!(pcm.len(), PCM_BYTES);
+    frame[..2].copy_from_slice(&[0x20, 0]);
+    let mut carry = 0x02;
+    for ([lo, hi], pair) in pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .zip(frame[2..2 + PCM_BYTES].as_chunks_mut::<2>().0)
+    {
+        pair[0] = carry | (hi >> 7);
+        pair[1] = (hi << 1) | (lo >> 7);
+        carry = lo << 1;
+    }
+    // End tag 111 followed by six zero bits.
+    frame[FRAME_BYTES - 2] = carry | 1;
+    frame[FRAME_BYTES - 1] = 0xc0;
 }
 
-impl Bits {
-    fn new(capacity: usize) -> Bits {
-        Bits {
-            bytes: Vec::with_capacity(capacity),
-            pending: 0,
-            held: 0,
-        }
-    }
-
-    /// The low `count` bits of `value` (`count` up to 32).
-    fn put(&mut self, value: u32, count: u32) {
-        let mask = (1u64 << count) - 1;
-        self.pending = (self.pending << count) | (u64::from(value) & mask);
-        self.held += count;
-        while self.held >= 8 {
-            self.held -= 8;
-            self.bytes.push((self.pending >> self.held) as u8);
-        }
-        self.pending &= (1u64 << self.held) - 1;
-    }
-
-    /// The bytes, the last one padded with zeros.
-    fn finish(mut self) -> Vec<u8> {
-        if self.held > 0 {
-            self.bytes.push((self.pending << (8 - self.held)) as u8);
-        }
-        self.bytes
-    }
-}
-
-/// One frame from `pcm`, 352 stereo frames of signed 16-bit little-endian samples (left, right,
-/// left, ...). `None` for any other length.
+#[cfg(test)]
 pub fn verbatim(pcm: &[u8]) -> Option<Vec<u8>> {
     if pcm.len() != PCM_BYTES {
         return None;
     }
-    let mut bits = Bits::new(FRAME_BYTES);
-    bits.put(1, 3);
-    bits.put(0, 4);
-    bits.put(0, 12);
-    bits.put(0b0001, 4);
-    for sample in pcm.as_chunks::<2>().0 {
-        let value = u16::from_le_bytes(*sample);
-        bits.put(u32::from(value), 16);
-    }
-    bits.put(0b111, 3);
-    Some(bits.finish())
+    let mut frame = [0; FRAME_BYTES];
+    pack(pcm, &mut frame);
+    Some(frame.to_vec())
 }
 
 /// A decoder of exactly this frame shape, to check the round trip.

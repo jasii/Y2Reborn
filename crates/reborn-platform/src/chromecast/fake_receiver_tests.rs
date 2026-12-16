@@ -639,7 +639,7 @@ fn read_relay(value: &Value, expected: &[u8]) -> bool {
 
 struct Harness {
     fake: Fake,
-    requests: Sender<Request>,
+    requests: super::Commands,
     replies: Receiver<Reply>,
     thread: Option<JoinHandle<()>>,
 }
@@ -665,7 +665,7 @@ impl Harness {
         if app_running {
             fake.act(Act::AppRunning);
         }
-        let (requests, rx) = channel();
+        let (requests, rx) = super::request_channel();
         let (tx, replies) = channel();
         let worker = Worker {
             requests: rx,
@@ -693,16 +693,19 @@ impl Harness {
     }
 
     /// Events until one matches, within five seconds.
+    #[track_caller]
     fn until(&self, mut pick: impl FnMut(&Event) -> bool) -> Event {
         let end = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
         while Instant::now() < end {
             if let Ok(reply) = self.replies.recv_timeout(Duration::from_millis(50)) {
                 if pick(&reply.event) {
                     return reply.event;
                 }
+                last = Some(reply.event);
             }
         }
-        panic!("the event never came");
+        panic!("the event never came, last event was {last:?}");
     }
 
     fn none_within(&self, wait: Duration, mut bad: impl FnMut(&Event) -> bool) -> bool {
@@ -721,7 +724,10 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         let _ = self.requests.send(Request::Close { stop_app: false });
-        drop(std::mem::replace(&mut self.requests, channel().0));
+        drop(std::mem::replace(
+            &mut self.requests,
+            super::request_channel().0,
+        ));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1306,6 +1312,18 @@ fn plex_skip_forward_back_and_chapter_seek_keep_the_session() {
 }
 
 #[test]
+fn pause_wakes_a_quiet_plex_session_before_the_next_heartbeat() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("movie"), None, 60_000));
+    h.until(is_playing(1));
+    std::thread::sleep(Duration::from_millis(350));
+    let sent = Instant::now();
+    h.send(Request::Pause);
+    h.until(|e| matches!(e, Event::Status(s) if s.state == PlayerState::Paused));
+    assert!(sent.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn a_failed_plex_seek_reloads_once_on_the_same_receiver_and_preserves_pause() {
     for mode in ["reject-seek", "fail-seek"] {
         let h = Harness::start(Timing::default());
@@ -1636,7 +1654,7 @@ fn an_unreachable_receiver_says_so_and_a_new_open_starts_again() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let dead = listener.local_addr().unwrap();
     drop(listener);
-    let (requests, rx) = channel();
+    let (requests, rx) = super::request_channel();
     let (tx, replies) = channel();
     let worker = Worker {
         requests: rx,

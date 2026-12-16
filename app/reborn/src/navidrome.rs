@@ -926,6 +926,14 @@ impl Runtime {
         if self.navidrome.configured.as_ref() == Some(&now) {
             return;
         }
+        if self
+            .navidrome
+            .configured
+            .as_ref()
+            .is_some_and(|old| old.credentials != now.credentials)
+        {
+            self.forget_song_links();
+        }
         let first = self.navidrome.configured.is_none();
         let setup = now
             .credentials
