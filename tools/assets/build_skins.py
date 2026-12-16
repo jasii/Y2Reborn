@@ -14,6 +14,7 @@ import json
 import math
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -433,6 +434,8 @@ class Skin:
         self.parts: dict = {}
         self.screens: dict = {}
         self.icons: dict = {}
+        # Last changes to the finished manifest (after the shared finishing steps).
+        self.finish: list = []
 
     def write(self):
         if self.dir.exists():
@@ -472,6 +475,8 @@ class Skin:
         add_status(self.id, doc)
         add_numbers(doc)
         add_cover_flow(self.id, doc)
+        for step in self.finish:
+            step(doc)
         (self.dir / "skin.json").write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
 
 
@@ -537,7 +542,8 @@ IPOD = {"x": 32, "y": 0, "w": 60, "h": 30, "text": "{clock}", "font": "bartitle"
 # The time in each title bar, in the skin's idiom; `title` narrows the title beside it.
 CLOCKS = {
     **{sid: (IPOD, {"x": 100, "w": 280}) for sid in
-       ("mini-blue", "mini-gold", "mini-green", "mini-pink", "mini-silver", "nano-glass")},
+       ("mini-blue", "mini-gold", "mini-green", "mini-pink", "mini-silver", "nano-glass", "colour", "video")},
+    "mono": ({**IPOD, "y": 0, "h": 32}, {"x": 100, "w": 280}),
     "cassette": ({"x": 32, "y": 0, "w": 64, "h": 32, "text": "{clock}", "font": "bartitle",
                   "color": "bar_text", "tracking": 1}, {"x": 104, "w": 272}),
     "paper": ({"x": 36, "y": 0, "w": 60, "h": 34, "text": "{clock}", "font": "small", "color": "muted"}, None),
@@ -595,7 +601,8 @@ IPOD_STATUS = {"bar": [status(436, 7, 16, 4, "bar_text", "bar_text/45")],
 # "if" (None: every title).
 STATUS = {
     **{sid: IPOD_STATUS for sid in
-       ("mini-blue", "mini-gold", "mini-green", "mini-pink", "mini-silver", "nano-glass")},
+       ("mini-blue", "mini-gold", "mini-green", "mini-pink", "mini-silver", "nano-glass", "mono", "colour",
+        "video")},
     "classic": {"bar": [status(436, 7, 16, 4, "text", "text/40")],
                 "clock": {"w": 72}, "title": {None: {"x": 120, "w": 240}}},
     "cassette": {"bar": [status(436, 9, 14, 4, "bar_text", "bar_text/45")],
@@ -789,6 +796,9 @@ HEART = "#FF5A7A"
 HEARTS = {
     **{sid: {"x": 442, "y": 153, "size": 16, "color": HEART} for sid in
        ("mini-blue", "mini-gold", "mini-green", "mini-pink", "mini-silver", "nano-glass")},
+    "mono": {"x": 376, "y": 50, "size": 16, "color": "text"},
+    "colour": {"x": 440, "y": 157, "size": 16, "color": HEART},
+    "video": {"x": 440, "y": 187, "size": 16, "color": HEART},
     "cassette": {"x": 428, "y": 156, "size": 16, "color": HEART},
     "neon": {"x": 448, "y": 175, "size": 16, "color": HEART},
     "paper": {"x": 446, "y": 170, "size": 16, "color": "text"},
@@ -2377,6 +2387,226 @@ def gilded_grove():
     return s
 
 
+# ------------------------------------------------------------------ click-wheel generations
+# Three looks of the click-wheel players before Classic (2007, its own script): the grey 2004
+# screen, the first colour screen (2004-05) and the 2005 video players. Original pictures and
+# open-licence fonts; no maker's names or marks.
+
+def walk_elements(elements):
+    for e in elements:
+        yield e
+        yield from walk_elements(e.get("elements", []))
+
+
+def moving_text(doc):
+    """A highlighted row's name and Now Playing's one-line title, artist and album move when too long (#165)."""
+    for name, body in doc["parts"].items():
+        if "focused" in name:
+            for e in walk_elements(body):
+                if e.get("type") == "text" and "{label}" in e.get("text", ""):
+                    e["scroll"] = True
+    for e in walk_elements(doc["screens"]["now_playing"]):
+        if e.get("type") == "text" and e.get("text") in ("{title}", "{artist}", "{album}") \
+                and e.get("lines", 1) == 1:
+            e["scroll"] = True
+
+
+def no_row_covers(st):
+    """Rows without covers, as on a grey screen: the name starts at the left; an album's songs keep
+    their numbers in front."""
+    def finish(doc):
+        for body in doc["parts"].values():
+            for group in walk_elements(body):
+                if group.get("if") != "row_art":
+                    continue
+                kept = []
+                for e in group["elements"]:
+                    if e.get("type") == "art":
+                        continue
+                    if e.get("type") == "text" and e.get("if") != "numbered" and e["x"] > st.pad:
+                        moved = dict(e, x=st.pad, w=e["w"] + e["x"] - st.pad)
+                        cond = e.get("if")
+                        e = dict(e, **{"if": f"{cond} & numbered" if cond else "numbered"})
+                        moved["if"] = f"{cond} & !numbered" if cond else "!numbered"
+                        kept.append(moved)
+                    kept.append(e)
+                group["elements"] = kept
+    return finish
+
+
+def full_home(st, title="Reborn"):
+    """The whole width for the menu, as these players had it (no artwork beside it)."""
+    rows = (360 - st.top) // st.row_h
+    return [P("titlebar"), T(100, 0, 280, st.top, title, "bartitle", "bar_text", "center"),
+            rows_list(st, st.top, rows)]
+
+
+def song_lengths(skin, st):
+    """Album songs carry their length on the right ({row_duration})."""
+    for name, focused in (("row", False), ("row_focused", True)):
+        colour = st.fmuted if focused else st.muted
+        skin.parts[name].append(T(480 - 104, 0, 70, st.row_h, "{row_duration}", "detail", colour, "right",
+                                  **{"if": "numbered & !has_detail"}))
+
+
+def scrub_layout(st, y, knob):
+    """Now Playing's seek screen ("Scrub Track"): the bar at `y` shows the picked time."""
+    e = bar(st, 70, y, 340, 12, "progress")
+    e.update(knob=knob, knob_radius=7)
+    return [R(0, y - 14, 480, 360 - y + 14, "bg"), e,
+            T(0, y - 6, 62, 24, "{elapsed}", "title2", "text", "right"),
+            T(418, y - 6, 62, 24, "{remaining}", "title2"),
+            T(10, y + 22, 460, 20, "Turn to seek  ·  Select to confirm  ·  Back to cancel", "small", "muted", "center")]
+
+
+def output_line(y, colour="muted", x=24, w=432):
+    """Where the sound goes, with its icon, and the sleep timer while it runs."""
+    icons = [{"type": "icon", "if": c, "x": x, "y": y + 3, "size": 16, "icon": i, "color": colour}
+             for c, i in (("output_headphones", "headphones"), ("output_speaker", "speaker"),
+                          ("output_bluetooth", "bluetooth"))]
+    return icons + [T(x + 22, y, w - 22, 22, "{output}", "body", colour, **{"if": "!sleep"}),
+                    T(x + 22, y, w - 22, 22, "{output} · {sleep}", "body", colour, **{"if": "sleep"})]
+
+
+def mono():
+    """The grey 2004 screen: dark text on a pale grey LCD, an inverted bar for the selection, a pixel font."""
+    s = Skin("mono", "Mono", "A pale grey screen with an inverted selection and a pixel font, after the 2004 click-wheel players.")
+    ink, lcd, mid = "#20241F", "#D4D9D0", "#8A9086"
+    s.palette = {"bg": lcd, "text": ink, "muted": "#3E443C", "dim": "#5A6157", "accent": ink,
+                 "glass": ink, "scrim": "#000000", "sheet": lcd, "track": mid,
+                 "danger": "#7A1F1F", "success": ink, "warning": ink}
+    s.colors = {"bar_text": ink, "panel": lcd, "accent_text": lcd, "white": lcd, "pale": "#C2C8BE"}
+    s.fonts = {"menu": ("PixelifySans-SemiBold", 22, None), "title2": ("PixelifySans-SemiBold", 18, None),
+               "bartitle": ("PixelifySans-Bold", 18, None), "big": ("PixelifySans-Bold", 22, None),
+               "detail": ("PixelifySans-Regular", 18, None), "body": ("PixelifySans-Regular", 16, None),
+               "small": ("PixelifySans-Regular", 14, None)}
+    s.images = {"battery": battery_pictures(ink), "battery_fill": vgrad(4, 10, [(0, ink), (1, ink)]),
+                "battery_low": vgrad(4, 10, [(0, "#7A1F1F"), (1, "#7A1F1F")])}
+    pixel_icons(s)
+    st = Style(row_h=34, top=32, ffg="white", fmuted="pale", icon_ffg="white", icon_fg="text",
+               highlight=lambda w, h: [R(0, 0, w, h, "text")],
+               scroll={"x": -8, "w": 6, "track": "#BFC5BB", "thumb": ink}, sheet_frame=ink, sheet_radius=0,
+               scrim="#00000040", toast_bg="#20241FF0", toast_fg=lcd, toast_error="#7A1F1FF0",
+               track="pale", fill="text", bar_radius=0)
+    s.parts["titlebar"] = [R(0, 0, 480, 32, "bg"), R(0, 31, 480, 2, "text"),
+                           {"type": "icon", "if": "playing", "x": 10, "y": 8, "size": 16, "icon": "play", "color": "text"},
+                           {"type": "icon", "if": "paused", "x": 10, "y": 8, "size": 16, "icon": "pause", "color": "text"},
+                           {"type": "icon", "if": "charging", "x": 420, "y": 8, "size": 16, "icon": "bolt", "color": "text"},
+                           *battery_part(440, 9)]
+    s.parts["title"] = [T(60, 0, 360, 32, "{screen}", "bartitle", "bar_text", "center")]
+    np = [P("titlebar"), T(60, 0, 360, 32, "Now Playing", "bartitle", "bar_text", "center"),
+          T(24, 46, 432, 22, "{queue_index} of {queue_length}", "body", "muted"),
+          {"type": "icon", "if": "shuffle", "x": 404, "y": 48, "size": 18, "icon": "shuffle", "color": "text"},
+          {"type": "icon", "if": "repeat", "x": 432, "y": 48, "size": 18, "icon": "repeat_mode", "color": "text"},
+          T(24, 86, 432, 30, "{title}", "big", "text", "center"),
+          T(24, 122, 432, 26, "{artist}", "detail", "text", "center"),
+          T(24, 152, 432, 26, "{album}", "detail", "muted", "center"),
+          R(24, 214, 432, 14, "text", stroke=2),
+          {"type": "bar", "x": 26, "y": 216, "w": 428, "h": 10, "value": "progress", "track": "bg", "fill": "text", "radius": 0},
+          T(24, 234, 120, 22, "{elapsed}", "body"), T(336, 234, 120, 22, "{remaining}", "body", "text", "right"),
+          *output_line(300, "muted")]
+    standard(s, st, np, full_home(st))
+    song_lengths(s, st)
+    s.screens["volume"] = ipod_volume(st, 214)
+    s.screens["scrub"] = scrub_layout(st, 214, "text")
+    s.finish = [moving_text, no_row_covers(st)]
+    return s
+
+
+def colour():
+    """The first colour screen (2004-05): white menus, a soft blue selection, a small cover."""
+    s = Skin("colour", "Colour", "White menus with a soft blue selection and a small cover, after the first colour click-wheel players.")
+    s.palette = {"bg": "#FFFFFF", "text": "#000000", "muted": "#4A4F57", "dim": "#6B7079", "accent": "#2F78D2",
+                 "glass": "#000000", "scrim": "#FFFFFF", "sheet": "#FFFFFF", "track": "#D8DBE0",
+                 "danger": "#C5221F", "success": "#2E9A2E", "warning": "#A35A00"}
+    s.colors = {"bar_text": "#000000", "panel": "#EEF1F5", "accent_text": "#FFFFFF", "white": "#FFFFFF", "pale": "#E6F0FC"}
+    s.fonts = {"menu": ("NotoSans-Bold", 18, None), "title2": ("NotoSans-Bold", 15, None),
+               "bartitle": ("NotoSans-Bold", 15, None), "big": ("NotoSans-Bold", 20, None),
+               "detail": ("NotoSans-Regular", 15, None), "body": ("NotoSans-Regular", 14, None),
+               "small": ("NotoSans-Medium", 12, None)}
+    s.images = {"titlebar": line(vgrad(4, 30, [(0, "#F6FAFF"), (1, "#C4D8F0")]), 29, "#7E98B8"),
+                "highlight": line(line(vgrad(4, 34, [(0, "#A9D4FA"), (1, "#5AA2E8")]), 0, "#D2E9FC"), 33, "#3F84CC"),
+                "track": frame(vgrad(8, 12, [(0, "#CDD1D6"), (1, "#F3F4F6")]), "#9298A0"),
+                "fill": frame(vgrad(8, 12, [(0, "#9CC6F5"), (1, "#3D82D6")]), "#2D67B5"),
+                "battery": battery_pictures("#4A4E55"), "battery_fill": vgrad(4, 10, [(0, "#A3E08F"), (1, "#3C9E2E")]),
+                "battery_low": vgrad(4, 10, [(0, "#FF9C8A"), (1, "#D93025")])}
+    st = Style(row_h=34, top=30, ffg="white", fmuted="pale", icon_ffg="white",
+               highlight=lambda w, h: [I(0, 0, w, h, "highlight")],
+               bar_track_image="track", bar_fill_image="fill", bar_slice=[3, 3, 3, 3],
+               scroll={"x": -7, "w": 5, "track": "#E4E6E9", "thumb": "#3D82D6"}, sheet_frame="#8E949C",
+               scrim="#00000059")
+    s.parts["titlebar"] = [I(0, 0, 480, 30, "titlebar"),
+                           {"type": "icon", "if": "playing", "x": 10, "y": 7, "size": 16, "icon": "play", "color": "accent"},
+                           {"type": "icon", "if": "paused", "x": 10, "y": 7, "size": 16, "icon": "pause", "color": "accent"},
+                           {"type": "icon", "if": "charging", "x": 420, "y": 7, "size": 16, "icon": "bolt", "color": "success"},
+                           *battery_part(440, 8)]
+    s.parts["title"] = [T(60, 0, 360, 30, "{screen}", "bartitle", "bar_text", "center")]
+    np = [P("titlebar"), T(60, 0, 360, 30, "Now Playing", "bartitle", "bar_text", "center"),
+          T(24, 40, 300, 20, "{queue_index} of {queue_length}", "body", "muted"),
+          R(23, 69, 122, 122, "#B9BEC6"), {"type": "art", "x": 24, "y": 70, "size": 120},
+          T(162, 72, 296, 28, "{title}", "big"),
+          T(162, 104, 296, 22, "{artist}", "detail"), T(162, 128, 296, 22, "{album}", "detail", "muted"),
+          T(162, 156, 296, 18, "{quality}", "small", "dim", case="upper"),
+          {"type": "icon", "if": "shuffle", "x": 400, "y": 40, "size": 18, "icon": "shuffle", "color": "accent"},
+          {"type": "icon", "if": "repeat", "x": 428, "y": 40, "size": 18, "icon": "repeat_mode", "color": "accent"},
+          bar(st, 24, 222, 432, 12, "progress"),
+          T(24, 240, 100, 20, "{elapsed}", "small"), T(356, 240, 100, 20, "{remaining}", "small", "text", "right"),
+          R(0, 296, 480, 1, "#D5D8DD"), *output_line(310)]
+    standard(s, st, np, full_home(st))
+    song_lengths(s, st)
+    s.screens["volume"] = ipod_volume(st, 222)
+    s.screens["scrub"] = scrub_layout(st, 222, "accent")
+    s.finish = [moving_text]
+    return s
+
+
+def video():
+    """The 2005 video players: glossy silver bar, a deep blue gloss selection, a large cover beside the song."""
+    s = Skin("video", "Video", "A glossy silver bar, a deep blue selection and a large cover, after the 2005 video click-wheel players.")
+    s.palette = {"bg": "#FFFFFF", "text": "#000000", "muted": "#454A52", "dim": "#686D76", "accent": "#1E63CF",
+                 "glass": "#000000", "scrim": "#FFFFFF", "sheet": "#FFFFFF", "track": "#D5D7DB",
+                 "danger": "#C5221F", "success": "#2E9A2E", "warning": "#A35A00"}
+    s.colors = {"bar_text": "#000000", "panel": "#EDEFF2", "accent_text": "#FFFFFF", "white": "#FFFFFF", "pale": "#DCE9FB"}
+    s.fonts = {"menu": ("OpenSans-Bold", 18, None), "title2": ("OpenSans-Bold", 15, None),
+               "bartitle": ("OpenSans-Bold", 15, None), "big": ("OpenSans-Bold", 20, None),
+               "detail": ("OpenSans-SemiBold", 15, None), "body": ("OpenSans-Regular", 14, None),
+               "small": ("OpenSans-SemiBold", 12, None)}
+    s.images = {"titlebar": line(vgrad(4, 30, [(0, "#FDFDFD"), (0.5, "#E3E5E8"), (0.52, "#D2D5DA"), (1, "#B9BDC4")]), 29, "#6F747C"),
+                "highlight": line(line(vgrad(4, 34, [(0, "#79AEF2"), (0.5, "#3C7FE0"), (0.52, "#1F63CB"), (1, "#1A55B3")]), 0, "#A9CBF8"), 33, "#123F86"),
+                "track": frame(vgrad(8, 12, [(0, "#FFFFFF"), (0.5, "#E9EAEC"), (0.52, "#DCDEE1"), (1, "#F2F3F4")]), "#A3A8AF"),
+                "fill": frame(vgrad(8, 12, [(0, "#9FC6FA"), (0.5, "#5996EC"), (0.52, "#2E72DA"), (1, "#4C8CEB")]), "#1F5BB8"),
+                "battery": battery_pictures("#45494F"), "battery_fill": vgrad(4, 10, [(0, "#B4EC92"), (1, "#3AA32C")]),
+                "battery_low": vgrad(4, 10, [(0, "#FF9C8A"), (1, "#D93025")])}
+    st = Style(row_h=34, top=30, ffg="white", fmuted="pale", icon_ffg="white",
+               highlight=lambda w, h: [I(0, 0, w, h, "highlight")],
+               bar_track_image="track", bar_fill_image="fill", bar_slice=[3, 3, 3, 3],
+               scroll={"x": -7, "w": 5, "track": "#E4E6E9", "thumb": "#1F63CB"}, sheet_frame="#6F747C",
+               scrim="#00000059")
+    s.parts["titlebar"] = [I(0, 0, 480, 30, "titlebar"),
+                           {"type": "icon", "if": "playing", "x": 10, "y": 7, "size": 16, "icon": "play", "color": "accent"},
+                           {"type": "icon", "if": "paused", "x": 10, "y": 7, "size": 16, "icon": "pause", "color": "accent"},
+                           {"type": "icon", "if": "charging", "x": 420, "y": 7, "size": 16, "icon": "bolt", "color": "success"},
+                           *battery_part(440, 8)]
+    s.parts["title"] = [T(60, 0, 360, 30, "{screen}", "bartitle", "bar_text", "center")]
+    np = [P("titlebar"), T(60, 0, 360, 30, "Now Playing", "bartitle", "bar_text", "center"),
+          R(19, 45, 182, 182, "#A9AEB6"), {"type": "art", "x": 20, "y": 46, "size": 180},
+          T(220, 50, 240, 22, "{queue_index} of {queue_length}", "small", "muted"),
+          T(220, 84, 240, 30, "{title}", "big"),
+          T(220, 134, 240, 22, "{artist}", "detail"), T(220, 158, 240, 22, "{album}", "detail", "muted"),
+          T(220, 186, 240, 18, "{quality}", "small", "dim", case="upper"),
+          {"type": "icon", "if": "shuffle", "x": 400, "y": 50, "size": 18, "icon": "shuffle", "color": "accent"},
+          {"type": "icon", "if": "repeat", "x": 428, "y": 50, "size": 18, "icon": "repeat_mode", "color": "accent"},
+          bar(st, 70, 252, 340, 12, "progress"),
+          T(0, 246, 62, 24, "{elapsed}", "title2", "text", "right"), T(418, 246, 62, 24, "{remaining}", "title2"),
+          R(0, 298, 480, 1, "#D5D8DD"), *output_line(310)]
+    standard(s, st, np, full_home(st))
+    song_lengths(s, st)
+    s.screens["volume"] = ipod_volume(st, 252)
+    s.screens["scrub"] = scrub_layout(st, 252, "accent")
+    s.finish = [moving_text]
+    return s
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     skins = [nano_glass(), walkman(), terminal(), winamp(), paper(), big_type(), cassette(), neon(), zune(),
@@ -2389,7 +2619,12 @@ def main():
         ("gold", "Gold", "#EEDFAE", "#C4A24C", "#E3C66E", "#B48D24", "#8A6A12"),
     ]:
         skins.append(mini(colour_id, name, bt, bb, ht, hb, acc))
+    skins += [mono(), colour(), video()]
+    # Only the skins named on the command line, when any are (the others keep their files).
+    only = set(sys.argv[1:])
     for skin in skins:
+        if only and skin.id not in only:
+            continue
         skin.write()
         print("wrote", skin.dir.relative_to(ROOT))
 

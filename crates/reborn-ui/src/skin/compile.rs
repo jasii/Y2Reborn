@@ -15,8 +15,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const CONTRAST_MIN: f32 = 3.0;
 const CONTRAST_RECOMMENDED: f32 = 4.5;
 
+/// What a newer Reborn wrote that this one does not know is left out with a warning, so a skin
+/// made for a later release still loads here (a skin with a mistake in it loads the same way).
+const NEWER: &str = "left out; a newer Reborn may know it";
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest {
     format: u32,
     name: String,
@@ -47,6 +50,8 @@ struct Manifest {
     /// Reborn's icons drawn with the skin's pictures: icon name to a name in `images` (#164).
     #[serde(default)]
     icons: BTreeMap<String, String>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +76,6 @@ struct ScrollSpec {
 
 /// One element as written; which fields a type takes is checked in `compile`.
 #[derive(Deserialize, Clone, Default)]
-#[serde(deny_unknown_fields)]
 struct Spec {
     #[serde(rename = "type")]
     kind: String,
@@ -126,6 +130,11 @@ struct Spec {
     frames: Option<f32>,
     fps: Option<f32>,
     fill_mode: Option<String>,
+    scroll: Option<bool>,
+    pan: Option<bool>,
+    /// Fields this Reborn does not know (warned about, then left out).
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 macro_rules! present {
@@ -189,6 +198,8 @@ impl Spec {
             spin,
             frames,
             fps,
+            scroll,
+            pan,
             fill_mode
         )
     }
@@ -215,6 +226,7 @@ pub(super) fn fields(kind: &str) -> Option<&'static [&'static str]> {
             "line_height",
             "tracking",
             "case",
+            "scroll",
         ],
         "icon" => &["x", "y", "size", "icon", "color"],
         "bar" => &[
@@ -234,7 +246,7 @@ pub(super) fn fields(kind: &str) -> Option<&'static [&'static str]> {
             "slice",
             "fill_mode",
         ],
-        "art" => &["x", "y", "size", "source", "radius", "spin"],
+        "art" => &["x", "y", "size", "source", "radius", "spin", "pan"],
         "list" => &[
             "x",
             "y",
@@ -368,9 +380,10 @@ pub(crate) fn token(p: &Palette, name: &str) -> Option<u32> {
     })
 }
 
-fn condition(s: &str, at: &str, row: bool) -> Result<Cond, String> {
+/// An unknown name is false: the alternative with it never holds, `!name` always does.
+fn condition(s: &str, at: &str, row: bool, warn: &mut Vec<String>) -> Result<Cond, String> {
     let mut out = vec![];
-    for alt in s.split('|') {
+    'alts: for alt in s.split('|') {
         let mut all = vec![];
         for term in alt.split('&') {
             let term = term.trim();
@@ -382,10 +395,13 @@ fn condition(s: &str, at: &str, row: bool) -> Result<Cond, String> {
                 all.push((neg, flag));
                 continue;
             }
-            let (_, flag, row_only) = FLAGS
-                .iter()
-                .find(|(n, _, _)| *n == name)
-                .ok_or_else(|| format!("{at}: unknown condition \"{name}\""))?;
+            let Some((_, flag, row_only)) = FLAGS.iter().find(|(n, _, _)| *n == name) else {
+                warn.push(format!("{at}: unknown condition \"{name}\" ({NEWER})"));
+                if neg {
+                    continue;
+                }
+                continue 'alts;
+            };
             if *row_only && !row {
                 return Err(format!("{at}: \"{name}\" is only known inside list rows"));
             }
@@ -396,7 +412,8 @@ fn condition(s: &str, at: &str, row: bool) -> Result<Cond, String> {
     Ok(out)
 }
 
-fn template(s: &str, at: &str, row: bool) -> Result<Vec<Seg>, String> {
+/// An unknown value shows nothing.
+fn template(s: &str, at: &str, row: bool, warn: &mut Vec<String>) -> Result<Vec<Seg>, String> {
     let mut out = vec![];
     let mut rest = s;
     while let Some(open) = rest.find('{') {
@@ -408,10 +425,11 @@ fn template(s: &str, at: &str, row: bool) -> Result<Vec<Seg>, String> {
             .ok_or_else(|| format!("{at}: \"{{\" without \"}}\" in \"{s}\""))?
             + open;
         let name = &rest[open + 1..close];
-        let (_, var, row_only) = VARS
-            .iter()
-            .find(|(n, _, _)| *n == name)
-            .ok_or_else(|| format!("{at}: unknown value \"{{{name}}}\""))?;
+        let Some((_, var, row_only)) = VARS.iter().find(|(n, _, _)| *n == name) else {
+            warn.push(format!("{at}: unknown value \"{{{name}}}\" ({NEWER})"));
+            rest = &rest[close + 1..];
+            continue;
+        };
         if *row_only && !row {
             return Err(format!(
                 "{at}: \"{{{name}}}\" is only known inside list rows"
@@ -448,6 +466,7 @@ struct Compiler<'a> {
     elements: usize,
     stack: Vec<String>,
     used: HashSet<String>,
+    warnings: Vec<String>,
 }
 
 impl Compiler<'_> {
@@ -509,15 +528,25 @@ impl Compiler<'_> {
             return Err(format!("more than {MAX_ELEMENTS} elements"));
         }
         let kind = e.kind.as_str();
-        let allowed = fields(kind).ok_or_else(|| format!("{at}: unknown type \"{kind}\""))?;
+        let Some(allowed) = fields(kind) else {
+            self.warnings
+                .push(format!("{at}: unknown type \"{kind}\" ({NEWER})"));
+            return Ok(Node::never());
+        };
         // Any element but a list or Reborn's own drawing can be turned (#186).
         let turnable = !matches!(kind, "list" | "native");
-        if let Some(extra) = e
+        for extra in e
             .given()
             .into_iter()
-            .find(|f| !allowed.contains(f) && !(turnable && matches!(*f, "angle" | "origin")))
+            .filter(|f| !allowed.contains(f) && !(turnable && matches!(*f, "angle" | "origin")))
         {
-            return Err(format!("{at}: \"{kind}\" has no field \"{extra}\""));
+            self.warnings.push(format!(
+                "{at}: \"{kind}\" has no field \"{extra}\" ({NEWER})"
+            ));
+        }
+        for extra in e.unknown.keys() {
+            self.warnings
+                .push(format!("{at}: unknown field \"{extra}\" ({NEWER})"));
         }
         let at = format!("{at} ({kind})");
         let num = |v: Option<f32>, key: &str, default: Option<f32>| -> Result<f32, String> {
@@ -546,7 +575,7 @@ impl Compiler<'_> {
         let when = e
             .when
             .as_deref()
-            .map(|w| condition(w, &at, row))
+            .map(|w| condition(w, &at, row, &mut self.warnings))
             .transpose()?;
         let slice_for = |src: [u16; 4], name: &str| -> Result<Option<[u16; 4]>, String> {
             if let Some(s) = e.slice {
@@ -628,7 +657,7 @@ impl Compiler<'_> {
                 }
                 El::Text {
                     b: bx()?,
-                    text: template(&required(&e.text, "text")?, &at, row)?,
+                    text: template(&required(&e.text, "text")?, &at, row, &mut self.warnings)?,
                     font,
                     paint: self.paint(e.color.as_deref().unwrap_or("text"), &at)?,
                     align: match e.align.as_deref().unwrap_or("left") {
@@ -642,6 +671,8 @@ impl Compiler<'_> {
                     lines: lines as usize,
                     line: num(e.line_height, "line_height", Some(0.))?.clamp(0., 200.),
                     tracking: num(e.tracking, "tracking", Some(0.))?.clamp(-4., 20.),
+                    // One line that is too long moves to show the rest (#165, #125).
+                    scroll: e.scroll.unwrap_or(false) && lines == 1.,
                     case: match e.case.as_deref() {
                         None | Some("normal") => Case::Normal,
                         Some("upper") => Case::Upper,
@@ -658,13 +689,14 @@ impl Compiler<'_> {
                     "play_pause" => IconRef::PlayPause { large: false },
                     "play_pause_large" => IconRef::PlayPause { large: true },
                     "repeat_mode" => IconRef::RepeatMode,
-                    _ => IconRef::Fixed(
-                        ICONS
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map(|(_, i)| *i)
-                            .ok_or_else(|| format!("{at}: unknown icon \"{name}\""))?,
-                    ),
+                    _ => match ICONS.iter().find(|(n, _)| *n == name) {
+                        Some((_, i)) => IconRef::Fixed(*i),
+                        None => {
+                            self.warnings
+                                .push(format!("{at}: unknown icon \"{name}\" ({NEWER})"));
+                            return Ok(Node::never());
+                        }
+                    },
                 };
                 El::Icon {
                     x: num(e.x, "x", Some(0.))?,
@@ -749,10 +781,19 @@ impl Compiler<'_> {
                     },
                     source: match e.source.as_deref().unwrap_or("current") {
                         "current" => ArtSource::Current,
+                        "focused" if !row => ArtSource::Focused,
+                        "focused" => {
+                            return Err(format!("{at}: source \"focused\" is not for list rows"))
+                        }
                         "row" if row => ArtSource::Row,
                         "row" => return Err(format!("{at}: source \"row\" is only for list rows")),
-                        other => return Err(format!("{at}: source \"{other}\" is current or row")),
+                        other => {
+                            return Err(format!(
+                                "{at}: source \"{other}\" is current, focused or row"
+                            ))
+                        }
                     },
+                    pan: e.pan.unwrap_or(false),
                     radius: num(e.radius, "radius", Some(0.))?.clamp(0., 180.),
                     spin: match e.spin {
                         None => 0.,
@@ -1098,30 +1139,38 @@ pub fn compile(id: &str, text: &str, files: &dyn Files) -> Result<Skin, String> 
         elements: 0,
         stack: vec![],
         used: HashSet::new(),
+        warnings: vec![],
     };
     let mut layouts = HashMap::new();
     for (key, items) in &manifest.screens {
-        let name = LAYOUTS
-            .iter()
-            .find(|n| **n == key.as_str())
-            .ok_or_else(|| format!("screens: unknown screen \"{key}\" (see docs/skins.md)"))?;
+        let Some(name) = LAYOUTS.iter().find(|n| **n == key.as_str()) else {
+            warnings.push(format!("screens: unknown screen \"{key}\" ({NEWER})"));
+            continue;
+        };
         let nodes = compiler.list(items, &format!("screens.{key}"), false)?;
         layouts.insert(*name, nodes);
     }
     // Reborn's icons in the skin's pictures, and its own picture for a song without a cover (#164).
     let mut icons = vec![];
     for (name, image) in &manifest.icons {
-        let icon = ICONS
+        let Some(icon) = ICONS
             .iter()
             .find(|(n, _)| *n == name.as_str())
             .map(|(_, i)| *i)
-            .ok_or_else(|| format!("icons: unknown icon \"{name}\" (see docs/skins.md)"))?;
+        else {
+            warnings.push(format!("icons: unknown icon \"{name}\" ({NEWER})"));
+            continue;
+        };
         let src = compiler.picture(image, &format!("icons.{name}"))?;
         icons.push((icon, (src, None)));
     }
     let no_cover = compiler.pictures.get("no_cover").copied();
     let play_all = compiler.pictures.get("play_all").copied();
     let shuffle_all = compiler.pictures.get("shuffle_all").copied();
+    warnings.append(&mut compiler.warnings);
+    for name in manifest.unknown.keys() {
+        warnings.push(format!("unknown field \"{name}\" ({NEWER})"));
+    }
     for name in manifest.parts.keys() {
         if !compiler.used.contains(name) {
             warnings.push(format!("part \"{name}\" is never used"));

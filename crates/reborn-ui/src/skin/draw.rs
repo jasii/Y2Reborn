@@ -234,14 +234,31 @@ impl Scene<'_> {
         })
     }
 
+    /// The highlighted row's cover (`source: "focused"`), when the row has one.
+    fn focused_cover(&self) -> Option<(usize, &Track)> {
+        let (items, _, focus, _) = self.window(ListSource::Rows, 1);
+        focus?;
+        let i = items.first()?.art?;
+        self.tracks.get(i).map(|t| (i, t))
+    }
+
     fn empty_copy(&self) -> (&'static str, &'static str, Option<&'static str>) {
         crate::views_library::empty_copy(self.m)
+    }
+
+    /// A value outside any row, for the skin tests.
+    #[cfg(test)]
+    pub(super) fn screen_text(&self, v: Var) -> String {
+        self.text(v, None)
     }
 
     fn text(&self, v: Var, row: Option<&Row>) -> String {
         let m = self.m;
         let t = m.current();
         let track = |f: fn(&Track) -> String| t.map(f).unwrap_or_default();
+        if let Some(text) = self.scrub_text(v) {
+            return text;
+        }
         if let Some(text) = self.book_text(v) {
             return text;
         }
@@ -380,6 +397,11 @@ impl Scene<'_> {
             .to_owned(),
             Var::Label => row.map(|r| r.item.label.clone()).unwrap_or_default(),
             Var::Detail => row.map(|r| r.item.secondary.clone()).unwrap_or_default(),
+            Var::RowDuration => self
+                .row_song(row)
+                .filter(|t| t.duration_ms > 0)
+                .map(|t| components::time(t.duration_ms))
+                .unwrap_or_default(),
             Var::Number => row.map(|r| (r.index + 1).to_string()).unwrap_or_default(),
             Var::Count => row.map(|r| r.count.to_string()).unwrap_or_default(),
         }
@@ -407,9 +429,30 @@ impl Scene<'_> {
         }
     }
 
+    /// The seek screen's times: the picked position, not the playing one.
+    fn scrub_text(&self, v: Var) -> Option<String> {
+        if self.keys != [super::SCRUB_LAYOUT] {
+            return None;
+        }
+        let target = self.ui.scrub_target(self.m)?;
+        let duration = self.m.current()?.duration_ms;
+        match v {
+            Var::Elapsed => Some(components::time(target)),
+            Var::Remaining => Some(format!(
+                "-{}",
+                components::time(duration.saturating_sub(target))
+            )),
+            Var::Duration => Some(components::time(duration)),
+            _ => None,
+        }
+    }
+
     fn level(&self, l: Level) -> f32 {
         let m = self.m;
         match l {
+            Level::Progress if self.keys == [super::SCRUB_LAYOUT] => m.current().map_or(0., |t| {
+                components::progress(self.ui.scrub_target(m).unwrap_or(0), t.duration_ms)
+            }),
             // A station: a full bar, as in Reborn's own Now Playing.
             Level::Progress if crate::views_books::now(m).is_some() => crate::views_books::now(m)
                 .map_or(0., |b| {
@@ -888,6 +931,108 @@ fn turn(quads: &mut [Quad], t: Turn, ox: f32, oy: f32) {
 }
 
 /// When the skin was loaded: sprite sheets step from here (#141).
+/// A closer view of the cover drifting slowly across it (`pan`): four fifths of the picture,
+/// its corner wandering over the rest on two unrelated periods so the path rarely repeats.
+fn pan_art(c: &mut Canvas, start: usize) {
+    const VIEW: f32 = 0.8;
+    let t = clock();
+    let wander = |period: f32, offset: f32| {
+        (1. - VIEW) * 0.5 * (1. + (t / period * std::f32::consts::TAU + offset).sin())
+    };
+    let unit = |v: f32| (v * reborn_graphics::CROP_UNIT).round() as u16;
+    let crop = [
+        unit(wander(29., 0.)),
+        unit(wander(37., 1.3)),
+        unit(VIEW),
+        unit(VIEW),
+    ];
+    let mut panned = false;
+    for q in &mut c.draw[start..] {
+        if matches!(q.tex, Tex::Art | Tex::CollectionArt | Tex::Thumb(_)) {
+            q.src = crop;
+            panned = true;
+        }
+    }
+    c.animated |= panned;
+}
+
+/// Moving text (`scroll`, #165): a line wider than its box rests at its start for a moment, then
+/// slides left until the start comes round again after a gap, and rests again. It starts over
+/// whenever it newly appears (another song, another highlighted row). False when it fits.
+fn marquee(c: &mut Canvas, w: &Writer, value: &str, b: Bx, color: u32) -> bool {
+    let clean: String = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(1024)
+        .collect();
+    let width = w.width(&clean);
+    if width <= b.w || b.w <= 0. {
+        return false;
+    }
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&clean, b.x.to_bits(), b.y.to_bits()).hash(&mut h);
+        h.finish()
+    };
+    let travel = width + MARQUEE_GAP;
+    let shift = MARQUEES.with(|m| m.borrow_mut().shift(key, travel, clock()));
+    let start = c.draw.len();
+    let cy = b.y + b.h / 2. + w.mid();
+    for x in [b.x - shift, b.x - shift + travel] {
+        if x < b.x + b.w {
+            w.draw(c, x.round(), cy, &clean, color);
+        }
+    }
+    c.clip_x(start, b.x, b.x + b.w);
+    c.animated = true;
+    true
+}
+
+/// Pixels a second a moving text slides: one a frame at the calm rate.
+const MARQUEE_SPEED: f32 = 30.;
+/// Seconds a moving text rests at its start.
+const MARQUEE_REST: f32 = 2.;
+/// Pixels between a moving text's end and its start coming round again.
+const MARQUEE_GAP: f32 = 48.;
+
+/// The moving texts on screen, which move together (Y2Reborn #291): they rest at their starts
+/// together, set off together, and a shorter one waits at its start until the longest has come
+/// round, so the lines never drift apart.
+#[derive(Default)]
+pub(super) struct Marquees {
+    /// Per text: when it appeared, when it was last drawn, and its travel (width and gap).
+    texts: std::collections::HashMap<u64, (f32, f32, f32)>,
+}
+
+impl Marquees {
+    /// How far text `key`, which travels `travel` pixels a round, has slid at `now` (seconds).
+    pub(super) fn shift(&mut self, key: u64, travel: f32, now: f32) -> f32 {
+        // Gone for a second: shown again, it starts over.
+        self.texts.retain(|_, (_, seen, _)| now - *seen < 1.);
+        let entry = self.texts.entry(key).or_insert((now, now, travel));
+        entry.1 = now;
+        entry.2 = travel;
+        // The texts drawn lately share one round: from the newest one's start (a new text starts
+        // them all over), as long as the longest.
+        let (start, longest) = self
+            .texts
+            .values()
+            .filter(|(_, seen, _)| now - *seen < 0.5)
+            .fold((0f32, 0f32), |(s, l), (since, _, t)| (s.max(*since), l.max(*t)));
+        let round = MARQUEE_REST + longest / MARQUEE_SPEED;
+        let phase = (now - start).max(0.) % round;
+        ((phase - MARQUEE_REST).max(0.) * MARQUEE_SPEED)
+            .min(travel)
+            .round()
+    }
+}
+
+thread_local! {
+    /// Moving texts on screen.
+    static MARQUEES: std::cell::RefCell<Marquees> = Default::default();
+}
+
 fn clock() -> f32 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
@@ -1036,6 +1181,7 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             line,
             tracking,
             case,
+            scroll,
         } => {
             let mut value = String::new();
             for seg in text {
@@ -1066,6 +1212,12 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                 }
             }
             let color = flow_glide(c, text, &mut b, s.paint(*paint));
+            if *scroll && marquee(c, &w, &value, b, color) {
+                if row.is_some() && only(Var::Label) {
+                    s.label_end.set(Some(b.x + b.w));
+                }
+                return;
+            }
             let pitch = if *line > 0. { *line } else { w.line() };
             let shown = if *lines > 1 {
                 w.wrap(&value, b.w, *lines)
@@ -1187,10 +1339,19 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             source,
             radius,
             spin,
+            pan,
         } => {
             let b = at(*b, ox, oy);
             let tint = s.paint(Paint::Fixed(0xFFFF_FFFF));
             let start = c.draw.len();
+            let focused = match source {
+                ArtSource::Focused => s.focused_cover(),
+                _ => None,
+            };
+            let source = match source {
+                ArtSource::Focused if focused.is_none() => &ArtSource::Current,
+                other => other,
+            };
             match source {
                 ArtSource::Current => {
                     if s.has_art && s.m.current().is_some() {
@@ -1225,6 +1386,12 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                         }
                     }
                 }
+                ArtSource::Focused => {
+                    components::cover_rounded(c, s.ui, focused, b.x, b.y, b.w, radius.min(32.));
+                    if *radius > 32. {
+                        c.round_off_any(b.x, b.y, b.w, *radius, s.skin.bg());
+                    }
+                }
                 ArtSource::Row if row.and_then(|r| s.row_station(r)).is_some() => {
                     let station = row.and_then(|r| s.row_station(r)).unwrap();
                     components::station_logo(c, s.ui, station, b.x, b.y, b.w);
@@ -1252,6 +1419,9 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             }
             if *spin != 0. && *source == ArtSource::Current {
                 spin_art(c, s, start, b, *spin, *radius);
+            }
+            if *pan {
+                pan_art(c, start);
             }
         }
         El::List {

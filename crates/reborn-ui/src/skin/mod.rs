@@ -5,9 +5,11 @@
 //! lists) bound to the player's state; behaviour, navigation and every built-in
 //! component (Cover Flow, the equalizer, text entry) stay in Reborn.
 //!
-//! Loading is strict: an unknown field, a bad colour, a missing file, a
-//! picture or font over its limit, or text that cannot be read on its
-//! background refuses the whole skin with one message. A screen the skin does
+//! Loading is strict about mistakes: a bad colour, a missing file, a picture
+//! or font over its limit, or text that cannot be read on its background
+//! refuses the whole skin with one message. A name this Reborn does not know
+//! (a field, value, condition, element type, icon or screen, perhaps from a
+//! newer Reborn) is left out with a warning instead. A screen the skin does
 //! not describe is drawn by Reborn itself in the skin's palette.
 //! Without a skin nothing here runs and Reborn draws exactly as before.
 //! The format is documented for authors in `docs/skins.md`.
@@ -257,6 +259,8 @@ pub(crate) enum Var {
     // Row context.
     Label,
     Detail,
+    /// A song row's length (`5:17`); empty on other rows.
+    RowDuration,
     Number,
     Count,
 }
@@ -301,6 +305,7 @@ const VARS: &[(&str, Var, bool)] = &[
     ("flow_detail", Var::FlowDetail, false),
     ("label", Var::Label, true),
     ("detail", Var::Detail, true),
+    ("row_duration", Var::RowDuration, true),
     ("number", Var::Number, true),
     ("count", Var::Count, true),
 ];
@@ -495,6 +500,8 @@ pub(crate) enum FillMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArtSource {
     Current,
+    /// The highlighted row's cover, or Now Playing's when it has none.
+    Focused,
     Row,
 }
 
@@ -561,6 +568,8 @@ pub(crate) enum El {
         line: f32,
         tracking: f32,
         case: Case,
+        /// A line too long for its box moves along to show the rest.
+        scroll: bool,
     },
     Icon {
         x: f32,
@@ -589,6 +598,8 @@ pub(crate) enum El {
         /// Turns a minute while the song plays, by its position: back when rewound, still when
         /// paused (`spin`, Y2Linux #170); 0 keeps it still.
         spin: f32,
+        /// Drifts slowly across a closer view of the cover (`pan`).
+        pan: bool,
     },
     List {
         b: Bx,
@@ -641,6 +652,21 @@ pub(crate) struct Node {
     pub turn: Option<Turn>,
 }
 
+impl Node {
+    /// Never drawn: what stands for an element this Reborn does not know.
+    pub(crate) fn never() -> Self {
+        Self {
+            when: Some(vec![]),
+            el: El::Group {
+                dx: 0.,
+                dy: 0.,
+                children: vec![],
+            },
+            turn: None,
+        }
+    }
+}
+
 /// A rotation: `angle` in radians (clockwise on screen) about `x y`, in the element's own
 /// coordinates (before its row's, group's or part's corner is added).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -649,6 +675,12 @@ pub(crate) struct Turn {
     pub x: f32,
     pub y: f32,
 }
+
+/// Now Playing's seek screen, drawn over it while the wheel picks a time ("Scrub Track").
+pub(crate) const SCRUB_LAYOUT: &str = "scrub";
+/// Storage's usage charts on their own page: a skin that describes it gets a "Storage Usage" row
+/// in Storage, and Storage itself keeps only its actions.
+pub(crate) const STORAGE_USAGE_LAYOUT: &str = "storage_usage";
 
 /// The screens and overlays a skin may describe.
 pub const LAYOUTS: &[&str] = &[
@@ -696,6 +728,7 @@ pub const LAYOUTS: &[&str] = &[
     "battery",
     "sleep",
     "storage",
+    STORAGE_USAGE_LAYOUT,
     "updates",
     "about",
     "maintenance",
@@ -715,6 +748,7 @@ pub const LAYOUTS: &[&str] = &[
     "toast",
     "volume",
     "keyboard",
+    SCRUB_LAYOUT,
 ];
 
 /// A loaded, validated skin with its atlas ready to upload.

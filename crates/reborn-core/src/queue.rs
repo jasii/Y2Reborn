@@ -567,6 +567,11 @@ impl AppModel {
             .collect()
     }
 
+    /// The current song is still the saved session's reference: its size, time and cover flag
+    /// come from the library later (`rehydrate_queue`), and its file cannot be pinned before.
+    pub fn current_is_stub(&self) -> bool {
+        self.current().is_some_and(is_stub)
+    }
     /// A restored queue names its library songs only (`stored`): take
     /// their details from the library once it is known.
     pub fn rehydrate_queue(&mut self) {

@@ -529,17 +529,19 @@ void rb_graphics_begin(RbGraphics *g) {
  * 6 collection artwork, 7 thumbnails, 8 skin atlas, 9 runtime glyph page);
  * (sx, sy, sw, sh) is the source rectangle
  * in texels of a mask/glyph/thumbnail texture, and of an artwork texture
- * unless empty (the whole texture). Ignored for 0 (white). */
+ * unless empty (the whole texture). Ignored for 0 (white). Fractions are kept:
+ * a skin's panning cover moves between texels instead of a whole texel at a
+ * time (Y2Linux #181). */
 /* Texture-space source rectangle (u, v, uw, vh) for `tex`. */
-static void source_uv(RbGraphics *g, int tex, int sx, int sy, int sw, int sh,
-                      float uv[4]) {
+static void source_uv(RbGraphics *g, int tex, float sx, float sy, float sw,
+                      float sh, float uv[4]) {
   uv[0] = 0; uv[1] = 0; uv[2] = 1; uv[3] = 1;
   if ((tex >= 1 && tex <= 4) || tex >= 7 ||
       ((tex == 5 || tex == 6) && sw > 0 && sh > 0)) {
-    uv[0] = (float)sx / g->tex_w[tex];
-    uv[1] = (float)sy / g->tex_h[tex];
-    uv[2] = (float)sw / g->tex_w[tex];
-    uv[3] = (float)sh / g->tex_h[tex];
+    uv[0] = sx / g->tex_w[tex];
+    uv[1] = sy / g->tex_h[tex];
+    uv[2] = sw / g->tex_w[tex];
+    uv[3] = sh / g->tex_h[tex];
   }
 }
 static int begin_quad(RbGraphics *g, int tex) {
@@ -566,8 +568,8 @@ static void put_vertex(RbGraphics *g, float x, float y, float u, float v,
  * `colors` their tints. q per corner from the diagonal intersection makes the
  * texture perspective-correct (Heckbert); a degenerate quad is dropped. */
 void rb_graphics_quad_warp(RbGraphics *g, const float px[8],
-                           const uint32_t colors[4], int tex, int sx, int sy,
-                           int sw, int sh) {
+                           const uint32_t colors[4], int tex, float sx,
+                           float sy, float sw, float sh) {
   float x0 = px[0], y0 = px[1], x1 = px[2], y1 = px[3], x2 = px[4], y2 = px[5],
         x3 = px[6], y3 = px[7];
   /* Diagonals TL-BR and TR-BL: intersection c = p0 + s*(p2-p0). */
@@ -600,8 +602,8 @@ void rb_graphics_quad_warp(RbGraphics *g, const float px[8],
   put_vertex(g, nx[2], ny[2], u1, v1, q2, colors[2]);
 }
 void rb_graphics_quad(RbGraphics *g, float x, float y, float w, float h,
-                      uint32_t color, int tex, int sx, int sy, int sw,
-                      int sh) {
+                      uint32_t color, int tex, float sx, float sy, float sw,
+                      float sh) {
   if (!begin_quad(g, tex))
     return;
   float uvr[4];

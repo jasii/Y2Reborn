@@ -180,6 +180,7 @@ impl Runtime {
     /// song it belongs to, instead of blanking it until the decoder publishes it again).
     pub(crate) fn show_art(&mut self, rgba: Vec<u8>, owner: Option<ArtOwner>) {
         self.art_revision = self.art_revision.wrapping_add(1);
+        self.art_held = None;
         self.art_square = rgba;
         let Some(renderer) = self.graphics.as_mut() else {
             return;

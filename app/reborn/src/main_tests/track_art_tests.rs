@@ -121,6 +121,24 @@ fn the_restored_song_asks_for_its_picture_once() {
 }
 
 #[test]
+fn the_restored_song_waits_for_the_library_before_asking() {
+    // Y2Linux #181: the session keeps the queue by reference (source, path, id), size and time
+    // empty until the library fills them in. Asked then, the file never matched and the cover
+    // stayed away until Play, on every start.
+    let mut model = restored();
+    model.queue[0].path = "/media/sd/Album/01 Song.flac".into();
+    let mut asked = None;
+    assert!(model.current_is_stub());
+    assert!(ask(&model, false, &mut asked).is_none());
+    assert_eq!(asked, None, "not counted as asked");
+    // Rehydrated from the library: asked now, once.
+    model.queue[0].size = 27_195;
+    model.queue[0].mtime = 1_791_908_532_000_000_000;
+    assert!(ask(&model, false, &mut asked).is_some());
+    assert!(ask(&model, false, &mut asked).is_none());
+}
+
+#[test]
 fn the_restored_song_is_asked_again_when_the_sd_card_mounts_after_the_first_request() {
     let model = restored();
     let mut asked = None;

@@ -66,14 +66,16 @@ int main(int argc, char **argv) {
     if (line[0] == 'Q') {
       float x, y, w, h;
       unsigned color;
-      int tex, sx, sy, sw, sh;
-      if (sscanf(line + 1, "%f %f %f %f %u %d %d %d %d %d", &x, &y, &w, &h, &color, &tex, &sx, &sy, &sw, &sh) == 10)
+      int tex;
+      float sx, sy, sw, sh;
+      if (sscanf(line + 1, "%f %f %f %f %u %d %f %f %f %f", &x, &y, &w, &h, &color, &tex, &sx, &sy, &sw, &sh) == 10)
         rb_graphics_quad(g, x, y, w, h, color, tex, sx, sy, sw, sh);
     } else if (line[0] == 'W') {
       float c[8];
       unsigned k[4];
-      int tex, sx, sy, sw, sh;
-      if (sscanf(line + 1, "%f %f %f %f %f %f %f %f %u %u %u %u %d %d %d %d %d", &c[0], &c[1], &c[2], &c[3], &c[4],
+      int tex;
+      float sx, sy, sw, sh;
+      if (sscanf(line + 1, "%f %f %f %f %f %f %f %f %u %u %u %u %d %f %f %f %f", &c[0], &c[1], &c[2], &c[3], &c[4],
                  &c[5], &c[6], &c[7], &k[0], &k[1], &k[2], &k[3], &tex, &sx, &sy, &sw, &sh) == 17) {
         const uint32_t colors[4] = {k[0], k[1], k[2], k[3]};
         rb_graphics_quad_warp(g, c, colors, tex, sx, sy, sw, sh);

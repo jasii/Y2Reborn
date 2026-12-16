@@ -207,9 +207,10 @@ impl DecodeWorker {
                       tracks: &[Track],
                       entry_ids: &[QueueEntryId]|
          -> Result<Option<(usize, BoundDecoder)>, String> {
+            // Empty for a song without a picture: the last song's cover, held on screen for it,
+            // goes at once (Y2Linux #181).
             if let Some(bytes) = (!tracks[index].is_radio())
-                .then(|| publish_artwork(cache, &tracks[index], decoder))
-                .flatten()
+                .then(|| publish_artwork(cache, &tracks[index], decoder).unwrap_or_default())
             {
                 let (entry_id, track_id) = (entry_ids[index], tracks[index].id);
                 let generation = job.generation;

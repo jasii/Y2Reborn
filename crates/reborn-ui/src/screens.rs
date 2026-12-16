@@ -293,6 +293,9 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::SettingsSystem => keys!("service"),
         Screen::Battery => keys!("battery"),
         Screen::Sleep => keys!("sleep"),
+        Screen::Storage if m.navigation.filter == crate::pages::STORAGE_USAGE => {
+            &[crate::skin::STORAGE_USAGE_LAYOUT]
+        }
         Screen::Storage => keys!("storage"),
         Screen::Update => keys!("updates"),
         Screen::About => keys!("about"),
@@ -544,6 +547,22 @@ fn skinned_overlays(
         let at = c.draw.len();
         ui.draw_folding(c);
         skin::remap(c, at, &skin.palette, ui.cover_accent());
+        if ui.scrubbing(m) {
+            match skin.layout(crate::skin::SCRUB_LAYOUT) {
+                Some(layout) => {
+                    let s = Scene {
+                        keys: &[crate::skin::SCRUB_LAYOUT],
+                        ..scene(None, None, 1.)
+                    };
+                    skin::draw_layout(c, &s, layout);
+                }
+                None => {
+                    let at = c.draw.len();
+                    ui.draw_scrub(c, m);
+                    skin::remap(c, at, &skin.palette, ui.cover_accent());
+                }
+            }
+        }
     }
     if ui.alert.is_none()
         && ui.pairing.is_none()
@@ -590,11 +609,7 @@ fn skinned_overlays(
                 let at = c.draw.len();
                 let rows: Vec<SheetRow> = rows
                     .iter()
-                    .map(|r| SheetRow {
-                        label: &r.label,
-                        detail: &r.secondary,
-                        enabled: r.enabled,
-                    })
+                    .map(SheetRow::from_item)
                     .collect();
                 if *dialog {
                     components::dialog(c, title, body, &rows, *focus, *danger);
@@ -651,6 +666,7 @@ fn overlays(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
             label,
             detail: "",
             enabled: true,
+            icon: None,
         };
         match alert {
             Alert::BluetoothFailed { name, .. } => components::dialog(
@@ -681,11 +697,13 @@ fn overlays(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
                     label: "Pair",
                     detail: "",
                     enabled: true,
+                    icon: None,
                 },
                 SheetRow {
                     label: "Cancel",
                     detail: "",
                     enabled: true,
+                    icon: None,
                 },
             ],
             ui.pairing_focus,
@@ -697,6 +715,7 @@ fn overlays(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
         modal(c, ui, m, tracks);
     } else {
         ui.draw_folding(c);
+        ui.draw_scrub(c, m);
     }
     if let Some(banner) = ui.battery_banner(m) {
         components::toast(c, &banner, Tone::Error);
@@ -739,11 +758,7 @@ fn modal(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
     let focus = m.navigation.modal_focus.min(rows.len().saturating_sub(1));
     let sheet: Vec<SheetRow> = rows
         .iter()
-        .map(|r| SheetRow {
-            label: &r.label,
-            detail: &r.secondary,
-            enabled: r.enabled,
-        })
+        .map(SheetRow::from_item)
         .collect();
     match &m.navigation.modal {
         Some(Modal::Confirm(action)) => {
@@ -1036,6 +1051,9 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::SettingsSystem => "Service".into(),
         Screen::Battery => "Battery".into(),
         Screen::Sleep => "Sleep".into(),
+        Screen::Storage if m.navigation.filter == crate::pages::STORAGE_USAGE => {
+            "Storage Usage".into()
+        }
         Screen::Storage => "Storage".into(),
         Screen::Update if filter == crate::pages::SOFTWARE_UPDATE => "Software Update".into(),
         Screen::Update => "System".into(),

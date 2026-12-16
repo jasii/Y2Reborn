@@ -123,6 +123,22 @@ fn compile_test(screens: &str) -> Result<Skin, String> {
     compile("test", &manifest(screens), &files())
 }
 
+/// What is wrong with `screens`: the message that refuses the skin, or else its warnings (a name
+/// this Reborn does not know only warns: a skin for a newer Reborn still loads). Fails if neither.
+fn trouble(screens: &str) -> String {
+    warned(compile_test(screens), screens)
+}
+
+fn warned(result: Result<Skin, String>, what: &str) -> String {
+    match result {
+        Err(error) => error,
+        Ok(skin) => {
+            assert!(!skin.warnings.is_empty(), "no problem found in {what}");
+            skin.warnings.join("; ")
+        }
+    }
+}
+
 fn model(screen: Screen) -> AppModel {
     let mut m = AppModel {
         screen,
@@ -162,6 +178,102 @@ fn skinned(skin: Skin) -> Ui {
     }
 }
 
+/// Now Playing with the first of `tracks` playing at 30 s.
+fn playing_at_30_s(tracks: &[Track]) -> AppModel {
+    let mut m = model(Screen::NowPlaying);
+    m.replace_queue(tracks.to_vec(), 0).unwrap();
+    m.position_ms = 30_000;
+    m
+}
+
+#[test]
+fn the_seek_screen_picks_a_time_and_seeks_only_on_select() {
+    let mut ui = skinned(classic());
+    let mut tracks = library(2);
+    tracks[0].duration_ms = 72_000;
+    let mut m = playing_at_30_s(&tracks);
+    ui.start_scrub(&mut m, &tracks);
+    assert_eq!(ui.scrub_target(&m), Some(30_000));
+    // One detent is a second; the song plays on where it was.
+    assert_eq!(
+        ui.action(&mut m, &tracks, reborn_core::Action::WheelClockwise(1)),
+        Effect::None
+    );
+    assert_eq!(ui.scrub_target(&m), Some(31_000));
+    assert_eq!(m.position_ms, 30_000);
+    // The skin's layout shows the picked time, not the playing one.
+    let skin = ui.skin.clone().unwrap();
+    let s = super::draw::Scene {
+        ui: &ui,
+        m: &m,
+        tracks: &tracks,
+        skin: &skin,
+        has_art: false,
+        interactive: true,
+        page: None,
+        sheet: None,
+        message: None,
+        opacity: 1.,
+        native: None,
+        keys: &[SCRUB_LAYOUT],
+        label_end: std::cell::Cell::new(None),
+        rows: std::cell::OnceCell::new(),
+    };
+    assert_eq!(s.screen_text(Var::Elapsed), "0:31");
+    assert_eq!(s.screen_text(Var::Remaining), "-0:41");
+    assert_eq!(
+        ui.action(&mut m, &tracks, reborn_core::Action::Select),
+        Effect::SeekTo(31_000)
+    );
+    assert_eq!(ui.scrub_target(&m), None);
+}
+
+#[test]
+fn back_leaves_the_seek_screen_without_seeking_and_a_station_opens_its_options() {
+    let mut ui = skinned(classic());
+    let tracks = library(2);
+    let mut m = playing_at_30_s(&tracks);
+    ui.start_scrub(&mut m, &tracks);
+    ui.action(
+        &mut m,
+        &tracks,
+        reborn_core::Action::WheelCounterClockwise(2),
+    );
+    assert_eq!(ui.scrub_target(&m), Some(27_000));
+    assert_eq!(
+        ui.action(&mut m, &tracks, reborn_core::Action::Back),
+        Effect::None
+    );
+    assert_eq!(ui.scrub_target(&m), None);
+    assert_eq!(m.screen, Screen::NowPlaying);
+    // A song of unknown length has nothing to seek in.
+    let mut endless = library(1);
+    endless[0].duration_ms = 0;
+    let mut m = playing_at_30_s(&endless);
+    ui.start_scrub(&mut m, &endless);
+    assert_eq!(ui.scrub_target(&m), None);
+}
+
+#[test]
+fn storage_usage_gets_a_row_only_in_a_skin_that_draws_it() {
+    let tracks = library(1);
+    let m = model(Screen::Storage);
+    let has_row = |ui: &Ui| {
+        crate::pages::page(ui, &m, &tracks)
+            .rows
+            .iter()
+            .any(|r| r.key == STORAGE_USAGE_LAYOUT)
+    };
+    assert!(has_row(&skinned(classic())));
+    assert!(!has_row(&Ui::default()));
+    let mut usage = model(Screen::Storage);
+    usage.navigation.filter = crate::pages::STORAGE_USAGE.into();
+    assert!(crate::pages::page(&skinned(classic()), &usage, &tracks)
+        .rows
+        .is_empty());
+    assert_eq!(crate::screens::screen_title(&usage), "Storage Usage");
+}
+
 #[test]
 fn the_classic_skin_compiles_cleanly_and_fits_its_atlas() {
     let skin = classic();
@@ -176,6 +288,9 @@ fn the_classic_skin_compiles_cleanly_and_fits_its_atlas() {
         "toast",
         "volume",
         "cover_flow",
+        "album",
+        SCRUB_LAYOUT,
+        STORAGE_USAGE_LAYOUT,
     ] {
         assert!(skin.layout(key).is_some(), "{key}");
     }
@@ -200,8 +315,8 @@ fn strict_validation_names_the_problem() {
             "has no field \"image\"",
         ),
         (
-            r##"{"list": [{"type": "rect", "w": 1, "h": 1, "colour": "text"}]}"##,
-            "unknown field `colour`",
+            r##"{"list": [{"type": "rect", "w": 1, "h": 1, "color": "text", "colour": "red"}]}"##,
+            "unknown field \"colour\"",
         ),
         (
             r##"{"list": [{"type": "sparkle"}]}"##,
@@ -270,20 +385,20 @@ fn strict_validation_names_the_problem() {
         ),
     ];
     for (screens, needle) in cases {
-        let error = compile_test(screens).expect_err(screens);
+        let error = trouble(screens);
         assert!(error.contains(needle), "{needle:?} not in {error:?}");
     }
     assert!(compile_test(LIST).is_ok());
 }
 
 #[test]
-fn the_indicators_own_fields_are_refused_on_other_elements() {
-    // Loading is strict: "gap", "dim" and "charge" belong to "indicators" alone, and a skin that
-    // names one on a text is told so, as with any other field in the wrong place.
+fn the_indicators_own_fields_warn_on_other_elements() {
+    // "gap", "dim" and "charge" belong to "indicators" alone: a skin that names one on a text is
+    // told so (and the field is left out), as with any other field in the wrong place.
     for field in [r#""gap": 4"#, r#""dim": "text""#, r#""charge": "accent""#] {
         let screens =
             format!(r#"{{"list": [{{"type": "text", "w": 1, "h": 1, "text": "x", {field}}}]}}"#);
-        let error = compile_test(&screens).expect_err(&screens);
+        let error = trouble(&screens);
         let name = field.split('"').nth(1).unwrap_or_default();
         assert!(
             error.contains(&format!("\"text\" has no field \"{name}\"")),
@@ -1299,7 +1414,7 @@ fn elements_turn_about_their_middle_or_their_origin() {
             "-360 to 360",
         ),
     ] {
-        let error = compile_test(screens).unwrap_err();
+        let error = trouble(screens);
         assert!(error.contains(problem), "{error}");
     }
 }
@@ -1452,10 +1567,9 @@ fn the_screen_and_the_volume_input_are_conditions() {
     assert!(coloured(&quads, 0xFF00_00FF).is_empty());
     assert_eq!(coloured(&quads, 0x00FF_00FF).len(), 1);
     assert_eq!(coloured(&quads, 0x0000_FFFF).len(), 1, "Songs is a list");
-    let error = compile_test(
+    let error = trouble(
         r##"{"list": [{"type": "rect", "if": "screen_volume", "w": 1, "h": 1, "color": "text"}]}"##,
-    )
-    .unwrap_err();
+    );
     assert!(
         error.contains("unknown condition \"screen_volume\""),
         "{error}"
@@ -1493,12 +1607,14 @@ fn a_skin_can_draw_reborns_icons_and_the_missing_cover() {
     assert!(quads
         .iter()
         .any(|q| q.tex == reborn_graphics::Tex::Skin && q.w == 120. && q.x == 100.));
-    let error = compile(
-        "test",
-        &text.replace(r#""bluetooth": "bt""#, r#""teapot": "bt""#),
-        &files,
-    )
-    .unwrap_err();
+    let error = warned(
+        compile(
+            "test",
+            &text.replace(r#""bluetooth": "bt""#, r#""teapot": "bt""#),
+            &files,
+        ),
+        "teapot",
+    );
     assert!(error.contains("unknown icon \"teapot\""), "{error}");
 }
 
@@ -1874,7 +1990,7 @@ fn a_spinning_cover_turns_by_the_songs_position() {
             "has no field \"spin\"",
         ),
     ] {
-        let error = compile_test(screens).unwrap_err();
+        let error = trouble(screens);
         assert!(error.contains(problem), "{error}");
     }
 }
@@ -1910,4 +2026,227 @@ fn bars_show_the_music_as_heard() {
     }));
     assert_eq!(widths(&ui), [75., 25., 50., 75.]);
     assert!(ui.animating(), "a meter moves while music is heard");
+}
+
+/// A skin made for a newer Reborn loads here: what this one does not know is left out, with a
+/// warning each (Classic Mono 1.3 was refused whole by 9.3.61 for `output_bluetooth`).
+#[test]
+fn names_from_a_newer_reborn_are_left_out_with_a_warning() {
+    let skin = compile_test(
+        r##"{"now_playing": [
+          {"type": "rect", "if": "playing & hovering", "w": 10, "h": 10, "color": "#FF0000"},
+          {"type": "rect", "if": "!hovering", "w": 10, "h": 10, "color": "#00FF00"},
+          {"type": "rect", "if": "hovering | screen_now_playing", "w": 10, "h": 10, "color": "#0000FF"},
+          {"type": "text", "w": 200, "h": 20, "text": "{title}{lyrics}", "glow": 3},
+          {"type": "sparkle", "w": 10, "h": 10},
+          {"type": "icon", "size": 10, "icon": "rocket"}
+        ],
+        "lyrics": []}"##,
+    )
+    .unwrap();
+    let all = skin.warnings.join("\n");
+    for name in [
+        "\"hovering\"",
+        "\"{lyrics}\"",
+        "\"glow\"",
+        "\"sparkle\"",
+        "\"rocket\"",
+        "\"lyrics\"",
+    ] {
+        assert!(all.contains(name), "{name} not in {all}");
+    }
+    let ui = skinned(skin);
+    let tracks = library(1);
+    let m = playing_at_30_s(&tracks);
+    let quads = ui.draw(&m, &tracks, false);
+    let count = |c: u32| quads.iter().filter(|q| q.color == c).count();
+    assert_eq!(count(0xFF00_00FF), 0, "an unknown condition is false");
+    assert_eq!(count(0x00FF_00FF), 1, "and its opposite true");
+    assert_eq!(count(0x0000_FFFF), 1, "the other alternative still counts");
+    // A whole manifest field from a newer Reborn warns too.
+    let text = manifest(r#"{}"#).replacen('{', r#"{"sounds": {"click": "a.wav"},"#, 1);
+    let skin = compile("test", &text, &files()).unwrap();
+    assert!(
+        skin.warnings.iter().any(|w| w.contains("\"sounds\"")),
+        "{:?}",
+        skin.warnings
+    );
+}
+
+/// #165, #125: a `scroll` line too long for its box rests at its start, then moves; never
+/// outside its box. A line that fits stays still.
+#[test]
+fn a_long_scrolling_line_moves_inside_its_box_and_a_short_one_rests() {
+    let skin = |text: &str| {
+        skinned(
+            compile_test(&format!(
+                r##"{{"now_playing": [{{"type": "text", "x": 100, "y": 50, "w": 120, "h": 24,
+                    "text": "{text}", "color": "#FF0000", "scroll": true}}]}}"##
+            ))
+            .unwrap(),
+        )
+    };
+    let tracks = library(1);
+    let m = playing_at_30_s(&tracks);
+    let red = |ui: &Ui| -> Vec<reborn_graphics::Quad> {
+        ui.draw(&m, &tracks, false)
+            .into_iter()
+            .filter(|q| q.color == 0xFF00_00FF)
+            .collect()
+    };
+    let long = skin("A title far too long to fit in a hundred and twenty pixels");
+    let glyphs = red(&long);
+    assert!(!glyphs.is_empty());
+    assert!(
+        glyphs.iter().all(|q| q.x >= 100. && q.x + q.w <= 220.5),
+        "clipped to the box"
+    );
+    assert!(long.animating(), "it keeps moving");
+    let short = skin("Short");
+    assert!(!red(&short).is_empty());
+    assert!(!short.animating(), "a line that fits rests");
+    // Only one line scrolls; wrapped text is not moved.
+    let wrapped = compile_test(
+        r##"{"now_playing": [{"type": "text", "w": 50, "h": 40, "text": "{title}", "lines": 2,
+            "scroll": true}]}"##,
+    )
+    .unwrap();
+    assert!(!skinned(wrapped).draw(&m, &tracks, false).is_empty());
+}
+
+/// `pan`: the cover shows four fifths of itself, drifting; `source: "focused"` is the
+/// highlighted row's cover, Now Playing's when the row has none.
+#[test]
+fn a_panning_cover_shows_part_of_itself_and_focused_follows_the_highlight() {
+    let ui = skinned(
+        compile_test(
+            r##"{"now_playing": [{"type": "art", "x": 10, "y": 10, "size": 100, "pan": true}]}"##,
+        )
+        .unwrap(),
+    );
+    let tracks = library(1);
+    let m = playing_at_30_s(&tracks);
+    let art = ui
+        .draw(&m, &tracks, true)
+        .into_iter()
+        .find(|q| q.tex == reborn_graphics::Tex::Art)
+        .unwrap();
+    let unit = reborn_graphics::CROP_UNIT;
+    assert_eq!(art.src[2], (0.8 * unit) as u16 + 1);
+    assert!(f32::from(art.src[0]) <= 0.2 * unit && f32::from(art.src[1]) <= 0.2 * unit);
+    assert_eq!((art.x, art.w), (10., 100.), "the box stays");
+    assert!(ui.animating());
+
+    let mut tracks = library(4);
+    for (i, t) in tracks.iter_mut().enumerate() {
+        t.album = format!("Album {i}");
+    }
+    let mut ui = skinned(
+        compile_test(
+            r##"{"list": [
+              {"type": "list", "x": 0, "y": 30, "w": 240, "rows": 4, "row_height": 40,
+               "row": [{"type": "text", "x": 10, "y": 0, "w": 200, "h": 40, "text": "{label}"}]},
+              {"type": "art", "x": 300, "y": 60, "size": 150, "source": "focused"}
+            ]}"##,
+        )
+        .unwrap(),
+    );
+    ui.set_resident_thumbs(tracks.iter().map(crate::components::art_key));
+    let shown = |ui: &Ui, focus: usize| {
+        let mut m = model(Screen::Tracks);
+        m.navigation.focus = focus;
+        ui.draw(&m, &tracks, false)
+            .into_iter()
+            .find_map(|q| match q.tex {
+                reborn_graphics::Tex::Thumb(key) if q.x == 300. => Some(key),
+                _ => None,
+            })
+    };
+    let keys: Vec<_> = (0..6).filter_map(|f| shown(&ui, f)).collect();
+    assert!(keys.len() >= 2, "{keys:?}");
+    assert!(
+        keys.windows(2).any(|k| k[0] != k[1]),
+        "it follows the highlight"
+    );
+    assert!(keys
+        .iter()
+        .all(|k| tracks.iter().any(|t| crate::components::art_key(t) == *k)));
+}
+
+#[test]
+fn moving_texts_set_off_together_and_wait_for_the_longest() {
+    // Y2Reborn #291: lines of different lengths drifted apart, each on its own round.
+    let mut m = super::draw::Marquees::default();
+    let (short, long) = (130., 400.);
+    // Drawn together each frame (a tenth of a second here), as one screen draws its lines.
+    let mut now = 0f32;
+    let mut frame = |until: f32| {
+        let mut shown = (0., 0.);
+        while now <= until + 1e-3 {
+            shown = (m.shift(1, short, now), m.shift(2, long, now));
+            now += 0.1;
+        }
+        shown
+    };
+    assert_eq!(frame(0.), (0., 0.));
+    assert_eq!(frame(1.9), (0., 0.), "both rest at their starts");
+    assert_eq!(frame(3.), (30., 30.), "and set off together");
+    // The short one has come round (2 s rest + 130 px at 30 px/s) and waits at its start.
+    let (a, b) = frame(8.);
+    assert_eq!(a, short, "the short line waits, one round on: its start again");
+    assert!(b > a && b < long);
+    // The next round starts both together, once the longest has come round.
+    let round = 2. + long / 30.;
+    assert_eq!(frame(round + 0.5), (0., 0.));
+    let (a, b) = frame(round + 3.);
+    assert!((a - 30.).abs() <= 3. && a == b, "together again: {a} {b}");
+}
+
+/// Y2Reborn #289 and #290: the skin's pictures for a missing cover and for Shuffle All stand in
+/// Cover Flow and the lists too, not only on Now Playing and the skin's own rows; a cover still
+/// loading keeps the calm placeholder.
+#[test]
+fn cover_flow_and_lists_take_the_skins_missing_cover_and_shuffle_pictures() {
+    let text = manifest(r##"{"now_playing": [{"type": "art", "x": 0, "y": 0, "size": 100}]}"##)
+        .replace(
+            r#""images": {"bar": "images/bar.png"}"#,
+            r#""images": {"bar": "images/bar.png", "no_cover": "images/none.png", "shuffle_all": "images/shuffle.png"}"#,
+        );
+    let files = files()
+        .with("images/none.png", b"40x40")
+        .with("images/shuffle.png", b"40x40");
+    let skin = compile("test", &text, &files).unwrap();
+    let (none, shuffle) = (skin.no_cover.unwrap(), skin.shuffle_all.unwrap());
+    let mut tracks = library(2);
+    tracks[0].genre = "Rock".into();
+    tracks[1].genre = "Rock".into();
+    tracks[1].album = "Other".into();
+    let mut ui = skinned(skin);
+    // A genre's albums in Cover Flow: All Songs, Shuffle All, then the two albums.
+    let mut m = model(Screen::Albums);
+    m.navigation.filter = "genre:Rock".into();
+    let uses = |ui: &Ui, m: &AppModel, src: [u16; 4]| {
+        ui.draw(m, &tracks, false)
+            .iter()
+            .filter(|q| q.tex == reborn_graphics::Tex::Skin && q.src == src)
+            .count()
+    };
+    assert!(uses(&ui, &m, shuffle) >= 2, "Shuffle All: cover and reflection");
+    assert_eq!(uses(&ui, &m, none), 0, "covers still loading");
+    for t in &tracks {
+        ui.mark_cover_missing(crate::components::art_key(t));
+    }
+    assert!(uses(&ui, &m, none) >= 4, "both albums: covers and reflections");
+    // The songs list draws the same picture for a song without a cover.
+    let m = model(Screen::Tracks);
+    assert!(uses(&ui, &m, none) >= 1, "the songs list");
+    // A cover added later is looked for again: a found cover and a changed library end the
+    // miss (Y2Reborn #289 follow-up: Songs kept the placeholder after Cover Flow had the cover).
+    let first = crate::components::art_key(&tracks[0]);
+    let rows = |ui: &Ui| uses(ui, &model(Screen::Tracks), none);
+    let both = rows(&ui);
+    ui.cover_found(first);
+    assert!(rows(&ui) < both, "a found cover is no longer drawn as missing");
+    ui.forget_missing_covers();
+    assert_eq!(rows(&ui), 0, "after a library change every cover is looked for again");
 }

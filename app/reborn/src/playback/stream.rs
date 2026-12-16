@@ -12,12 +12,19 @@ pub(crate) fn emit_artwork(
     track_id: i64,
     bytes: Vec<u8>,
 ) {
-    let _ = tx.send(PlaybackEvent::Artwork {
+    let event = PlaybackEvent::Artwork {
         generation,
         entry_id,
         track_id,
         bytes,
-    });
+    };
+    // "No picture" never waits on a full queue: the audio thread sends it, and a cover held on
+    // screen goes after `ART_HOLD` without it.
+    if matches!(&event, PlaybackEvent::Artwork { bytes, .. } if bytes.is_empty()) {
+        let _ = tx.try_send(event);
+    } else {
+        let _ = tx.send(event);
+    }
 }
 
 pub(crate) fn send_before_deadline<T>(

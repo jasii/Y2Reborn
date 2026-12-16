@@ -37,9 +37,10 @@ fn lerp_corners(a: [[f32; 2]; 4], b: [[f32; 2]; 4], t: f32) -> [[f32; 2]; 4] {
     out
 }
 
-fn warp(tex: Tex, corners: [[f32; 2]; 4], colors: [u32; 4]) -> Quad {
+fn warp(tex: Tex, src: [u16; 4], corners: [[f32; 2]; 4], colors: [u32; 4]) -> Quad {
     Quad {
         tex,
+        src,
         warp: Some(Warp { corners, colors }),
         ..Quad::rect(0., 0., 1., 1., colors[0])
     }
@@ -101,13 +102,25 @@ pub fn albums(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
             }
             _ => None,
         };
-        let (tex, tint) = match tex {
-            Some(tex) => (tex, gray(level, a)),
+        // The skin's pictures for Play All, Shuffle All (Y2Reborn #290) and a missing cover
+        // (Y2Reborn #289), turned and dimmed like a cover.
+        let skin = match tex {
+            Some(_) => None,
+            None => ui.skin_header_picture(&row.key).or_else(|| match art {
+                Some(_) => ui.skin_no_cover(key),
+                None if row.key.starts_with("album:") => ui.skin_no_cover(None),
+                None => None,
+            }),
+        };
+        let (tex, src, tint) = match (tex, skin) {
+            (Some(tex), _) => (tex, [0; 4], gray(level, a)),
+            (None, Some(src)) => (Tex::Skin, src, gray(level, a)),
             // Loading or no cover: the calm placeholder tint, dimmed the same way.
-            None => {
+            (None, None) => {
                 let base = components::placeholder_color(key.unwrap_or(index as u64 * 977));
                 (
                     Tex::Solid,
+                    [0; 4],
                     mix(base & !0xff | u32::from(a), color::BG, 1. - level),
                 )
             }
@@ -116,9 +129,9 @@ pub fn albums(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
         let r = flow::reflection_corners(corners);
         let top = alpha(tint, (0x50 as f32 * fade) as u8);
         c.draw
-            .push(warp(tex, r, [tint & !0xff, tint & !0xff, top, top]));
+            .push(warp(tex, src, r, [tint & !0xff, tint & !0xff, top, top]));
         let at = c.draw.len();
-        c.draw.push(warp(tex, corners, [tint; 4]));
+        c.draw.push(warp(tex, src, corners, [tint; 4]));
         if index == focus {
             focus_quad = Some(at);
         }
@@ -128,6 +141,7 @@ pub fn albums(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
     let clear = color::BG & !0xff;
     c.draw.push(warp(
         Tex::Solid,
+        [0; 4],
         [
             [0., floor + 4.],
             [WIDTH, floor + 4.],

@@ -1,5 +1,4 @@
 //! The transport: loading a track, seeking, pause and resume, the next track, the jack and outputs.
-use super::{art_owner_of, keeps_art};
 use crate::*;
 
 impl Runtime {
@@ -202,8 +201,9 @@ impl Runtime {
         self.model.reopening = false;
         self.active_transport_generation =
             bluetooth_pcm.as_ref().map(|pcm| pcm.transport_generation);
-        // The same song opened again (a seek, a resume) keeps its cover on screen.
-        self.art &= keeps_art(self.art_owner, art_owner_of(&self.model));
+        // The same song opened again (a seek, a resume) keeps its cover on screen; another song
+        // shows the last one's until its own comes.
+        self.hold_art();
         self.dirty.mark_both();
         Ok(())
     }
@@ -211,6 +211,10 @@ impl Runtime {
     /// playback restarts once at the target after the last step
     /// (`apply_seek`); while paused, the next Play starts there.
     pub(crate) fn seek_by(&mut self, delta: i64) {
+        self.seek_to(self.model.position_ms.saturating_add_signed(delta));
+    }
+    /// Move to `target` ms, as `seek_by`.
+    pub(crate) fn seek_to(&mut self, target: u64) {
         let Some(length) = self.model.current().map(|t| t.duration_ms) else {
             return;
         };
@@ -221,11 +225,7 @@ impl Runtime {
         if !casting && (self.navidrome_seek_refused() || self.abs_seek_refused()) {
             return;
         }
-        self.model.position_ms = self
-            .model
-            .position_ms
-            .saturating_add_signed(delta)
-            .min(length.saturating_sub(1));
+        self.model.position_ms = target.min(length.saturating_sub(1));
         if casting {
             self.seek_until = Some(Instant::now() + SEEK_SETTLE);
         } else if matches!(

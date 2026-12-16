@@ -1,6 +1,10 @@
 //! Moving between screens: go, back, home and the modals.
 use crate::*;
 
+/// How many lists keep their row (Y2Reborn #284): enough for every library list and a few
+/// artists' and albums' pages.
+const REMEMBERED_LISTS: usize = 32;
+
 impl Ui {
     pub fn go(m: &mut AppModel, screen: Screen, filter: impl Into<String>) {
         let filter = filter.into();
@@ -17,11 +21,68 @@ impl Ui {
                 filter: m.navigation.filter.clone(),
             });
         }
+        Self::remember(m);
+        let (focus, scroll) = Self::recall(m, screen, &filter);
         m.screen = screen;
-        m.navigation.focus = 0;
-        m.navigation.scroll = 0;
+        m.navigation.focus = focus;
+        m.navigation.scroll = scroll;
         m.navigation.filter = filter;
         Self::close_modal(m);
+    }
+
+    /// The library's lists remember their row (Y2Reborn #284): Artists opened again from Home
+    /// returns to the artist left, as Back already does. Settings, Search and other pages start
+    /// at the top.
+    fn remembers(screen: Screen) -> bool {
+        matches!(
+            screen,
+            Screen::Music
+                | Screen::Artists
+                | Screen::Albums
+                | Screen::Genres
+                | Screen::Tracks
+                | Screen::Folders
+                | Screen::Album
+                | Screen::Artist
+                | Screen::Audiobooks
+                | Screen::Book
+                | Screen::Videos
+                | Screen::Playlists
+                | Screen::Playlist
+                | Screen::Radio
+                | Screen::RadioStations
+                | Screen::RadioCategories
+        )
+    }
+
+    /// Keep the row of the list being left.
+    fn remember(m: &mut AppModel) {
+        if !Self::remembers(m.screen) {
+            return;
+        }
+        let nav = &mut m.navigation;
+        let (screen, filter) = (m.screen, &nav.filter);
+        nav.remembered
+            .retain(|f| !(f.screen == screen && f.filter == *filter));
+        if nav.remembered.len() >= REMEMBERED_LISTS {
+            nav.remembered.remove(0);
+        }
+        nav.remembered.push(NavigationFrame {
+            screen,
+            focus: nav.focus,
+            scroll: nav.scroll,
+            filter: filter.clone(),
+        });
+    }
+
+    /// The row a list was left at, or its top. `normalize` keeps it inside a list that shrank.
+    fn recall(m: &AppModel, screen: Screen, filter: &str) -> (usize, usize) {
+        m.navigation
+            .remembered
+            .iter()
+            .rev()
+            .find(|f| f.screen == screen && f.filter == filter)
+            .map_or((0, 0), |f| (f.focus, f.scroll))
     }
 
     pub(crate) fn close_modal(m: &mut AppModel) {
@@ -44,6 +105,7 @@ impl Ui {
         if m.screen == Screen::TextEntry {
             return;
         }
+        Self::remember(m);
         if let Some(previous) = m.navigation.history.pop() {
             m.navigation.stack.pop();
             m.screen = previous.screen;
@@ -94,6 +156,7 @@ impl Ui {
     }
 
     pub(crate) fn home(m: &mut AppModel) {
+        Self::remember(m);
         m.navigation.stack.clear();
         m.navigation.history.clear();
         m.screen = Screen::Home;

@@ -58,3 +58,17 @@ fn a_logo_or_nothing_shown_is_never_kept() {
     assert!(!keeps_art(None, None));
     assert!(!keeps_art(next, None), "nothing to open");
 }
+
+#[test]
+fn the_next_song_holds_the_last_cover_for_a_while() {
+    // Y2Linux #181: the skins showed their "no cover" picture between songs.
+    let now = Instant::now();
+    let shown = art_owner_of(&model(&[(21, 4), (22, 9)], 0));
+    let next = art_owner_of(&model(&[(21, 4), (22, 9)], 1));
+    assert_eq!(held_until(true, shown, next, now), Some(now + ART_HOLD));
+    // The same song keeps its cover without a hold; nothing shown, nothing to hold.
+    assert_eq!(held_until(true, shown, shown, now), None);
+    assert_eq!(held_until(false, shown, next, now), None);
+    // A station's logo is not held for a song.
+    assert_eq!(held_until(true, None, next, now), None);
+}

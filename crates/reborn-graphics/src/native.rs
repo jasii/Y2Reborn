@@ -1,7 +1,7 @@
 use super::{
-    drawn_edge, glyph_page, level_block, level_cell, level_source, Quad, Tex, ART_SIZE,
-    FONT_PAGE_WIDTH, GLYPH_PAGE, SKIN_ATLAS, THUMB_CELL_H, THUMB_CELL_W, THUMB_COLUMNS, THUMB_SIZE,
-    THUMB_SLOTS,
+    cropped, drawn_edge, glyph_page, level_block, level_cell, level_source, texels, Quad, Tex,
+    ART_SIZE, FONT_PAGE_WIDTH, GLYPH_PAGE, SKIN_ATLAS, THUMB_CELL_H, THUMB_CELL_W, THUMB_COLUMNS,
+    THUMB_SIZE, THUMB_SLOTS,
 };
 use reborn_observability::{HealthState, Level, Observer};
 use serde_json::json;
@@ -37,20 +37,20 @@ unsafe extern "C" {
         h: f32,
         color: u32,
         tex: c_int,
-        sx: c_int,
-        sy: c_int,
-        sw: c_int,
-        sh: c_int,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
     );
     fn rb_graphics_quad_warp(
         p: *mut c_void,
         corners: *const f32,
         colors: *const u32,
         tex: c_int,
-        sx: c_int,
-        sy: c_int,
-        sw: c_int,
-        sh: c_int,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
     );
     fn rb_graphics_thumb(p: *mut c_void, cx: c_int, cy: c_int, rgba: *const u8) -> c_int;
     fn rb_graphics_art(
@@ -228,23 +228,23 @@ impl Renderer {
             rb_graphics_begin(self.raw.as_ptr());
             for q in quads {
                 let (tex, src) = match q.tex {
-                    Tex::Solid => (0, [0; 4]),
-                    Tex::Font(page) => (1 + c_int::from(page), q.src),
-                    Tex::Mask => (4, q.src),
-                    Tex::Art => (5, level_source(ART_SIZE, drawn_edge(q))),
-                    Tex::CollectionArt => (6, level_source(ART_SIZE, drawn_edge(q))),
-                    Tex::Skin => (8, q.src),
+                    Tex::Solid => (0, [0.; 4]),
+                    Tex::Font(page) => (1 + c_int::from(page), texels(q.src)),
+                    Tex::Mask => (4, texels(q.src)),
+                    Tex::Art => (5, cropped(level_source(ART_SIZE, drawn_edge(q)), q)),
+                    Tex::CollectionArt => (6, cropped(level_source(ART_SIZE, drawn_edge(q)), q)),
+                    Tex::Skin => (8, texels(q.src)),
                     // Not drawn while the page failed to upload.
                     Tex::Glyphs if !self.glyphs_resident => continue,
-                    Tex::Glyphs => (9, q.src),
+                    Tex::Glyphs => (9, texels(q.src)),
                     Tex::Video if self.video_size.0 == 0 => continue,
-                    Tex::Video => (10, [0, 0, self.video_size.0, self.video_size.1]),
+                    Tex::Video => (10, texels([0, 0, self.video_size.0, self.video_size.1])),
                     Tex::Thumb(key) => match self.thumbs.get_mut(&key) {
                         Some(slot) => {
                             slot.used = self.frame;
-                            let [x, y, w, h] = level_source(THUMB_SIZE, drawn_edge(q));
-                            let cx = (slot.cell % THUMB_COLUMNS * THUMB_CELL_W) as u16;
-                            let cy = (slot.cell / THUMB_COLUMNS * THUMB_CELL_H) as u16;
+                            let [x, y, w, h] = cropped(level_source(THUMB_SIZE, drawn_edge(q)), q);
+                            let cx = (slot.cell % THUMB_COLUMNS * THUMB_CELL_W) as f32;
+                            let cy = (slot.cell / THUMB_COLUMNS * THUMB_CELL_H) as f32;
                             (7, [cx + x, cy + y, w, h])
                         }
                         None => {
@@ -262,10 +262,10 @@ impl Renderer {
                         corners.as_ptr(),
                         warp.colors.as_ptr(),
                         tex,
-                        c_int::from(src[0]),
-                        c_int::from(src[1]),
-                        c_int::from(src[2]),
-                        c_int::from(src[3]),
+                        src[0],
+                        src[1],
+                        src[2],
+                        src[3],
                     );
                     continue;
                 }
@@ -277,10 +277,10 @@ impl Renderer {
                     q.h,
                     q.color,
                     tex,
-                    c_int::from(src[0]),
-                    c_int::from(src[1]),
-                    c_int::from(src[2]),
-                    c_int::from(src[3]),
+                    src[0],
+                    src[1],
+                    src[2],
+                    src[3],
                 );
             }
             rb_graphics_submit(self.raw.as_ptr());

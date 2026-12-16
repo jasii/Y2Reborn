@@ -1131,7 +1131,9 @@ impl Ui {
             None
         };
         if let Some(row) = row {
-            self.move_focus(m, tracks, row as i32);
+            // From where the list opened: its top, or the row it remembers (Y2Reborn #284).
+            let from = m.navigation.focus as i32;
+            self.move_focus(m, tracks, row as i32 - from);
         }
         Effect::None
     }
