@@ -1590,6 +1590,55 @@ fn the_quick_menu_cast_row_shows_the_target_and_opens_the_cast_page() {
     m.navigation.modal_focus = 3;
     ui.model_action(&mut m, Action::ContextMenu);
     assert_eq!(m.screen, Screen::Cast);
+    assert_eq!(cast_page_rows(&ui, &m)[m.navigation.focus].label, "Den");
+}
+
+#[test]
+fn quick_cast_follows_video_through_discovery_without_stealing_wheel_focus() {
+    use reborn_core::CastKind;
+    for kind in [CastKind::AirPlay1, CastKind::AirPlay2, CastKind::Chromecast] {
+        let mut ui = radios();
+        let mut m = app(Screen::Albums);
+        let tv = cast_entry("tv", "Living Room", kind, true);
+        ui.video_output = Some(tv.device.clone());
+        ui.cast_video.active = true;
+        ui.model_action(&mut m, Action::PowerHold);
+        let rows = ui.modal_rows(&m, &[]);
+        m.navigation.modal_focus = rows.iter().position(|r| r.key == "quick:cast").unwrap();
+        assert_eq!(rows[m.navigation.modal_focus].secondary, "Living Room");
+        ui.model_action(&mut m, Action::Select);
+        let focused = |ui: &Ui, m: &AppModel| {
+            let rows = cast_page_rows(ui, m);
+            assert_eq!(rows[m.navigation.focus].key, "cast_set:tv");
+            assert!(matches!(
+                rows[m.navigation.focus].kind,
+                RowKind::Check(true)
+            ));
+        };
+        focused(&ui, &m);
+        let other = cast_entry("other", "Living Room", kind, true);
+        ui.update_cast(
+            &mut m,
+            CastView {
+                phase: CastPhase::Searching,
+                devices: vec![other.clone(), tv.clone()],
+            },
+        );
+        focused(&ui, &m);
+        assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+        ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+        ui.update_cast(
+            &mut m,
+            CastView {
+                phase: CastPhase::Found,
+                devices: vec![tv, other],
+            },
+        );
+        assert_eq!(
+            cast_page_rows(&ui, &m)[m.navigation.focus].key,
+            "cast_set:other"
+        );
+    }
 }
 
 #[test]
