@@ -1060,3 +1060,28 @@ fn saved_book_tracks_insertions_and_is_scoped_to_library() {
     ui.normalize(&mut m, &[]);
     assert_eq!(m.navigation.focus, 0);
 }
+
+#[test]
+fn continue_listening_keeps_the_cached_selection_during_a_failed_refresh() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let mut m = at(
+        Screen::AudiobookshelfList,
+        &continue_listening_filter_for_test(),
+    );
+    let read = AbsRead::Shelf(CONTINUE_LISTENING.into());
+    deliver(
+        &mut ui,
+        read.clone(),
+        AbsData::Books(vec![book("b1", "First", 25), book("b2", "Second", 45)]),
+        false,
+        2,
+    );
+    m.navigation.focus = 1;
+    let before = keys(&ui, &m);
+    assert_eq!(before.len(), 2);
+    ui.abs.asking(&read);
+    assert_eq!(keys(&ui, &m), before);
+    ui.abs.fail(&read, "Timed out".into());
+    assert_eq!(keys(&ui, &m), before);
+    assert_eq!(rows(&ui, &m)[m.navigation.focus].label, "Second");
+}

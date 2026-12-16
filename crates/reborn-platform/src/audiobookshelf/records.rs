@@ -134,6 +134,19 @@ pub struct Permissions {
     pub delete: bool,
 }
 
+fn linked_progress<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<MediaProgress>, D::Error> {
+    let mut rows: Vec<MediaProgress> = nullable(d)?;
+    rows.retain(|p| !p.library_item_id.is_empty());
+    Ok(rows)
+}
+
+/// Browsing only needs progress. Do not decode unrelated bookmarks or account fields.
+#[derive(Deserialize)]
+pub(super) struct ProgressList {
+    #[serde(rename = "mediaProgress", deserialize_with = "linked_progress")]
+    pub rows: Vec<MediaProgress>,
+}
+
 /// The user in `/login`, `/api/authorize` and `/api/me`. Tokens are present only after `/login`
 /// (and a refresh); the debug text hides them.
 #[derive(Clone, Default, PartialEq, Deserialize)]
@@ -149,7 +162,7 @@ pub struct User {
     pub refresh_token: Option<String>,
     /// The legacy API token, which older servers return as `token`.
     pub token: Option<String>,
-    #[serde(deserialize_with = "nullable")]
+    #[serde(deserialize_with = "linked_progress")]
     pub media_progress: Vec<MediaProgress>,
     #[serde(deserialize_with = "nullable")]
     pub bookmarks: Vec<Bookmark>,
@@ -905,6 +918,8 @@ pub struct LocalSessionResults {
 #[serde(rename_all = "camelCase", default)]
 pub struct MediaProgress {
     pub id: String,
+    // getOldMediaProgress returns null when the referenced item is gone.
+    #[serde(deserialize_with = "nullable")]
     pub library_item_id: String,
     pub episode_id: Option<String>,
     #[serde(deserialize_with = "nullable")]

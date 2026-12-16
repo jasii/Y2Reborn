@@ -1519,6 +1519,21 @@ fn typed_credentials() -> Credentials {
 }
 
 #[test]
+fn receiver_tracks_use_the_session_and_server_index_without_login_details() {
+    let client = Client::new("https://abs.example/books/", None).unwrap();
+    assert_eq!(
+        client.receiver_track("session-1", 7).as_deref(),
+        Some("https://abs.example/books/public/session/session-1/track/7")
+    );
+    assert!(client.receiver_track("session-1", 0).is_none());
+    for invalid in ["", "..", "a/b", "s?token=secret"] {
+        assert!(client.receiver_track(invalid, 1).is_none());
+    }
+    let client = Client::from_credentials(&typed_credentials()).unwrap();
+    assert!(client.receiver_track("session-1", 1).is_none());
+}
+
+#[test]
 fn custom_headers_go_on_every_request_and_the_local_address_leads_on_its_wifi() {
     let dir = sandbox("net");
     put(&dir, "last", 200, fixture!("libraries"));
@@ -1571,4 +1586,34 @@ fn an_old_file_without_typed_addresses_reads_as_before() {
     let saved = c.credentials();
     assert_eq!(saved.url, "https://lan.example");
     assert_eq!(saved.alt_url.as_deref(), Some("http://100.64.0.1:13378"));
+}
+
+#[test]
+fn unlinked_progress_does_not_reject_the_user_or_the_remaining_books() {
+    let response = r#"{"mediaProgress":[{"id":"removed","libraryItemId":null},{"id":"kept","libraryItemId":"book","currentTime":421.5}]}"#;
+    let me: User = parsed(response);
+    assert_eq!(me.media_progress.len(), 1);
+    assert_eq!(me.media_progress[0].current_time, 421.5);
+    let rows: records::ProgressList = parsed(response);
+    assert_eq!(rows.rows, me.media_progress);
+    assert!(parse::<records::ProgressList>(br#"{}"#).is_err());
+}
+
+#[test]
+fn a_different_shelf_or_unrelated_bookmark_cannot_break_continue_listening() {
+    let dir = sandbox("selected-shelf");
+    let home = r#"[{"id":"recent-series","type":"series","entities":[{"books":false}]},
+        {"id":"continue-listening","type":"book","entities":[{"id":"book","mediaType":"book"}]}]"#;
+    assert!(parse::<Vec<Section>>(home.as_bytes()).is_err());
+    let c = serving(&dir, 200, home);
+    assert!(
+        matches!(c.personalized_shelf("L","continue-listening"),Ok(Some(Shelf::Books(items))) if items[0].id=="book")
+    );
+    assert!(selected_shelf(home.as_bytes(), "recent-series").is_err());
+    assert_eq!(selected_shelf(home.as_bytes(), "empty").unwrap(), None);
+    let me = r#"{"bookmarks":[{"title":null}],"mediaProgress":[{"libraryItemId":"book","currentTime":421.5}]}"#;
+    let c = serving(&dir, 200, me);
+    let progress = c.browsing_progress().unwrap();
+    assert_eq!(progress[0].current_time, 421.5);
+    let _ = fs::remove_dir_all(dir);
 }

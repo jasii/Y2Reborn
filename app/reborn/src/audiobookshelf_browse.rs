@@ -13,7 +13,7 @@ use reborn_core::audiobookshelf_episode::split_item;
 use reborn_core::{AbsRead, AbsSort, ABS_BATCH};
 use reborn_platform::audiobookshelf::{
     AuthorSort, Client, Credentials, Error, Filter, ItemSort, ItemsQuery, LibraryItem,
-    MediaProgress, MediaType, Paging, PodcastEpisode, ProgressUpdate, SearchItem, Section, Series,
+    MediaProgress, MediaType, Paging, PodcastEpisode, ProgressUpdate, SearchItem, Series,
     SeriesSort, Shelf,
 };
 use reborn_ui::audiobookshelf_browse::{
@@ -27,6 +27,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 mod catalog;
 mod listening;
 pub(crate) mod offline;
+mod refresh;
 
 /// The size covers are asked for.
 const COVER_SIZE: u32 = 256;
@@ -128,6 +129,8 @@ struct Job {
 }
 
 pub(crate) struct Reply {
+    /// Fixed operation name only. Never record request URLs, tokens or book IDs.
+    failed_endpoint: Option<&'static str>,
     sequence: u64,
     key: Key,
     /// A reply from the disk cache must never restore an old token.
@@ -176,6 +179,7 @@ pub(crate) struct Browser {
     online: bool,
     selection: Option<reborn_ui::ServiceSelection>,
     showing_offline: bool,
+    retry: refresh::PageRetry,
     refreshed: Receiver<(String, Credentials)>,
     replies: Receiver<Reply>,
     pending: Pending,
@@ -223,6 +227,7 @@ impl Browser {
                             Err(_) => {
                                 if let Err(error) = cache.step() {
                                     let _ = replies_tx.send(Reply {
+                                        failed_endpoint: None,
                                         key: Key::Catalog,
                                         sequence: catalog_sequence,
                                         refresh: None,
@@ -256,6 +261,7 @@ impl Browser {
             online: false,
             selection: None,
             showing_offline: false,
+            retry: Default::default(),
             refreshed,
             jobs,
             replies,
@@ -271,7 +277,12 @@ impl Browser {
 
     /// Queue a call; whether the worker took it.
     pub(crate) fn send(&mut self, credentials: Credentials, call: Call) -> bool {
-        let sequence = self.pending.issue(call.key());
+        let key = call.key();
+        if self.pending.share(&key) {
+            return true;
+        }
+        self.retry.supersede(&key);
+        let sequence = self.pending.issue(key.clone());
         let job = Job {
             sequence,
             credentials,
@@ -282,9 +293,14 @@ impl Browser {
                 return covers.send(job).is_ok();
             }
         }
-        self.jobs
+        let sent = self
+            .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok())
+            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok());
+        if !sent {
+            self.pending.newest.remove(&key);
+        }
+        sent
     }
 
     /// Wake a paused scan when Wi-Fi returns, without polling while offline.
@@ -306,6 +322,7 @@ impl Browser {
     /// Every answer still on the way is stale (sign out, another account).
     pub(crate) fn forget(&mut self) {
         self.pending.forget();
+        self.retry = Default::default();
         self.listening = None;
         self.positions.clear();
         self.selection = None;
@@ -379,6 +396,7 @@ fn run(
         Ok(client) => client,
         Err(error) => {
             return Reply {
+                failed_endpoint: None,
                 sequence,
                 key,
                 refresh: None,
@@ -386,6 +404,7 @@ fn run(
             }
         }
     };
+    let mut failed_endpoint = None;
     let result = match (&call, cache) {
         (
             Call::Browse {
@@ -399,16 +418,22 @@ fn run(
             if online {
                 if let Some(page) = cached {
                     let _ = replies.send(Reply {
+                        failed_endpoint: None,
                         sequence,
                         key: key.clone(),
                         refresh: None,
                         result: Ok(Answer::Preview(page)),
                     });
                 }
-                listening::fetch(&client, library, read, downloaded).map(|page| {
-                    cache.save_snapshot(&client, library, &page);
-                    Answer::Browsed(page)
-                })
+                listening::fetch(&client, library, read, downloaded)
+                    .map_err(|(endpoint, error)| {
+                        failed_endpoint = Some(endpoint);
+                        error
+                    })
+                    .map(|page| {
+                        cache.save_snapshot(&client, library, &page);
+                        Answer::Browsed(page)
+                    })
             } else {
                 Ok(Answer::LocalShelf(cached.unwrap_or_else(|| {
                     whole_page(read, AbsData::Books(Vec::new()))
@@ -467,6 +492,7 @@ fn run(
     };
     let after = client.credentials();
     Reply {
+        failed_endpoint,
         sequence,
         key,
         refresh: (credentials.access != after.access).then_some((credentials.access, after)),
@@ -544,10 +570,9 @@ type Progresses = HashMap<(String, Option<String>), MediaProgress>;
 
 fn progresses(client: &Client) -> Progresses {
     client
-        .me()
-        .map(|me| {
-            me.media_progress
-                .into_iter()
+        .browsing_progress()
+        .map(|rows| {
+            rows.into_iter()
                 .map(|p| ((p.library_item_id.clone(), p.episode_id.clone()), p))
                 .collect()
         })
@@ -763,10 +788,6 @@ fn whole_page(read: &AbsRead, data: AbsData) -> AbsDelivered {
 }
 
 // -------------------------------------------------------------------- reads
-
-fn section<'a>(sections: &'a [Section], id: &str) -> Option<&'a Section> {
-    sections.iter().find(|s| s.id == id)
-}
 
 /// What a shelf of the library's start page holds.
 fn shelf_data(shelf: Option<&Shelf>, progress: &Progresses) -> AbsData {
@@ -1083,9 +1104,8 @@ fn read_page(client: &Client, library: &str, read: &AbsRead) -> Result<AbsDelive
                 // Read from the player, never from the server.
                 AbsRead::Downloaded => AbsData::Books(Vec::new()),
                 AbsRead::Shelf(id) => {
-                    let sections = client.personalized(library)?;
-                    let shelf = section(&sections, id).map(|s| &s.shelf);
-                    shelf_data(shelf, &progresses(client))
+                    let shelf = client.personalized_shelf(library, id)?;
+                    shelf_data(shelf.as_ref(), &progresses(client))
                 }
                 AbsRead::Authors => {
                     let page =
@@ -1300,6 +1320,16 @@ impl Runtime {
             self.abs_saved_rows(&library)
         } else if listening::is(&read) {
             if self.abs_online() {
+                // Do not queue the first paint behind catalog sync or other server requests.
+                if self
+                    .audiobookshelf
+                    .browser
+                    .listening
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &library)
+                {
+                    self.abs_render_listening(&library);
+                }
                 self.abs_listening_downloads(&library).collect()
             } else {
                 self.abs_render_listening(&library);
@@ -1382,6 +1412,7 @@ impl Runtime {
 
     /// Answers from the browse worker.
     pub(crate) fn audiobookshelf_browse_tick(&mut self) {
+        self.abs_retry_visible();
         if self.ui.online() && self.audiobookshelf.availability.due() {
             if let Some(c) = self.audiobookshelf.state.credentials.clone() {
                 self.audiobookshelf.browser.send(c, Call::Probe);
@@ -1391,6 +1422,7 @@ impl Runtime {
         if self.audiobookshelf.browser.showing_offline != offline {
             self.audiobookshelf.browser.showing_offline = offline;
             if offline {
+                self.audiobookshelf.browser.retry = Default::default();
                 self.abs_invalidate_offline();
             }
         }
@@ -1401,6 +1433,7 @@ impl Runtime {
         let replies: Vec<Reply> = self.audiobookshelf.browser.replies.try_iter().collect();
         for reply in replies {
             let Reply {
+                failed_endpoint,
                 sequence,
                 key,
                 refresh,
@@ -1422,32 +1455,12 @@ impl Runtime {
                 continue;
             }
             self.abs_keep_refresh(refresh);
-            if !matches!(key, Key::Cover(_)) {
-                let availability = &mut self.audiobookshelf.availability;
-                match &result {
-                    Ok(_) if key == Key::Probe => *availability = Default::default(),
-                    Err(Error::WrongCredentials | Error::SignInAgain | Error::Http(401)) => {
-                        availability.failed(true)
-                    }
-                    Err(
-                        Error::Unreachable { .. }
-                        | Error::Timeout { .. }
-                        | Error::Tls { .. }
-                        | Error::Http(500..=599)
-                        | Error::BadResponse(_)
-                        | Error::Curl { .. },
-                    ) => availability.failed(false),
-                    _ => {}
-                }
-                if self.ui.audiobookshelf.unavailable != availability.reason {
-                    self.audiobookshelf_view();
-                }
-            }
             if let Key::Browse(library, _) = &key {
                 if self.ui.abs.library().is_none_or(|l| l.id != *library) {
                     continue;
                 }
             }
+            self.abs_observe_reply(&key, sequence, &result, failed_endpoint);
             match (key, result) {
                 (Key::Browse(library, read), Ok(Answer::Browsed(mut delivered))) => {
                     if listening::is(&read) {
@@ -1491,8 +1504,16 @@ impl Runtime {
                 (Key::Browse(_, read), Err(error)) => {
                     if listening::is(&read) && !self.abs_online() {
                         self.abs_update_listening();
-                    } else if !self.abs_read_local(&read) {
-                        self.ui.abs.fail(&read, error.to_string());
+                    } else {
+                        // Only replace an empty page or show an error on a failed next batch.
+                        let cached = self
+                            .ui
+                            .abs
+                            .entry(&read.key())
+                            .is_some_and(|e| e.data.is_some());
+                        if (read.offset() != 0 || !cached) && !self.abs_read_local(&read) {
+                            self.ui.abs.fail(&read, error.to_string());
+                        }
                     }
                 }
                 // The next frame asks again and finds the file.

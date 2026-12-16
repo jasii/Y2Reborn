@@ -12,18 +12,26 @@ pub(super) fn fetch(
     library: &str,
     read: &AbsRead,
     downloaded: &[AbsBook],
-) -> Result<AbsDelivered, Error> {
-    let sections = client.personalized(library)?;
+) -> Result<AbsDelivered, (&'static str, Error)> {
+    let shelf = client
+        .personalized_shelf(library, CONTINUE_LISTENING)
+        .map_err(|e| ("personalized", e))?;
     // A failed progress request must not replace a usable snapshot with missing positions.
     let progress: Progresses = client
-        .me()?
-        .media_progress
+        .browsing_progress()
+        .map_err(|e| ("me", e))?
         .into_iter()
         .map(|p| ((p.library_item_id.clone(), p.episode_id.clone()), p))
         .collect();
-    let shelf = section(&sections, CONTINUE_LISTENING).map(|s| &s.shelf);
-    let AbsData::Books(mut books) = shelf_data(shelf, &progress) else {
-        return Ok(whole_page(read, AbsData::Books(Vec::new())));
+    let mut books = match shelf {
+        Some(Shelf::Books(items)) => books_of(&items, &progress, None),
+        None => Vec::new(),
+        Some(_) => {
+            return Err((
+                "personalized",
+                Error::BadResponse("Expected a book shelf".into()),
+            ))
+        }
     };
     // The personalized shelf can be capped. Keep server places for downloads
     // beyond that limit, including completion and removal on another device.
@@ -134,6 +142,12 @@ impl Runtime {
         if let Some(library) = self.ui.abs.library().map(|l| l.id.clone()) {
             let read = AbsRead::Shelf(CONTINUE_LISTENING.into());
             if self.ui.abs.library().is_some_and(|l| !l.podcasts) {
+                // A completed edit needs a snapshot newer than any in-flight read.
+                self.audiobookshelf
+                    .browser
+                    .pending
+                    .newest
+                    .remove(&Key::Browse(library.clone(), read.clone()));
                 self.audiobookshelf_browse(library, read);
             }
         }
