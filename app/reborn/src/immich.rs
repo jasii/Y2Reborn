@@ -223,6 +223,10 @@ impl Immich {
         self.output.is_some()
     }
 
+    pub(crate) fn owns_photo_texture(&self) -> bool {
+        self.full_photo_id.is_some()
+    }
+
     pub(crate) fn has_photo_host(&self) -> bool {
         self.photo_host.is_some()
     }
@@ -425,14 +429,12 @@ impl Runtime {
     }
 
     pub(crate) fn immich_detach(&mut self, stop: bool) {
-        if self.ui.immich.slideshow.target_id.is_empty() && self.immich.full_photo_id.is_some() {
-            self.clear_local_photo();
-        }
         self.ui.end_immich_viewer(&mut self.model);
         self.reset_immich_output(stop);
     }
 
     fn reset_immich_output(&mut self, stop: bool) {
+        self.clear_local_photo();
         self.immich.slide_gen = self.immich.slide_gen.wrapping_add(1);
         let _ = self.immich.photos.send(None);
         self.immich.clock = Clock::Loading;
@@ -494,14 +496,12 @@ impl Runtime {
         self.dirty.mark_both();
     }
 
-    fn clear_local_photo(&mut self) {
-        self.immich.full_photo_id = None;
-        if !self
-            .model
-            .current()
-            .is_some_and(reborn_core::Track::is_video)
-        {
+    pub(crate) fn clear_local_photo(&mut self) {
+        if self.immich.full_photo_id.take().is_some() {
             self.ui.video = Default::default();
+            if let Some(renderer) = self.graphics.as_mut() {
+                renderer.forget_video();
+            }
         }
     }
 
