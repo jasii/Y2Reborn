@@ -45,22 +45,28 @@ def frame(im: Image.Image, color: str) -> Image.Image:
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     # Title bar: brushed light grey with a hairline below.
-    bar = vertical(4, 30, "#FCFCFD", "#D3D6DB")
+    bar = vertical(4, 30, "#FCFCFC", "#AEAEAE")
     for x in range(4):
-        bar.putpixel((x, 29), hexrgb("#9EA2A9"))
+        bar.putpixel((x, 29), hexrgb("#727272"))
     bar.save(OUT / "titlebar.png")
     # Selected row: the classic blue with a lighter top edge.
-    sel = vertical(4, 33, "#7DB7F7", "#2A69D2")
+    sel = vertical(4, 33, "#4CAFE4", "#1284CA")
     for x in range(4):
-        sel.putpixel((x, 0), hexrgb("#A9CFFA"))
-        sel.putpixel((x, 32), hexrgb("#1F5BBE"))
+        sel.putpixel((x, 0), hexrgb("#99DFF8"))
+        sel.putpixel((x, 32), hexrgb("#165581"))
     sel.save(OUT / "highlight.png")
     # Progress and volume: recessed grey track, glossy blue fill.
-    frame(vertical(8, 12, "#C9CBCF", "#F1F2F4"), "#8F939A").save(OUT / "track.png")
-    frame(vertical(8, 12, "#8CC0F8", "#2D6CD4"), "#2257B4").save(OUT / "fill.png")
+    for name, upper, lower, edge in (
+        ("track", ("#FCFCFC", "#EEEEEE"), ("#E3E3E3", "#F5F5F5"), "#CACACA"),
+        ("fill", ("#8BADFF", "#66A3FF"), ("#398DEC", "#5BBCFF"), "#659BCC"),
+    ):
+        glossy = Image.new("RGBA", (8, 12))
+        glossy.paste(vertical(8, 6, *upper), (0, 0))
+        glossy.paste(vertical(8, 6, *lower), (0, 6))
+        frame(glossy, edge).save(OUT / f"{name}.png")
     # Battery: outline with a nub; the level is a green bar drawn beneath.
     battery = Image.new("RGBA", (28, 14), (0, 0, 0, 0))
-    edge = hexrgb("#4A4E55")
+    edge = hexrgb("#484848")
     for x in range(25):
         battery.putpixel((x, 0), edge)
         battery.putpixel((x, 13), edge)
@@ -71,7 +77,7 @@ def main() -> None:
         for x in range(25, 28):
             battery.putpixel((x, y), edge)
     battery.save(OUT / "battery.png")
-    vertical(4, 10, "#9BE38B", "#3AA32C").save(OUT / "battery_fill.png")
+    vertical(4, 10, "#ACEC83", "#39A31E").save(OUT / "battery_fill.png")
     vertical(4, 10, "#FF9C8A", "#D93025").save(OUT / "battery_low.png")
 
 

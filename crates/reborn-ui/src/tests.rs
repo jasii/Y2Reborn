@@ -10186,6 +10186,8 @@ fn fast_scrolling_settings_set_the_linger_and_albums_without_letters() {
     ui.model_action(&mut m, Action::WheelClockwise(4));
     assert_eq!(m.navigation.focus, start + 2, "two albums at most");
     assert_eq!(ui.row_letter(&m, &tracks, m.navigation.focus), None);
+    // Y2Reborn #288: no bubble either, which showed the album title's letter.
+    assert!(ui.fast_scroll_until.is_none(), "no letter bubble");
     ui.model_action(&mut m, Action::WheelClockwise(1));
     assert_eq!(m.navigation.focus, start + 3, "then a row, not a letter");
     // On, as it came: the same spin brings the letters.
@@ -11142,4 +11144,53 @@ fn subwave_page_lists_stations_open_and_web_setup() {
         Effect::None
     );
     assert_eq!(m.screen, Screen::SubWaveStations);
+}
+
+/// Y2Reborn #284: a library list opened again, forward too, returns to the row it was left at;
+/// Settings starts at its top.
+#[test]
+fn library_lists_remember_their_row_going_forward_too() {
+    let mut m = AppModel::default();
+    Ui::go(&mut m, Screen::Artists, "");
+    m.navigation.focus = 37;
+    m.navigation.scroll = 30;
+    Ui::back(&mut m);
+    assert_eq!(m.screen, Screen::Home);
+    Ui::go(&mut m, Screen::Artists, "");
+    assert_eq!((m.navigation.focus, m.navigation.scroll), (37, 30), "back at the artist left");
+    // Home's own button keeps it too.
+    m.navigation.focus = 12;
+    Ui::home(&mut m);
+    Ui::go(&mut m, Screen::Artists, "");
+    assert_eq!(m.navigation.focus, 12);
+    // Each artist's page keeps its own row; a new one starts at the top.
+    Ui::go(&mut m, Screen::Artist, "artist:A");
+    m.navigation.focus = 3;
+    Ui::back(&mut m);
+    Ui::go(&mut m, Screen::Artist, "artist:B");
+    assert_eq!(m.navigation.focus, 0, "another artist starts at the top");
+    Ui::back(&mut m);
+    Ui::go(&mut m, Screen::Artist, "artist:A");
+    assert_eq!(m.navigation.focus, 3);
+    // Settings is not a library list.
+    Ui::home(&mut m);
+    Ui::go(&mut m, Screen::Settings, "");
+    m.navigation.focus = 4;
+    Ui::back(&mut m);
+    Ui::go(&mut m, Screen::Settings, "");
+    assert_eq!(m.navigation.focus, 0);
+}
+
+/// Y2Linux #178: Add to / Remove from Favorites carry a heart in every menu, other rows none.
+#[test]
+fn favorites_rows_carry_a_heart() {
+    use crate::canvas::Icon;
+    use crate::components::favorite_icon;
+    assert_eq!(favorite_icon("fav_toggle", "Add to Favorites"), Some(Icon::Heart));
+    assert_eq!(
+        favorite_icon("fav_toggle", "Remove from Favorites"),
+        Some(Icon::HeartOn)
+    );
+    assert_eq!(favorite_icon("radio_favorite", "Add to Favorites"), Some(Icon::Heart));
+    assert_eq!(favorite_icon("play_next", "Play Next"), None);
 }

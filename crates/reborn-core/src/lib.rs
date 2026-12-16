@@ -1206,6 +1206,9 @@ pub struct NavigationState {
     pub modal_focus: usize,
     pub context_target: Option<usize>,
     pub context_key: Option<String>,
+    /// Where the library's lists were left, newest last: opening one again, forward too, returns
+    /// to that row (Y2Reborn #284). Not saved across restarts.
+    pub remembered: Vec<NavigationFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2370,6 +2373,8 @@ pub enum Effect {
     /// One step of a held Previous/Next: the sign is the direction, the app
     /// sizes the step by how long the button has been held.
     Seek(i64),
+    /// Seek to this position in ms (Now Playing's seek screen, "Scrub Track").
+    SeekTo(u64),
     AdjustVolume(i8),
     ScanLibrary,
     WifiPower,

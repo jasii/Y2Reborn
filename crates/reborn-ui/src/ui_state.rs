@@ -505,6 +505,11 @@ impl Ui {
         let clock = self.clock(m);
         let ticked = clock != self.clock_shown && !m.screen_off;
         self.clock_shown = clock;
+        // The song changed or something covered Now Playing: the seek screen is gone.
+        let closed_scrub = self.scrub.is_some() && !self.scrubbing(m);
+        if closed_scrub {
+            self.scrub = None;
+        }
         before
             != (
                 self.usb_state,
@@ -514,6 +519,7 @@ impl Ui {
             )
             || ticked
             || flashed
+            || closed_scrub
     }
 
     /// The banner that stays while the battery is critical (Y2Reborn #238): until the critical
@@ -729,6 +735,44 @@ impl Ui {
 
     pub(crate) fn thumb_resident(&self, key: u64) -> bool {
         self.resident.contains(&key)
+    }
+
+    /// The thumbnail `key` was looked for and its song has no cover (Y2Reborn #289).
+    pub fn mark_cover_missing(&mut self, key: u64) {
+        if self.covers_missing.len() < 4096 {
+            self.covers_missing.insert(key);
+        }
+    }
+
+    /// A cover arrived for `key` (added since, or a lookup that failed once): it is no longer
+    /// missing, so the list asks for it again after an eviction.
+    pub fn cover_found(&mut self, key: u64) {
+        self.covers_missing.remove(&key);
+    }
+
+    /// The library or a source changed, or the renderer started again: every missing cover is
+    /// looked for again, as the thumbnail worker forgets its failures then (Y2Reborn #289).
+    pub fn forget_missing_covers(&mut self) {
+        self.covers_missing.clear();
+    }
+
+    /// The skin's picture for a cover that is missing, not loading (`images.no_cover`, Y2Reborn
+    /// #289): for no song at all, or a thumbnail found to have no cover.
+    pub(crate) fn skin_no_cover(&self, key: Option<u64>) -> Option<[u16; 4]> {
+        let src = self.skin.as_deref()?.no_cover?;
+        key.is_none_or(|k| self.covers_missing.contains(&k))
+            .then_some(src)
+    }
+
+    /// The skin's picture for a Play All or Shuffle All row (`images.play_all`,
+    /// `images.shuffle_all`), wherever the row is drawn (Y2Reborn #290).
+    pub(crate) fn skin_header_picture(&self, key: &str) -> Option<[u16; 4]> {
+        let skin = self.skin.as_deref()?;
+        match key {
+            crate::play_options::PLAY_ALL | crate::catalog::SEARCH_PLAY_ALL => skin.play_all,
+            crate::play_options::SHUFFLE_ALL => skin.shuffle_all,
+            _ => None,
+        }
     }
 
     pub(crate) fn want_thumb(&self, key: u64, track_index: usize) {

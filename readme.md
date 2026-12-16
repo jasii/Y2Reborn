@@ -64,8 +64,8 @@ skins. Written in Rust, it decodes with FFmpeg, draws with OpenGL ES on the Y2's
   ([guide](https://github.com/SchulzCode/Y2Linux/blob/main/docs/LASTFM.md)).
 
 **Making it yours**
-- **Seventeen skins** (Classic, Nano Glass, Walkman, Terminal, Winamp, Paper, Big Type, Cassette, Neon Night, Zune,
-  Bunny Bow, Luna XP and five Mini colours), and more by copying a skin folder into `Skins` on the player
+- **Twenty-two skins** (Classic, Video, Colour, Mono, Nano Glass, Walkman, Terminal, Winamp, Paper, Big Type,
+  Cassette, Neon Night, Zune, Bunny Bow, Pixel Quest, Gilded Grove, Luna XP and five Mini colours), and more by copying a skin folder into `Skins` on the player
   ([how to make one](docs/skins.md)).
 - Settings in eight places that say what they hold, a line under every page that explains the setting in focus,
   and a longer explanation with Restore Default when you hold the centre button on it.

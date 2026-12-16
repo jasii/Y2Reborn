@@ -330,6 +330,9 @@ fn disabled(mut item: Item, enabled: bool) -> Item {
 
 /// The screen's page; on a settings page the line under it says what the row in focus does
 /// (`settings_help`), unless the page has something of its own to say there.
+/// Storage's filter for its usage charts on their own page (a skin's `storage_usage`).
+pub(crate) const STORAGE_USAGE: &str = "usage";
+
 pub fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
     let mut page = page_of(ui, m, tracks);
     if page.status.is_none() && crate::settings_help::explained(m) {
@@ -473,7 +476,24 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::SettingsSystem => system(ui, m),
         Screen::Battery => battery(m),
         Screen::Sleep => sleep(m),
-        Screen::Storage => storage(m),
+        // A skin that draws the usage charts on their own page (`storage_usage`): Storage keeps
+        // its actions, and a row opens the charts.
+        Screen::Storage if m.navigation.filter == STORAGE_USAGE => Page::default(),
+        Screen::Storage => {
+            let mut page = storage(m);
+            if ui
+                .skin
+                .as_ref()
+                .is_some_and(|s| s.layout(crate::skin::STORAGE_USAGE_LAYOUT).is_some())
+            {
+                page.rows.insert(
+                    0,
+                    row("Storage Usage", crate::skin::STORAGE_USAGE_LAYOUT, "")
+                        .with_kind(RowKind::Chevron),
+                );
+            }
+            page
+        }
         Screen::Update if m.navigation.filter == SOFTWARE_UPDATE => update_status(ui, m),
         Screen::Update => system_menu(ui, m),
         Screen::About => Page::default()

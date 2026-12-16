@@ -467,6 +467,10 @@ impl Ui {
                 Effect::SetEqPreset(*gains)
             }
             "shuffle" => Effect::SetShuffle(m.settings.shuffle_mode().next()),
+            crate::skin::STORAGE_USAGE_LAYOUT => {
+                Self::go(m, Screen::Storage, pages::STORAGE_USAGE);
+                Effect::None
+            }
             "repeat" => Effect::SetRepeat(next_repeat(m.settings.repeat)),
             "gapless" => Effect::SetGapless(!m.settings.gapless_enabled),
             "scrobble_log" => Effect::SetScrobbleLog(!m.settings.scrobble_log),

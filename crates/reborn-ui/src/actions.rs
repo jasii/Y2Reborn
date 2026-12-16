@@ -28,6 +28,9 @@ impl Ui {
     }
 
     pub fn action(&mut self, m: &mut AppModel, tracks: &[Track], action: Action) -> Effect {
+        if let Some(effect) = self.scrub_action(m, action) {
+            return effect;
+        }
         if let Action::Command(command) = action {
             let effect = self.run_command(m, tracks, command);
             if matches!(effect, Effect::AdjustVolume(_)) {
@@ -489,7 +492,9 @@ impl Ui {
             }
             return Effect::None;
         }
-        if accelerate && suggested.abs() >= LETTER_SCROLL_STEPS {
+        // Albums without letters (#171) show no letter either: the row's own first letter would be
+        // the album title's, jumbled in a list ordered by artist (Y2Reborn #288).
+        if accelerate && !Self::albums_by_row(m) && suggested.abs() >= LETTER_SCROLL_STEPS {
             self.fast_scroll_until = Some(now + stay);
         }
         // Albums without letters (#171) browse cover by cover: a spin moves two at most.

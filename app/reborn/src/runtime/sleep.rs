@@ -202,6 +202,7 @@ impl Runtime {
         self.resume_art = None;
         // A new renderer starts without Cover Flow's full-resolution cover.
         self.ui.collection_art.set(None);
+        self.ui.forget_missing_covers();
         if let Some(worker) = &mut self.thumbs {
             worker.forget_failures();
         }

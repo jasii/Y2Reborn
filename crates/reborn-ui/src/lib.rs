@@ -69,6 +69,7 @@ mod media_paging;
 mod navigation;
 mod rows;
 mod screens;
+mod scrub;
 mod search;
 mod search_flow;
 mod search_media;
@@ -790,6 +791,8 @@ pub struct Ui {
     /// The last volume change came from the wheel, not the volume buttons (skins' `volume_wheel`,
     /// Y2Reborn #143).
     pub volume_wheel: bool,
+    /// Now Playing's seek screen while it shows (`scrub`).
+    scrub: Option<scrub::Scrub>,
     /// The skin's last frame showed a sprite sheet, so the next one differs (Y2Reborn #141).
     pub(crate) skin_animated: std::cell::Cell<bool>,
     /// The playing position last read and when: a skin's spinning cover turns smoothly between
@@ -826,6 +829,9 @@ pub struct Ui {
     /// Taps on the version row; the service menu opens after a deliberate run.
     version_taps: u8,
     resident: HashSet<u64>,
+    /// Thumbnails found to have no cover: a skin's `no_cover` picture stands in for them
+    /// (Y2Reborn #289), where a cover still loading keeps the calm placeholder.
+    covers_missing: HashSet<u64>,
     wanted: RefCell<Vec<(u64, usize)>>,
     /// Station logos the last frame wanted: thumbnail key and logo address.
     wanted_logos: RefCell<Vec<(u64, String)>>,

@@ -19,6 +19,16 @@ WIDTH, HEIGHT = 480, 360
 BG = (6, 7, 10, 255)
 
 
+def cropped(picture: Image.Image, quad: dict) -> Image.Image:
+    """A cover quad's crop (a skin's panning cover): src in 4096ths of the edge, zero for the whole."""
+    src = quad.get("src") or [0, 0, 0, 0]
+    if not any(src):
+        return picture
+    w, h = picture.size
+    x, y, cw, ch = (v / 4096 for v in src)
+    return picture.crop((round(x * w), round(y * h), round((x + cw) * w), round((y + ch) * h)))
+
+
 def rgba(value: int) -> tuple[int, int, int, int]:
     return ((value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255)
 
@@ -120,15 +130,14 @@ class Rasterizer:
 
     def art_for(self, tex: str, size: int) -> Image.Image:
         """Now Playing's picture is square under a skin (the skin rounds it), Cover Flow's is not."""
-        return self.cover_for(0, size, rounded=tex == "CollectionArt" or self.skin is None)
+        rounded = self.skin is None or (tex == "CollectionArt" and not self.square_covers)
+        return self.cover_for(0, size, rounded=rounded)
 
     def source(self, quad: dict, size: int) -> Image.Image:
         """The untinted texture region a quad samples, as RGBA."""
         tex = quad.get("tex", "Solid")
         if tex == "Solid":
             return Image.new("RGBA", (size, size), (255, 255, 255, 255))
-        if tex == "CollectionArt" and self.square_covers:
-            return self.cover_for(0, 180, rounded=False)
         if tex in ("Art", "CollectionArt"):
             return self.art_for(tex, 180)
         if isinstance(tex, dict) and "Thumb" in tex:
@@ -186,10 +195,11 @@ class Rasterizer:
         if tex == "Solid":
             layer = Image.new("RGBA", (w, h), tint)
         elif tex in ("Art", "CollectionArt"):
-            layer = self.art_for(tex, w).resize((w, h))
+            layer = cropped(self.art_for(tex, w), quad).resize((w, h))
             layer.putalpha(ImageChops.multiply(layer.getchannel("A"), Image.new("L", (w, h), tint[3])))
         elif isinstance(tex, dict) and "Thumb" in tex:
-            layer = self.cover_for(tex["Thumb"], w).resize((w, h))
+            cover = self.cover_for(tex["Thumb"], w, rounded=not self.square_covers)
+            layer = cropped(cover, quad).resize((w, h))
             layer.putalpha(ImageChops.multiply(layer.getchannel("A"), Image.new("L", (w, h), tint[3])))
         elif tex == "Skin":
             if quad["src"][2] == 0 or quad["src"][3] == 0:

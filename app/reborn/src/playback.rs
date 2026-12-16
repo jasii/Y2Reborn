@@ -292,6 +292,7 @@ impl std::ops::DerefMut for BoundDecoder {
 }
 pub enum PlaybackEvent {
     Core(Event),
+    /// A song's picture as it opens; `bytes` empty: it has none.
     Artwork {
         generation: u64,
         entry_id: QueueEntryId,

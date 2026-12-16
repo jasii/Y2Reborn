@@ -1007,6 +1007,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.accent = orange;
         ui.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
     });
+    // Now Playing's seek screen ("Scrub Track"), four detents on.
+    case!("16c-scrub-track", at(Screen::NowPlaying, ""), |ui, m| {
+        ui.model_action(m, Action::Command(reborn_core::buttons::Command::Scrub));
+        ui.model_action(m, Action::WheelClockwise(4));
+    });
     // Skins can tell the wheel from the volume buttons and the screen under the line (#143).
     case!(
         "16b-volume-wheel-home",
@@ -1469,6 +1474,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     case!("32-storage", at(Screen::Storage, ""), |_, m| m
         .navigation
         .focus = 0);
+    // A skin's `storage_usage` page: the charts alone.
+    case!("32-storage-usage", at(Screen::Storage, "usage"), |_, m| {
+        storage_library(m, 5_400, 18, 9, 75_400_000_000)
+    });
     case!("32-storage-split", at(Screen::Storage, ""), |_, m| {
         storage_library(m, 5_400, 18, 9, 75_400_000_000)
     });

@@ -38,7 +38,7 @@ see [When something goes wrong](#when-something-goes-wrong).
 
 ## The fastest start: change a shipped skin
 
-Reborn comes with 19 skins, and each is a complete example. The easiest way to make your own is to copy one and
+Reborn comes with 22 skins, and each is a complete example. The easiest way to make your own is to copy one and
 change it:
 
 1. Download a skin folder from [`skins/`](https://github.com/SchulzCode/Y2Reborn/tree/main/skins) on GitHub, for
@@ -403,16 +403,17 @@ Reborn uses its own look until the skin is back.
 | The message says | What to do |
 | --- | --- |
 | `palette: text on bg has a contrast of 1.2:1; at least 3:1 is needed` | Text must be readable on the background: make `text` lighter or `bg` darker (or the other way round). Below 4.5:1 the skin still loads, with a warning. |
-| `screens.list[0] (text): unknown value "{lyrics}"` | Only the [text values](#text-values) exist. `list[0]` means the first element of the `list` screen (counting from 0). |
-| ``skin.json: unknown field `colour`, expected one of … at line 1 column 106`` | A misspelt field name (here `colour` instead of `color`). The line and column show where. |
-| `screens.list[0]: "text" has no field "radius"` | That element type does not take this field. The [elements table](#elements) lists what each type takes. |
-| `screens.list[0] (text): unknown condition "playng"` | A misspelt condition. The [conditions](#conditions) list has all names. |
+| `screens.list[0] (text): unknown value "{lyrics}" (left out; …)` | Only the [text values](#text-values) exist; this one shows nothing. `list[0]` means the first element of the `list` screen (counting from 0). |
+| `screens.list[0] (rect): unknown field "colour" (left out; …)` | A misspelt field name (here `colour` instead of `color`), or one from a newer Reborn. |
+| `screens.list[0] (text): "text" has no field "radius" (left out; …)` | That element type does not take this field. The [elements table](#elements) lists what each type takes. |
+| `screens.list[0] (text): unknown condition "playng" (left out; …)` | A misspelt condition: it counts as false. The [conditions](#conditions) list has all names. |
 | a JSON error with a line number | A missing comma, quote or bracket near that line. A code editor or a JSON checker website shows where. |
 | `the pictures and fonts do not fit the 1024 x 1024 skin atlas` | Too many or too large pictures and fonts: use smaller pictures, fewer font sizes, or `"charset": "ascii"` for large display fonts. |
 | `glyph … is too large at … px` | A font size is too large for some letters: use a smaller size or `"charset": "ascii"`. |
 
-Mistakes are never silently ignored: an unknown name or a typo is reported, so a skin works as written or not at
-all.
+Nothing is silently ignored. Since Beta 9.3.65 an unknown name (a typo, or something a newer Reborn added) is a
+warning, not a refusal: the skin loads without it, and the first warning shows for a moment when you pick the
+skin. `rebornctl theme` and the preview tool list them all. Everything else in the table above refuses the skin.
 
 ## Reference
 
@@ -521,6 +522,8 @@ The screen names `screens` can use. Each falls back as described in
 | `dialog` | questions such as "Reset settings?" (else `sheet`) |
 | `toast` | short messages at the top |
 | `volume` | the volume indicator |
+| `scrub` | Now Playing's seek screen ("Scrub Track" in Buttons), drawn over Now Playing; here `progress`, `{elapsed}`, `{remaining}` and `{duration}` follow the time the wheel picks, not the playing one |
+| `storage_usage` | Storage's usage charts on a page of their own: with it, Storage gets a **Storage Usage** row and keeps only its actions; a `native` `screen` element draws the charts |
 | `keyboard` | the keyboard (search, Wi-Fi password, playlist names): only this name; draw your title bar and `{sheet_title}` over a `native` `screen` element, which then draws the field and keys without a header |
 
 ### Elements
@@ -533,10 +536,10 @@ row, a `group` or a `part` they count from that row's or group's corner.
 | `rect` | `x y w h color` · `radius` · `stroke` (1–3: outline only) | a rectangle |
 | `gradient` | `x y w h top bottom` | a rectangle fading from the `top` colour to `bottom` |
 | `image` | `x y w h image` · `slice [left, top, right, bottom]` · `tint` · `frames` `fps` | a picture from `images`; `tint` multiplies a colour in (a white picture becomes exactly that colour); `frames` and `fps` animate a sprite sheet ([pictures](#pictures)) |
-| `text` | `x y w h text` · `font` (default `R15`) · `color` (default `text`) · `align` (`left`, `center`, `right`) · `lines` (1–6) · `line_height` · `tracking` (letter spacing) · `case` (`upper`, `lower`) | text, cut with "…" when too long; one line is centred in `h`, several start at `y` when `h` is 0 |
+| `text` | `x y w h text` · `font` (default `R15`) · `color` (default `text`) · `align` (`left`, `center`, `right`) · `lines` (1–6) · `line_height` · `tracking` (letter spacing) · `case` (`upper`, `lower`) · `scroll` (true: one line too long for its box moves instead of being cut) | text, cut with "…" when too long; one line is centred in `h`, several start at `y` when `h` is 0. With `scroll` a line that does not fit rests at its start for two seconds, slides left until its start comes round again, and rests again; it starts over whenever it is new on screen (another song, another highlighted row). Put it on a title or on a `focused` row's label: the screen redraws while it moves |
 | `icon` | `x y size icon` · `color` | one of the [icons](#icons) |
 | `bar` | `x y w h value` · `track` `fill` (colours) or `track_image` `fill_image` (+ `slice`) · `fill_mode` · `radius` · `vertical` · `knob` (colour) `knob_radius` | a bar for `value` `progress`, `volume`, `battery`, `brightness` or the music as heard, like a VU meter: `level` (the loudest), `level_bass`, `level_mid`, `level_high` (rise at once, fall back slowly, empty while nothing plays; the screen redraws while music is heard, so give a meter `"if": "playing"`); `fill_mode` says how `fill_image` covers the filled part: `stretch` (default, `slice` keeps its edges), `reveal` (the picture spans the whole bar and shows as far as the value, like a word written out as the song plays) or `tile` (repeated at its own shape, scaled to the bar's thickness); with `reveal` and `tile`, `slice` is for `track_image` only |
-| `art` | `x y size` (at most 360) · `source` (`current`: the cover playing, a station's logo; `row`: inside list rows) · `radius` (half the size: a round cover) · `spin` (turns a minute, -120 to 120; `current` only) | a cover; with `spin` it turns like a record, by the song's position: it stops when paused and turns back when you rewind. A station keeps still |
+| `art` | `x y size` (at most 360) · `source` (`current`: the cover playing, a station's logo; `focused`: the highlighted row's cover, or the one playing when that row has none; `row`: inside list rows) · `radius` (half the size: a round cover) · `spin` (turns a minute, -120 to 120; `current` only) · `pan` (true: a closer view that drifts slowly across the cover) | a cover; with `spin` it turns like a record, by the song's position: it stops when paused and turns back when you rewind. A station keeps still. With `pan` four fifths of the cover fill the box and wander about it, as a slideshow pans a photo; the screen redraws while it does |
 | `list` | `x y w rows row_height row` · `focused` · `source` (`rows`, `facts`, `sheet`) · `scrollbar {x, w, track, thumb}` | the screen's list: `rows` its rows, `facts` a page's label and value pairs, `sheet` the choices of a menu or question |
 | `group` | `elements` · `x y` | its elements, moved by `x y` |
 | `part` | `name` · `x y` | a part from `parts`, moved by `x y` |
@@ -579,7 +582,7 @@ Write these in curly braces inside `text`, for example `"{artist} · {album}"`.
 | `message` | a toast's text |
 | `sheet_title` `sheet_body` | a menu's or question's heading and text |
 | `skin` | your skin's name |
-| inside list rows: `label` `detail` `number` `count` `track_number` | the row's text, its value, its position, the list's length, the row's song's track number |
+| inside list rows: `label` `detail` `number` `count` `track_number` `row_duration` | the row's text, its value, its position, the list's length, the row's song's track number, the row's song's length (`5:17`; empty on other rows) |
 
 ### Conditions
 
@@ -615,9 +618,11 @@ them white to take the element's colour, or give that element `"#FFFFFF"` to kee
 
 ### The shipped skins
 
-Reborn ships 19 skins in [`skins/`](https://github.com/SchulzCode/Y2Reborn/tree/main/skins): Classic, Nano Glass,
-Walkman, Terminal, Winamp, Paper, Big Type, Cassette, Neon Night, Zune, Bunny Bow, Pixel Quest, Gilded Grove, Mini
-Silver, Pink, Blue, Green and Gold, and Luna XP (contributed by eNKay). Each is a complete example to read and copy. Classic's pictures are
+Reborn ships 22 skins in [`skins/`](https://github.com/SchulzCode/Y2Reborn/tree/main/skins): Classic (from Monty
+Anderson's y2k), Mono, Colour, Video, Nano Glass, Walkman, Terminal, Winamp, Paper, Big Type, Cassette, Neon Night,
+Zune, Bunny Bow, Pixel Quest, Gilded Grove, Mini Silver, Pink, Blue, Green and Gold, and Luna XP (contributed by
+eNKay). Mono, Colour, Video and Classic follow the click-wheel players from 2004 to 2009, one look each, and show
+song lengths on album pages (`{row_duration}`) and the seek screen (`scrub`). Each is a complete example to read and copy. Classic's pictures are
 made by `tools/assets/build_classic_skin.py` and most others by `tools/assets/build_skins.py`; Luna XP is written by
 hand.
 
@@ -631,9 +636,16 @@ Where to see the newer parts of the engine:
 | `icons` | Pixel Quest, Bunny Bow |
 | `angle`, `volume_wheel`, `no_cover` | the example skins Ember and Console |
 | `spin`, meters (`level`), `output_` and `usb` conditions, Play All rows | the example skins Ember and Console |
+| `scroll`, `pan`, `source` `focused`, `{row_duration}`, the `scrub` and `storage_usage` screens | Poster; Classic, Video, Colour and Mono |
 
-These need Beta 9.3.62 or later. On an older player a skin that uses `spin`, a meter or one of the new conditions is
-greyed out and names it; `play_all` and `shuffle_all` pictures are simply not used there.
+`spin`, meters and those conditions need Beta 9.3.62 or later, the last row Beta 9.3.65. Up to Beta 9.3.64 a skin
+that uses anything its player does not know is greyed out and names it; `play_all` and `shuffle_all` pictures are
+simply not used there.
+
+From Beta 9.3.65 a skin made for a newer Reborn loads anyway: a field, value, element type, icon or screen this
+Reborn does not know is left out, and a condition it does not know counts as false (so `!name` is true). Each one is
+a warning, and the first is shown when you choose the skin, so a misspelt name is still found. Real mistakes (a
+colour that is not a colour, a missing picture, text that cannot be read) still refuse the skin.
 
 For developers with SSH access to a player: `rebornctl theme` lists the installed skins with their problems, and
 `rebornctl theme Ember` (or `theme reborn`) switches.

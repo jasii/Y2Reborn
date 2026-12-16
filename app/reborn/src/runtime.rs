@@ -1,6 +1,8 @@
 //! `Runtime`'s methods, by area (the struct and its small helpers are in main.rs).
 mod art_owner;
-pub(crate) use art_owner::{art_owner_of, keeps_art, ArtOwner};
+#[cfg(test)]
+pub(crate) use art_owner::keeps_art;
+pub(crate) use art_owner::{art_owner_of, ArtOwner};
 mod audio;
 #[cfg(test)]
 pub(crate) use audio::keep_live_parts;

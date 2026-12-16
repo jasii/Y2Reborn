@@ -376,6 +376,7 @@ pub(crate) fn run() -> Result<(), String> {
         subwave: subwave::SubWave::load(&root),
         resume_art: None,
         art_owner: None,
+        art_held: None,
         playlist_worker: playlists::Worker::spawn(Some(root.join("cache/playlists.json"))),
         headless,
         last_activity: Instant::now(),
@@ -976,11 +977,15 @@ impl MainLoop {
                             reborn_ui::art::round_corners(&mut rgba, reborn_graphics::THUMB_SIZE);
                         }
                         if renderer.upload_thumb(reply.thumb, &rgba).is_ok() {
+                            rt.ui.cover_found(reply.thumb);
                             rt.dirty.mark_render();
                         }
                     }
                     (None, _) => {
                         worker.record_failure(reply.thumb);
+                        // A skin's `no_cover` picture stands in from now on (Y2Reborn #289).
+                        rt.ui.mark_cover_missing(reply.thumb);
+                        rt.dirty.mark_render();
                         // A logo that does not decode is not asked for again.
                         if reply.thumb >> 63 == 1 {
                             if let Some(fetcher) = &mut rt.radio_logos {
@@ -1507,6 +1512,7 @@ impl MainLoop {
 
     /// What the playback worker reports.
     fn playback_events(&mut self, rt: &mut Runtime) {
+        rt.expire_held_art(Instant::now());
         while let Ok(e) = rt.playback.events.try_recv() {
             match e {
                 playback::PlaybackEvent::Artwork {
@@ -1515,7 +1521,10 @@ impl MainLoop {
                     track_id,
                     bytes,
                 } => {
-                    if artwork_matches_current(&rt.model, generation, entry_id, track_id) {
+                    if !artwork_matches_current(&rt.model, generation, entry_id, track_id) {
+                    } else if bytes.is_empty() {
+                        rt.no_art((entry_id, track_id));
+                    } else {
                         rt.ui.accent = reborn_ui::art::accent_from_rgba(&bytes);
                         rt.show_art(bytes.to_vec(), Some((entry_id, track_id)));
                     }
@@ -1552,24 +1561,19 @@ impl MainLoop {
                         &event,
                         Event::TrackEnded { generation } if *generation == rt.model.generation
                     );
-                    if matches!(
-                        &event,
-                        Event::TrackBoundary { generation, .. }
-                            if *generation == rt.model.generation
-                    ) {
-                        rt.art = false;
-                        if rt.model.screen == Screen::NowPlaying {
-                            rt.model.navigation.modal = None;
-                            rt.model.navigation.context_target = None;
-                            rt.model.navigation.context_key = None;
-                        }
-                    }
                     let boundary = matches!(
                         &event,
                         Event::TrackBoundary { generation, .. } if *generation == rt.model.generation
                     );
+                    if boundary && rt.model.screen == Screen::NowPlaying {
+                        rt.model.navigation.modal = None;
+                        rt.model.navigation.context_target = None;
+                        rt.model.navigation.context_key = None;
+                    }
                     rt.model.apply(event);
                     if boundary {
+                        // The last song's cover until the new one's comes.
+                        rt.hold_art();
                         // The decoder knows `UPCOMING` songs ahead: top it up.
                         rt.upcoming_changed();
                     }
@@ -1695,6 +1699,7 @@ impl MainLoop {
                             self.log.emit(Level::Info, "startup", "library_ready", "Initial library published", None, json!({"elapsed_ms":self.process_started.elapsed().as_millis(),"tracks":rt.model.library.tracks.len()}));
                         }
                         rt.ui.invalidate_catalog();
+                        rt.ui.forget_missing_covers();
                         if let Some(worker) = &mut rt.thumbs {
                             worker.forget_failures();
                         }
@@ -2241,6 +2246,7 @@ impl MainLoop {
                     rt.ui.radio.subwave_stations = rt.subwave_stations();
                     rt.retry_saved_skin();
                     rt.ui.invalidate_catalog();
+                    rt.ui.forget_missing_covers();
                     if let Some(worker) = &mut rt.thumbs {
                         worker.forget_failures();
                     }

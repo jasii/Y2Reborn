@@ -178,6 +178,42 @@ pub fn level_block(rgba: &[u8], n: usize) -> Option<Vec<u8>> {
     Some(block)
 }
 /// How large a quad draws its texture: its longest edge on screen.
+/// A cover or thumbnail quad whose `src` is not zero shows only that part of the picture, in
+/// `CROP_UNIT`ths of its edge (`[x, y, w, h]`; a skin's panning cover). Zero is the whole.
+pub const CROP_UNIT: f32 = 4096.;
+
+/// The part of `level` (a `level_source` rectangle) that `q`'s crop names, in texels with their
+/// fractions: a panning cover snapped to whole texels moved in steps of one texel, at 5 px/s about
+/// three a second, and looked laggy (Y2Linux #181). The textures it is drawn from filter linearly.
+pub fn cropped(level: [u16; 4], q: &Quad) -> [f32; 4] {
+    if q.src == [0; 4] {
+        return texels(level);
+    }
+    let [x, y, w, h] = texels(level);
+    let part = |edge: f32, v: u16| (edge * f32::from(v) / CROP_UNIT).min(edge);
+    let [cx, cy, cw, ch] = q.src;
+    let (w2, h2) = (part(w, cw).max(1.), part(h, ch).max(1.));
+    [
+        x + part(w, cx).min(w - w2),
+        y + part(h, cy).min(h - h2),
+        w2,
+        h2,
+    ]
+}
+
+/// A source rectangle in whole texels, as the renderer takes it.
+pub fn texels(src: [u16; 4]) -> [f32; 4] {
+    src.map(f32::from)
+}
+
+/// The edge the picture would have on screen were it whole: a crop is drawn from a finer level.
+fn crop_scale(q: &Quad) -> f32 {
+    match q.src {
+        [0, 0, 0, 0] => 1.,
+        [_, _, w, h] => CROP_UNIT / f32::from(w.min(h).max(1)),
+    }
+}
+
 pub fn drawn_edge(q: &Quad) -> f32 {
     match &q.warp {
         Some(warp) => {
@@ -189,13 +225,35 @@ pub fn drawn_edge(q: &Quad) -> f32 {
                 })
                 .fold(0., f32::max)
         }
-        None => q.w.max(q.h),
+        None => q.w.max(q.h) * crop_scale(q),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panning_crop_moves_between_texels() {
+        // Y2Linux #181: two frames of a slow pan, 1/50 of a texel apart, named different places;
+        // rounded to whole texels they were the same, and the cover moved three steps a second.
+        let level = [1, 1, 180, 180];
+        let at = |x: u16| {
+            let q = Quad {
+                src: [x, 0, 3277, 3277],
+                ..Quad::masked(Tex::Art, [0; 4], 0., 0., 218., 218., 0xffff_ffff)
+            };
+            cropped(level, &q)
+        };
+        let (a, b) = (at(400), at(401));
+        assert!(b[0] > a[0] && b[0] - a[0] < 0.1, "{a:?} {b:?}");
+        assert!((a[0] - (1. + 180. * 400. / CROP_UNIT)).abs() < 1e-3);
+        assert!((a[2] - 180. * 3277. / CROP_UNIT).abs() < 1e-3);
+        // It stays inside the level, and no crop is the whole level.
+        assert!(at(4095)[0] + at(4095)[2] <= 181.);
+        let whole = Quad::masked(Tex::Art, [0; 4], 0., 0., 218., 218., 0xffff_ffff);
+        assert_eq!(cropped(level, &whole), [1., 1., 180., 180.]);
+    }
 
     #[test]
     fn levels_halve_with_replicated_gutters() {

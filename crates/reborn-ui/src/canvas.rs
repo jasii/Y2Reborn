@@ -353,6 +353,31 @@ impl Canvas {
     pub fn finish(self) -> Vec<Quad> {
         self.draw
     }
+    /// Cut everything drawn since `since` to the columns `left..right`: a quad wholly outside goes,
+    /// one across an edge keeps its inside part (its picture cut to match), as moving text needs.
+    pub fn clip_x(&mut self, since: usize, left: f32, right: f32) {
+        let tail = self.draw.split_off(since.min(self.draw.len()));
+        self.draw.extend(tail.into_iter().filter_map(|mut q| {
+            if q.warp.is_some() {
+                return Some(q);
+            }
+            if q.x >= right || q.x + q.w <= left || q.w <= 0. {
+                return None;
+            }
+            let (cut_l, cut_r) = ((left - q.x).max(0.), (q.x + q.w - right).max(0.));
+            if q.tex != Tex::Solid {
+                let per = f32::from(q.src[2]) / q.w;
+                let from = (cut_l * per).round() as u16;
+                let less = ((cut_l + cut_r) * per).round() as u16;
+                q.src[0] += from;
+                q.src[2] = q.src[2].saturating_sub(less);
+            }
+            q.x += cut_l;
+            q.w -= cut_l + cut_r;
+            Some(q)
+        }));
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
         if w > 0. && h > 0. && color & 0xFF != 0 {
             self.draw.push(Quad::rect(x, y, w, h, color));
