@@ -212,11 +212,15 @@ impl BoundDecoder {
         cancel: Cancel,
     ) -> Result<Self, String> {
         match opened {
-            navidrome_stream::Opened::File { path, keep } => {
+            navidrome_stream::Opened::File {
+                path,
+                keep,
+                disposable,
+            } => {
                 let opened = Decoder::open_with(&path, spec, dsp, cancel.clone());
                 let decoder = opened.inspect_err(|_| {
                     // A damaged file in the cache would fail every time: fetch it again.
-                    if !cancel.is_cancelled() {
+                    if disposable && !cancel.is_cancelled() {
                         let _ = std::fs::remove_file(&path);
                     }
                 })?;

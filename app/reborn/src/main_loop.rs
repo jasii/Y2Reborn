@@ -350,6 +350,7 @@ pub(crate) fn run() -> Result<(), String> {
         remote: None,
         airplay: airplay.clone(),
         airplay_progress: None,
+        art_revision: 0,
         airplay_pin: airplay_pin::Pairer::default(),
         radio_sequence: 0,
         whats_new_reply: None,

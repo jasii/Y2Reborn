@@ -10,6 +10,7 @@ fn a_failed_airplay_poll_recovers_position_without_replaying_the_video() {
     let (tx, replies) = channel();
     let worker = std::thread::spawn(move || airplay_worker(rx, tx));
     jobs.send(AirPlayJob::Play {
+        hints: Default::default(),
         epoch: 1,
         mode: AirPlayMode::AirPlay1,
         address: Ipv4Addr::LOCALHOST,
@@ -26,6 +27,8 @@ fn a_failed_airplay_poll_recovers_position_without_replaying_the_video() {
             ("GET /playback-info ", 503, ""),
             ("GET /playback-info ", 200,
              "<key>duration</key><real>600</real><key>position</key><real>18.5</real><key>rate</key><real>0</real>"),
+            ("GET /playback-info ",200,"<plist><dict/></plist>"),
+            ("GET /playback-info ",200,"<plist><dict></dict></plist>"),
         ] {
             let (mut socket, _) = listener.accept().expect("accept");
             let mut reader = BufReader::new(&socket);
@@ -58,6 +61,8 @@ fn a_failed_airplay_poll_recovers_position_without_replaying_the_video() {
     };
     assert!(info.paused);
     assert_eq!(info.position_ms, 18_500);
+    assert!(matches!(poll(), AirPlayReply::Preparing(1)));
+    assert!(matches!(poll(), AirPlayReply::Stopped { epoch: 1 }));
     drop(jobs);
     worker.join().expect("worker");
     server.join().expect("receiver");
@@ -107,7 +112,13 @@ fn airplay_one_handoff_keeps_identity_and_ignores_the_old_film() {
             let id = id.unwrap();
             assert_eq!(session.get_or_insert_with(|| id.clone()), &id);
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let body = format!("<key>duration</key><real>{duration}</real>");
+            let body = if duration > 0 {
+                format!(
+                    "<key>duration</key><real>{duration}</real><key>position</key><real>0</real>"
+                )
+            } else {
+                String::new()
+            };
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -118,6 +129,7 @@ fn airplay_one_handoff_keeps_identity_and_ignores_the_old_film() {
     });
     let play = |epoch, duration_ms| {
         jobs.send(AirPlayJob::Play {
+            hints: Default::default(),
             epoch,
             mode: AirPlayMode::AirPlay1,
             address: Ipv4Addr::LOCALHOST,
@@ -176,10 +188,13 @@ fn airplay_scrub_checks_the_tv_before_retrying_and_keeps_pause() {
             ("GET /playback-info ", 200, at(40)),
             ("POST /scrub?position=70.000 ", 503, String::new()),
             ("GET /playback-info ", 200, at(40)),
+            ("GET /playback-info ", 200, at(40)),
             ("POST /scrub?position=70.000 ", 200, String::new()),
             ("GET /playback-info ", 200, String::new()),
             ("GET /playback-info ", 200, at(70)),
             ("POST /scrub?position=55.000 ", 200, String::new()),
+            // Do not repeat an accepted seek on the first stale sample.
+            ("GET /playback-info ", 200, at(70)),
             // A healthy receiver may send a position without repeating the duration.
             (
                 "GET /playback-info ",
@@ -213,6 +228,7 @@ fn airplay_scrub_checks_the_tv_before_retrying_and_keeps_pause() {
         }
     });
     jobs.send(AirPlayJob::Play {
+        hints: Default::default(),
         epoch: 1,
         mode: AirPlayMode::AirPlay1,
         address: Ipv4Addr::LOCALHOST,
@@ -242,12 +258,156 @@ fn airplay_scrub_checks_the_tv_before_retrying_and_keeps_pause() {
     assert!(matches!(reply(), AirPlayReply::PollMissed { .. }));
     assert!(matches!(poll(), AirPlayReply::Preparing(1)));
     assert!(matches!(poll(), AirPlayReply::Preparing(1)));
+    assert!(matches!(poll(), AirPlayReply::Preparing(1)));
     assert!(
         matches!(poll(),AirPlayReply::Info{info,..} if info.position_ms==70_000 && info.paused)
     );
     skip(-15);
+    assert!(matches!(poll(), AirPlayReply::Preparing(1)));
     assert!(matches!(poll(),AirPlayReply::Info{info,..} if info.position_ms==55_000));
     drop(jobs);
     worker.join().unwrap();
     server.join().unwrap();
+}
+
+fn review_poll(inputs: &[&str]) -> Vec<AirPlayReply> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (jobs, rx) = channel();
+    let (tx, replies) = channel();
+    let worker = std::thread::spawn(move || airplay_worker(rx, tx));
+    jobs.send(AirPlayJob::Play {
+        hints: Default::default(),
+        epoch: 1,
+        mode: AirPlayMode::AirPlay1,
+        address: Ipv4Addr::LOCALHOST,
+        port,
+        pairing: None,
+        url: "http://media/film.m3u8".into(),
+        start_ms: 0,
+        duration_ms: 600000,
+    })
+    .unwrap();
+    let mut results = Vec::new();
+    listener.set_nonblocking(true).unwrap();
+    for (i, body) in std::iter::once("")
+        .chain(inputs.iter().copied())
+        .enumerate()
+    {
+        if i > 0 {
+            jobs.send(AirPlayJob::Poll(1)).unwrap()
+        }
+        let due = Instant::now() + Duration::from_secs(3);
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < due => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("Missing poll {i}: {e}"),
+            }
+        };
+        let mut reader = BufReader::new(&socket);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length: ") {
+                length = n.trim().parse().unwrap()
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(socket);
+        if i > 0 {
+            results.push(replies.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+    }
+    drop(jobs);
+    worker.join().unwrap();
+    results
+}
+const REVIEW_PAUSED: &str = concat!(
+    "<key>duration</key><real>600</real>",
+    "<key>position</key><real>90</real>",
+    "<key>rate</key><real>0</real>"
+);
+
+#[test]
+fn review_ap_other_movie() {
+    let r = review_poll(&[
+        REVIEW_PAUSED,
+        "<key>duration</key><real>1800</real><key>position</key><real>333</real>",
+    ]);
+    assert!(
+        !matches!(&r[1],AirPlayReply::Info{info,..} if info.position_ms==333000),
+        "accepted 333s from different movie"
+    );
+}
+#[test]
+fn review_ap_missing_clock() {
+    let r = review_poll(&[
+        REVIEW_PAUSED,
+        "<key>duration</key><real>600</real><key>rate</key><real>0</real>",
+    ]);
+    assert!(
+        matches!(&r[1],AirPlayReply::Info{info,..} if info.position_ms==90_000 && info.paused),
+        "reset paused clock to zero"
+    );
+}
+#[test]
+fn review_ap_missing_rate() {
+    let r = review_poll(&[
+        REVIEW_PAUSED,
+        "<key>duration</key><real>600</real><key>position</key><real>90</real>",
+    ]);
+    assert!(
+        matches!(&r[1],AirPlayReply::Info{info,..} if info.paused),
+        "missing rate implicitly resumed playback"
+    );
+}
+#[test]
+fn review_ap_loading() {
+    let loading = concat!(
+        "<key>readyToPlay</key><false/><key>duration</key><real>600</real>",
+        "<key>position</key><real>0</real>"
+    );
+    let r = review_poll(&[loading]);
+    assert!(
+        matches!(&r[0], AirPlayReply::Preparing(1)),
+        "loading treated as playing"
+    );
+}
+
+#[test]
+fn temporary_mismatch_recovers_but_persistent_takeover_detaches() {
+    let foreign = "<key>duration</key><real>1800</real><key>position</key><real>333</real>";
+    let replies = review_poll(&[REVIEW_PAUSED, foreign, REVIEW_PAUSED, foreign, foreign]);
+    assert!(matches!(replies[1], AirPlayReply::PollMissed { .. }));
+    assert!(matches!(&replies[2],AirPlayReply::Info{info,..} if info.position_ms==90_000));
+    assert!(matches!(
+        replies[4],
+        AirPlayReply::Failed { fatal: true, .. }
+    ));
+}
+
+#[test]
+fn repeated_loss_offers_resume_instead_of_replaying() {
+    let replies = review_poll(&[REVIEW_PAUSED, "", "", "", ""]);
+    assert!(matches!(replies[4], AirPlayReply::Disconnected(1)));
+}
+
+#[test]
+fn explicit_zero_still_rewinds_a_paused_movie() {
+    let replies = review_poll(&[REVIEW_PAUSED, "<key>position</key><real>0</real>"]);
+    assert!(
+        matches!(&replies[1],AirPlayReply::Info{info,..} if info.position_ms==0 && info.paused)
+    );
 }

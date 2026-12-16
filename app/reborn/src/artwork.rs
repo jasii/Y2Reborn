@@ -121,7 +121,7 @@ impl From<Key> for Art {
 }
 impl Art {
     /// The picture as a `side` x `side` RGBA square: a cover, or a logo on its tile.
-    fn load(&self, side: usize, cancel: &Cancel) -> Option<Vec<u8>> {
+    pub(crate) fn load(&self, side: usize, cancel: &Cancel) -> Option<Vec<u8>> {
         match self {
             Self::Track(key) => key.load_cover(side, cancel),
             Self::Stream(track) => stream_art(track, side, cancel),

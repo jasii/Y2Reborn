@@ -153,15 +153,25 @@ pub struct Halves {
     pub writer: Box<dyn Write + Send>,
 }
 
+#[derive(Default)]
+struct VideoEvents {
+    item: std::sync::OnceLock<String>,
+    terminal: std::sync::OnceLock<bool>,
+}
+
 /// Acknowledge notifications without interpreting their contents as player commands.
-fn answer_event(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<()> {
+fn answer_event(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    terminal: &VideoEvents,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = String::new();
     read_line(reader, &mut line)?;
     let protocol = match line.split_whitespace().last() {
         Some(p @ ("RTSP/1.0" | "HTTP/1.1" | "HTTP/1.0")) => p,
         _ => return Err(bad("invalid event request")),
     };
-    let (headers, _) = read_payload(reader)?;
+    let (headers, body) = read_payload(reader)?;
     let mut reply = format!("{protocol} 200 OK\r\n");
     if let Some((_, server)) = headers
         .iter()
@@ -181,7 +191,19 @@ fn answer_event(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Resul
         reply.push_str("Content-Length: 0\r\n");
     }
     reply.push_str("\r\n");
-    writer.write_all(reply.as_bytes())
+    // Record the first terminal event before ACK. The TV can close both sockets
+    // immediately after it, even when the ordinary status queue is full.
+    if line.starts_with("POST /command ") {
+        if let Some(ended) = terminal
+            .item
+            .get()
+            .and_then(|id| crate::airplay_video::terminal_for(&body, id))
+        {
+            let _ = terminal.terminal.set(ended);
+        }
+    }
+    writer.write_all(reply.as_bytes())?;
+    Ok((line.starts_with("POST /command ") && !body.is_empty()).then_some(body))
 }
 
 impl Drop for Client {
@@ -196,6 +218,8 @@ impl Drop for Client {
 pub struct Client {
     tcp: TcpStream,
     events: Option<(TcpStream, std::thread::JoinHandle<()>)>,
+    terminal: std::sync::Arc<VideoEvents>,
+    notifications: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     writer: Box<dyn Write + Send>,
     reader: BufReader<Box<dyn Read + Send>>,
     cseq: u32,
@@ -214,6 +238,8 @@ impl Client {
             writer: Box::new(stream.try_clone()?),
             tcp: stream,
             events: None,
+            terminal: Default::default(),
+            notifications: None,
             cseq: 0,
             session: None,
             common,
@@ -300,14 +326,39 @@ impl Client {
         mut halves: Halves,
     ) -> io::Result<()> {
         tcp.set_write_timeout(Some(ANSWER_TIME))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(12);
+        self.notifications = Some(rx);
+        let terminal = self.terminal.clone();
         let worker = std::thread::Builder::new()
             .name("raop-events".into())
             .spawn(move || {
                 let mut reader = BufReader::new(halves.reader);
-                while answer_event(&mut reader, &mut halves.writer).is_ok() {}
+                while let Ok(event) = answer_event(&mut reader, &mut halves.writer, &terminal) {
+                    if let Some(data) = event {
+                        let _ = tx.try_send(data);
+                    }
+                }
             })?;
         self.events = Some((tcp, worker));
         Ok(())
+    }
+
+    pub(crate) fn has_events(&self) -> bool {
+        self.events
+            .as_ref()
+            .is_some_and(|(_, worker)| !worker.is_finished())
+    }
+
+    pub(crate) fn expect_video(&self, item: &str) {
+        let _ = self.terminal.item.set(item.to_owned());
+    }
+
+    pub(crate) fn terminal(&self) -> Option<bool> {
+        self.terminal.terminal.get().copied()
+    }
+
+    pub(crate) fn notification(&self, wait: Duration) -> Option<Vec<u8>> {
+        self.notifications.as_ref()?.recv_timeout(wait).ok()
     }
 
     /// Whether the receiver still holds the connection open (it has not hung up).
@@ -362,8 +413,8 @@ mod tests {
         let mut events = &b"POST /command RTSP/1.0\r\nServer: TV/1\r\nCSeq: 7\r\n\r\n\
             POST /event HTTP/1.1\r\nCSeq: 8\r\n\r\n"[..];
         let mut replies = Vec::new();
-        super::answer_event(&mut events, &mut replies).unwrap();
-        super::answer_event(&mut events, &mut replies).unwrap();
+        super::answer_event(&mut events, &mut replies, &Default::default()).unwrap();
+        super::answer_event(&mut events, &mut replies, &Default::default()).unwrap();
         assert_eq!(
             replies,
             b"RTSP/1.0 200 OK\r\nServer: TV/1\r\nCSeq: 7\r\n\r\n\

@@ -142,6 +142,36 @@ impl Setup {
         .run()
     }
 
+    /// Called on the relay thread when casting bypasses the local decoder.
+    pub fn cast_cover(&self, item: &str) -> Option<PathBuf> {
+        if let Some(path) = self.cover_path(item) {
+            return Some(path);
+        }
+        let dest = self.cover_file(item);
+        let bytes = self
+            .client
+            .fetch_image(&Client::cover_path(item, Some(COVER_SIZE)))
+            .ok()?;
+        fs::create_dir_all(dest.parent()?).ok()?;
+        static COVER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let part = dest.with_extension(format!(
+            "cover.{}.part",
+            std::sync::atomic::AtomicU64::fetch_add(
+                &COVER_ID,
+                1,
+                std::sync::atomic::Ordering::Relaxed
+            )
+        ));
+        if fs::write(&part, bytes)
+            .and_then(|_| fs::rename(&part, &dest))
+            .is_err()
+        {
+            let _ = fs::remove_file(part);
+            return None;
+        }
+        Some(dest)
+    }
+
     /// Fetch the cover in the background; the book's own tags are used until it is there.
     fn fetch_cover(&self, item: &str) {
         let dest = self.cover_file(item);
@@ -181,7 +211,11 @@ impl Setup {
         if self.is_cached(file) {
             let path = self.cache_path(file);
             stream::touch(&path);
-            return Ok(Opened::File { path, keep });
+            return Ok(Opened::File {
+                path,
+                keep,
+                disposable: true,
+            });
         }
         stream::await_network(cancelled)?;
         if let Some(item) = item {

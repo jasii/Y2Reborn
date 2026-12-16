@@ -388,6 +388,7 @@ name = "reborn-platform"
 version = "1.0.0-jasii.27"
 dependencies = [
  "dbus",
+ "flate2",
  "libc",
  "openssl",
  "reborn-core",

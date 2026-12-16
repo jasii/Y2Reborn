@@ -68,6 +68,7 @@ pub type OpenRange = Arc<dyn Fn(u64, u64) -> io::Result<Box<dyn Read>> + Send + 
 /// Where the bytes of a served song come from.
 #[derive(Clone)]
 pub enum Source {
+    Cover(Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>),
     /// A file of the player.
     File(PathBuf),
     /// Keep a cache entry alive until the receiver and any in-flight GETs release it.
@@ -76,9 +77,15 @@ pub enum Source {
         keep: Arc<crate::navidrome_stream::Protect>,
     },
     /// Decoded locally on each GET. HEAD and invalid ranges never open a decoder.
-    Generated { len: u64, open: OpenRange },
+    Generated {
+        len: u64,
+        open: OpenRange,
+    },
     /// A Navidrome address, fetched here: it carries the sign-in and never leaves the player.
-    Stream { client: Box<Client>, url: String },
+    Stream {
+        client: Box<Client>,
+        url: String,
+    },
     /// A live station whose credentials must stay on this player.
     Station(Box<crate::subwave::Saved>),
     /// An Audiobookshelf stream path, fetched here with the server's bearer token.
@@ -91,6 +98,7 @@ pub enum Source {
 impl std::fmt::Debug for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Source::Cover(_) => f.write_str("Cover"),
             Source::Generated { len, .. } => f.debug_tuple("Generated").field(len).finish(),
             Source::File(path) | Source::Cached { path, .. } => {
                 f.debug_tuple("File").field(path).finish()
@@ -110,6 +118,31 @@ pub struct Served {
 }
 
 impl Served {
+    /// Decode and encode on the HTTP thread, once per queued cover.
+    pub fn cover(
+        side: usize,
+        pixels: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        let cache = std::sync::OnceLock::new();
+        Self {
+            playable: Playable {
+                content_type: "image/png",
+                extension: "png",
+            },
+            source: Source::Cover(Arc::new(move || {
+                cache
+                    .get_or_init(|| {
+                        let rgba = pixels()?;
+                        if side == 0 || side > 1024 || rgba.len() != 4 * side * side {
+                            return None;
+                        }
+                        crate::raop::png(&rgba, side).ok().map(Arc::<[u8]>::from)
+                    })
+                    .clone()
+            })),
+        }
+    }
+
     pub fn file(path: PathBuf, playable: Playable) -> Served {
         Served {
             source: Source::File(path),
@@ -167,6 +200,7 @@ impl Served {
         match &self.source {
             Source::File(_)
             | Source::Cached { .. }
+            | Source::Cover(_)
             | Source::Generated { .. }
             | Source::AbsStream { .. }
             | Source::Station(_) => false,
@@ -179,6 +213,7 @@ impl Served {
         match &self.source {
             Source::File(_)
             | Source::Cached { .. }
+            | Source::Cover(_)
             | Source::Generated { .. }
             | Source::AbsStream { .. } => true,
             Source::Station(_) => false,
@@ -202,7 +237,11 @@ fn with_time_offset(url: &str, seconds: u32) -> String {
     format!("{url}{separator}timeOffset={seconds}")
 }
 
-type Files = Arc<Mutex<HashMap<u64, Served>>>;
+struct Resource {
+    song: Served,
+    len: std::sync::OnceLock<u64>,
+}
+type Files = Arc<Mutex<HashMap<u64, Arc<Resource>>>>;
 
 /// A running server. Dropping it stops it.
 pub struct Server {
@@ -267,7 +306,13 @@ impl Server {
     /// Give out `song` as the queue entry `entry`.
     pub fn add(&self, entry: u64, song: Served) {
         if let Ok(mut files) = self.files.lock() {
-            files.insert(entry, song);
+            files.insert(
+                entry,
+                Arc::new(Resource {
+                    song,
+                    len: Default::default(),
+                }),
+            );
         }
     }
 
@@ -276,7 +321,7 @@ impl Server {
         self.files
             .lock()
             .ok()
-            .and_then(|files| files.get(&entry).map(Served::is_stream))
+            .and_then(|files| files.get(&entry).map(|r| r.song.is_stream()))
             .unwrap_or(false)
     }
 
@@ -286,7 +331,7 @@ impl Server {
         self.files
             .lock()
             .ok()
-            .and_then(|files| files.get(&entry).map(Served::offset_seekable))
+            .and_then(|files| files.get(&entry).map(|r| r.song.offset_seekable()))
             .unwrap_or(false)
     }
 
@@ -295,7 +340,7 @@ impl Server {
         self.files
             .lock()
             .ok()
-            .and_then(|files| files.get(&entry).map(Served::range_seekable))
+            .and_then(|files| files.get(&entry).map(|r| r.song.range_seekable()))
             .unwrap_or(false)
     }
 
@@ -392,6 +437,7 @@ fn turn_away(mut stream: TcpStream, shared: &Shared) {
 /// What was asked, after parsing.
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
+    options: bool,
     head_only: bool,
     entry: u64,
     extension: String,
@@ -439,7 +485,7 @@ fn parse(head: &str) -> Option<Request> {
     }
     let head_only = match method {
         "GET" => false,
-        "HEAD" => true,
+        "HEAD" | "OPTIONS" => true,
         _ => return None,
     };
     let path = target.split(['?', '#']).next()?;
@@ -463,6 +509,7 @@ fn parse(head: &str) -> Option<Request> {
         .find(|(key, _)| key.trim().eq_ignore_ascii_case("range"))
         .map(|(_, value)| value.trim().to_owned());
     Some(Request {
+        options: method == "OPTIONS",
         head_only,
         entry: entry.parse().ok()?,
         extension: extension.to_owned(),
@@ -525,7 +572,7 @@ fn write_head(stream: &mut TcpStream, status: &str, headers: &[(&str, &str)]) ->
     for (key, value) in headers {
         head.push_str(&format!("{key}: {value}\r\n"));
     }
-    head.push_str("Content-Length: 0\r\n\r\n");
+    head.push_str("Access-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n");
     stream.write_all(head.as_bytes())
 }
 
@@ -547,12 +594,39 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         .ok()
         .and_then(|files| files.get(&request.entry).cloned());
     let found = song.filter(|song| {
-        request.token == shared.token && song.playable.extension == request.extension
+        request.token == shared.token && song.song.playable.extension == request.extension
     });
-    let Some(song) = found else {
+    let Some(resource) = found else {
         return not_found(&mut stream);
     };
+    if request.options {
+        return write_head(
+            &mut stream,
+            "204 No Content",
+            &[
+                ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+                ("Access-Control-Allow-Headers", "Range, Content-Type"),
+            ],
+        );
+    }
+    let song = &resource.song;
     match &song.source {
+        Source::Cover(load) => {
+            let Some(data) = load() else {
+                return not_found(&mut stream);
+            };
+            serve_sized(
+                stream,
+                &request,
+                data.len() as u64,
+                song.playable.content_type,
+                |start, _| {
+                    let mut cursor = io::Cursor::new(data);
+                    cursor.set_position(start);
+                    Ok(cursor)
+                },
+            )
+        }
         Source::Generated { len, open } => serve_sized(
             stream,
             &request,
@@ -569,6 +643,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                     stream,
                     &request,
                     song.playable.content_type,
+                    &resource.len,
                     |start, end| client.fetch_range(url, start, end).ok().flatten(),
                     || client.open_stream(url).ok(),
                 );
@@ -594,6 +669,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             stream,
             &request,
             song.playable.content_type,
+            &resource.len,
             |start, end| client.fetch_range(address, start, end).ok().flatten(),
             || client.open_stream(address).ok(),
         ),
@@ -604,11 +680,18 @@ fn serve_range_stream(
     mut stream: TcpStream,
     request: &Request,
     content_type: &str,
+    cached: &std::sync::OnceLock<u64>,
     fetch_range: impl Fn(u64, u64) -> Option<(Vec<u8>, u64)>,
     open_fallback: impl FnOnce() -> Option<std::process::Child>,
 ) -> io::Result<()> {
-    let Some((_, len)) = fetch_range(0, 0) else {
+    let len = if let Some(len) = cached.get() {
+        *len
+    } else if let Ok((_, len)) = range_chunk(&fetch_range, 0, 0, None) {
+        *cached.get_or_init(|| len)
+    } else if matches!(request.range.as_deref(), None | Some("bytes=0-")) {
         return serve_stream(stream, request, open_fallback, content_type);
+    } else {
+        return unavailable(&mut stream);
     };
     let (status, start, count, range) = match span(request.range.as_deref(), len) {
         Span::Whole => ("200 OK", 0, len, None),
@@ -636,24 +719,53 @@ fn serve_range_stream(
         head.push_str(&format!("Content-Range: {range}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
     if request.head_only || count == 0 {
-        return Ok(());
+        return stream.write_all(head.as_bytes());
     }
     let mut pos = start;
     let end = start + count - 1;
     while pos <= end {
-        let chunk_end = (pos + 512 * 1024 - 1).min(end);
-        let Some((bytes, _)) = fetch_range(pos, chunk_end) else {
-            break;
-        };
-        if bytes.is_empty() {
-            break;
+        let chunk_end = pos.saturating_add(512 * 1024 - 1).min(end);
+        let result = range_chunk(&fetch_range, pos, chunk_end, Some(len));
+        if pos == start {
+            if result.is_err() {
+                return unavailable(&mut stream);
+            }
+            stream.write_all(head.as_bytes())?;
         }
+        let (bytes, _) = result?;
         stream.write_all(&bytes)?;
         pos += bytes.len() as u64;
     }
     Ok(())
+}
+
+fn unavailable(stream: &mut TcpStream) -> io::Result<()> {
+    write_head(stream, "503 Service Unavailable", &[("Retry-After", "1")])
+}
+
+fn range_chunk(
+    fetch: &impl Fn(u64, u64) -> Option<(Vec<u8>, u64)>,
+    start: u64,
+    end: u64,
+    expected: Option<u64>,
+) -> io::Result<(Vec<u8>, u64)> {
+    let began = Instant::now();
+    for delay in [0, 100, 250] {
+        if began.elapsed() > Duration::from_secs(4) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        if let Some((data, len)) = fetch(start, end) {
+            if expected.is_some_and(|old| old != len) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if end < len && data.len() as u64 == end - start + 1 {
+                return Ok((data, len));
+            }
+        }
+    }
+    Err(io::ErrorKind::UnexpectedEof.into())
 }
 
 /// A file of the player, with ranges.
@@ -723,7 +835,7 @@ fn serve_sized<R: Read>(
             Err(error) => return Err(error),
         };
         if read == 0 {
-            break;
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         stream.write_all(&buffer[..read])?;
         left -= read as u64;
@@ -815,6 +927,43 @@ mod tests {
                 extension: "mp3",
             },
         )
+    }
+
+    #[test]
+    fn preflight_requires_a_served_url() {
+        let server = server();
+        let (headers, body) = ask(
+            &server,
+            &format!("OPTIONS {} HTTP/1.1\r\n\r\n", path(&server, "7.mp3")),
+        );
+        assert!(
+            headers.contains("204 No Content")
+                && headers.contains("Allow-Headers: Range")
+                && body.is_empty()
+        );
+        assert!(ask(&server, "OPTIONS /wrong/7.mp3 HTTP/1.1\r\n\r\n")
+            .0
+            .contains("404"));
+    }
+
+    #[test]
+    fn range_retries_only_the_missing_chunk_and_rejects_changed_lengths() {
+        let calls = std::cell::Cell::new(0);
+        let fetch = |a, b| {
+            assert_eq!((a, b), (17, 18));
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => None,
+                2 => Some((vec![9], 32)),
+                _ => Some((vec![9, 8], 32)),
+            }
+        };
+        assert_eq!(range_chunk(&fetch, 17, 18, Some(32)).unwrap().0, [9, 8]);
+        assert_eq!(
+            range_chunk(&fetch, 17, 18, Some(33)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(calls.get(), 4);
     }
 
     fn server() -> Server {
@@ -1127,6 +1276,9 @@ mod tests {
         }
         let target = path(&server, "9.mp3");
         let (head, body) = get(&server, &target, "Range: bytes=2-\r\n");
+        assert_eq!(status(&head), "HTTP/1.1 503 Service Unavailable");
+        assert!(body.is_empty());
+        let (head, body) = get(&server, &target, "");
         assert_eq!(status(&head), "HTTP/1.1 200 OK");
         assert!(head.contains("Content-Type: audio/mpeg\r\n"));
         assert_eq!(body, b"AUDIO");

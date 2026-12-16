@@ -19,7 +19,52 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+pub(super) fn identity() -> &'static (PKey<openssl::pkey::Private>, openssl::x509::X509) {
+    static KEY: std::sync::OnceLock<(PKey<openssl::pkey::Private>, openssl::x509::X509)> =
+        std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let cert = certificate(&key);
+        (key, cert)
+    })
+}
+
+fn certificate(key: &PKey<openssl::pkey::Private>) -> openssl::x509::X509 {
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "test device")
+        .unwrap();
+    let name = name.build();
+    let mut cert = X509Builder::new().unwrap();
+    cert.set_version(2).unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    cert.sign(key, MessageDigest::sha256()).unwrap();
+    cert.build()
+}
+
+pub(super) fn signed(nonce: &[u8], tls: &[u8]) -> Vec<u8> {
+    use super::proto::put_bytes;
+    let (key, cert) = identity();
+    let mut signer = openssl::sign::Signer::new(MessageDigest::sha256(), key).unwrap();
+    signer.update(nonce).unwrap();
+    signer.update(tls).unwrap();
+    let mut fields = Vec::new();
+    put_bytes(&mut fields, 1, &signer.sign_to_vec().unwrap());
+    put_bytes(&mut fields, 2, &cert.to_der().unwrap());
+    put_bytes(&mut fields, 5, nonce);
+    fields.extend([48, 1]);
+    let mut body = Vec::new();
+    put_bytes(&mut body, 2, &fields);
+    body
+}
+
 fn acceptor() -> SslAcceptor {
+    identity();
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
     let mut name = X509NameBuilder::new().unwrap();
@@ -33,7 +78,7 @@ fn acceptor() -> SslAcceptor {
     cert.set_pubkey(&key).unwrap();
     cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
         .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
     cert.sign(&key, MessageDigest::sha256()).unwrap();
     let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
@@ -301,8 +346,25 @@ fn serve(
             Err(_) => return,
         }
         while let Ok(Some(message)) = take_frame(&mut buffer) {
-            let Payload::Text(text) = &message.payload else {
+            if let Payload::Binary(bytes) = &message.payload {
+                assert_eq!(message.namespace, super::auth::NS);
+                assert_eq!(&bytes[..4], &[10, 20, 18, 16]);
+                assert_eq!(&bytes[20..], &[24, 1]);
+                let der = stream.ssl().certificate().unwrap().to_der().unwrap();
+                let proof = signed(&bytes[4..20], &der);
+                let response = CastMessage {
+                    source: msg::RECEIVER.into(),
+                    destination: msg::SENDER.into(),
+                    namespace: super::auth::NS.into(),
+                    payload: Payload::Binary(proof),
+                };
+                if stream.write_all(&response.frame()).is_err() {
+                    return;
+                }
                 continue;
+            }
+            let Payload::Text(text) = &message.payload else {
+                unreachable!()
             };
             let body: Value = serde_json::from_str(text).unwrap_or_default();
             log.lock().unwrap().push(Got {
@@ -310,6 +372,12 @@ fn serve(
                 to: message.destination.clone(),
                 body: body.clone(),
             });
+            if message.namespace == msg::NS_MEDIA && message.destination != "web-1" {
+                return;
+            }
+            if message.namespace == msg::NS_RECEIVER && message.destination != msg::RECEIVER {
+                return;
+            }
             if !answer(&mut stream, &mut state, &message.namespace, &body) {
                 return;
             }
@@ -339,6 +407,17 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
     };
     if state.silent {
         return true;
+    }
+    if ns == msg::NS_MEDIA
+        && !matches!(kind, "LOAD" | "QUEUE_LOAD" | "GET_STATUS")
+        && body["mediaSessionId"].as_i64() != Some(state.media_id)
+    {
+        return reply(
+            stream,
+            "web-1",
+            ns,
+            json!({"type":"INVALID_PLAYER_STATE","requestId":request}),
+        );
     }
     match (ns, kind) {
         (msg::NS_HEARTBEAT, "PING") => reply(stream, msg::RECEIVER, ns, json!({"type": "PONG"})),
@@ -376,6 +455,18 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             } else {
                 items_of(body)
             };
+            let media = &body["items"][0]["media"];
+            if media["metadata"]["title"] == "loopback-fetch"
+                && !(read_relay(&media["contentId"], b"UDIO")
+                    && read_relay(&media["metadata"]["images"][0]["url"], b"PNG"))
+            {
+                return reply(
+                    stream,
+                    "web-1",
+                    ns,
+                    json!({"type":"LOAD_FAILED","requestId":request}),
+                );
+            }
             // A receiver that never answers the load.
             if urls.iter().any(|u| u.contains("mute")) {
                 return true;
@@ -418,6 +509,17 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 )
         }
         (msg::NS_MEDIA, "QUEUE_INSERT") => {
+            if items_of(body).iter().any(|u| u.contains("reject-insert")) {
+                return reply(
+                    stream,
+                    "web-1",
+                    ns,
+                    json!({"type":"INVALID_REQUEST","requestId":request}),
+                );
+            }
+            if items_of(body).iter().any(|url| url.contains("lost-insert")) {
+                return true;
+            }
             for url in items_of(body) {
                 state.queue.push((state.next_id, url));
                 state.next_id += 1;
@@ -490,8 +592,47 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             ns,
             media_status(state, state_name(state), true, request),
         ),
-        _ => true,
+        (msg::NS_MEDIA, "QUEUE_UPDATE" | "SET_PLAYBACK_RATE") => reply(
+            stream,
+            "web-1",
+            ns,
+            media_status(state, state_name(state), false, request),
+        ),
+        (msg::NS_CONNECTION, "CONNECT" | "CLOSE") | (msg::NS_HEARTBEAT, "PONG") => true,
+        _ => reply(
+            stream,
+            "web-1",
+            ns,
+            json!({"type":"INVALID_REQUEST","requestId":request}),
+        ),
     }
+}
+
+fn read_relay(value: &Value, expected: &[u8]) -> bool {
+    use std::io::Read;
+    let Some((port, path)) = value
+        .as_str()
+        .and_then(|s| s.strip_prefix("http://127.0.0.1:"))
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
+    };
+    let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /{path} HTTP/1.1\r\nRange: bytes=1-{}\r\n\r\n",
+        expected.len()
+    )
+    .unwrap();
+    let mut data = Vec::new();
+    stream.read_to_end(&mut data).unwrap();
+    data.starts_with(b"HTTP/1.1 206 ") && data.ends_with(expected)
 }
 
 // ------------------------------------------------------------------- tests
@@ -743,7 +884,8 @@ fn it_connects_launches_the_media_receiver_and_loads_the_queue() {
         Event::Status(Status {
             entry: 1,
             state: PlayerState::Playing,
-            position_ms: 12_500
+            position_ms: 12_500,
+            rate_milli: 1000
         })
     );
     // The conversation, in order: connect, ask, launch, connect to the app, queue.
@@ -1545,4 +1687,266 @@ fn leaving_can_end_the_receivers_player() {
     assert_eq!(stops[0].namespace, msg::NS_RECEIVER);
     let closes = h.fake.wait_for("CLOSE", 1);
     assert!(!closes.is_empty());
+}
+
+fn audit_status(h: &Harness, status: Value) {
+    h.fake.act(Act::Raw(CastMessage::text(
+        "web-1",
+        msg::SENDER,
+        msg::NS_MEDIA,
+        json!({"type":"MEDIA_STATUS","requestId":0,"status":[status]}).to_string(),
+    )));
+}
+#[test]
+fn audit_missing_clock() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), None, 90_000));
+    h.until(is_playing(1));
+    audit_status(&h, json!({"mediaSessionId":1,"playerState":"PAUSED"}));
+    let Event::Status(s) =
+        h.until(|e| matches!(e,Event::Status(s) if s.state==PlayerState::Paused))
+    else {
+        panic!()
+    };
+    assert!(s.position_ms >= 90_000, "paused at {}", s.position_ms);
+}
+#[test]
+fn audit_cancelled() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("a"), None, 42_000));
+    h.until(is_playing(1));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"IDLE","idleReason":"CANCELLED"}),
+    );
+    assert!(
+        !h.none_within(Duration::from_millis(450), |e| matches!(
+            e,
+            Event::Stopped { entry: 1 }
+        )),
+        "no terminal event"
+    );
+}
+#[test]
+fn audit_other_content() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), Some(item(2, "book2")), 0));
+    h.until(is_playing(1));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"currentItemId":99,"playerState":"PLAYING","media":{"contentId":"http://other.example/unrelated"},"currentTime":23}),
+    );
+    h.until(|e| matches!(e, Event::Lost(Loss::TakenOver)));
+}
+#[test]
+fn audit_seek_ack() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("hold-seek"), None, 60_000));
+    h.until(is_playing(1));
+    h.send(Request::Seek(120_000));
+    let id = h.fake.wait_for("SEEK", 1)[0].body["requestId"]
+        .as_u64()
+        .unwrap();
+    h.fake.act(Act::Raw(CastMessage::text("web-1",msg::SENDER,msg::NS_MEDIA,json!({"type":"MEDIA_STATUS","requestId":id,"status":[{"mediaSessionId":1,"playerState":"PLAYING","currentTime":60.0}]}).to_string())));
+    assert!(
+        h.none_within(
+            Duration::from_millis(450),
+            |e| matches!(e,Event::Status(s) if s.position_ms==60_000)
+        ),
+        "accepted pre-seek position"
+    );
+}
+#[test]
+fn audit_seek_loading() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("hold-seek"), None, 60_000));
+    h.until(is_playing(1));
+    h.send(Request::Seek(120_000));
+    h.fake.wait_for("SEEK", 1);
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"IDLE","extendedStatus":{"playerState":"LOADING"}}),
+    );
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"IDLE","idleReason":"ERROR"}),
+    );
+    assert!(
+        h.none_within(Duration::from_millis(450), |e| matches!(
+            e,
+            Event::Failed { .. }
+        )),
+        "lost seek recovery"
+    );
+    assert_eq!(h.fake.got("LOAD").len(), 2);
+}
+
+#[test]
+fn audit_playback_rate() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("double"), None, 30_000));
+    h.until(is_playing(1));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"PLAYING","currentTime":40.0,"playbackRate":2.0}),
+    );
+    h.until(|e| matches!(e,Event::Status(s) if s.position_ms==40_000));
+    std::thread::sleep(Duration::from_millis(1000));
+    h.send(Request::SkipSeconds(30));
+    let target = h.fake.wait_for("SEEK", 1)[0].body["currentTime"]
+        .as_f64()
+        .unwrap();
+    assert!((71.75..72.75).contains(&target), "target {target}");
+}
+#[test]
+fn audit_buffering_after_pause() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("reject-seek"), None, 30_000));
+    h.until(is_playing(1));
+    h.send(Request::Pause);
+    h.until(|e| matches!(e,Event::Status(s) if s.state==PlayerState::Paused));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"BUFFERING","currentTime":30.0}),
+    );
+    h.until(|e| matches!(e,Event::Status(s) if s.state==PlayerState::Buffering));
+    h.send(Request::Seek(45_000));
+    assert_eq!(h.fake.wait_for("LOAD", 2)[1].body["autoplay"], false);
+}
+#[test]
+fn audit_wrong_seek_capability() {
+    let h = Harness::start(Timing::default());
+    h.send(load(plex_movie("normal"), None, 30_000));
+    h.until(is_playing(1));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"PLAYING","currentTime":33.0,"supportedMediaCommands":1}),
+    );
+    h.until(|e| matches!(e,Event::Status(s) if s.position_ms==33_000));
+    h.send(Request::Seek(90_000));
+    h.send(Request::Pause);
+    h.fake.wait_for("PAUSE", 1);
+    assert!(
+        h.fake.got("SEEK").is_empty(),
+        "sent SEEK despite pause-only mask"
+    );
+}
+
+#[test]
+fn receiver_fetches_audio_and_cover_and_updates_chapter_without_reload() {
+    use crate::cast_http::{Served, Server, Source, COVER};
+    let server = Server::start(std::net::Ipv4Addr::LOCALHOST).unwrap();
+    let mut book = item(1, "loopback-fetch");
+    let audio = Served {
+        source: Source::Generated {
+            len: 5,
+            open: Arc::new(|start, _| {
+                Ok(Box::new(std::io::Cursor::new(&b"AUDIO"[start as usize..])))
+            }),
+        },
+        playable: crate::cast_formats::playable_of("audio/mpeg"),
+    };
+    let cover = Served::cover(1, || Some(vec![1, 2, 3, 255]));
+    book.media.images = vec![server.url(COVER | 1, &cover.playable)];
+    book.media.url = server.url(1, &audio.playable);
+    server.add(1, audio);
+    server.add(COVER | 1, cover);
+    let h = Harness::start(Timing::default());
+    h.send(load(book, None, 0));
+    h.until(is_playing(1));
+    h.send(Request::Chapter {
+        entry: 1,
+        epoch: 1,
+        title: "Chapter 2".into(),
+    });
+    let sent = h.fake.wait_for("QUEUE_UPDATE", 1);
+    assert_eq!(
+        sent[0].body["items"][0]["media"]["metadata"]["title"],
+        "Chapter 2"
+    );
+    assert_eq!(h.fake.got("QUEUE_LOAD").len(), 1);
+}
+
+#[test]
+fn book_rate_is_sent_after_loading_and_restored_after_rejected_seek() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "reject-seek"), None, 10000));
+    h.send(Request::Rate(1.5));
+    h.until(is_playing(1));
+    let rates = h.fake.wait_for("SET_PLAYBACK_RATE", 1);
+    assert_eq!(rates[0].body["playbackRate"], 1.5);
+    h.send(Request::Seek(60000));
+    let rates = h.fake.wait_for("SET_PLAYBACK_RATE", 2);
+    assert_eq!(rates[1].body["mediaSessionId"], 2);
+    assert_eq!(rates[1].body["playbackRate"], 1.5);
+}
+
+#[test]
+fn rejected_insert_rebuilds_queue_once() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "first"), None, 5000));
+    h.until(is_playing(1));
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(2, "reject-insert")),
+    });
+    let loads = h.fake.wait_for("QUEUE_LOAD", 2);
+    assert_eq!(items_of(&loads[1].body).len(), 2);
+    h.until(is_playing(1));
+    assert_eq!(h.fake.got("QUEUE_INSERT").len(), 1);
+}
+
+#[test]
+fn lost_insert_reply_reconciles_only_after_verified_rejoin() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), None, 54000));
+    h.until(is_playing(1));
+    h.send(Request::Pause);
+    h.until(|e| matches!(e,Event::Status(s) if s.state==PlayerState::Paused));
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(2, "lost-insert")),
+    });
+    h.fake.wait_for("QUEUE_INSERT", 1);
+    h.fake.act(Act::Reconnect);
+    h.until(|e| matches!(e, Event::Reconnecting));
+    let loads = h.fake.wait_for("QUEUE_LOAD", 2);
+    let items = &loads[1].body["items"];
+    assert_eq!(items[0]["autoplay"], false);
+    assert_eq!(items[0]["startTime"], 54.0);
+    assert_eq!(items_of(&loads[1].body).len(), 2);
+    assert_eq!(h.fake.got("QUEUE_INSERT").len(), 1);
+}
+
+#[test]
+fn empty_status_requires_confirmation_and_stops_only_once() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), None, 54000));
+    h.until(is_playing(1));
+    let empty = || {
+        h.fake.act(Act::Raw(CastMessage::text(
+            "web-1",
+            msg::SENDER,
+            msg::NS_MEDIA,
+            json!({"type":"MEDIA_STATUS","status":[]}).to_string(),
+        )))
+    };
+    empty();
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"PLAYING","currentTime":55}),
+    );
+    h.until(is_playing(1));
+    empty();
+    assert!(h.none_within(Duration::from_millis(160), |e| matches!(
+        e,
+        Event::Stopped { .. }
+    )));
+    empty();
+    h.until(|e| matches!(e, Event::Stopped { entry: 1 }));
+    empty();
+    assert!(h.none_within(Duration::from_millis(160), |e| matches!(
+        e,
+        Event::Stopped { .. } | Event::Ended { .. }
+    )));
 }

@@ -84,7 +84,7 @@ fn put_key(out: &mut Vec<u8>, field: u64, wire: u64) {
     put_varint(out, field << 3 | wire);
 }
 
-fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+pub(super) fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     put_key(out, field, WIRE_LENGTH);
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
@@ -176,13 +176,19 @@ impl CastMessage {
     }
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn varint(&mut self) -> Result<u64, DecodeError> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    pub(super) fn more(&self) -> bool {
+        self.at < self.bytes.len()
+    }
+    pub(super) fn varint(&mut self) -> Result<u64, DecodeError> {
         let mut value = 0u64;
         for shift in (0..70).step_by(7) {
             let byte = *self.bytes.get(self.at).ok_or(DecodeError::Truncated)?;
@@ -198,7 +204,7 @@ impl<'a> Reader<'a> {
         Err(DecodeError::BadVarint)
     }
 
-    fn slice(&mut self) -> Result<&'a [u8], DecodeError> {
+    pub(super) fn slice(&mut self) -> Result<&'a [u8], DecodeError> {
         let length = usize::try_from(self.varint()?).map_err(|_| DecodeError::TooLarge)?;
         let end = self.at.checked_add(length).ok_or(DecodeError::TooLarge)?;
         let slice = self.bytes.get(self.at..end).ok_or(DecodeError::Truncated)?;

@@ -34,6 +34,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(crate) struct TwoTarget {
     pub(crate) target: two::Target,
+    metadata: Vec<(String, String)>,
     /// The receiver's RAOP service, when it has a usable one.
     pub(crate) fallback: Option<Target>,
 }
@@ -41,14 +42,14 @@ pub(crate) struct TwoTarget {
 /// Where a receiver is reached, by the protocol it is cast to with.
 #[derive(Clone)]
 pub(crate) enum Receiver {
-    One(Target),
+    One(Target, Vec<(String, String)>),
     Two(TwoTarget),
 }
 
 impl Receiver {
     fn set_volume(&mut self, percent: u8) {
         match self {
-            Receiver::One(target) => target.volume = percent,
+            Receiver::One(target, _) => target.volume = percent,
             Receiver::Two(two) => {
                 two.target.volume = percent;
                 if let Some(one) = &mut two.fallback {
@@ -180,7 +181,7 @@ impl Link {
         let session = session.as_ref()?;
         match &session.target {
             Receiver::Two(two) => Some((session.device.clone(), two.target.clone())),
-            Receiver::One(_) => None,
+            Receiver::One(..) => None,
         }
     }
 
@@ -324,7 +325,7 @@ impl Link {
                     }
                 }
                 let stream = Arc::new(match &target {
-                    Receiver::One(one) => connect_one(one)?,
+                    Receiver::One(one, _) => connect_one(one)?,
                     Receiver::Two(two) => self.connect_two(&id, two)?,
                 });
                 // The receiver may have been switched while this connected: the stream belongs to
@@ -333,6 +334,10 @@ impl Link {
                     Some(session)
                         if session.generation == generation && session.device.id == id =>
                     {
+                        stream.configure_metadata(match &session.target {
+                            Receiver::One(_, md) => md,
+                            Receiver::Two(two) => &two.metadata,
+                        });
                         session.stream = Some(stream.clone());
                     }
                     _ => {
@@ -462,6 +467,12 @@ pub(crate) fn target_of(
     volume: u8,
 ) -> Result<Receiver, &'static str> {
     use reborn_platform::cast_discovery::Kind;
+    let metadata = found
+        .txt
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("md"))
+        .cloned()
+        .collect();
     if found.kind == Kind::AirPlay2 {
         if Support::of(&found.txt).password {
             return Err(PASSWORD);
@@ -476,6 +487,7 @@ pub(crate) fn target_of(
             })
         });
         return Ok(Receiver::Two(TwoTarget {
+            metadata,
             target: two::Target {
                 address: found.address,
                 port: found.port,
@@ -491,12 +503,15 @@ pub(crate) fn target_of(
     if !support.clear && !support.rsa {
         return Err("That AirPlay device can't be used");
     }
-    Ok(Receiver::One(Target {
-        address: found.address,
-        port: found.port,
-        support,
-        volume,
-    }))
+    Ok(Receiver::One(
+        Target {
+            address: found.address,
+            port: found.port,
+            support,
+            volume,
+        },
+        metadata,
+    ))
 }
 
 impl Runtime {
@@ -615,15 +630,30 @@ impl Runtime {
             return;
         }
         let playing = self.model.playback == PlaybackState::Playing;
+        if !playing && self.model.playback != PlaybackState::Paused {
+            return;
+        }
+        self.publish_airplay_track();
+        let Some(track) = self.model.current().filter(|t| !t.is_radio()) else {
+            return;
+        };
+        let entry =
+            crate::runtime::art_owner_of(&self.model).map_or(track.id as u64, |(id, _)| id.0);
+        let pos = self.model.position_ms;
         let due = self
             .airplay_progress
-            .is_none_or(|at| at.elapsed() >= PROGRESS_EVERY);
-        if playing && due {
-            if let Some(track) = self.model.current().filter(|t| !t.is_radio()) {
-                self.airplay
-                    .progress(self.model.position_ms, track.duration_ms);
-            }
-            self.airplay_progress = Some(Instant::now());
+            .is_none_or(|(at, old, last, was_playing)| {
+                old != entry
+                    || playing != was_playing
+                    || if playing {
+                        at.elapsed() >= PROGRESS_EVERY
+                    } else {
+                        last != pos
+                    }
+            });
+        if due && self.seek_until.is_none() {
+            self.airplay.progress(pos, track.duration_ms);
+            self.airplay_progress = Some((Instant::now(), entry, pos, playing));
         }
     }
 
@@ -648,6 +678,44 @@ impl Runtime {
                        "control_ms":control_ms, "network":self.cast_network_snapshot(),
                        "screen_off":self.model.screen_off}),
             );
+        }
+    }
+
+    fn publish_airplay_track(&self) {
+        let Some(track) = self.model.current() else {
+            return;
+        };
+        let stream = locked(&self.airplay.session)
+            .as_ref()
+            .and_then(|s| s.stream.clone());
+        let Some(stream) = stream else { return };
+        let owner = crate::runtime::art_owner_of(&self.model);
+        let art = (self.art && crate::runtime::keeps_art(self.art_owner, owner)).then_some((
+            self.art_square.as_slice(),
+            reborn_graphics::ART_SIZE,
+            self.art_revision,
+        ));
+        let entry = owner.map_or(track.id as u64, |(id, _)| id.0);
+        let artist = if track.artist.is_empty() {
+            &track.album_artist
+        } else {
+            &track.artist
+        };
+        if let Some((book, part)) = self.model.book_part() {
+            let title = book
+                .chapter_at(part, self.model.position_ms)
+                .and_then(|i| book.chapters.get(i))
+                .map(|c| c.title.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&book.title);
+            let author = if book.author.is_empty() {
+                artist
+            } else {
+                &book.author
+            };
+            stream.now_playing_revision(entry, title, author, &book.title, art);
+        } else {
+            stream.now_playing_revision(entry, &track.title, artist, &track.album, art);
         }
     }
 
@@ -763,7 +831,7 @@ mod tests {
 
     #[test]
     fn the_target_starts_at_the_volume_given() {
-        assert!(matches!(target(25), Receiver::One(one) if one.volume == 25));
+        assert!(matches!(target(25), Receiver::One(one,_) if one.volume == 25));
     }
 
     fn two_found(raop_port: Option<u16>, txt: &[(&str, &str)]) -> Found {
