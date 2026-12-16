@@ -2266,3 +2266,166 @@ fn cover_flow_and_lists_take_the_skins_missing_cover_and_shuffle_pictures() {
         "after a library change every cover is looked for again"
     );
 }
+
+/// Classic's generic list must ask for a remote image without a local track,
+/// then draw the reply in both the normal and highlighted row templates.
+fn check_classic_art(ui: &mut Ui, m: &AppModel, address: (u64, String)) {
+    ui.set_resident_thumbs([]);
+    ui.take_wanted_logos();
+    ui.draw(m, &[], false);
+    assert!(
+        ui.take_wanted_logos().contains(&address),
+        "{:?} did not request {}",
+        m.screen,
+        address.1
+    );
+    ui.set_resident_thumbs([address.0]);
+    assert!(
+        ui.draw(m, &[], false)
+            .iter()
+            .any(|q| q.tex == reborn_graphics::Tex::Thumb(address.0)),
+        "{:?} did not draw {}",
+        m.screen,
+        address.1
+    );
+}
+
+#[test]
+fn classic_navidrome_songs_use_track_then_album_art() {
+    use crate::navidrome_browse::*;
+    let mut ui = skinned(classic());
+    let mut m = model(Screen::NavidromeAlbum);
+    m.navigation.filter = named("album", "Album");
+    ui.nd.apply(Delivered::Album {
+        id: "album".into(),
+        page: NdSongs {
+            cover: Some("album-art".into()),
+            songs: vec![
+                NdSong {
+                    id: "a".into(),
+                    title: "First".into(),
+                    cover_art: Some("song-art".into()),
+                    ..Default::default()
+                },
+                NdSong {
+                    id: "b".into(),
+                    title: "Second".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    });
+    check_classic_art(&mut ui, &m, cover_address("song-art"));
+    m.navigation.focus = 1;
+    check_classic_art(&mut ui, &m, cover_address("album-art"));
+    ui.set_resident_thumbs([cover_address("song-art").0, cover_address("album-art").0]);
+    assert_eq!(
+        ui.draw(&m, &[], false)
+            .iter()
+            .filter(|q| matches!(q.tex, reborn_graphics::Tex::Thumb(_)))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn classic_artist_and_series_art_are_resolved_from_service_rows() {
+    use crate::audiobookshelf_browse::{self as abs, AbsData, AbsDelivered, AbsSeries};
+    use crate::navidrome_browse::{self as nd, Delivered, NdArtist};
+    use reborn_core::AbsRead;
+    let mut ui = skinned(classic());
+    ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        id: "a".into(),
+        name: "Artist".into(),
+        albums: 1,
+        cover: Some("portrait".into()),
+    }]));
+    check_classic_art(
+        &mut ui,
+        &model(Screen::NavidromeArtists),
+        nd::cover_address("portrait"),
+    );
+    let mut m = model(Screen::AudiobookshelfList);
+    m.navigation.filter = AbsRead::SeriesList.key();
+    ui.abs.apply(AbsDelivered {
+        read: AbsRead::SeriesList,
+        data: AbsData::Series(vec![AbsSeries {
+            id: "series".into(),
+            name: "Series".into(),
+            books: 2,
+            seconds: 300,
+            first_book: Some("book".into()),
+        }]),
+        more: false,
+        next: 1,
+    });
+    check_classic_art(&mut ui, &m, abs::cover_address("item:book"));
+}
+
+#[test]
+fn classic_keeps_video_posters_and_immich_grid() {
+    use crate::navidrome_browse::Load;
+    use reborn_core::video_cast::{ImmichAsset, MediaItem, MediaKind};
+    let mut ui = skinned(classic());
+    let mut m = model(Screen::PlexList);
+    m.navigation.filter = "lib:1".into();
+    let movie = MediaItem {
+        id: "42".into(),
+        title: "Movie".into(),
+        kind: Some(MediaKind::Movie),
+        ..Default::default()
+    };
+    ui.plex.poster_scope = 123;
+    ui.jf.poster_scope = 456;
+    ui.plex
+        .entries
+        .insert("lib:1".into(), Load::Ready(vec![movie.clone()]));
+    ui.jf
+        .entries
+        .insert("lib:1".into(), Load::Ready(vec![movie.clone()]));
+    let px = ui.scoped_poster(crate::views_plex::thumb_address("42", false));
+    let jf = ui.scoped_poster(crate::views_jellyfin::thumb_address("42", false));
+    m.settings.set_plex_view(reborn_core::VideoView::List);
+    check_classic_art(&mut ui, &m, px.clone());
+    m.settings.set_plex_view(reborn_core::VideoView::GridSmall);
+    check_classic_art(&mut ui, &m, px);
+    m.screen = Screen::JellyfinList;
+    check_classic_art(&mut ui, &m, jf.clone());
+    m.screen = Screen::JellyfinItem;
+    m.navigation.filter = "42".into();
+    ui.jf.items.insert("42".into(), Load::Ready(movie));
+    check_classic_art(&mut ui, &m, jf);
+    m.screen = Screen::ImmichList;
+    m.navigation.filter = "recent".into();
+    ui.immich.apply_assets(
+        "recent",
+        Ok(vec![ImmichAsset {
+            id: "pic".into(),
+            title: "Photo".into(),
+            ..Default::default()
+        }]),
+    );
+    m.navigation.focus = 1;
+    check_classic_art(&mut ui, &m, crate::immich::cover_address("pic"));
+}
+
+#[test]
+fn streamed_queue_and_focused_art_need_no_library_index() {
+    use crate::navidrome_browse::{cover_address, NdSong};
+    let mut m = model(Screen::Queue);
+    m.queue = vec![Track::navidrome(&NdSong {
+        id: "song".into(),
+        title: "Song".into(),
+        cover_art: Some("album".into()),
+        ..Default::default()
+    })];
+    m.queue_entry_ids = vec![reborn_core::QueueEntryId(1)];
+    let mut ui = skinned(classic());
+    check_classic_art(&mut ui, &m, cover_address("album"));
+    let mut ui = skinned(
+        compile_test(r##"{"list":[{"type":"art","x":0,"y":0,"size":72,"source":"focused"}]}"##)
+            .unwrap(),
+    );
+    check_classic_art(&mut ui, &m, cover_address("album"));
+}

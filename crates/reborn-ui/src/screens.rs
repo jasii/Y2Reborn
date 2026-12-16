@@ -373,8 +373,23 @@ pub(crate) fn skin_layout<'s>(
     let page = skin_page(ui, m, tracks);
     let empty =
         matches!(m.screen, Screen::Albums | Screen::Audiobooks) && ui.row_count(m, tracks) == 0;
-    layout_keys(m, page.as_ref(), empty)
-        .iter()
+    let keys = layout_keys(m, page.as_ref(), empty);
+    // A generic menu would replace poster grids, the photo wall or a detail
+    // header with plain text. Keep explicit service layouts authoritative.
+    if keys.first().is_some_and(|key| skin.layout(key).is_none())
+        && match m.screen {
+            Screen::PlexList => {
+                crate::views_plex::is_users(m) || crate::views_plex::is_covers(ui, m)
+            }
+            Screen::JellyfinList => crate::views_jellyfin::is_covers(ui, m),
+            Screen::ImmichList => ui.window(m).is_some(),
+            Screen::PlexItem | Screen::JellyfinItem | Screen::AudiobookshelfBook => true,
+            _ => false,
+        }
+    {
+        return None;
+    }
+    keys.iter()
         .find_map(|k| skin.layout(k).map(|l| (*k, l)))
         .map(|(k, l)| (k, l, page))
 }

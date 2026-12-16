@@ -497,6 +497,10 @@ pub(crate) fn continue_listening_filter() -> String {
 /// The cover a row shows, as the application fetches it: `item:ID` for a book or a podcast,
 /// `author:ID` for an author.
 pub(crate) fn cover_of_key(key: &str) -> Option<String> {
+    if let Some(item) = key.strip_prefix(crate::audiobookshelf_episodes::ROW) {
+        let (show, _) = reborn_core::audiobookshelf_episode::split_item(item);
+        return Some(format!("item:{show}"));
+    }
     if let Some(filter) = key.strip_prefix("abs_book:") {
         return book_id(filter).map(|id| format!("item:{id}"));
     }

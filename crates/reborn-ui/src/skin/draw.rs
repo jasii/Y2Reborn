@@ -78,6 +78,7 @@ fn header_row(item: &Item) -> Option<HeaderRow> {
 
 struct Row<'a> {
     item: &'a Item,
+    service_art: Option<super::service_art::Art>,
     index: usize,
     count: usize,
     focused: bool,
@@ -170,6 +171,7 @@ impl Scene<'_> {
             Flag::HasDetail => row.is_some_and(|r| !r.item.secondary.is_empty()),
             Flag::RowArt => row.is_some_and(|r| {
                 r.item.art.is_some()
+                    || r.service_art.is_some()
                     || self.row_station(r).is_some()
                     || self.header_picture(r).is_some()
             }),
@@ -232,6 +234,20 @@ impl Scene<'_> {
             alts.iter()
                 .any(|all| all.iter().all(|(neg, f)| self.flag(*f, row) != *neg))
         })
+    }
+
+    fn focused_service_art(&self) -> Option<(super::service_art::Art, String)> {
+        if !self.interactive {
+            return None;
+        }
+        let index = self.m.navigation.focus;
+        let item = self.ui.row_at_plain(self.m, self.tracks, index)?;
+        if item.art.is_some() {
+            return None;
+        }
+        let queue = (self.m.screen == Screen::Queue).then(|| self.ui.up_next(self.m, self.tracks));
+        let art = super::service_art::Art::row(self.ui, self.m, &item, index, queue.as_ref())?;
+        Some((art, item.label))
     }
 
     /// The highlighted row's cover (`source: "focused"`), when the row has one.
@@ -1368,6 +1384,27 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             let b = at(*b, ox, oy);
             let tint = s.paint(Paint::Fixed(0xFFFF_FFFF));
             let start = c.draw.len();
+            let service = match source {
+                ArtSource::Row => {
+                    row.and_then(|r| r.service_art.as_ref().map(|a| (a, r.item.label.as_str())))
+                }
+                _ => None,
+            };
+            let selected = (*source == ArtSource::Focused)
+                .then(|| s.focused_service_art())
+                .flatten();
+            if let Some((art, label)) =
+                service.or_else(|| selected.as_ref().map(|(art, label)| (art, label.as_str())))
+            {
+                art.draw(c, s.ui, label, b, tint);
+                if *radius >= 2. {
+                    c.round_off_any(b.x, b.y, b.w, *radius, s.skin.bg());
+                }
+                if *pan {
+                    pan_art(c, start);
+                }
+                return;
+            }
             let focused = match source {
                 ArtSource::Focused => s.focused_cover(),
                 _ => None,
@@ -1463,6 +1500,8 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             let b = at(*b, ox, oy);
             let list_start = c.draw.len();
             let layer = if *source == ListSource::Sheet { 3 } else { 2 };
+            let queue = (s.m.screen == Screen::Queue && *source == ListSource::Rows)
+                .then(|| s.ui.up_next(s.m, s.tracks));
             for (i, item) in items.iter().enumerate() {
                 let index = from + i;
                 let r = Row {
@@ -1470,6 +1509,11 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                     index,
                     count,
                     focused: focus == Some(index),
+                    service_art: if *source == ListSource::Rows && item.art.is_none() {
+                        super::service_art::Art::row(s.ui, s.m, item, index, queue.as_ref())
+                    } else {
+                        None
+                    },
                     current: *source == ListSource::Rows && s.row_current(item),
                     scrollbar: scroll.is_some() && count > *rows,
                 };

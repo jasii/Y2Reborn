@@ -11,6 +11,20 @@ use crate::{
 };
 use reborn_core::{AppModel, Track};
 
+pub(crate) fn service_cover(track: &Track) -> Option<(u64, String)> {
+    if track.is_navidrome() {
+        return track
+            .navidrome_cover
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(crate::navidrome_browse::cover_address);
+    }
+    let (id, _) = reborn_core::audiobookshelf_episode::split_item(track.audiobookshelf_item()?);
+    Some(crate::audiobookshelf_browse::cover_address(&format!(
+        "item:{id}"
+    )))
+}
+
 pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
     let layout = ui.up_next(m, tracks);
     let count = layout.len();
@@ -70,7 +84,19 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
             c.rrect_outline(10., y + 1., WIDTH - 24., ROW - 3., 12., 1.5, accent);
         }
         let art = item.art.and_then(|i| tracks.get(i).map(|t| (i, t)));
-        cover(c, ui, art, 20., y + 7., 38.);
+        if let Some((key, url)) = service_cover(song).filter(|_| art.is_none()) {
+            if ui.thumb_resident(key) {
+                c.draw.push(reborn_graphics::Quad {
+                    tex: reborn_graphics::Tex::Thumb(key),
+                    ..reborn_graphics::Quad::rect(20., y + 7., 38., 38., color::TEXT)
+                });
+            } else {
+                ui.want_logo(key, &url);
+                components::initials_tile(c, &item.label, 20., y + 7., 38.);
+            }
+        } else {
+            cover(c, ui, art, 20., y + 7., 38.);
+        }
         let (title_ink, sub, sub_ink) = match tone {
             Tone::Playing => (accent, format!("Playing  ·  {}", item.secondary), accent),
             Tone::Played => (color::DIM, item.secondary.clone(), color::DIM),

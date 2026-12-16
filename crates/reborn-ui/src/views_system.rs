@@ -58,7 +58,7 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
             install_id(c, m, &ui.rows(m, tracks), interactive)
         }
         Screen::ValueDetail => value_detail(c, m, &ui.rows(m, tracks), interactive),
-        Screen::PlexItem => {
+        Screen::PlexItem | Screen::JellyfinItem => {
             let top = crate::views_plex::item_header(c, ui, m, &mut page);
             group_page(c, ui, m, &page, focus, interactive, top);
         }
