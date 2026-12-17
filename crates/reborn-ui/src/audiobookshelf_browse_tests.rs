@@ -1085,3 +1085,37 @@ fn continue_listening_keeps_the_cached_selection_during_a_failed_refresh() {
     assert_eq!(keys(&ui, &m), before);
     assert_eq!(rows(&ui, &m)[m.navigation.focus].label, "Second");
 }
+
+#[test]
+fn empty_book_search_leaves_pending_results_and_starts_fresh() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    let mut m = at(Screen::AudiobookshelfRoot, "");
+    ui.abs_search(&mut m, "sf".into());
+    select(&mut ui, &mut m, "abs_search_again");
+    let keyboard = ui.keyboard.as_mut().expect("edit query");
+    assert_eq!(keyboard.text, "sf");
+    keyboard.text.clear();
+    assert!(matches!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::None
+    ));
+    assert_eq!(m.screen, Screen::AudiobookshelfRoot);
+    select(&mut ui, &mut m, "abs_search");
+    assert!(ui.keyboard.as_ref().unwrap().text.is_empty());
+}
+
+#[test]
+fn library_search_offline_only_asks_for_downloaded_books() {
+    let mut ui = signed_in(vec![library("l1", "Books", false)]);
+    ui.jf.signed_in = true;
+    ui.plex.signed_in = true;
+    assert!(matches!(ui.search_remote("sf", 2), Effect::None));
+    ui.abs.downloads.ids.insert("one".into());
+    assert_eq!(
+        the_request(ui.search_remote("sf", 2)),
+        Request::Browse {
+            library: "l1".into(),
+            read: AbsRead::Search("sf".into()),
+        }
+    );
+}

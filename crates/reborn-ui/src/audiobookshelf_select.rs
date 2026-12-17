@@ -120,7 +120,7 @@ impl Ui {
                 let typed = if key == "abs_search_again" {
                     m.navigation.filter.clone()
                 } else {
-                    self.abs.query.clone()
+                    String::new()
                 };
                 self.keyboard = Some(keyboard::Keyboard::new(
                     keyboard::Purpose::AudiobookshelfSearch,
@@ -343,12 +343,15 @@ impl Ui {
     /// The words of the Search keyboard were typed: search for them.
     pub(crate) fn abs_search(&mut self, m: &mut AppModel, query: String) -> Effect {
         self.keyboard = None;
-        self.abs.query.clone_from(&query);
+        let query = query.trim();
         // A search from a results page replaces it.
         if m.screen == Screen::AudiobookshelfSearch {
             Self::back(m);
         }
-        self.abs_open(m, Screen::AudiobookshelfSearch, &query)
+        if query.is_empty() {
+            return Effect::None;
+        }
+        self.abs_open(m, Screen::AudiobookshelfSearch, query)
     }
 
     /// The next batch of the list on screen, if it is one that is paged and was read.

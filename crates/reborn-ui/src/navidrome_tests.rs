@@ -901,6 +901,7 @@ fn restored_songs_without_links_search_the_server() {
 fn streamed_song_actions_keep_the_selected_id_and_return_to_the_song() {
     use reborn_core::NavidromeEdit;
     let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NowPlaying, "");
     m.replace_queue(
         vec![Track::navidrome(&song(4)), Track::navidrome(&song(5))],
@@ -1355,4 +1356,80 @@ fn album_selection_survives_home_and_refresh_before_reentry() {
     Ui::go(&mut m, Screen::NavidromeAlbumList, kind.key());
     ui.normalize(&mut m, &[]);
     assert_eq!(m.navigation.focus, 1);
+}
+
+#[test]
+fn empty_nav_search_clears_results_and_a_new_search_starts_blank() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeRoot, "");
+    select(&mut ui, &mut m, "nd_search");
+    ui.keyboard.as_mut().unwrap().text = " sf ".into();
+    let effect = ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(browse(effect), Browse::Search("sf".into()));
+    ui.nd.apply(Delivered::Search {
+        query: "sf".into(),
+        found: Default::default(),
+    });
+    select(&mut ui, &mut m, "nd_search_again");
+    let field = &mut ui.keyboard.as_mut().unwrap().text;
+    assert_eq!(field, "sf");
+    field.clear();
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    assert!(ui.keyboard.is_none());
+    assert_eq!(m.screen, Screen::NavidromeRoot);
+    assert!(ui.nd.found("sf").is_none());
+    ui.navidrome_search(&mut m, "other".into());
+    ui.model_action(&mut m, Action::Back);
+    select(&mut ui, &mut m, "nd_search");
+    assert!(ui.keyboard.as_ref().unwrap().text.is_empty());
+}
+
+#[test]
+fn offline_song_options_use_known_playlists_and_keep_server_only_edits_hidden() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromePlaylist, &named("saved:p1", "Mix"));
+    ui.nd.apply(Delivered::Playlist {
+        id: "saved:p1".into(),
+        page: NdSongs {
+            songs: vec![song(2)],
+            ..Default::default()
+        },
+    });
+    let labels = menu(&mut ui, &mut m, "nd_song:s2");
+    assert!(labels.iter().any(|label| label == "Add to Favorites"));
+    assert!(!labels.iter().any(|label| label == "Remove from Playlist"));
+    choose(&mut ui, &mut m, "nd_add");
+    ui.nd.offline_targets = vec![NdPlaylist {
+        id: "p2".into(),
+        name: "Another".into(),
+        songs: 0,
+        seconds: 0,
+    }];
+    ui.nd.apply(Delivered::Playlists(Vec::new()));
+    assert_eq!(keys(&ui, &m), ["nd_add_to:p2"]);
+    assert_eq!(
+        select(&mut ui, &mut m, "nd_add_to:p2"),
+        Effect::Navidrome(NavidromeRequest::Edit(reborn_core::NavidromeEdit::Add {
+            playlist: "p2".into(),
+            song: "s2".into()
+        }))
+    );
+}
+
+#[test]
+fn format_can_be_changed_without_losing_the_sync_subject() {
+    let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    ui.navidrome.sync_format = "Original".into();
+    let mut m = album_page(&mut ui);
+    menu(&mut ui, &mut m, "nd_song:s2");
+    assert_eq!(
+        choose(&mut ui, &mut m, "nd_format"),
+        Effect::Navidrome(NavidromeRequest::NextSyncFormat)
+    );
+    assert_eq!(m.navigation.modal, Some(Modal::ContextMenu));
+    assert!(matches!(
+        choose(&mut ui, &mut m, "nd_sync"),
+        Effect::Navidrome(NavidromeRequest::Sync(_))
+    ));
 }

@@ -489,6 +489,7 @@ impl Runtime {
             self.ui.wifi.status,
             WifiStatus::Connected(_) | WifiStatus::NoInternet(_)
         );
+        self.release_offline_cast(false);
         let network = self.ui.wifi.status.network().filter(|_| online);
         if self.cast.network.as_deref() != network {
             let next_network = network.map(str::to_owned);

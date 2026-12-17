@@ -43,7 +43,7 @@ pub struct NdAlbum {
 /// A song as the pages carry it: everything a queue entry needs.
 pub type NdSong = reborn_core::NavidromeSong;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NdPlaylist {
     pub id: String,
     pub name: String,
@@ -205,8 +205,8 @@ pub struct NdBrowse {
     playlists: Option<Load<Vec<NdPlaylist>>>,
     playlist: HashMap<String, Load<NdSongs>>,
     search: HashMap<String, Load<NdFound>>,
-    /// The words last typed in Search.
-    pub query: String,
+    /// Includes known server playlists only for choosing an offline edit target.
+    pub offline_targets: Vec<NdPlaylist>,
     /// Albums and playlists on the player; kept when the pages are cleared.
     pub sync: NdSync,
 }
@@ -250,6 +250,12 @@ impl NdBrowse {
             if let Load::Ready(page) = state {
                 update(&mut page.songs);
             }
+        }
+        if starred
+            && matches!(self.playlist.get(""), Some(Load::Ready(page))
+                if !page.songs.iter().any(|s| s.id == song))
+        {
+            self.playlist.remove("");
         }
         if !starred {
             if let Some(Load::Ready(page)) = self.playlist.get_mut("") {
@@ -728,7 +734,7 @@ impl Ui {
                 let typed = if key == "nd_search_again" {
                     m.navigation.filter.clone()
                 } else {
-                    self.nd.query.clone()
+                    String::new()
                 };
                 self.keyboard = Some(keyboard::Keyboard::new(
                     keyboard::Purpose::NavidromeSearch,
@@ -982,14 +988,13 @@ impl Ui {
                 whole(in_list),
                 self.sync_subject(m, key).filter(|_| in_list),
             );
-            if !self.nd_online() || id_and_name(&m.navigation.filter).0.starts_with("saved:") {
-                return rows;
-            }
             if let Some(index) = self.nd_song_index(m, song_id) {
                 rows.extend(Self::nd_edit_rows(
                     self.navidrome_page_songs(m)[index].links.starred,
                 ));
-                if m.screen == Screen::NavidromePlaylist
+                if self.nd_online()
+                    && !id_and_name(&m.navigation.filter).0.starts_with("saved:")
+                    && m.screen == Screen::NavidromePlaylist
                     && !id_and_name(&m.navigation.filter).0.is_empty()
                 {
                     rows.push(Item::new("Remove from Playlist", "nd_remove"));
@@ -1173,10 +1178,14 @@ impl Ui {
     /// The words of the Search keyboard were typed: search for them.
     pub(crate) fn navidrome_search(&mut self, m: &mut AppModel, query: String) -> Effect {
         self.keyboard = None;
-        self.nd.query.clone_from(&query);
+        let query = query.trim().to_owned();
         // A search from a results page replaces it.
         if m.screen == Screen::NavidromeSearch {
             Self::back(m);
+        }
+        if query.is_empty() {
+            self.nd.search.clear();
+            return Effect::None;
         }
         self.navidrome_open(m, Screen::NavidromeSearch, query)
     }

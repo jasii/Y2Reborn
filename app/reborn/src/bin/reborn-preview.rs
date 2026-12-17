@@ -162,7 +162,6 @@ fn navidrome_library() -> reborn_ui::navidrome_browse::NdBrowse {
                 .collect(),
         },
     });
-    nd.query = "north".into();
     nd.apply(Delivered::Search {
         query: "north".into(),
         found: NdFound {

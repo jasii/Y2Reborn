@@ -142,7 +142,7 @@ impl Ui {
             return Effect::None;
         };
         if !self.abs_online() {
-            self.flash(OFFLINE);
+            self.flash(format!("Go online to edit {}s", kind.word().to_lowercase()));
             return Effect::None;
         }
         self.keyboard = Some(Keyboard::new(
@@ -158,7 +158,7 @@ impl Ui {
             return Effect::None;
         };
         if !self.abs_online() {
-            self.flash(OFFLINE);
+            self.flash(format!("Go online to edit {}s", kind.word().to_lowercase()));
             return Effect::None;
         }
         let list = AbsListRef {
@@ -216,6 +216,13 @@ impl Ui {
         let Purpose::AudiobookshelfNewList { kind, item } = purpose else {
             return Effect::None;
         };
+        if !self.abs_online() {
+            self.flash(format!(
+                "Go online to create a {}",
+                kind.word().to_lowercase()
+            ));
+            return Effect::None;
+        }
         let name = text.trim().to_owned();
         if name.is_empty() {
             self.flash(format!(
@@ -231,7 +238,7 @@ impl Ui {
         // The picker closes; the lists are read again when it opens.
         Self::back(m);
         self.abs.forget_page(&list_read(*kind).key());
-        self.flash(format!("Added to new {}", kind.word().to_lowercase()));
+        self.flash(format!("Creating {}…", kind.word().to_lowercase()));
         Effect::Audiobookshelf(Request::NewList {
             kind: *kind,
             library,

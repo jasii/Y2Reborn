@@ -323,6 +323,38 @@ impl Runtime {
         self.dirty.mark_both();
     }
 
+    /// A paused session must not hold a local Play behind receiver retries.
+    /// Leave active casts alone during a brief Wi-Fi interruption.
+    pub(crate) fn release_offline_cast(&mut self, starting: bool) {
+        if !leave_receiver(self.ui.online(), self.model.playback, starting)
+            || (!starting && self.ui.cast_video.active)
+        {
+            return;
+        }
+        if self.airplay.id().is_some() {
+            // Discard the held receiver sink. The caller owns the next load.
+            self.release_hold();
+            if let Err(error) = self.leave_airplay_output(true) {
+                self.fail("cast", error);
+            }
+            self.ui.sync_cast_target(None);
+        }
+        if self.remote.is_none() {
+            return;
+        }
+        let resume = self.cast_stop();
+        self.model.cast_target = CastTarget::ThisPlayer;
+        self.ui.sync_cast_target(None);
+        if !starting && self.model.playback == PlaybackState::Paused {
+            if let Some(resume) = resume {
+                self.model.position_ms = resume.position_ms;
+            }
+        }
+        self.cap_wired_volume();
+        self.playback.set_volume(self.sink_volume());
+        self.dirty.mark_both();
+    }
+
     /// The receiver went: This Player, paused, where the receiver was, and a word about it.
     fn cast_lost(&mut self, loss: Loss) {
         let Some(name) = self.remote.as_ref().map(|r| r.device.name.clone()) else {
@@ -1255,9 +1287,23 @@ pub(crate) fn socket_of(address: std::net::Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(address), port)
 }
 
+fn leave_receiver(online: bool, state: PlaybackState, starting_local: bool) -> bool {
+    !online && (starting_local || matches!(state, PlaybackState::Paused | PlaybackState::Stopped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_local_play_bypasses_a_receiver_but_active_casts_can_recover() {
+        assert!(leave_receiver(false, PlaybackState::Paused, false));
+        assert!(leave_receiver(false, PlaybackState::Stopped, false));
+        assert!(leave_receiver(false, PlaybackState::Buffering, true));
+        assert!(!leave_receiver(true, PlaybackState::Paused, true));
+        assert!(!leave_receiver(false, PlaybackState::Playing, false));
+        assert!(!leave_receiver(false, PlaybackState::Buffering, false));
+    }
 
     fn remote_at(status: Option<(Status, Instant)>) -> Remote {
         let (requests, _) = reborn_platform::chromecast::request_channel();

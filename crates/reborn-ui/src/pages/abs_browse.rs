@@ -256,7 +256,7 @@ fn root(ui: &Ui) -> Page {
             rows.push(list_row("Stats", &AbsRead::Stats, ""));
         }
     }
-    rows.push(row("Search", "abs_search", ui.abs.query.clone()).with_kind(RowKind::Chevron));
+    rows.push(row("Search", "abs_search", "").with_kind(RowKind::Chevron));
     Page::rows(rows)
 }
 
@@ -641,21 +641,22 @@ fn chapters(ui: &Ui, filter: &str) -> Page {
 
 fn search(ui: &Ui, query: &str) -> Page {
     let again = row("Search Again", "abs_search_again", query).with_kind(RowKind::Chevron);
-    loaded(
+    let mut page = loaded(
         ui.abs.entry(&AbsRead::Search(query.to_owned()).key()),
         |_, data| {
             let AbsData::Found(found) = data else {
                 return Page::default();
             };
             if found.is_empty() {
-                return Page::hero("Nothing Found", format!("No match for “{query}”."))
-                    .with_rows(vec![again]);
+                return Page::hero("Nothing Found", format!("No match for “{query}”."));
             }
-            let mut rows = vec![again];
+            let mut rows = Vec::new();
             found_rows(found, &mut rows);
             Page::rows(rows)
         },
-    )
+    );
+    page.rows.insert(0, again);
+    page
 }
 
 fn found_rows(found: &AbsFound, rows: &mut Vec<Item>) {

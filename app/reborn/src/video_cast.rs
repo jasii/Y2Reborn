@@ -631,7 +631,7 @@ impl Runtime {
     /// app is casting, stop that app's cast and take over its Chromecast/AirPlay receiver
     /// so playback continues on the active cast stream.
     /// The caller owns the new load, even when the previous queue was paused.
-    pub(crate) fn takeover_cast_for_audio(&mut self) -> Result<(), String> {
+    pub(crate) fn takeover_cast_for_audio(&mut self, offline_local: bool) -> Result<(), String> {
         let immich_owning = self.ui.immich.slideshow.active
             && (self.ui.immich.slideshow.auto_advance
                 || !self.ui.immich.slideshow.target_id.is_empty());
@@ -641,6 +641,14 @@ impl Runtime {
             || self.ui.plex.remote.active
             || self.video_cast.active_target.is_some();
         if !other_active && self.ui.video_output.is_none() {
+            return Ok(());
+        }
+        // A downloaded track can start even if the previous video or photo
+        // receiver has disappeared from discovery.
+        if offline_local {
+            self.stop_other_casts_for(CastOwner::Music, None);
+            self.ui.video_output = None;
+            self.ui.sync_cast_target(None);
             return Ok(());
         }
         let active_tid = self

@@ -200,6 +200,25 @@ limit browsing and search to saved music. The player also switches to saved musi
 loses Wi-Fi or detects that the server is unreachable. A streamed song can still stop
 if the connection drops before the file is available locally.
 
+In the same menu, select **Sync Format** to cycle through Original, Opus 192, MP3 320,
+Opus 96 and MP3 128. Then choose **Sync to Player**. This changes the saved default
+for new downloads. Streaming quality is separate. The server handles conversion.
+An update reuses complete files, so changing the format leaves existing copies intact.
+
+While offline, **Search** uses downloaded music. **Search Again** opens the current
+query for editing. Submit a blank query to clear the results or cancel to keep them.
+After leaving the results, opening Search starts with a blank field.
+
+You can favorite songs and add them to existing playlists offline. Open **Playlists**
+once while connected to remember the server's list of destinations. Synced playlists
+are also available. The player saves changes per account and retries them after
+reconnecting. A queued addition skips songs already in the destination playlist.
+Creating or renaming playlists and removing entries require a connection.
+
+When Wi-Fi goes away, paused Chromecast and AirPlay audio sessions release the output.
+Starting a downloaded song or book also skips reconnecting to a previous video receiver.
+The player restores the previous local output, including connected Bluetooth headphones.
+
 With Downloaded Only off and the server available, hold Select on a saved item and choose
 **Update Download** or **Repair Download**. **Sync All Downloads** checks all saved albums
 and playlists. **Update Downloads Daily** is optional and off by default. The player checks
@@ -813,6 +832,11 @@ menu; tests in `audiobookshelf_bookmarks_tests.rs`),
   refused by the server (shown as "Bookmark not saved").
 
 ## Audiobookshelf downloads and offline progress
+
+Offline, use **Search** in Audiobookshelf or the shared library search to find downloaded
+books in the selected library. **Search Again** lets you edit the current search even
+while results are loading. Submit an empty search to clear it. Bookmarks and progress
+sync after reconnecting. Editing playlists and collections requires a connection.
 
 A book can be downloaded to the player and played with Wi-Fi off. Code:
 `crates/reborn-platform/src/audiobookshelf_sync.rs` (+ `audiobookshelf_sync/engine.rs`,
