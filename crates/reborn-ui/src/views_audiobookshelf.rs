@@ -89,11 +89,16 @@ const ROW_H: f32 = 53.;
 const ROWS: usize = 6;
 
 /// The tile in front of a row, by what the row opens.
-fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
+fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32, selected: bool) {
     if let Some(src) = ui.skin_header_picture(&row.key) {
         components::skin_picture(c, src, x, y, 38.);
     } else if let Some(what) = cover_of_key(&row.key) {
-        cover(c, ui, Some(&what), &row.label, x, y, 38.);
+        if what.starts_with("author:") {
+            let key = components::portrait_key(ui, cover_address(&what));
+            components::portrait_row(c, key, &row.label, x, y, selected);
+        } else {
+            cover(c, ui, Some(&what), &row.label, x, y, 38.);
+        }
     } else if let Some(n) = row.key.strip_prefix("abs_chapter:") {
         let n = n.parse::<usize>().map_or(0, |i| i + 1);
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 0.);
@@ -162,7 +167,7 @@ fn list<'a>(
                 38.,
             );
         } else {
-            tile(c, ui, &row, 20., y + 7.);
+            tile(c, ui, &row, 20., y + 7., selected);
         }
         let width = if let Some(count) = series_count {
             let label = if count > 999 {

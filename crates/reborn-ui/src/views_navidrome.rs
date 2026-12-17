@@ -66,15 +66,23 @@ pub(crate) fn cover(
     initials_tile(c, name, x, y, size);
 }
 
-pub(crate) fn artist_art<'a>(ui: &'a Ui, artist: &'a nd::NdArtist) -> Option<&'a str> {
-    if let Some(id) = artist.cover.as_deref().filter(|id| !id.is_empty()) {
-        let (key, address) = nd::cover_address(id);
-        if ui.thumb_resident(key) {
-            return Some(id);
-        }
-        ui.want_logo(key, &address);
-    }
-    ui.nd.artist_cover(artist)
+/// Request only art already identified by the catalog, preferring a resident portrait.
+pub(crate) fn artist_art(ui: &Ui, m: &AppModel, id: &str, index: usize) -> Option<u64> {
+    let artist = if m.screen == Screen::NavidromeArtists {
+        let Load::Ready(artists) = ui.nd.artists()? else {
+            return None;
+        };
+        artists.get(index)?
+    } else {
+        ui.nd.find_artist(id)?
+    };
+    let resident = |id: &str| components::portrait_key(ui, nd::cover_address(id));
+    artist
+        .cover
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .and_then(resident)
+        .or_else(|| ui.nd.artist_cover(artist).and_then(resident))
 }
 
 pub(crate) fn album_at<'a>(ui: &'a Ui, m: &AppModel, i: usize) -> Option<&'a nd::NdAlbum> {
@@ -124,9 +132,6 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Note, 20.);
     } else if row.key.starts_with("nd_song:") {
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 18.);
-    } else if let Some(id) = row.key.strip_prefix("nd_artist:") {
-        let art = ui.nd.find_artist(id).and_then(|a| artist_art(ui, a));
-        cover(c, ui, art, &row.label, x, y, 38.);
     } else {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Search, 18.);
     }
@@ -158,12 +163,9 @@ fn list(
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        if m.screen == Screen::NavidromeArtists {
-            let art = match ui.nd.artists() {
-                Some(Load::Ready(artists)) => artists.get(i).and_then(|a| artist_art(ui, a)),
-                _ => None,
-            };
-            cover(c, ui, art, &row.label, 20., y + 7., 38.);
+        if let Some(id) = row.key.strip_prefix("nd_artist:") {
+            let key = artist_art(ui, m, id, i);
+            components::portrait_row(c, key, &row.label, 20., y + 7., selected);
         } else if let Some(album) = album_at(ui, m, i) {
             cover(c, ui, album.cover.as_deref(), &row.label, 20., y + 7., 38.);
         } else {

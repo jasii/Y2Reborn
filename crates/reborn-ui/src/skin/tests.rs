@@ -2330,6 +2330,91 @@ fn classic_navidrome_songs_use_track_then_album_art() {
 }
 
 #[test]
+fn classic_artist_keeps_art_slot_without_a_portrait() {
+    use crate::navidrome_browse::{self as nd, Delivered, NdAlbum, NdArtist};
+    let mut ui = skinned(classic());
+    let m = model(Screen::NavidromeArtists);
+    ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        id: "a".into(),
+        name: "Velvet Zebra".into(),
+        albums: 1,
+        cover: None,
+    }]));
+    let text = crate::tests::drawn_text(&ui.draw(&m, &[], false));
+    assert!(text.contains("VZ"), "{text}");
+    assert!(ui.take_wanted_logos().is_empty());
+    ui.nd.apply(Delivered::Artist {
+        id: "a".into(),
+        albums: vec![NdAlbum {
+            id: "record".into(),
+            title: "Record".into(),
+            artist: "Velvet Zebra".into(),
+            artist_id: Some("a".into()),
+            year: None,
+            songs: 8,
+            cover: Some("album-art".into()),
+        }],
+    });
+    let art = nd::cover_address("album-art");
+    let texture = reborn_graphics::Tex::Thumb(art.0);
+    check_classic_art(&mut ui, &m, art);
+    let frame = ui.draw(&m, &[], false);
+    let spans: Vec<_> = frame.iter().filter(|q| q.tex == texture).collect();
+    assert!(spans.len() > 1);
+    assert!(spans[0].w < spans[spans.len() / 2].w);
+    assert_eq!(spans[0].w, spans.last().unwrap().w);
+
+    // Opening the artist shows that same texture as square album artwork.
+    let mut albums = model(Screen::NavidromeArtist);
+    albums.navigation.filter = nd::named("a", "Velvet Zebra");
+    let frame = ui.draw(&albums, &[], false);
+    assert!(frame
+        .iter()
+        .any(|q| q.tex == texture && q.w == q.h && q.src == [0; 4]));
+}
+
+#[test]
+fn audiobookshelf_author_portraits_are_round_in_native_and_classic_lists() {
+    use crate::audiobookshelf_browse::{cover_address, AbsAuthor, AbsData, AbsDelivered};
+    use reborn_core::AbsRead;
+    use reborn_graphics::Tex;
+    let mut m = model(Screen::AudiobookshelfList);
+    m.navigation.filter = AbsRead::Authors.key();
+    for (classic_skin, mut ui) in [(false, Ui::default()), (true, skinned(classic()))] {
+        ui.abs.apply(AbsDelivered {
+            read: AbsRead::Authors,
+            data: AbsData::Authors(vec![AbsAuthor {
+                id: "a1".into(),
+                name: "Will Wight".into(),
+                books: 12,
+            }]),
+            more: false,
+            next: 1,
+        });
+        let address = cover_address("author:a1");
+        let text = crate::tests::drawn_text(&ui.draw(&m, &[], false));
+        assert!(text.contains("WW"), "{text}");
+        assert!(ui.take_wanted_logos().contains(&address));
+        ui.set_resident_thumbs([address.0]);
+        let frame = ui.draw(&m, &[], false);
+        let mut picture = frame.iter().filter(|q| q.tex == Tex::Thumb(address.0));
+        let first = picture.next().unwrap();
+        if classic_skin {
+            assert!(picture.any(|q| q.w > first.w));
+        } else {
+            let mut expected = crate::canvas::Canvas::default();
+            crate::components::round_cover(&mut expected, first.x, first.y, first.w, true);
+            for corner in expected.draw {
+                assert!(frame.iter().any(|q| q.tex == Tex::Mask
+                    && q.src == corner.src
+                    && q.x == corner.x
+                    && q.y == corner.y));
+            }
+        }
+    }
+}
+
+#[test]
 fn classic_artist_and_series_art_are_resolved_from_service_rows() {
     use crate::audiobookshelf_browse::{self as abs, AbsData, AbsDelivered, AbsSeries};
     use crate::navidrome_browse::{self as nd, Delivered, NdArtist};

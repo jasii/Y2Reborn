@@ -939,6 +939,19 @@ pub fn station_logo(
 /// A tile tinted from `name`, with a soft light and no text: a picture still loading.
 pub fn tinted_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
     let radius = (size * 0.11).max(4.);
+    let tint = tile_tint(name);
+    c.rrect(x, y, size, size, radius, mix(tint, color::BG, 0.45));
+    // A soft light from the top left gives the tile some depth.
+    c.glow(
+        x + size * 0.3,
+        y + size * 0.25,
+        size * 0.7,
+        size * 0.6,
+        alpha(tint, 0x60),
+    );
+}
+
+fn tile_tint(name: &str) -> u32 {
     let key = reborn_core::logo_key(name);
     let tints = [
         0x3B5BDBu32,
@@ -950,16 +963,42 @@ pub fn tinted_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
         0x1864AB,
         0xA61E4D,
     ];
-    let tint = tints[(key >> 5) as usize % tints.len()] << 8 | 0xFF;
-    c.rrect(x, y, size, size, radius, mix(tint, color::BG, 0.45));
-    // A soft light from the top left gives the tile some depth.
-    c.glow(
-        x + size * 0.3,
-        y + size * 0.25,
-        size * 0.7,
-        size * 0.6,
-        alpha(tint, 0x60),
-    );
+    tints[(key >> 5) as usize % tints.len()] << 8 | 0xFF
+}
+
+/// Request a missing portrait without blocking the visible rows.
+pub(crate) fn portrait_key(ui: &Ui, (key, url): (u64, String)) -> Option<u64> {
+    if ui.thumb_resident(key) {
+        return Some(key);
+    }
+    ui.want_logo(key, &url);
+    None
+}
+
+/// Native music and audiobook lists use the same 38 px portrait and focus mask.
+pub(crate) fn portrait_row(
+    c: &mut Canvas,
+    key: Option<u64>,
+    label: &str,
+    x: f32,
+    y: f32,
+    selected: bool,
+) {
+    if let Some(key) = key {
+        c.draw.push(reborn_graphics::Quad {
+            tex: reborn_graphics::Tex::Thumb(key),
+            ..reborn_graphics::Quad::rect(x, y, 38., 38., color::TEXT)
+        });
+    } else {
+        portrait_initials(c, label, x, y, 38.);
+    }
+    round_cover(c, x, y, 38., selected);
+}
+
+pub(crate) fn portrait_initials(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
+    let r = size / 2.;
+    c.disc(x + r, y + r, r, mix(tile_tint(name), color::BG, 0.45));
+    initials(c, name, x, y, size);
 }
 
 /// A station without a logo: its initials on a tile tinted from its name.
@@ -987,6 +1026,10 @@ pub fn initials_tile(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
         );
         return;
     }
+    initials(c, name, x, y, size);
+}
+
+fn initials(c: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
     let initials: String = name
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !["the", "radio"].contains(&w.to_lowercase().as_str()))
