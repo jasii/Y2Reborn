@@ -21,6 +21,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[path = "navidrome_catalog.rs"]
 mod catalog;
+mod edits;
 mod offline;
 
 enum Work {
@@ -43,6 +44,7 @@ pub enum Call {
     Ping,
     Browse(Browse),
     Edit(NavidromeEdit),
+    Replay(NavidromeEdit),
     /// Read the songs of an album or playlist a Play asked for.
     Songs(NavidromePlay),
     /// Read an artist's albums to sync them.
@@ -72,7 +74,7 @@ pub enum Key {
 impl Call {
     fn key(&self) -> Key {
         match self {
-            Call::Edit(_) => Key::Edit,
+            Call::Edit(_) | Call::Replay(_) => Key::Edit,
             Call::Probe => Key::Probe,
             Call::Ping => Key::Ping,
             Call::Browse(browse) => Key::Browse(browse.clone()),
@@ -218,6 +220,7 @@ impl Worker {
         let client = Client::from_credentials(&job.credentials)?;
         match &job.call {
             Call::Edit(edit) => client.edit(edit).map(|()| Answer::Edited(edit.clone())),
+            Call::Replay(edit) => edits::replay(&client, edit),
             Call::Probe | Call::Ping => client.ping().map(Answer::Pong),
             Call::Browse(browse) => read(&client, browse).map(Answer::Browsed),
             Call::Songs(play) => songs_of(&client, play).map(Answer::Songs),
@@ -409,6 +412,7 @@ pub struct Navidrome {
     covers: Option<Sender<Job>>,
     catalog_online: bool,
     offline: offline::Library,
+    edits: edits::Edits,
     indexing: Option<Receiver<(offline::Library, Vec<nd::SyncedItem>)>>,
     queued_index: Option<Vec<sync::Synced>>,
     selection: Option<reborn_ui::ServiceSelection>,
@@ -585,6 +589,7 @@ impl Navidrome {
             covers,
             catalog_online: false,
             offline: Default::default(),
+            edits: edits::Edits::load(root),
             indexing: None,
             queued_index: None,
             selection: None,
@@ -701,6 +706,7 @@ impl Runtime {
             let storage = crate::service_storage::Storage::new(&self.root, "navidrome", owner);
             let n = &mut self.navidrome;
             n.plays = crate::navidrome_plays::Plays::load(&storage.root);
+            n.edits = edits::Edits::load(&storage.root);
             n.storage = storage;
             n.offline = Default::default();
             n.indexing = None;
@@ -765,6 +771,7 @@ impl Runtime {
                 self.navidrome.selection = self.ui.service_selection(&self.model);
             }
             self.navidrome.showing_offline = offline;
+            self.navidrome.edits.reconnected();
             self.ui.nd.clear();
             let pending = &mut self.navidrome.pending;
             pending.catalog_after = pending.last;
@@ -810,11 +817,7 @@ impl Runtime {
             match (reply.key, reply.result) {
                 (Key::Probe, _) => {}
                 (Key::Edit, result) => {
-                    match result {
-                        Ok(Answer::Edited(edit)) => self.navidrome_edited(edit),
-                        Err(error) => self.ui.flash(error.to_string()),
-                        _ => continue,
-                    }
+                    self.finish_nd_edit(result);
                     self.dirty.mark_render();
                 }
                 (Key::Ping, result) => {
@@ -828,6 +831,9 @@ impl Runtime {
                     self.navidrome_view();
                 }
                 (Key::Browse(_) | Key::Refresh, Ok(Answer::Browsed(delivered))) => {
+                    if let Delivered::Playlists(lists) = &delivered {
+                        self.navidrome.edits.remember(lists);
+                    }
                     self.ui.nd_deliver(&mut self.model, delivered);
                     self.ui
                         .restore_service_selection(&mut self.model, &mut self.navidrome.selection);
@@ -885,6 +891,7 @@ impl Runtime {
             self.navidrome_browse(browse);
             self.dirty.mark_render();
         }
+        self.flush_nd_edits();
         self.navidrome_check_visible();
         self.navidrome_follow();
     }
@@ -1055,6 +1062,9 @@ impl Runtime {
                 Ok((library, items)) => {
                     self.navidrome.indexing = None;
                     self.navidrome.offline = library;
+                    self.navidrome
+                        .edits
+                        .apply_stars(&mut self.navidrome.offline);
                     let page = self.ui.navidrome_read(&self.model);
                     if !self.ui.nd_online() || page.as_ref().is_some_and(offline::local) {
                         self.navidrome.selection = self.ui.service_selection(&self.model);
@@ -1345,44 +1355,27 @@ impl Runtime {
         Ok(())
     }
 
-    /// A library page asks for a read.
-    fn navidrome_edit(&mut self, edit: NavidromeEdit) -> Result<(), String> {
-        if self.navidrome.pending.newest.contains_key(&Key::Edit) {
-            return Err("Wait for the previous change".into());
+    fn nd_local_star(&mut self, song: &str, starred: bool) {
+        for track in &mut self.model.queue {
+            if track.is_navidrome() && track.path.to_str() == Some(song) {
+                track
+                    .navidrome_links
+                    .get_or_insert_with(Default::default)
+                    .starred = starred;
+            }
         }
-        let credentials = self
-            .navidrome
-            .state
-            .credentials
-            .clone()
-            .ok_or("Sign in first")?;
-        if self.ui.wifi.status == WifiStatus::Disconnected {
-            return Err(nd::OFFLINE.into());
-        }
-        if !self.navidrome.send(credentials, Call::Edit(edit)) {
-            self.navidrome.pending.newest.remove(&Key::Edit);
-            return Err("Navidrome worker unavailable".into());
-        }
-        self.ui.flash("Saving to Navidrome…");
-        Ok(())
+        self.navidrome.offline.star(song, starred);
+        self.ui.nd.set_starred(song, starred);
+        self.dirty.mark_persistence();
     }
 
     fn navidrome_edited(&mut self, edit: NavidromeEdit) {
         match edit {
             NavidromeEdit::Favorite { song, starred } => {
-                for track in &mut self.model.queue {
-                    if track.is_navidrome() && track.path.to_str() == Some(song.as_str()) {
-                        track
-                            .navidrome_links
-                            .get_or_insert_with(Default::default)
-                            .starred = starred;
-                    }
-                }
-                self.ui.nd.set_starred(&song, starred);
+                self.nd_local_star(&song, starred);
                 if let Some(handle) = &self.navidrome.sync {
                     handle.send(sync::Command::Favorite(song, starred));
                 }
-                self.dirty.mark_persistence();
                 self.ui.flash(if starred {
                     "Added to Favorites"
                 } else {
@@ -1466,8 +1459,11 @@ impl Runtime {
         };
         self.navidrome.set_online(self.ui.nd_online());
         if !self.ui.nd_online() || offline::local(&browse) {
-            self.ui
-                .nd_deliver(&mut self.model, self.navidrome.offline.read(&browse));
+            let page = self.navidrome.offline.read(&browse);
+            if let Delivered::Playlists(lists) = &page {
+                self.ui.nd.offline_targets = self.navidrome.edits.targets(lists);
+            }
+            self.ui.nd_deliver(&mut self.model, page);
             self.ui
                 .restore_service_selection(&mut self.model, &mut self.navidrome.selection);
             self.dirty.mark_render();
@@ -1531,6 +1527,7 @@ impl Runtime {
     fn navidrome_forget(&mut self) {
         let n = &mut self.navidrome;
         n.pending.forget();
+        n.edits.reset_request();
         n.reset_catalog(n.state.credentials.is_none());
         n.fetching.clear();
         n.settled.clear();
@@ -1615,7 +1612,7 @@ impl Runtime {
                 self.navidrome_saved("Couldn't save the setting")?;
             }
             NavidromeRequest::ClearCache => self.navidrome_clear_cache()?,
-            NavidromeRequest::Edit(edit) => self.navidrome_edit(edit)?,
+            NavidromeRequest::Edit(edit) => self.navidrome_edit(edit),
             NavidromeRequest::Browse(browse) => self.navidrome_browse(browse),
             NavidromeRequest::Play(play) => self.navidrome_play(play)?,
             NavidromeRequest::Sync(items) => self.navidrome_sync_request(items)?,

@@ -432,7 +432,16 @@ impl Ui {
             return key.map_or_else(Vec::new, |k| self.abs_context_rows(k));
         }
         if crate::navidrome_browse::is_navidrome_screen(m.screen) {
-            return key.map_or_else(Vec::new, |k| self.navidrome_context_rows(m, k));
+            let mut rows = key.map_or_else(Vec::new, |k| self.navidrome_context_rows(m, k));
+            if !self.navidrome.sync_format.is_empty() {
+                if let Some(index) = rows.iter().position(|r| r.key == "nd_sync") {
+                    rows.insert(
+                        index + 1,
+                        crate::pages::row("Sync Format", "nd_format", &self.navidrome.sync_format),
+                    );
+                }
+            }
+            return rows;
         }
         if key == Some("selection") {
             return self.selection_menu(m);

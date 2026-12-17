@@ -447,9 +447,11 @@ impl Runtime {
                 self.pause();
                 Ok(())
             }
-            PlaybackAction::Resume if self.casting() => self.cast_play(),
             PlaybackAction::Resume => {
-                if self.resume_in_place() {
+                self.release_offline_cast(false);
+                if self.casting() {
+                    self.cast_play()
+                } else if self.resume_in_place() {
                     Ok(())
                 } else {
                     self.load()

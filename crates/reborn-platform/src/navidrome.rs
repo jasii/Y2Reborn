@@ -75,6 +75,8 @@ pub enum SyncFormat {
     Original,
     Opus192,
     Mp3320,
+    Opus96,
+    Mp3128,
 }
 
 impl SyncFormat {
@@ -82,7 +84,9 @@ impl SyncFormat {
         match self {
             SyncFormat::Original => SyncFormat::Opus192,
             SyncFormat::Opus192 => SyncFormat::Mp3320,
-            SyncFormat::Mp3320 => SyncFormat::Original,
+            SyncFormat::Mp3320 => SyncFormat::Opus96,
+            SyncFormat::Opus96 => SyncFormat::Mp3128,
+            SyncFormat::Mp3128 => SyncFormat::Original,
         }
     }
     pub fn label(self) -> &'static str {
@@ -90,6 +94,8 @@ impl SyncFormat {
             SyncFormat::Original => "Original",
             SyncFormat::Opus192 => "Opus 192",
             SyncFormat::Mp3320 => "MP3 320",
+            SyncFormat::Opus96 => "Opus 96",
+            SyncFormat::Mp3128 => "MP3 128",
         }
     }
     /// The `stream` format and bit rate ceiling (kbit/s); `None` downloads the original.
@@ -98,6 +104,8 @@ impl SyncFormat {
             SyncFormat::Original => None,
             SyncFormat::Opus192 => Some(("opus", 192)),
             SyncFormat::Mp3320 => Some(("mp3", 320)),
+            SyncFormat::Opus96 => Some(("opus", 96)),
+            SyncFormat::Mp3128 => Some(("mp3", 128)),
         }
     }
 }
@@ -361,8 +369,15 @@ mod tests {
         }
         assert_eq!(seen, ["Opus 192", "MP3 320", "MP3 128", "Original"]);
         let mut sync = SyncFormat::Original;
-        for _ in 0..3 {
+        for expected in [
+            Some(("opus", 192)),
+            Some(("mp3", 320)),
+            Some(("opus", 96)),
+            Some(("mp3", 128)),
+            None,
+        ] {
             sync = sync.next();
+            assert_eq!(sync.transcode(), expected);
         }
         assert_eq!(sync, SyncFormat::Original);
         let mut settings = Settings::default();

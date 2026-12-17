@@ -361,8 +361,6 @@ pub struct AbsBrowse {
     chosen: Option<String>,
     entries: HashMap<String, AbsEntry>,
     stamp: u64,
-    /// The words last typed in Search.
-    pub query: String,
     /// The Bookmarks page lists the newest first instead of by place in the book.
     pub bookmarks_by_added: bool,
     /// The books on the player and the downloads under way.

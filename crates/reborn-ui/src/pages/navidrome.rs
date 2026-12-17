@@ -100,11 +100,17 @@ pub(super) fn window<'a>(ui: &'a Ui, m: &AppModel) -> Option<Window<'a>> {
         Screen::NavidromePlaylists => {
             let lists = ready(ui.nd.playlists())?;
             let add = filter.starts_with("add:");
-            Window::new(lists.len() + usize::from(add), move |i| {
-                if add && i == 0 {
+            let create = add && ui.nd_online();
+            let lists = if add && !create {
+                &ui.nd.offline_targets
+            } else {
+                lists
+            };
+            Window::new(lists.len() + usize::from(create), move |i| {
+                if create && i == 0 {
                     return row("New Playlist…", "nd_create", "");
                 }
-                playlist_row(ui, &lists[i - usize::from(add)], add)
+                playlist_row(ui, &lists[i - usize::from(create)], add)
             })
         }
         Screen::NavidromeAlbum | Screen::NavidromePlaylist => {
@@ -172,11 +178,22 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
         Screen::NavidromeAlbum => loaded(ui.nd.album(id), |album| songs(album, false)),
         Screen::NavidromePlaylists => loaded(ui.nd.playlists(), |lists| {
             let add = m.navigation.filter.starts_with("add:");
+            let lists = if add && !ui.nd_online() {
+                &ui.nd.offline_targets
+            } else {
+                lists
+            };
+            if lists.is_empty() && !ui.nd_online() {
+                return Page::hero(
+                    "No saved playlists",
+                    "Open Playlists on Wi-Fi to remember where to add songs.",
+                );
+            }
             if lists.is_empty() && !add {
                 return Page::hero("No Playlists", "This account has no playlists.");
             }
             let mut rows = Vec::new();
-            if add {
+            if add && ui.nd_online() {
                 rows.push(row("New Playlist…", "nd_create", ""));
             }
             rows.extend(lists.iter().map(|p| playlist_row(ui, p, add)));
@@ -204,7 +221,7 @@ fn root(ui: &Ui) -> Page {
         row("Albums", "nd_albums", "").with_kind(RowKind::Chevron),
         row("Playlists", "nd_playlists", "").with_kind(RowKind::Chevron),
         row("Favorites", "nd_favorites", "").with_kind(RowKind::Chevron),
-        row("Search", "nd_search", ui.nd.query.clone()).with_kind(RowKind::Chevron),
+        row("Search", "nd_search", "").with_kind(RowKind::Chevron),
         row("On This Player", "nd_synced", on_player_count(ui)).with_kind(RowKind::Chevron),
     ];
     if !ui.nd_online() {
@@ -345,8 +362,12 @@ fn search(ui: &Ui, query: &str) -> Page {
         head
     };
     match ui.nd.found(query) {
-        None | Some(Load::Loading) => loading(),
-        Some(Load::Failed(why)) => failed(why),
+        None | Some(Load::Loading) => loading().with_rows(vec![again]),
+        Some(Load::Failed(why)) => {
+            let mut page = failed(why);
+            page.rows.push(again);
+            page
+        }
         Some(Load::Ready(found)) => {
             if found.artists.is_empty() && found.albums.is_empty() && found.songs.is_empty() {
                 return Page::hero("Nothing Found", format!("No match for “{query}”."))

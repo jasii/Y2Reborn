@@ -288,6 +288,9 @@ impl Ui {
             Self::close_modal(m);
             return self.immich_select(m, menu_key);
         }
+        if menu_key == "nd_format" {
+            return Effect::Navidrome(reborn_core::NavidromeRequest::NextSyncFormat);
+        }
         if matches!(menu_key, "nd_favorite" | "nd_add" | "nd_remove") {
             return self.nd_edit_song(m, &source_key, menu_key);
         }
@@ -1065,13 +1068,7 @@ impl Ui {
                             reborn_core::NavidromeEdit::Create { song, name },
                         ))
                     }
-                    Purpose::NavidromeSearch => {
-                        if text.is_empty() {
-                            self.flash("Type a name to search for");
-                            return Effect::None;
-                        }
-                        self.navidrome_search(m, text)
-                    }
+                    Purpose::NavidromeSearch => self.navidrome_search(m, text),
                     purpose @ (Purpose::AudiobookshelfBookmark { .. }
                     | Purpose::AudiobookshelfBookmarkRename { .. }) => {
                         self.abs_bookmark_typed(&purpose, text)
@@ -1079,16 +1076,11 @@ impl Ui {
                     purpose @ Purpose::AudiobookshelfNewList { .. } => {
                         self.abs_new_list_typed(m, &purpose, text)
                     }
-                    Purpose::AudiobookshelfSearch => {
-                        if text.is_empty() {
-                            self.flash("Type a title to search for");
-                            return Effect::None;
-                        }
-                        self.abs_search(m, text)
-                    }
+                    Purpose::AudiobookshelfSearch => self.abs_search(m, text),
                     Purpose::LibrarySearch => {
-                        if text.is_empty() {
-                            self.flash("Type a name to search for");
+                        if text.trim().is_empty() {
+                            self.keyboard = None;
+                            Self::leave_search(m);
                             return Effect::None;
                         }
                         self.fold_search(m, tracks)

@@ -38,7 +38,14 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
-        self.takeover_cast_for_audio()?;
+        let offline_local = !self.ui.online()
+            && self.model.current().is_some_and(|track| {
+                !track.is_radio() && (!track.is_streamed() || crate::playback::stream_cached(track))
+            });
+        if offline_local {
+            self.release_offline_cast(true);
+        }
+        self.takeover_cast_for_audio(offline_local)?;
         self.stop_direct();
         if self.remote.is_some() {
             return self.cast_load(true);
@@ -439,6 +446,7 @@ impl Runtime {
         self.checkpoint();
     }
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
+        self.release_offline_cast(false);
         self.model.sleep_grace = None;
         if matches!(
             self.model.playback,

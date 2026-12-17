@@ -402,3 +402,13 @@ fn a_pickers_filter_is_read_back_with_or_without_its_title() {
     assert_eq!(crate::audiobookshelf_lists::addto("addto:series:x"), None);
     assert_eq!(crate::audiobookshelf_lists::addto("addto:playlist:"), None);
 }
+
+#[test]
+fn losing_wifi_while_naming_a_playlist_keeps_the_draft() {
+    let (mut ui, mut m) = picker();
+    select(&mut ui, &mut m, "abs_new_list");
+    ui.keyboard.as_mut().unwrap().text = "History".into();
+    ui.wifi.status = WifiStatus::Disconnected;
+    assert_eq!(ui.model_action(&mut m, Action::ContextMenu), Effect::None);
+    assert_eq!(ui.keyboard.as_ref().unwrap().text, "History");
+}

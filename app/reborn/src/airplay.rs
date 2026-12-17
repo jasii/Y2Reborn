@@ -575,6 +575,10 @@ impl Runtime {
     /// automatic choice it had (headphones that are still there, else the jack). Where music
     /// plays on, it plays on there from where it was.
     pub(crate) fn airplay_leave(&mut self) -> Result<Option<String>, String> {
+        self.leave_airplay_output(false)
+    }
+
+    pub(crate) fn leave_airplay_output(&mut self, loading: bool) -> Result<Option<String>, String> {
         self.leave_url_audio();
         let Some(ended) = self.airplay.end() else {
             return Ok(None);
@@ -596,7 +600,7 @@ impl Runtime {
                 }
                 _ => AudioOutput::Wired,
             };
-            self.switch(out)?;
+            self.switch_output(out, loading)?;
         }
         self.playback.set_volume(self.sink_volume());
         self.dirty.mark_both();
@@ -641,6 +645,7 @@ impl Runtime {
             ) && !self.casting()
                 && !self.video_cast.has_target()
                 && matches!(&self.model.output, AudioOutput::AirPlay(out) if *out == id)
+                && self.ui.online()
                 && self.airplay.prepare_retry()
             {
                 self.airplay_progress = None;

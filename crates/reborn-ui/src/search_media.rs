@@ -67,12 +67,20 @@ pub(crate) fn result_item(item: &MediaItem, key: String) -> Item {
 }
 
 impl Ui {
-    /// What the search filter can offer now: only the services signed in and online.
+    pub(crate) fn can_search_abs(&self) -> bool {
+        self.abs.library().is_some() && (self.abs_online() || !self.abs.downloads.ids.is_empty())
+    }
+
+    pub(crate) fn can_search_navidrome(&self) -> bool {
+        self.navidrome.signed_in && (self.nd_online() || !self.nd.sync.items.is_empty())
+    }
+
+    /// What the search filter can offer now: downloaded music and books remain searchable offline.
     pub(crate) fn search_sources(&self) -> SearchSources {
-        let online = self.is_online();
+        let online = self.online();
         SearchSources {
-            navidrome: online && self.navidrome.signed_in,
-            abs: online && self.abs.library().is_some(),
+            navidrome: self.can_search_navidrome(),
+            abs: self.can_search_abs(),
             jellyfin: (online && self.jf.signed_in)
                 .then(|| libraries(self.jf.entries.get("libraries"))),
             plex: (online && self.plex.signed_in)
@@ -85,31 +93,35 @@ impl Ui {
     pub(crate) fn media_search_asks(&mut self, query: &str) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.jf.signed_in {
-            if !self.jf.entries.contains_key("libraries") {
+            if matches!(
+                self.jf.entries.get("libraries"),
+                None | Some(Load::Failed(_))
+            ) {
                 effects.push(self.jellyfin_ask(JellyfinRead::Libraries));
             }
             if let Some(scope) = self.search_filter.jellyfin_scope() {
                 let read = jellyfin_read(query, scope);
-                if !self
-                    .jf
-                    .entries
-                    .contains_key(&crate::jellyfin::read_key(&read))
-                {
+                if matches!(
+                    self.jf.entries.get(&crate::jellyfin::read_key(&read)),
+                    None | Some(Load::Failed(_))
+                ) {
                     effects.push(self.jellyfin_ask(read));
                 }
             }
         }
         if self.plex.signed_in {
-            if !self.plex.entries.contains_key("libraries") {
+            if matches!(
+                self.plex.entries.get("libraries"),
+                None | Some(Load::Failed(_))
+            ) {
                 effects.push(self.plex_ask(PlexRead::Libraries));
             }
             if let Some(scope) = self.search_filter.plex_scope() {
                 let read = plex_read(query, scope);
-                if !self
-                    .plex
-                    .entries
-                    .contains_key(&crate::plex::read_key(&read))
-                {
+                if matches!(
+                    self.plex.entries.get(&crate::plex::read_key(&read)),
+                    None | Some(Load::Failed(_))
+                ) {
                     effects.push(self.plex_ask(read));
                 }
             }
@@ -159,6 +171,46 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::catalog::SearchFilter;
+
+    #[test]
+    fn lan_search_retries_failures_without_duplicating_pending_requests() {
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.plex.signed_in = true;
+        ui.jf.signed_in = true;
+        ui.plex
+            .entries
+            .insert("search:sf".into(), Load::Failed("timeout".into()));
+        ui.jf
+            .entries
+            .insert("search:sf".into(), Load::Failed("timeout".into()));
+        ui.search_remote("sf", 2);
+        assert!(matches!(
+            ui.plex.entries.get("search:sf"),
+            Some(Load::Loading)
+        ));
+        assert!(matches!(
+            ui.jf.entries.get("search:sf"),
+            Some(Load::Loading)
+        ));
+        assert!(matches!(ui.search_remote("sf", 2), Effect::None));
+    }
+
+    #[test]
+    fn clearing_library_search_returns_to_the_service() {
+        let mut ui = Ui::default();
+        let mut m = reborn_core::AppModel {
+            screen: reborn_core::Screen::PlexRoot,
+            ..Default::default()
+        };
+        ui.open_library_search(&mut m, &[]);
+        m.navigation.filter = "sf".into();
+        ui.keyboard.as_mut().unwrap().text.clear();
+        ui.model_action(&mut m, crate::Action::ContextMenu);
+        assert!(ui.keyboard.is_none());
+        assert_eq!(m.screen, reborn_core::Screen::PlexRoot);
+        assert!(m.navigation.filter.is_empty());
+    }
 
     fn lib(id: &str, name: &str) -> SearchLibrary {
         SearchLibrary {

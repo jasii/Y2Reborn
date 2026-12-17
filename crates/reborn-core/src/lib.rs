@@ -1075,7 +1075,7 @@ pub enum Browse {
 }
 
 /// One explicit server edit. Removing a playlist occurrence also checks its song id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NavidromeEdit {
     Rename {
         playlist: String,

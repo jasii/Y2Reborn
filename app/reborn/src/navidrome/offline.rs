@@ -197,6 +197,12 @@ impl Library {
             .collect()
     }
 
+    pub(super) fn star(&mut self, song: &str, starred: bool) {
+        if let Some(row) = self.songs.get_mut(song) {
+            row.links.starred = starred;
+        }
+    }
+
     pub(super) fn read(&self, b: &Browse) -> Delivered {
         match b {
             Browse::Artists => Delivered::Artists(self.artists.clone()),

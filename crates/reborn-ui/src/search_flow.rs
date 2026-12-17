@@ -2,34 +2,35 @@
 use crate::*;
 
 impl Ui {
-    pub(crate) fn is_online(&self) -> bool {
-        matches!(self.wifi.status, WifiStatus::Connected(_))
-    }
-
     pub(crate) fn search_remote(&mut self, query: &str, min_len: usize) -> Effect {
         let query = query.trim();
-        if query.len() < min_len || !self.is_online() {
+        if query.len() < min_len {
             return Effect::None;
         }
         let mut effects = Vec::new();
         if self.search_filter.includes_navidrome()
-            && self.navidrome.signed_in
-            && self.nd.found(query).is_none()
+            && self.can_search_navidrome()
+            && matches!(
+                self.nd.found(query),
+                None | Some(crate::navidrome_browse::Load::Failed(_))
+            )
         {
             effects.push(self.navidrome_ask(reborn_core::Browse::Search(query.to_owned())));
         }
         if self.search_filter.includes_abs()
-            && self.abs.library().is_some()
+            && self.can_search_abs()
             && self
                 .abs
                 .entry(&crate::audiobookshelf_browse::AbsRead::Search(query.to_owned()).key())
-                .is_none()
+                .is_none_or(|entry| entry.error.is_some() && !entry.asking)
         {
             effects.push(self.abs_ask(crate::audiobookshelf_browse::AbsRead::Search(
                 query.to_owned(),
             )));
         }
-        effects.extend(self.media_search_asks(query));
+        if self.online() {
+            effects.extend(self.media_search_asks(query));
+        }
         match effects.len() {
             0 => Effect::None,
             1 => effects.pop().expect("one effect"),
@@ -39,11 +40,11 @@ impl Ui {
 
     pub(crate) fn remote_search_sections(&self, query: &str) -> Vec<(&'static str, Vec<Item>)> {
         let query = query.trim();
-        if query.is_empty() || !self.is_online() {
+        if query.is_empty() {
             return Vec::new();
         }
         let mut sections = Vec::new();
-        if self.search_filter.includes_navidrome() && self.navidrome.signed_in {
+        if self.search_filter.includes_navidrome() && self.can_search_navidrome() {
             if let Some(crate::navidrome_browse::Load::Ready(found)) = self.nd.found(query) {
                 if !found.artists.is_empty() {
                     sections.push((
@@ -87,7 +88,7 @@ impl Ui {
                 }
             }
         }
-        if self.search_filter.includes_abs() && self.abs.library().is_some() {
+        if self.search_filter.includes_abs() && self.can_search_abs() {
             let key = crate::audiobookshelf_browse::AbsRead::Search(query.to_owned()).key();
             if let Some(crate::audiobookshelf_browse::AbsData::Found(found)) =
                 self.abs.entry(&key).and_then(|e| e.data.as_ref())
@@ -166,7 +167,9 @@ impl Ui {
                 }
             }
         }
-        sections.extend(self.media_search_sections(query));
+        if self.online() {
+            sections.extend(self.media_search_sections(query));
+        }
         sections
     }
 
