@@ -174,9 +174,32 @@ impl BoundDecoder {
     ) -> Result<Self, String> {
         let setup = navidrome_stream::setup().ok_or("Sign in to Navidrome to play this song")?;
         let song = navidrome_stream::Song::of(track).ok_or("not a Navidrome song")?;
-        let opened = setup
-            .open(&song, position, &|| cancel.is_cancelled())
-            .map_err(|e| e.0)?;
+        let open = || {
+            setup
+                .open(&song, position, &|| cancel.is_cancelled())
+                .map_err(|e| e.0)
+        };
+        let opened = open()?;
+        // A failed decoder open discards a broken cache file. Fetch a fresh
+        // copy in this same start instead of requiring a second Play.
+        if matches!(
+            opened,
+            navidrome_stream::Opened::File {
+                disposable: true,
+                ..
+            }
+        ) {
+            match Self::bind_streamed(opened, spec, dsp.clone(), cancel.clone()) {
+                Err(_)
+                    if !cancel.is_cancelled()
+                        && navidrome_stream::network() == navidrome_stream::Network::Online
+                        && !setup.is_cached(&song) =>
+                {
+                    return Self::bind_streamed(open()?, spec, dsp, cancel);
+                }
+                result => return result,
+            }
+        }
         Self::bind_streamed(opened, spec, dsp, cancel)
     }
     /// A file of an Audiobookshelf book, from the cache or the stream.

@@ -229,6 +229,45 @@ fn a_prefetch_fills_the_cache_and_a_dropped_one_cleans_up() {
 }
 
 #[test]
+fn immediately_replaying_a_cancelled_prefetch_reads_only_the_new_file() {
+    let _turn = turn();
+    let dir = sandbox("reselect");
+    let dest = dir.join("song.mp3");
+    let attach = |fetch| {
+        Attach {
+            id: "reselect".into(),
+            dest: dest.clone(),
+            cacheable: true,
+            resumable: false,
+            fetch,
+            cache_dir: dir.clone(),
+            cap_bytes: 1_000_000,
+            thread: "reselect",
+        }
+        .run()
+    };
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let first = attach(Arc::new(move |path, _, _| {
+        fs::write(part_of(path), b"old").unwrap();
+        wait_until("old writer released", || gate.load(Ordering::Acquire));
+        Err(Fetched::Cancelled)
+    }));
+    wait_until("old file", || part_of(&dest).exists());
+    drop(first);
+    let next = attach(Arc::new(|path, _, _| {
+        fs::write(part_of(path), b"new").unwrap();
+        fs::rename(part_of(path), path).unwrap();
+        Ok(())
+    }));
+    let stream = Stream::start(next).unwrap();
+    let waiting = !stream.lease.job.ready.load(Ordering::Acquire);
+    release.store(true, Ordering::Release);
+    assert!(waiting);
+    assert_eq!(read_all(&stream), b"new");
+}
+
+#[test]
 fn a_stream_and_a_prefetch_of_one_song_share_the_download() {
     let _turn = turn();
     let dir = sandbox("share");
