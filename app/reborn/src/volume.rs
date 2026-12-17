@@ -23,6 +23,25 @@ pub(crate) struct VolumeRamp {
     /// The output applies the volume and the balance itself (the DAC's Master): the
     /// steady gain is unity (silence at volume 0), so the stream stays as decoded.
     hardware: bool,
+    // Independent of the user's volume ramp and headphone safety fade-in.
+    sleep: Option<SleepGain>,
+}
+
+struct SleepGain {
+    start: f64,
+    target: f64,
+    frames: usize,
+    elapsed: usize,
+}
+impl SleepGain {
+    fn at(&self, frames: usize) -> f64 {
+        let pos = self.elapsed.saturating_add(frames);
+        if pos >= self.frames {
+            self.target
+        } else {
+            self.start + (self.target - self.start) * pos as f64 / self.frames as f64
+        }
+    }
 }
 impl VolumeRamp {
     pub(crate) fn new(volume: u8, rate: u32) -> Self {
@@ -37,6 +56,7 @@ impl VolumeRamp {
             channels: [1.0; 2],
             mono: false,
             hardware: false,
+            sleep: None,
         }
     }
     /// The steady gain at `volume`: the volume's own, or with the output applying it
@@ -138,18 +158,47 @@ impl VolumeRamp {
     pub(crate) fn mono(&mut self, on: bool) {
         self.mono = on;
     }
+    /// A reopened sink starts at the current faded level. Ease back up on
+    /// restart so a near-silent headphone output does not jump to full volume.
+    pub(crate) fn sleep_level(&mut self, level: u64) {
+        let target = level.min(1000) as f64 / 1000.;
+        let Some(gain) = self.sleep.as_mut() else {
+            self.sleep = Some(SleepGain {
+                start: target,
+                target,
+                frames: 0,
+                elapsed: 0,
+            });
+            return;
+        };
+        if gain.target != target {
+            let start = gain.at(0);
+            let frames = self.ramp_frames * if target > start { 100 } else { 10 };
+            *gain = SleepGain {
+                start,
+                target,
+                frames,
+                elapsed: 0,
+            };
+        }
+    }
+
     /// Render speculatively; the sink may accept only part (or none) of it.
     /// Call advance only for frames actually accepted by the sink.
     pub(crate) fn render(&self, data: &[u8], format: PcmFormat) -> Vec<u8> {
         // Frames are always stereo (PcmFormat::bytes_per_frame).
         let balanced = self.mono || self.channels == [1.0; 2];
-        if self.remaining == 0 && self.gain == 1.0 && balanced && !self.mono {
+        let sleep = self
+            .sleep
+            .as_ref()
+            .filter(|s| s.target != 1. || s.elapsed < s.frames);
+        if self.remaining == 0 && self.gain == 1.0 && balanced && !self.mono && sleep.is_none() {
             return data.to_vec();
         }
         let width = format.bytes_per_sample();
         let mut result = Vec::with_capacity(data.len());
         for (index, frame) in data.chunks_exact(format.bytes_per_frame()).enumerate() {
-            let frame_gain = self.at(index + 1);
+            let frame_gain = self.at(index + 1) * sleep.map_or(1., |s| s.at(index + 1));
             let mut values = [
                 decode(&frame[..width], format),
                 decode(&frame[width..], format),
@@ -176,6 +225,9 @@ impl VolumeRamp {
         }
     }
     pub(crate) fn advance(&mut self, frames: usize) {
+        if let Some(s) = self.sleep.as_mut() {
+            s.elapsed = s.elapsed.saturating_add(frames).min(s.frames);
+        }
         self.gain = self.at(frames);
         self.remaining = self.remaining.saturating_sub(frames);
         self.fading &= self.remaining > 0;
@@ -244,6 +296,25 @@ pub(crate) fn encode(value: f64, format: PcmFormat, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sleep_fade_survives_reopen_and_restores_even_with_hardware_volume() {
+        for hardware in [false, true] {
+            let mut ramp = VolumeRamp::new(100, 1000);
+            ramp.hardware_volume(hardware, 100);
+            let sample =
+                |r: &VolumeRamp| values(&r.render(&stereo16(10000, 1), PcmFormat::S16LE))[0];
+            ramp.sleep_level(500);
+            assert_eq!(sample(&ramp), 5000);
+            ramp.sleep_level(0);
+            ramp.advance(50);
+            assert_eq!(sample(&ramp), 0);
+            ramp.sleep_level(1000);
+            assert!(sample(&ramp) < 100);
+            ramp.advance(500);
+            assert_eq!(sample(&ramp), 10000);
+        }
+    }
+
     #[test]
     fn fade_in_starts_silent_rises_steadily_and_yields_to_a_volume_change() {
         let mut ramp = VolumeRamp::fade_in(100, 1000, 2000); // 2000 frames

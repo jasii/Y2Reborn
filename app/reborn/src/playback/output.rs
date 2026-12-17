@@ -14,6 +14,7 @@ pub(super) struct SinkWorker {
     pub(super) ab: Arc<AtomicU64>,
     pub(super) sink_tempo: Arc<AtomicU64>,
     pub(super) sink_volume: Arc<AtomicU8>,
+    pub(super) sleep_level: Arc<AtomicU64>,
     pub(super) sink_balance: Arc<AtomicI8>,
     pub(super) sink_hold: Arc<AtomicBool>,
     /// A wheel click was asked for (#67), and the wired sink it may open (#77).
@@ -611,6 +612,8 @@ impl SinkWorker {
             // A sink whose DAC applies the volume gets the stream as decoded.
             st.gain.hardware_volume(s.applies_volume(), volume);
             st.gain.target(volume);
+            st.gain
+                .sleep_level(self.sleep_level.load(Ordering::Relaxed));
             st.gain.balance(self.sink_balance.load(Ordering::Relaxed));
             let scaled = st.gain.render(&block.data[*offset..end], block.format);
             match s.write(&scaled) {

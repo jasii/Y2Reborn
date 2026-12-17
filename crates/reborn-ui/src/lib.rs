@@ -1483,7 +1483,7 @@ pub(crate) fn sleep_label(m: &AppModel, book: bool) -> String {
             (reborn_core::SleepChoice::EndOfItem, _) => "End of Song".into(),
             (reborn_core::SleepChoice::EndOfQueue, _) if book => "End of Book".into(),
             (reborn_core::SleepChoice::EndOfQueue, _) => "End of Queue".into(),
-            (_, Some(_)) => minutes_label(sleep_minutes_left(m).unwrap_or(1)),
+            (_, Some(_)) => sleep_remaining(m).unwrap_or_default(),
             _ => "Off".into(),
         },
     }
@@ -1510,16 +1510,14 @@ pub(crate) fn minutes_label(minutes: u64) -> String {
     }
 }
 
-/// The minutes a timed sleep has left, at least 1; none for the end of an item.
-pub(crate) fn sleep_minutes_left(m: &AppModel) -> Option<u64> {
-    let until = m.sleep_timer?.until?;
-    Some(
-        until
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .div_ceil(60)
-            .max(1),
-    )
+/// The final minute counts down in seconds, including the fade.
+pub(crate) fn sleep_remaining(m: &AppModel) -> Option<String> {
+    let seconds = m.sleep_timer?.seconds_left(Instant::now())?;
+    Some(if seconds <= 60 {
+        format!("{seconds} sec")
+    } else {
+        minutes_label(seconds.div_ceil(60))
+    })
 }
 
 /// "1.25", "2", "0.75": a speed without trailing zeros.

@@ -215,6 +215,7 @@ impl Runtime {
     }
     /// Move to `target` ms, as `seek_by`.
     pub(crate) fn seek_to(&mut self, target: u64) {
+        self.model.sleep_grace = None;
         let Some(length) = self.model.current().map(|t| t.duration_ms) else {
             return;
         };
@@ -281,7 +282,11 @@ impl Runtime {
     }
     pub(crate) fn hold_limit(&self) -> Duration {
         if matches!(self.model.output, AudioOutput::Bluetooth(_)) {
-            BLUETOOTH_HOLD_LIMIT
+            if self.model.sleep_grace.is_some() {
+                BLUETOOTH_HOLD_LIMIT.max(reborn_core::SleepGrace::WINDOW)
+            } else {
+                BLUETOOTH_HOLD_LIMIT
+            }
         } else {
             HOLD_LIMIT
         }
@@ -358,6 +363,7 @@ impl Runtime {
         true
     }
     pub(crate) fn pause(&mut self) {
+        self.model.sleep_grace = None;
         if self.casting() {
             return self.cast_pause();
         }
@@ -427,6 +433,7 @@ impl Runtime {
         self.checkpoint();
     }
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
+        self.model.sleep_grace = None;
         if matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -661,6 +668,7 @@ impl Runtime {
         if before == Some(plugged) {
             return Ok(());
         }
+        self.model.sleep_grace = None;
         let active = matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -697,6 +705,7 @@ impl Runtime {
         Ok(())
     }
     pub(crate) fn switch(&mut self, out: AudioOutput) -> Result<(), String> {
+        self.model.sleep_grace = None;
         if let AudioOutput::Bluetooth(address) = &out {
             self.bt_state.playback_rate(address)?;
         }

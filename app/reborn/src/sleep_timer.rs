@@ -7,15 +7,13 @@ use reborn_observability::Level;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-/// The last stretch of a timed sleep fades the volume out.
-const FADE: Duration = Duration::from_secs(10);
-
-/// The volume `left` before a timed pause: full until the fade, then less.
-pub fn faded(volume: u8, left: Duration) -> u8 {
-    if left >= FADE {
-        return volume;
+/// Linear amplitude, independent of the volume control's decibel curve.
+fn sleep_level(left: Duration, fade: Duration) -> u64 {
+    if left >= fade {
+        1000
+    } else {
+        (left.as_secs_f64() / fade.as_secs_f64() * 1000.).round() as u64
     }
-    (f32::from(volume) * left.as_secs_f32() / FADE.as_secs_f32()).round() as u8
 }
 
 /// Whether moving from `before` to `now` played out the queue: the entry that ended was the
@@ -26,6 +24,7 @@ fn ended_the_queue(before: SleepItem, now: SleepItem, queue: &[reborn_core::Queu
 
 impl Runtime {
     pub(crate) fn set_sleep_timer(&mut self, choice: SleepChoice) {
+        self.model.sleep_grace = None;
         self.end_sleep_fade();
         let item = self.model.sleep_item();
         self.model.sleep_timer = match choice {
@@ -81,60 +80,127 @@ impl Runtime {
         }
     }
 
-    /// The software level again after a fade (full while headphones hold the volume).
+    /// Restore the live stream without changing the listener’s saved volume.
     fn end_sleep_fade(&mut self) {
         if std::mem::take(&mut self.sleep_fading) {
-            self.playback.set_volume(self.sink_volume());
+            self.playback.set_sleep_level(1000);
         }
     }
 
     /// Whether a timed sleep fades now or within a second: the fade steps with every pass of the
     /// main loop, so dark playback keeps its quick passes then.
     pub(crate) fn sleep_fade_near(&self) -> bool {
-        self.model
-            .sleep_timer
-            .and_then(|timer| timer.until)
-            .is_some_and(|until| {
-                until.saturating_duration_since(Instant::now()) < FADE + Duration::from_secs(1)
-            })
+        let seconds = self.model.settings.sleep_fade.seconds();
+        seconds > 0
+            && !self.casting()
+            && matches!(
+                self.model.playback,
+                PlaybackState::Playing | PlaybackState::Buffering
+            )
+            && self
+                .model
+                .sleep_timer
+                .and_then(|timer| timer.until)
+                .is_some_and(|until| {
+                    until.saturating_duration_since(Instant::now())
+                        < Duration::from_secs(seconds + 1)
+                })
+    }
+
+    /// Check the live route as well as the queue. A Bluetooth loss can be
+    /// visible before the player has switched its output back to the jack.
+    fn sleep_grace_minutes(&self) -> Option<u16> {
+        let minutes = self.model.grace_minutes(Instant::now())?;
+        if self.sleep_prepared
+            || self.lost_peer.is_some()
+            || self.jack_pending.is_some()
+            || self.pending_reconfiguration.is_some()
+            || self.ui.video_output.is_some()
+        {
+            return None;
+        }
+        if let reborn_core::AudioOutput::Bluetooth(address) = &self.model.output {
+            if !self
+                .bt_state
+                .devices
+                .iter()
+                .any(|d| d.connected && d.address.eq_ignore_ascii_case(address))
+            {
+                return None;
+            }
+        }
+        Some(minutes)
+    }
+
+    pub(crate) fn resume_sleep_timer(&mut self) -> Result<(), String> {
+        let minutes = self.sleep_grace_minutes();
+        self.model.sleep_grace = None;
+        let Some(minutes) = minutes else {
+            return Ok(());
+        };
+        // Continue the actual pause point, even if books normally rewind on Play.
+        self.paused_at = None;
+        if self.casting() {
+            self.cast_play()?;
+        } else if !self.resume_in_place() {
+            self.load()?;
+        }
+        if matches!(
+            self.model.playback,
+            PlaybackState::Playing | PlaybackState::Buffering
+        ) {
+            self.set_sleep_timer(SleepChoice::Minutes(minutes));
+            if !self.model.screen_off {
+                self.ui.flash(format!("Timer restarted for {minutes} min"));
+            }
+        }
+        Ok(())
     }
 
     /// Every pass of the main loop: fade, pause when due.
     pub(crate) fn sleep_timer_tick(&mut self) {
         let Some(timer) = self.model.sleep_timer else {
-            self.sleep_minutes_shown = None;
+            if self.model.sleep_grace.is_some() && self.sleep_grace_minutes().is_none() {
+                self.model.sleep_grace = None;
+                self.dirty.mark_render();
+            }
+            self.sleep_time_shown = None;
+            self.end_sleep_fade();
             return;
         };
-        // Now Playing shows the minutes left: draw again when they change,
-        // also while paused (#29).
-        let minutes = timer.until.map(|until| {
-            until
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .div_ceil(60)
-        });
-        if minutes != self.sleep_minutes_shown {
-            self.sleep_minutes_shown = minutes;
-            self.dirty.mark_render();
+        let now = Instant::now();
+        let shown = timer
+            .seconds_left(now)
+            .map(|s| if s <= 60 { (0, s) } else { (s.div_ceil(60), 0) });
+        if shown != self.sleep_time_shown {
+            self.sleep_time_shown = shown;
+            if !self.model.screen_off {
+                self.dirty.mark_render();
+            }
         }
         let playing = matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
         );
         if let Some(until) = timer.until {
-            let left = until.saturating_duration_since(Instant::now());
+            let left = until.saturating_duration_since(now);
+            let fade = Duration::from_secs(self.model.settings.sleep_fade.seconds());
             if left.is_zero() {
                 self.model.sleep_timer = None;
                 self.log_sleep_timer(if playing { "paused" } else { "ended" }, timer.choice);
                 if playing {
                     self.pause();
+                    self.model.sleep_grace =
+                        reborn_core::SleepGrace::after_pause(timer, &self.model, Instant::now());
                     self.ui.flash("Sleep timer paused playback");
                 }
                 self.end_sleep_fade();
                 self.dirty.mark_both();
-            } else if playing && left < FADE {
-                self.playback.set_volume(faded(self.sink_volume(), left));
+            } else if playing && left < fade && !self.casting() {
+                self.playback.set_sleep_level(sleep_level(left, fade));
                 self.sleep_fading = true;
+            } else if left >= fade || self.casting() {
+                self.end_sleep_fade();
             }
             return;
         }
@@ -206,11 +272,13 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_sleep_fades_over_its_last_ten_seconds() {
-        assert_eq!(faded(60, Duration::from_secs(60)), 60);
-        assert_eq!(faded(60, Duration::from_secs(10)), 60);
-        assert_eq!(faded(60, Duration::from_secs(5)), 30);
-        assert_eq!(faded(60, Duration::from_millis(500)), 3);
-        assert_eq!(faded(60, Duration::ZERO), 0);
+    fn sleep_gain_is_linear_over_the_selected_interval() {
+        let fade = Duration::from_secs(reborn_core::SleepFade::default().seconds());
+        assert_eq!(fade, Duration::from_secs(30));
+        assert_eq!(sleep_level(Duration::from_secs(60), fade), 1000);
+        assert_eq!(sleep_level(Duration::from_secs(15), fade), 500);
+        assert_eq!(sleep_level(Duration::from_secs(3), fade), 100);
+        assert_eq!(sleep_level(Duration::ZERO, fade), 0);
+        assert_eq!(sleep_level(Duration::from_secs(1), Duration::ZERO), 1000);
     }
 }

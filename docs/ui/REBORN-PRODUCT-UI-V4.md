@@ -457,7 +457,23 @@ It opens on the timer set (else 30 min), marks it ("23 min left"), stops at its 
 leaves it as it was. Now Playing keeps "Sleeps in 23 min" opposite the output and now redraws it as the
 minutes change, also while paused. Skins get `{sleep}` and `"if": "sleep"`; every shipped skin shows
 "Headphone Jack · Sleeps in 23 min" on its output line (`build_skins.py` `add_sleep`), and the `moon` icon.
-No menu row added. Previews `14c-now-playing-sleep`, `14d-sleep-timer-picker`.
+The last minute counts down in seconds. At the bottom of the picker, select *Fade Out* to cycle
+through Off, 15, 30 (default), and 60 seconds. This preference survives a reboot. The timer itself
+only lasts for the current session. The fade applies to timed playback through the Y2 audio pipeline
+(including Bluetooth and real-time AirPlay). It leaves the receiver and saved volume controls alone.
+Chromecast audio pauses at expiry without a fade.
+
+With the screen off in Reborn Default, tap either the center button or the top button (Back/Menu)
+to restart the full timed interval. Pocket and Locked keep both taps disabled.
+The screen stays off. A fading track returns to its listening level over half a second.
+For 10 seconds after the timer pauses playback, the same tap resumes at the pause point and
+restarts the timer. The timer picker also offers *Resume and Restart* during this window.
+Manual pauses, changing tracks, and disconnecting headphones cancel this option.
+*Restart Sleep Timer* is also available in the timer picker during timed sleep and as a command in
+Settings > Customize > Buttons. A custom layout can assign it independently of *Sleep Timer*,
+which cycles presets. Restart does nothing for Off, End of Song/Chapter, or End of Queue/Book.
+
+Previews `14c-now-playing-sleep`, `14d-sleep-timer-picker`.
 
 ## Search: one level at a time, short sections, playlists (Beta 8.37, Y2Reborn #44)
 

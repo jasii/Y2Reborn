@@ -72,9 +72,9 @@ impl Ui {
             .cast_receiver(m)
             .map_or("This Player", |device| device.name.as_str());
         rows.push(Item::new("Cast", "quick:cast").with_secondary(output));
-        let timer = match (m.sleep_timer, sleep_minutes_left(m)) {
+        let timer = match (m.sleep_timer, sleep_remaining(m)) {
             (None, _) => "Off".to_owned(),
-            (Some(_), Some(left)) => format!("{} left", minutes_label(left)),
+            (Some(_), Some(left)) => format!("{left} left"),
             (Some(t), None) => sleep_choice_label(t.choice, m.book_part().is_some()),
         };
         rows.push(Item::new("Sleep Timer", "quick:sleep").with_secondary(timer));

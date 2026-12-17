@@ -64,7 +64,9 @@ impl Runtime {
         // Music to Bluetooth headphones keeps Wi-Fi: powering it up again at the screen wake
         // stalls their stream on the shared radio chip (Y2Reborn #265).
         let headphones = playing && matches!(self.model.output, AudioOutput::Bluetooth(_));
-        let busy = self.model.platform.busy.is_some() || self.ui.wifi.scan.active();
+        let busy = self.model.sleep_grace.is_some()
+            || self.model.platform.busy.is_some()
+            || self.ui.wifi.scan.active();
         let on_battery =
             self.model.platform.battery.charging == reborn_core::platform::ChargingState::OnBattery;
         if !reborn_core::platform::wifi_idle_power_down(
@@ -209,7 +211,8 @@ impl Runtime {
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
         );
-        let busy = self.model.platform.busy.is_some()
+        let busy = self.model.sleep_grace.is_some()
+            || self.model.platform.busy.is_some()
             || self.playback.has_pending_start()
             || self.pending_reconfiguration.is_some()
             || self.model.library.scanning
@@ -383,7 +386,8 @@ impl Runtime {
             .map(|dark| dark + Duration::from_secs(reborn_core::platform::WIFI_IDLE_OFF_SECS));
         let hold = self.held_since.map(|since| since + self.hold_limit());
         let timer = self.model.sleep_timer.and_then(|timer| timer.until);
-        [sleep, wifi, hold, timer].into_iter().flatten()
+        let grace = self.model.sleep_grace.as_ref().map(|g| g.until);
+        [sleep, wifi, hold, timer, grace].into_iter().flatten()
     }
 
     /// Present the battery and announce a worsening low-battery level once.

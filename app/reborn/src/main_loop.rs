@@ -283,7 +283,7 @@ pub(crate) fn run() -> Result<(), String> {
         paused_at: None,
         scan_asked: false,
         sleep_fading: false,
-        sleep_minutes_shown: None,
+        sleep_time_shown: None,
         headphones: None,
         click_spec: None,
         jack_pending: None,

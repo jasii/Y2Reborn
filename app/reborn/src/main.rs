@@ -314,8 +314,8 @@ struct Runtime {
     scan_asked: bool,
     /// The sleep timer has lowered the playback volume.
     sleep_fading: bool,
-    /// The sleep timer's minutes left as last drawn (they change on screen).
-    sleep_minutes_shown: Option<u64>,
+    /// Minutes left, or seconds during the last minute.
+    sleep_time_shown: Option<(u64, u64)>,
     /// Headphones in the jack, as the kernel last reported (#28 speaker);
     /// None until it has read the detector.
     headphones: Option<bool>,
