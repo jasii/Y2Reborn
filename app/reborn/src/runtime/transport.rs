@@ -38,9 +38,7 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
-        if self.takeover_cast_for_audio()? {
-            return Ok(());
-        }
+        self.takeover_cast_for_audio()?;
         if self.casting() {
             return self.cast_load(true);
         }
@@ -705,6 +703,11 @@ impl Runtime {
         Ok(())
     }
     pub(crate) fn switch(&mut self, out: AudioOutput) -> Result<(), String> {
+        self.switch_output(out, false)
+    }
+
+    /// A handoff inside load() must not recursively start another load.
+    pub(crate) fn switch_output(&mut self, out: AudioOutput, loading: bool) -> Result<(), String> {
         self.model.sleep_grace = None;
         if let AudioOutput::Bluetooth(address) = &out {
             self.bt_state.playback_rate(address)?;
@@ -729,9 +732,9 @@ impl Runtime {
         }
         let eq_moved = self.follow_output_eq();
         self.dirty.mark_both();
-        if active || waited {
+        if (active || waited) && !loading {
             self.load()?
-        } else if eq_moved {
+        } else if eq_moved && !loading {
             // Paused: the next Play opens with the new output's equalizer, as `reload_dsp` does.
             self.release_hold();
         }
