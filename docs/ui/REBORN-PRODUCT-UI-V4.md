@@ -281,8 +281,8 @@ Display. The Settings root shrinks its rows (44 px down to 34 px for nine) so ev
 stays in view.
 
 Wrap Around (`Settings::wrap_around`, `reborn_core::WrapAround`) continues a list at the
-other end: past the last row to the first, before the first to the last. One press on the
-row steps Off → Menus → Everywhere. **Menus** (the default) covers Home, Music, Settings and
+other end: past the last row to the first, before the first to the last. The default is
+**Off**. **Menus Only** covers Home, Music, Settings and
 its pages, and the hold and context menus; **Everywhere** adds the long lists
 (`Ui::is_long_list`: the library catalogs, Queue, Playlists, a playlist, Stations, Time
 Zone). All of it lives in `Ui::move_focus`, the one place every list moves.
@@ -434,7 +434,7 @@ Customize holds preferences, one order for shared actions, no growth without rem
 * **Artist page** shows the artist it is for (not its first song's whole tag).
 
 Previews `51c-customize`, `09b-album-from-genre`, `17e`–`17h`, `b2-audiobooks` (Cover Flow).
-Haptics (#28): Customize > **Haptics** Off (default) / Light / Strong (`Settings::haptics`,
+Haptics (#28): Customize > **Haptics** Off / Light (default) / Strong (`Settings::haptics`,
 `reborn_core::Haptics`). `reborn_platform::haptics::Motor` plays one 60 ms rumble on the kernel's
 `regulator-haptic` input (PMIC VIBR) for each button press on a lit screen, as the stock firmware's
 key press (framework `config_virtualKeyVibePattern`); wheel steps do not tick (30 ms per-step ticks

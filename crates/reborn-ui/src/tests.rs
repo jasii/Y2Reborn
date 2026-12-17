@@ -2347,12 +2347,11 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
         select_key(&mut ui, &mut m, "wheel_click"),
         Effect::SetWheelClick(reborn_core::WheelClick::On)
     );
-    // #28: Off by default.
-    assert_eq!(row(&ui, &m, "choose:haptics").secondary, "Off");
+    assert_eq!(row(&ui, &m, "choose:haptics").secondary, "Light");
     select_key(&mut ui, &mut m, "choose:haptics");
     assert_eq!(
-        select_key(&mut ui, &mut m, "set:haptics:1"),
-        Effect::SetHaptics(reborn_core::Haptics::Light)
+        select_key(&mut ui, &mut m, "set:haptics:0"),
+        Effect::SetHaptics(reborn_core::Haptics::Off)
     );
     ui.model_action(&mut m, Action::Back);
     // #256, #171: Fast Scrolling, two slider cards and a switch; the wheel moves a card live.
@@ -2394,13 +2393,13 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
         "Changed"
     );
     // Three choices: a picker that opens on the current one and explains it.
-    assert_eq!(row(&ui, &m, "choose:wrap_around").secondary, "Menus Only");
+    assert_eq!(row(&ui, &m, "choose:wrap_around").secondary, "Off");
     select_key(&mut ui, &mut m, "choose:wrap_around");
     assert_eq!(m.navigation.filter, "choose:wrap_around");
-    assert_eq!(m.navigation.focus, 1);
+    assert_eq!(m.navigation.focus, 0);
     assert_eq!(labels(&ui, &m), ["Off", "Menus Only", "Everywhere"]);
-    assert_eq!(row(&ui, &m, "set:wrap_around:1").kind, RowKind::Check(true));
-    assert!(hint(&ui, &m).contains("library stops at its ends"));
+    assert_eq!(row(&ui, &m, "set:wrap_around:0").kind, RowKind::Check(true));
+    assert!(hint(&ui, &m).contains("Every list stops at its ends"));
     assert_eq!(
         select_key(&mut ui, &mut m, "set:wrap_around:2"),
         Effect::SetWrapAround(WrapAround::Everywhere)
@@ -2761,20 +2760,22 @@ fn wrap_around_continues_menus_at_the_other_end() {
     let mut m = app(Screen::Settings);
     let tracks = m.library.tracks.clone();
     let last = ui.rows(&m, &tracks).len() - 1;
-    // Menus (the default): Settings wraps both ways.
-    assert_eq!(m.settings.wrap_around, WrapAround::Menus);
+    assert_eq!(m.settings.wrap_around, WrapAround::Off);
+    m.settings.wrap_around = WrapAround::Menus;
     ui.model_action(&mut m, Action::WheelCounterClockwise(1));
     assert_eq!(m.navigation.focus, last, "before the first: the last");
     ui.model_action(&mut m, Action::NavigateDown);
     assert_eq!(m.navigation.focus, 0, "past the last: the first");
     // A context menu too.
     let mut menu = app(Screen::Tracks);
+    menu.settings.wrap_around = WrapAround::Menus;
     menu.navigation.modal = Some(Modal::ContextMenu);
     menu.navigation.context_key = Some("track:0".into());
     ui.model_action(&mut menu, Action::NavigateUp);
     assert!(menu.navigation.modal_focus > 0, "context menu wrapped");
     // Library lists keep their ends unless Everywhere.
     let mut songs = app(Screen::Tracks);
+    songs.settings.wrap_around = WrapAround::Menus;
     ui.model_action(&mut songs, Action::NavigateUp);
     assert_eq!(songs.navigation.focus, 0);
     songs.settings.wrap_around = WrapAround::Everywhere;
