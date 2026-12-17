@@ -1,5 +1,4 @@
-//! Routing preferences live only for the selected Wi-Fi network. Public
-//! sharing additionally requires confirmation on each Chromecast session.
+//! Persist only receiver preferences and format tests. Sharing is session-only.
 use super::*;
 use reborn_platform::airplay_video::{AirPlayVideo, Mode};
 use reborn_platform::cast_http::Source;
@@ -15,10 +14,64 @@ pub(crate) struct Routes {
     pub(super) book_relay: HashSet<String>,
     pub(super) link_failed: HashSet<String>,
     pub(super) confirm: Option<Instant>,
-    tested: HashMap<String, bool>,
+    profiles: HashMap<String, Profile>,
+    pub(super) direct: Option<super::url_audio::Direct>,
+    pub(super) blocked: HashSet<(String, usize)>,
+    pub(super) air_links: bool,
     probe: Option<Probe>,
 }
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Profile {
+    mode: AudioMode,
+    tested: [Option<bool>; 6],
+}
+
+#[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum AudioMode {
+    #[default]
+    RealTime,
+    Automatic,
+    Direct,
+}
+
+impl Routes {
+    pub(crate) fn load(root: &std::path::Path) -> Self {
+        let profiles = std::fs::read(root.join("airplay-audio.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self {
+            profiles,
+            ..Self::default()
+        }
+    }
+
+    fn save(&self, root: &std::path::Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(&self.profiles).map_err(std::io::Error::other)?;
+        reborn_core::atomic_write(&root.join("airplay-audio.json"), &bytes)
+    }
+
+    pub(super) fn enabled(&self, id: &str) -> bool {
+        self.profiles
+            .get(id)
+            .is_some_and(|p| !matches!(p.mode, AudioMode::RealTime))
+    }
+
+    pub(super) fn allows(&self, id: &str, index: usize) -> bool {
+        self.profiles.get(id).is_some_and(|p| match p.mode {
+            AudioMode::RealTime => false,
+            AudioMode::Automatic => p.tested[index] == Some(true),
+            AudioMode::Direct => true,
+        }) && !self.blocked.contains(&(id.to_owned(), index))
+    }
+
+    pub(super) fn cancel_probe(&mut self) {
+        self.probe = None;
+    }
+}
+
 struct Probe {
+    index: usize,
     id: String,
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<bool>,
@@ -55,6 +108,10 @@ impl Remote {
 impl Runtime {
     pub(crate) fn forget_song_links(&mut self) {
         self.cast.routes.confirm = None;
+        self.cast.routes.air_links = false;
+        if let Some(d) = &self.cast.routes.direct {
+            d.clear_links();
+        }
         if let Some(r) = self.remote.as_mut() {
             r.public_links = false;
             if let Some(server) = &r.server {
@@ -64,7 +121,14 @@ impl Runtime {
     }
 
     pub(crate) fn reset_cast_routes(&mut self) {
-        self.cast.routes = Routes::default();
+        if self.stop_direct() {
+            self.model.playback = PlaybackState::Paused;
+            self.dirty.mark_both();
+        }
+        self.cast.routes = Routes {
+            profiles: std::mem::take(&mut self.cast.routes.profiles),
+            ..Routes::default()
+        };
         self.forget_song_links();
         if let Some(r) = self.remote.as_mut() {
             r.books.relay = false;
@@ -92,13 +156,24 @@ impl Runtime {
                     Err(mpsc::TryRecvError::Empty) => {}
                     result => {
                         let success = result.unwrap_or(false);
-                        self.cast.routes.tested.insert(probe.id.clone(), success);
+                        let id = probe.id.clone();
+                        let index = probe.index;
+                        self.cast
+                            .routes
+                            .profiles
+                            .entry(id.clone())
+                            .or_default()
+                            .tested[index] = Some(success);
+                        self.cast.routes.blocked.remove(&(id, index));
                         self.cast.routes.probe = None;
-                        self.ui.flash(if success {
-                            "TV fetched test WAV"
-                        } else {
-                            "Use real-time AirPlay"
-                        });
+                        self.ui
+                            .flash(if self.cast.routes.save(&self.root).is_err() {
+                                "Test result not saved"
+                            } else if success {
+                                "Audio URL passed"
+                            } else {
+                                "Use real-time AirPlay"
+                            });
                     }
                 }
             }
@@ -143,20 +218,41 @@ impl Runtime {
             } else {
                 "AirPlay ready"
             };
-            let result = routes.tested.get(&id).copied();
-            let pending = routes.probe.is_some();
+            if let Some(d) = &routes.direct {
+                details.route = d.route();
+            }
+            let profile = routes.profiles.get(&id).copied().unwrap_or_default();
+            let pending = routes.probe.as_ref().map(|p| p.index);
+            if routes.air_links
+                || (routes.enabled(&id) && self.model.current().and_then(Song::of).is_some())
+            {
+                details.links = Some(if routes.air_links {
+                    "On • 1h"
+                } else if routes.confirm.is_some() {
+                    "Allow 1h?"
+                } else {
+                    "Off"
+                });
+            }
             if self
                 .cast
                 .found_airplay(&id)
                 .is_some_and(|d| d.can_show_video())
             {
-                details.probe = Some(if pending {
-                    "Testing…"
-                } else {
-                    match result {
-                        Some(true) => "WAV passed",
-                        Some(false) => "Failed",
-                        None => "TV only",
+                details.audio_mode = Some(match profile.mode {
+                    AudioMode::RealTime => "Real-time",
+                    AudioMode::Automatic => "Automatic",
+                    AudioMode::Direct => "Direct",
+                });
+                details.probes = std::array::from_fn(|i| {
+                    if pending == Some(i) {
+                        "Testing…"
+                    } else {
+                        match profile.tested[i] {
+                            Some(true) => "Passed",
+                            Some(false) => "Failed",
+                            None => "Untested",
+                        }
                     }
                 });
             }
@@ -190,10 +286,11 @@ impl Runtime {
     }
 
     pub(crate) fn cast_links(&mut self) {
-        let Some(r) = self.remote.as_mut() else {
-            return;
-        };
-        if !r.public_links {
+        let enabled = self
+            .remote
+            .as_ref()
+            .map_or(self.cast.routes.air_links, |r| r.public_links);
+        if !enabled {
             if self.model.current().and_then(Song::of).is_none() {
                 return;
             }
@@ -209,6 +306,19 @@ impl Runtime {
                 return;
             }
         }
+        let Some(r) = self.remote.as_mut() else {
+            if enabled {
+                self.forget_song_links();
+            } else if self
+                .airplay
+                .id()
+                .is_some_and(|id| self.cast.routes.enabled(&id))
+            {
+                self.cast.routes.air_links = true;
+            }
+            self.ui.flash("Applies on next load");
+            return;
+        };
         r.public_links = !r.public_links;
         self.cast.routes.link_failed.remove(&r.device.id);
         if !r.public_links {
@@ -221,15 +331,37 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn cast_audio_mode(&mut self) {
+        let Some(id) = self.airplay.id() else { return };
+        let routes = &mut self.cast.routes;
+        let p = routes.profiles.entry(id.clone()).or_default();
+        p.mode = match p.mode {
+            AudioMode::RealTime => AudioMode::Automatic,
+            AudioMode::Automatic => AudioMode::Direct,
+            AudioMode::Direct => AudioMode::RealTime,
+        };
+        routes.blocked.retain(|(target, _)| target != &id);
+        if !routes.enabled(&id) {
+            self.forget_song_links();
+        }
+        self.ui
+            .flash(if self.cast.routes.save(&self.root).is_err() {
+                "Mode not saved"
+            } else {
+                "Next load • URL uses TV volume"
+            });
+    }
+
     /// Probe a short, silent file only on request. Never replace a running transport.
-    pub(crate) fn cast_probe(&mut self) {
-        if self.cast.routes.probe.is_some() {
+    pub(crate) fn cast_probe(&mut self, index: usize) {
+        if index >= EXTENSIONS.len() || self.cast.routes.probe.is_some() {
             return;
         }
         if !matches!(
             self.model.playback,
             PlaybackState::Stopped | PlaybackState::Paused
         ) || self.airplay.streaming()
+            || self.cast.routes.direct.is_some()
             || self.ui.cast_video.active
             || self.immich.casting()
         {
@@ -255,6 +387,7 @@ impl Runtime {
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, result) = mpsc::channel();
         self.cast.routes.probe = Some(Probe {
+            index,
             id,
             cancel: cancel.clone(),
             result,
@@ -276,7 +409,9 @@ impl Runtime {
                     return;
                 };
                 let fetched = Arc::new(AtomicBool::new(false));
-                let song = test_wave(fetched.clone());
+                let Some(song) = test_clip(index, fetched.clone()) else {
+                    return;
+                };
                 let url = server.url(1, &song.playable);
                 server.add(1, song);
                 let Ok(mut tv) = AirPlayVideo::try_connect(mode, address, port, pairing.as_ref())
@@ -318,6 +453,33 @@ impl Runtime {
     }
 }
 
+pub(super) const EXTENSIONS: [&str; 6] = ["wav", "mp3", "m4a", "flac", "m4b", "aac"];
+
+fn test_clip(index: usize, fetched: Arc<AtomicBool>) -> Option<Served> {
+    let bytes: &'static [u8] = match index {
+        1 => include_bytes!("../../../assets/airplay/silence.mp3"),
+        2 | 4 => include_bytes!("../../../assets/airplay/silence.m4a"),
+        3 => include_bytes!("../../../assets/airplay/silence.flac"),
+        5 => include_bytes!("../../../assets/airplay/silence.aac"),
+        0 => return Some(test_wave(fetched)),
+        _ => return None,
+    };
+    Some(Served {
+        playable: cast_formats::audiobookshelf(EXTENSIONS[index]).ok()?,
+        source: Source::Generated {
+            len: bytes.len() as u64,
+            open: Arc::new(move |start, count| {
+                use std::io::Read;
+                fetched.store(true, Ordering::Release);
+                Ok(Box::new(
+                    std::io::Cursor::new(bytes.get(start as usize..).unwrap_or_default())
+                        .take(count),
+                ))
+            }),
+        },
+    })
+}
+
 fn test_wave(fetched: Arc<AtomicBool>) -> Served {
     let size = 44100u32 * 2 * 6;
     let mut header = b"RIFF".to_vec();
@@ -354,6 +516,40 @@ fn test_wave(fetched: Arc<AtomicBool>) -> Served {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_results_are_per_receiver_and_per_format() {
+        let dir = std::env::temp_dir().join(format!("reborn-audio-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut routes = Routes::default();
+        let p = routes.profiles.entry("tv".into()).or_default();
+        p.mode = AudioMode::Automatic;
+        p.tested[1] = Some(true);
+        routes.air_links = true;
+        routes.save(&dir).unwrap();
+        let mut restored = Routes::load(&dir);
+        assert!(!restored.air_links);
+        assert!(restored.allows("tv", 1));
+        assert!(!restored.allows("tv", 4));
+        assert!(!restored.allows("other", 1));
+        restored.blocked.insert(("tv".into(), 1));
+        assert!(!restored.allows("tv", 1));
+        let _ = std::fs::remove_file(dir.join("airplay-audio.json"));
+        let _ = std::fs::remove_dir(dir);
+    }
+    #[test]
+    fn encoded_probes_match_their_extension_and_serve_partial_reads() {
+        for (i, ext) in EXTENSIONS.iter().enumerate().skip(1) {
+            let song = test_clip(i, Arc::new(AtomicBool::new(false))).unwrap();
+            assert_eq!(song.playable.extension, *ext);
+            let Source::Generated { open, len } = song.source else {
+                panic!()
+            };
+            assert!(len > 100);
+            let mut buf = Vec::new();
+            open(1, 8).unwrap().read_to_end(&mut buf).unwrap();
+            assert_eq!(buf.len(), 8);
+        }
+    }
     #[test]
     fn tv_test_supports_ranges_without_preparing_a_full_file() {
         use std::io::Read;

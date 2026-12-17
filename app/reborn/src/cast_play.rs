@@ -12,6 +12,8 @@
 //! the address the receiver fetches itself.
 #[path = "cast_routes.rs"]
 mod routes;
+#[path = "airplay_audio.rs"]
+mod url_audio;
 use crate::runtime::{art_owner_of, keeps_art};
 use crate::*;
 use reborn_core::{CastDevice, CastTarget};
@@ -176,7 +178,7 @@ fn lost_message(name: &str, loss: &Loss) -> String {
 impl Runtime {
     /// Whether the music goes to a receiver now.
     pub(crate) fn casting(&self) -> bool {
-        self.remote.is_some()
+        self.remote.is_some() || self.cast.routes.direct.is_some()
     }
 
     /// The player's own volume while a receiver (Chromecast or AirPlay) has the music: the
@@ -202,6 +204,12 @@ impl Runtime {
     }
 
     pub(crate) fn cast_book_speed(&mut self, speed: f32) {
+        if self.cast.routes.direct.is_some() {
+            if speed != 1.0 {
+                self.resume_realtime();
+            }
+            return;
+        }
         self.cast_send(Request::Rate(speed));
     }
 
@@ -699,6 +707,9 @@ impl Runtime {
 
     /// The queue changed after the song playing: the receiver gets the new next song.
     pub(crate) fn cast_next_changed(&mut self) {
+        if self.cast.routes.direct.is_some() {
+            return;
+        }
         let next = self.cast_next_item();
         let direct = next.as_ref().is_some_and(|x| x.direct_book);
         let next = next.map(|x| x.item);
@@ -757,7 +768,11 @@ impl Runtime {
         if let Some(remote) = self.remote.as_mut() {
             remote.asks(false);
         }
-        let _ = self.cast_send(Request::Pause);
+        if let Some(d) = &mut self.cast.routes.direct {
+            d.rate(false);
+        } else {
+            let _ = self.cast_send(Request::Pause);
+        }
         self.model.playback = PlaybackState::Paused;
         self.dirty.mark_both();
         self.checkpoint();
@@ -765,6 +780,13 @@ impl Runtime {
 
     /// Play while casting: the receiver continues, or gets the song again after its last one.
     pub(crate) fn cast_play(&mut self) -> Result<(), String> {
+        if let Some(d) = &mut self.cast.routes.direct {
+            d.rate(true);
+            self.paused_at = None;
+            self.model.playback = PlaybackState::Buffering;
+            self.dirty.mark_both();
+            return Ok(());
+        }
         self.paused_at = None;
         let loaded = self.remote.as_ref().is_some_and(|remote| remote.loaded);
         if !loaded {
@@ -782,6 +804,10 @@ impl Runtime {
 
     /// The collected seek goes to the receiver.
     pub(crate) fn cast_seek(&mut self) {
+        if let Some(d) = &mut self.cast.routes.direct {
+            d.seek(self.model.position_ms);
+            return;
+        }
         let position = self.model.position_ms;
         if let Some(remote) = self.remote.as_mut() {
             if let Some((status, at)) = remote.seen.as_mut() {
@@ -794,6 +820,10 @@ impl Runtime {
 
     /// The wheel while casting: the receiver's volume, not the player's.
     pub(crate) fn cast_volume(&mut self, delta: i8) {
+        if self.cast.routes.direct.is_some() {
+            self.ui.flash("Use TV volume");
+            return;
+        }
         let volume = (self.model.settings.volume as i16 + delta as i16).clamp(0, 100) as u8;
         self.model.settings.volume = volume;
         if let Some(remote) = self.remote.as_mut() {
@@ -808,6 +838,7 @@ impl Runtime {
     // ---------------------------------------------------------------- what the receiver says
 
     pub(crate) fn cast_play_tick(&mut self) {
+        self.direct_tick();
         if self.remote.is_some() {
             self.cast_interpolate();
             self.cast_chapter();
@@ -995,6 +1026,10 @@ impl Runtime {
 
     /// A replacement session invalidates both the playing URL and the next part.
     pub(crate) fn cast_refresh_book_session(&mut self) {
+        if self.cast.routes.direct.as_ref().is_some_and(|d| d.book) {
+            self.resume_realtime();
+            return;
+        }
         if self
             .remote
             .as_ref()

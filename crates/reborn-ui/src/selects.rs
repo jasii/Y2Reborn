@@ -418,7 +418,13 @@ impl Ui {
                 Effect::None
             }
             "cast_links" => Effect::CastLinks,
-            "cast_probe" => Effect::CastProbe,
+            "cast_audio_mode" => Effect::CastAudioMode,
+            "cast_probe" => Effect::CastProbe(0),
+            "cast_mp3" => Effect::CastProbe(1),
+            "cast_m4a" => Effect::CastProbe(2),
+            "cast_flac" => Effect::CastProbe(3),
+            "cast_m4b" => Effect::CastProbe(4),
+            "cast_aac" => Effect::CastProbe(5),
             "cast_direct" => Effect::CastDirectBook,
             "cast_refresh" => Effect::RefreshCast,
             "cast_set:this" => {

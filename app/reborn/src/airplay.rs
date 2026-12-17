@@ -224,6 +224,17 @@ impl Link {
         })
     }
 
+    pub(crate) fn release_stream(&self) {
+        // Invalidate a real-time connection still opening for the previous track.
+        let stream = locked(&self.session).as_mut().and_then(|s| {
+            s.generation = self.generations.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            s.stream.take()
+        });
+        if let Some(done) = stream.and_then(|s| s.close_for_handoff()) {
+            self.after_release(done);
+        }
+    }
+
     pub(crate) fn after_release(&self, done: std::sync::mpsc::Receiver<()>) {
         *locked(&self.release) = Some(done);
     }
@@ -542,6 +553,7 @@ impl Runtime {
         target: Receiver,
         loading: bool,
     ) -> Result<(), String> {
+        self.leave_url_audio();
         let previous = self.airplay.end();
         let (local_volume, before) = match previous {
             Some(ended) => (ended.local_volume, ended.before),
@@ -563,6 +575,7 @@ impl Runtime {
     /// automatic choice it had (headphones that are still there, else the jack). Where music
     /// plays on, it plays on there from where it was.
     pub(crate) fn airplay_leave(&mut self) -> Result<Option<String>, String> {
+        self.leave_url_audio();
         let Some(ended) = self.airplay.end() else {
             return Ok(None);
         };
@@ -611,6 +624,7 @@ impl Runtime {
         if !matches!(&self.model.output, AudioOutput::AirPlay(out) if *out == id)
             && self.pending_reconfiguration.is_none()
         {
+            self.leave_url_audio();
             if let Some(ended) = self.airplay.end() {
                 self.model.settings.volume = ended.local_volume;
                 self.model.cast_target = reborn_core::CastTarget::ThisPlayer;

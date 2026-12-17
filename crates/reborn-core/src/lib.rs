@@ -2467,7 +2467,8 @@ pub enum Effect {
     SetCastTarget(CastTarget),
     RefreshCast,
     CastLinks,
-    CastProbe,
+    CastProbe(u8),
+    CastAudioMode,
     CastDirectBook,
     SetShuffle(ShuffleMode),
     /// How a playlist's page orders its songs (its file's path).

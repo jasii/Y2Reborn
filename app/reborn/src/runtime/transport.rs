@@ -39,9 +39,17 @@ impl Runtime {
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
         self.takeover_cast_for_audio()?;
-        if self.casting() {
+        self.stop_direct();
+        if self.remote.is_some() {
             return self.cast_load(true);
         }
+        if self.start_direct() {
+            return Ok(());
+        }
+        self.load_realtime()
+    }
+
+    pub(crate) fn load_realtime(&mut self) -> Result<(), String> {
         if self.wait_for_lost_peer() {
             return Ok(());
         }

@@ -714,7 +714,8 @@ pub struct ServiceNetView {
 pub struct CastDetails {
     pub route: &'static str,
     pub links: Option<&'static str>,
-    pub probe: Option<&'static str>,
+    pub audio_mode: Option<&'static str>,
+    pub probes: [&'static str; 6],
     pub retry_direct: bool,
 }
 
@@ -746,6 +747,7 @@ pub struct Ui {
     /// The Cast page's receivers.
     pub cast: CastView,
     pub cast_endpoints: Vec<CastEndpoint>,
+    cast_tests: bool,
     pub cast_details: CastDetails,
     /// Receiver reserved for the next audio load while video owns the transport.
     pub video_output: Option<reborn_core::CastDevice>,

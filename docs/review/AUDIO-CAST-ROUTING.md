@@ -18,8 +18,8 @@ still owns playback controls, progress, queue changes and recovery.
 - AirPlay 1 and 2 pack uncompressed ALAC frames without a temporary heap
   allocation for the encoded frame. Refilling a queue that already has
   a whole packet leaves the pacer's existing deadline in place. The Y2
-  continues to send the audio. Direct audio URL playback on TVs and
-  temporary Navidrome shares remain proposals.
+  continues to send the audio. Video-capable receivers also have an experimental
+  URL mode and optional temporary Navidrome shares.
 
 ## Audiobookshelf over Chromecast
 
@@ -69,7 +69,7 @@ The [Subsonic routes](https://github.com/navidrome/navidrome/blob/71d97910e6bd39
 require account authentication even for `getTranscodeStream`. The transcode
 decision token alone cannot authorize a TV. A different route exists on
 Navidrome servers with sharing enabled. The experimental option is off by default. While casting a Navidrome song,
-open Quick Menu > Cast > Public song links. Select twice within ten seconds.
+open Quick Menu > Cast, hold Select on the receiver and choose Public song links. Select twice within ten seconds.
 This authorizes the current cast session to create anonymous links for
 eligible songs, including the queued next song. Anyone with a link can
 listen. The server may keep a record of shares. Stopping the session,
@@ -120,15 +120,37 @@ This gives no guarantee that a speaker fetches the original server URL.
 real-time audio. Keep real-time audio as the default on Linux. Test URL
 playback separately on video-capable receivers before enabling it.
 
-With an idle, paired TV selected and no active audio stream, choose
-Quick Menu > Cast > Test audio URL. The test serves up to six seconds of
-silence and checks both a WAV request and advancing playback position.
-It may interrupt other content on the TV. A pass only establishes WAV
-playback from the Y2. It does not enable direct music or book playback.
-Leaving the picker cancels the test. Receiver test results and book relay
-preferences are in memory and reset on network change or restart.
-After a direct book failure, use Retry direct book to try again.
-If both book routes fail, Play retries at the saved position.
+## Quick Menu > Cast
+
+The Y2 groups one Chromecast and one AirPlay service found at the same IPv4
+address. Identical display names alone never identify a TV. A tap keeps the
+selected protocol or prefers the last protocol that played successfully for
+that pair. Chromecast is the initial choice. Hold Select on a receiver to
+see its address, stream route and individual protocols. Selecting another
+protocol changes the output. Select This Player to disconnect.
+
+For AirPlay testing, select AirPlay on an idle TV, pair if prompted, then
+hold Select on the TV and expand Audio tests. Each test serves six seconds
+of silence. A pass requires a media request and advancing TV playback.
+It can interrupt other content. Leaving Cast cancels a running test.
+M4A and M4B use the same short AAC recording with different URL extensions.
+These tests cannot establish support for every codec, chapter or seek.
+
+AirPlay audio modes apply on the next load and persist per receiver.
+
+- Real-time is the default and keeps the Y2 audio pipeline.
+- Automatic tries URL playback for formats that passed on that TV.
+- Direct tries supported URL formats even without a test. The TV controls
+  volume. EQ and artwork may differ. Radio and variable-speed books stay
+  real-time. If startup or a seek fails the Y2 attempts real-time playback
+  and suppresses further attempts for that format until a retest, mode
+  change or network change.
+
+URL playback may still use a Y2 file or relay. A direct book uses the
+Audiobookshelf session. Song redirects require separate confirmation.
+Public link consent and failure suppression are temporary. For a Chromecast
+book that fell back to relay, hold Select on the receiver and choose
+Retry direct book.
 
 ## Device checks
 
