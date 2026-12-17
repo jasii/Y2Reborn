@@ -456,6 +456,7 @@ impl Runtime {
                 }
             }
             PlaybackAction::Stop => {
+                self.stop_direct();
                 if self.casting() {
                     self.cast_stop();
                     self.model.cast_target = reborn_core::CastTarget::ThisPlayer;

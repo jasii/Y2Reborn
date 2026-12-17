@@ -9,6 +9,10 @@ impl Ui {
         };
         let key = row.key.clone();
         if m.screen == Screen::Cast && m.navigation.modal == Some(Modal::ContextMenu) {
+            if key == "cast_tests" {
+                self.cast_tests = !self.cast_tests;
+                return Effect::None;
+            }
             if key.starts_with("cast_set:") {
                 Self::close_modal(m);
             }

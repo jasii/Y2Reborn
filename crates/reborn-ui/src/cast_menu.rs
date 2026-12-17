@@ -127,14 +127,36 @@ impl Ui {
         }
         if self.cast.phase != CastPhase::Offline {
             let info = &self.cast_details;
+            if let Some(mode) = info.audio_mode {
+                rows.push(row("AirPlay audio", "cast_audio_mode", mode));
+            }
             if let Some(label) = info.links {
                 rows.push(row("Public song links", "cast_links", label));
             }
             if info.retry_direct {
                 rows.push(row("Retry direct book", "cast_direct", ""));
             }
-            if let Some(label) = info.probe {
-                rows.push(row("Test audio URL", "cast_probe", label));
+            if info.audio_mode.is_some() {
+                rows.push(row(
+                    "Audio tests",
+                    "cast_tests",
+                    if self.cast_tests { "Hide" } else { "Show" },
+                ));
+                if self.cast_tests {
+                    for ((name, key), result) in [
+                        ("Test WAV", "cast_probe"),
+                        ("Test MP3", "cast_mp3"),
+                        ("Test AAC (M4A)", "cast_m4a"),
+                        ("Test FLAC", "cast_flac"),
+                        ("Test M4B", "cast_m4b"),
+                        ("Test raw AAC", "cast_aac"),
+                    ]
+                    .into_iter()
+                    .zip(info.probes)
+                    {
+                        rows.push(row(name, key, result));
+                    }
+                }
             }
         }
         rows.push(row("Disconnect", "cast_set:this", ""));

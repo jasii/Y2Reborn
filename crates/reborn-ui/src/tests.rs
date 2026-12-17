@@ -11326,7 +11326,7 @@ fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
     assert_eq!(m.navigation.modal, None);
     m.cast_target = target;
     ui.update_cast_endpoints(&mut m, view, endpoints("ap"));
-    ui.cast_details.probe = Some("TV only");
+    ui.cast_details.audio_mode = Some("Real-time");
     ui.cast_details.route = "AirPlay ready";
     assert!(matches!(
         cast_page_rows(&ui, &m)[2].kind,
@@ -11334,8 +11334,13 @@ fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
     ));
     ui.model_action(&mut m, Action::ContextMenu);
     assert_eq!(ui.cast_heading(&m).1, "192.168.1.2 • AirPlay ready");
-    m.navigation.modal_focus = 2;
-    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::CastProbe);
+    m.navigation.modal_focus = 3;
+    ui.model_action(&mut m, Action::Select);
+    m.navigation.modal_focus = 5;
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::CastProbe(1)
+    );
     assert_eq!(m.navigation.modal, Some(Modal::ContextMenu));
     ui.model_action(&mut m, Action::Back);
     assert_eq!(m.navigation.focus, 2);

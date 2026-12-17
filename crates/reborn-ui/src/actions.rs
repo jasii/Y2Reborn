@@ -389,6 +389,9 @@ impl Ui {
         else {
             return;
         };
+        if m.screen == Screen::Cast {
+            self.cast_tests = false;
+        }
         if self.open_install_id(m, &row.key, &row.secondary) {
             return;
         }

@@ -254,7 +254,7 @@ impl Cast {
             found: Vec::new(),
             selected: None,
             network: None,
-            routes: Default::default(),
+            routes: crate::cast_play::Routes::load(root),
             unavailable: false,
         }
     }
