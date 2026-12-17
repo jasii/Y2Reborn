@@ -18,10 +18,12 @@ pub(crate) const BLUETOOTH_OPEN_DEADLINE: Duration = Duration::from_secs(8);
 
 /// The deadline of a start in `spec`'s output.
 pub(crate) fn open_deadline(spec: &SinkSpec) -> Duration {
-    if keeps_queued_audio(spec) {
-        BLUETOOTH_OPEN_DEADLINE
-    } else {
-        OPEN_DEADLINE
+    match spec.output {
+        // Video teardown runs on a different worker. Give audio its full
+        // connection budget even when it waited for the previous owner.
+        AudioOutput::AirPlay(_) => crate::airplay::RELEASE_LIMIT + OPEN_DEADLINE,
+        AudioOutput::Bluetooth(_) => BLUETOOTH_OPEN_DEADLINE,
+        AudioOutput::Wired => OPEN_DEADLINE,
     }
 }
 

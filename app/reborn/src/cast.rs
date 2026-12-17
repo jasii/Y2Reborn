@@ -555,7 +555,7 @@ impl Runtime {
         self.route_audio(target, false);
     }
 
-    /// During a handoff, load() already owns the next Chromecast LOAD.
+    /// During a handoff, load() owns the next Chromecast or AirPlay start.
     pub(crate) fn route_audio(&mut self, target: CastTarget, loading: bool) {
         let chromecast = match &target {
             CastTarget::Chromecast(device) => Some(device.clone()),
@@ -597,7 +597,9 @@ impl Runtime {
             if let Some(resume) = &resume {
                 self.model.position_ms = resume.position_ms;
             }
-            if let Err(error) = self.with_model_action(|rt| rt.airplay_begin(device, receiver)) {
+            if let Err(error) =
+                self.with_model_action(|rt| rt.airplay_begin(device, receiver, loading))
+            {
                 self.fail("cast", error);
                 if let Err(error) = self.airplay_leave() {
                     self.fail("cast", error);

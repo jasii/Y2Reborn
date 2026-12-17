@@ -1348,6 +1348,12 @@ fn stop_invalidates_pending_pcm_and_output_switch_reopens() {
     p.stop(4);
 }
 #[test]
+fn airplay_can_wait_for_video_teardown_then_open_the_audio_sink() {
+    let output = crate::airplay::spec("tv");
+    assert!(open_deadline(&output) >= crate::airplay::RELEASE_LIMIT + OPEN_DEADLINE);
+}
+
+#[test]
 fn a_bluetooth_start_waits_longer_than_bluez_waits_for_the_headphones() {
     // BlueZ gives headphones 6 s to answer a stream start (REQ_TIMEOUT, avdtp.c): its answer,
     // success or failure, must arrive before the start gives up.

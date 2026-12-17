@@ -151,6 +151,20 @@ impl Runtime {
                 }
             }
             Err(error) => {
+                self.log.emit(
+                    Level::Warn,
+                    "audio",
+                    "sink_start_failed",
+                    "Output failed before decoder startup",
+                    None,
+                    json!({
+                        "generation": pending.generation,
+                        "airplay": matches!(self.model.output, AudioOutput::AirPlay(_)),
+                        "navidrome": self.model.current().is_some_and(Track::is_navidrome),
+                        "receiver_failure": airplay::receiver_error(&error),
+                        "deadline": error == "audio open deadline exceeded",
+                    }),
+                );
                 self.restore_failed_reconfiguration(
                     pending.previous,
                     pending.dirty_before,

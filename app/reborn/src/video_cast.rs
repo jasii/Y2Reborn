@@ -630,8 +630,8 @@ impl Runtime {
     /// When audio playback (Music, Audiobookshelf, Navidrome, Radio) starts while another
     /// app is casting, stop that app's cast and take over its Chromecast/AirPlay receiver
     /// so playback continues on the active cast stream.
-    /// Returns true when activating the output already loaded the current song.
-    pub(crate) fn takeover_cast_for_audio(&mut self) -> Result<bool, String> {
+    /// The caller owns the new load, even when the previous queue was paused.
+    pub(crate) fn takeover_cast_for_audio(&mut self) -> Result<(), String> {
         let immich_owning = self.ui.immich.slideshow.active
             && (self.ui.immich.slideshow.auto_advance
                 || !self.ui.immich.slideshow.target_id.is_empty());
@@ -641,7 +641,7 @@ impl Runtime {
             || self.ui.plex.remote.active
             || self.video_cast.active_target.is_some();
         if !other_active && self.ui.video_output.is_none() {
-            return Ok(false);
+            return Ok(());
         }
         let active_tid = self
             .video_cast
@@ -676,19 +676,14 @@ impl Runtime {
             .cast
             .audio_receiver_for(self.ui.video_output.as_ref(), active_tid.as_deref())?;
         if let Some(device) = device {
-            let playing = matches!(
-                self.model.playback,
-                reborn_core::PlaybackState::Playing | reborn_core::PlaybackState::Buffering
-            );
             self.route_audio(reborn_core::CastTarget::of(device.clone()), true);
             if self.model.cast_target.device() != Some(&device) {
                 return Err("Could not switch to the selected receiver".into());
             }
-            // AirPlay switches the local sink, which reloads active playback itself.
-            return Ok(playing && !self.casting());
+            return Ok(());
         }
         self.stop_other_casts_for(CastOwner::Music, active_tid.as_deref());
-        Ok(false)
+        Ok(())
     }
 
     /// Start casting a Jellyfin or Plex video URL to a discovered Chromecast (`cc:<id>`).

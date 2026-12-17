@@ -23,6 +23,9 @@ pub(crate) const PIN_NEEDED: &str = "AirPlay: needs a code";
 /// What a sink open says when the receiver is gone.
 const GONE: &str = "AirPlay receiver lost";
 
+/// The previous video or audio session must finish before the next SETUP.
+pub(crate) const RELEASE_LIMIT: Duration = Duration::from_secs(6);
+
 /// A receiver's volume starts no higher than this, whatever the player's was: a speaker the
 /// wheel never reached before should not start loud.
 pub(crate) const START_VOLUME_CAP: u8 = 40;
@@ -301,6 +304,25 @@ impl Link {
         }
     }
 
+    fn wait_for_release(&self, generation: u64, limit: Duration) -> Result<(), String> {
+        let Some(done) = self.take_release() else {
+            return Ok(());
+        };
+        let result = done.recv_timeout(limit);
+        if locked(&self.session)
+            .as_ref()
+            .is_none_or(|s| s.generation != generation)
+        {
+            return Err(GONE.into());
+        }
+        if matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            // Never replace a newer handoff with an older release barrier.
+            locked(&self.release).get_or_insert(done);
+            return Err("AirPlay: previous session still closing".into());
+        }
+        Ok(())
+    }
+
     /// A sink on the receiver, connecting first when there is no connection yet. Runs on the
     /// sink thread: connecting takes a second or two.
     pub(crate) fn open(&self) -> Result<AirPlaySink, String> {
@@ -321,15 +343,7 @@ impl Link {
             Some(stream) if stream.lost().is_none() => stream,
             Some(_) => return Err(GONE.into()),
             None => {
-                if let Some(done) = self.take_release() {
-                    let _ = done.recv_timeout(Duration::from_secs(6));
-                    if locked(&self.session)
-                        .as_ref()
-                        .is_none_or(|s| s.generation != generation)
-                    {
-                        return Err(GONE.into());
-                    }
-                }
+                self.wait_for_release(generation, RELEASE_LIMIT)?;
                 let stream = Arc::new(match &target {
                     Receiver::One(one, _) => connect_one(one)?,
                     Receiver::Two(two) => self.connect_two(&id, two)?,
@@ -526,6 +540,7 @@ impl Runtime {
         &mut self,
         device: CastDevice,
         target: Receiver,
+        loading: bool,
     ) -> Result<(), String> {
         let previous = self.airplay.end();
         let (local_volume, before) = match previous {
@@ -539,7 +554,7 @@ impl Runtime {
         self.model.settings.volume = volume;
         self.airplay.set_volume(volume);
         self.model.cast_target = reborn_core::CastTarget::of(device);
-        self.switch(AudioOutput::AirPlay(id))?;
+        self.switch_output(AudioOutput::AirPlay(id), loading)?;
         self.playback.set_volume(self.sink_volume());
         Ok(())
     }
@@ -937,6 +952,29 @@ mod tests {
         assert_eq!(ended.local_volume, 70);
         assert_eq!(ended.before, AudioOutput::Bluetooth("a".into()));
         assert!(link.id().is_none());
+    }
+
+    #[test]
+    fn a_video_release_must_finish_before_audio_opens_on_the_same_tv() {
+        let link = Link::default();
+        link.begin(device(), target(20), 70, AudioOutput::Wired);
+        let generation = locked(&link.session).as_ref().unwrap().generation;
+        let (done, released) = std::sync::mpsc::channel();
+        link.after_release(released);
+        assert!(link.wait_for_release(generation, Duration::ZERO).is_err());
+        done.send(()).unwrap();
+        link.wait_for_release(generation, Duration::ZERO).unwrap();
+        assert!(link.take_release().is_none());
+
+        let (done, released) = std::sync::mpsc::channel();
+        link.after_release(released);
+        link.begin(device(), target(20), 70, AudioOutput::Wired);
+        done.send(()).unwrap();
+        assert_eq!(
+            link.wait_for_release(generation, Duration::ZERO)
+                .unwrap_err(),
+            GONE
+        );
     }
 
     #[test]
