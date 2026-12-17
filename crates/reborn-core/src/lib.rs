@@ -1459,7 +1459,7 @@ pub struct Settings {
     /// Who Artists lists (Beta 8.36).
     #[serde(default)]
     pub artists_list: ArtistsList,
-    /// Whether lists continue at the other end (Beta 8.18; Menus by default).
+    /// Whether lists continue at the other end (Beta 8.18).
     #[serde(default)]
     pub wrap_around: WrapAround,
     /// What the wheel and its buttons do while the screen is off (Beta 8.18).
@@ -1757,9 +1757,9 @@ pub enum ArtistAlbums {
 #[serde(rename_all = "snake_case")]
 pub enum WrapAround {
     /// Every list stops at its ends.
+    #[default]
     Off,
     /// Home, Music, Settings and their pages, and the hold and context menus.
-    #[default]
     Menus,
     /// Also the library, the queue, playlists, stations and the time zones.
     Everywhere,
@@ -1781,13 +1781,12 @@ impl WrapAround {
         }
     }
 }
-/// The vibration motor's tick on the wheel and buttons (#28). Off until
-/// chosen: an update does not start buzzing on its own.
+/// The vibration motor's tick on the wheel and buttons (#28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Haptics {
-    #[default]
     Off,
+    #[default]
     Light,
     Strong,
 }
@@ -1889,10 +1888,10 @@ impl Default for Settings {
             artist_albums: ArtistAlbums::OldestFirst,
             now_playing_wheel: NowPlayingWheel::Volume,
             artists_list: ArtistsList::All,
-            wrap_around: WrapAround::Menus,
+            wrap_around: WrapAround::default(),
             screen_off_buttons: ScreenOffButtons::Buttons,
             buttons: Default::default(),
-            haptics: Haptics::Off,
+            haptics: Haptics::default(),
             wheel_click: WheelClick::Off,
             speaker: true,
             audiobooks_on_home: true,
@@ -3450,6 +3449,25 @@ mod tests {
         let track = m.current().unwrap();
         assert!(track.is_radio() && track.id < 0);
         assert_eq!(track.path, PathBuf::from("http://jazz.example/"));
+    }
+
+    #[test]
+    fn missing_button_and_wheel_preferences_use_defaults_and_saved_choices_win() {
+        let old: Settings = serde_json::from_value(serde_json::json!({
+            "volume": 35, "screen_timeout_seconds": 60, "music_directory": "/data/music"
+        }))
+        .unwrap();
+        assert_eq!(old.haptics, Haptics::Light);
+        assert_eq!(old.wrap_around, WrapAround::Off);
+        let saved = Settings {
+            haptics: Haptics::Off,
+            wrap_around: WrapAround::Menus,
+            ..old
+        };
+        let restored: Settings =
+            serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+        assert_eq!(restored.haptics, Haptics::Off);
+        assert_eq!(restored.wrap_around, WrapAround::Menus);
     }
 
     #[test]
