@@ -395,12 +395,22 @@ struct Job {
     users: AtomicUsize,
     /// A whole song that stays in the cache; a stream restarted at an offset does not.
     cacheable: bool,
+    /// The previous writer has exited and its partial file has been cleared.
+    ready: AtomicBool,
     /// The fetching thread has ended and left its files.
     exited: AtomicBool,
     _protect: Protect,
 }
 
 impl Job {
+    fn writer_finished(self: &Arc<Self>) {
+        self.exited.store(true, Ordering::Release);
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.users.load(Ordering::Acquire) == 0 {
+            jobs.retain(|job| !Arc::ptr_eq(job, self));
+        }
+    }
+
     fn phase(&self) -> Phase {
         self.phase
             .lock()
@@ -428,6 +438,9 @@ pub struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // Serialize the last release with Attach joining a prefetch. A new
+        // listener must never inherit a job that is about to be cancelled.
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         if self.job.users.fetch_sub(1, Ordering::AcqRel) == 1 {
             if self.job.phase() == Phase::Running {
                 self.job.cancel.store(true, Ordering::Relaxed);
@@ -437,7 +450,8 @@ impl Drop for Lease {
                 let _ = fs::remove_file(&self.job.dest);
                 let _ = fs::remove_file(part_of(&self.job.dest));
             }
-            if let Ok(mut jobs) = JOBS.lock() {
+            // A replacement must still see this writer until cleanup is done.
+            if self.job.exited.load(Ordering::Acquire) {
                 jobs.retain(|j| !Arc::ptr_eq(j, &self.job));
             }
         }
@@ -528,6 +542,7 @@ impl Attach {
             bytes: AtomicU64::new(0),
             users: AtomicUsize::new(1),
             cacheable,
+            ready: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             _protect: Protect::new(&id),
         });
@@ -536,17 +551,22 @@ impl Attach {
         let worker = job.clone();
         let spawned = thread::Builder::new().name(name.into()).spawn(move || {
             let started = Instant::now();
-            while before.iter().any(|j| !j.exited.load(Ordering::Acquire))
-                && started.elapsed() < Duration::from_secs(5)
-            {
+            while before.iter().any(|j| !j.exited.load(Ordering::Acquire)) {
+                if worker.cancel.load(Ordering::Relaxed)
+                    || started.elapsed() >= Duration::from_secs(5)
+                {
+                    worker.finish(Phase::Failed("Previous download still closing".into()));
+                    worker.writer_finished();
+                    return;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
             run_download(&worker, &fetch, resumable, &cache_dir, cap_bytes);
-            worker.exited.store(true, Ordering::Release);
+            worker.writer_finished();
         });
         if spawned.is_err() {
             job.finish(Phase::Failed("The download could not start".into()));
-            job.exited.store(true, Ordering::Release);
+            job.writer_finished();
         }
         Lease { job }
     }
@@ -598,6 +618,7 @@ fn run_download(job: &Job, fetch: &Fetch, resumable: bool, dir: &Path, cap: u64)
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::remove_file(&part);
+    job.ready.store(true, Ordering::Release);
     let mut retried = false;
     loop {
         let result = fetch(&job.dest, &job.cancel, &mut |n| {
@@ -691,6 +712,15 @@ fn feed(job: &Job, mut pipe: io::PipeWriter, stop: &AtomicBool) {
     let started = Instant::now();
     let mut priming = true;
     while !stop.load(Ordering::SeqCst) {
+        // Opening the previous .part before unlink would leave this reader
+        // attached to the wrong inode for the entire replacement stream.
+        if !job.ready.load(Ordering::Acquire) {
+            if matches!(job.phase(), Phase::Failed(_)) {
+                return;
+            }
+            thread::sleep(FEED_POLL);
+            continue;
+        }
         if source.is_none() {
             source = fs::File::open(&part)
                 .or_else(|_| fs::File::open(&job.dest))

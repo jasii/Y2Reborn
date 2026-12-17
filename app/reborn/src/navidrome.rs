@@ -854,14 +854,16 @@ impl Runtime {
                 }
                 (Key::Songs, Ok(Answer::Songs(play))) => {
                     self.navidrome.pending.fallback = None;
-                    if let Err(error) = self.navidrome_enqueue(play) {
+                    // Worker replies run outside effect(). Register the pending sink
+                    // open so the main loop polls it and starts the decoder.
+                    if let Err(error) = self.with_model_action(|rt| rt.navidrome_enqueue(play)) {
                         self.fail("navidrome", error);
                     }
                 }
                 (Key::Songs, Err(error)) => {
                     let saved = self.navidrome.pending.fallback.take();
                     if let Some(play) = saved.filter(|_| !self.ui.nd_online()) {
-                        if self.navidrome_play(play).is_ok() {
+                        if self.with_model_action(|rt| rt.navidrome_play(play)).is_ok() {
                             self.ui.flash("Playing saved songs");
                             continue;
                         }
@@ -1311,6 +1313,10 @@ impl Runtime {
         self.model.replace_queue(tracks, start)?;
         self.model.set_source(play.label, Some(&natural));
         self.model.queue_origin = None;
+        // A deferred seek belongs to the previous queue. It must not reopen
+        // the chosen song just as the new output becomes ready.
+        self.seek_until = None;
+        self.seek_run = None;
         self.load()
     }
 
