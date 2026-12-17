@@ -9,9 +9,12 @@ use crate::{
 use reborn_core::{video_cast::MediaKind, AppModel, Screen};
 use reborn_graphics::{Quad, Tex};
 
-pub(super) struct Art {
-    address: (u64, String),
-    aspect: (f32, f32),
+pub(super) enum Art {
+    Portrait(Option<u64>),
+    Image {
+        address: (u64, String),
+        aspect: (f32, f32),
+    },
 }
 
 impl Art {
@@ -23,7 +26,7 @@ impl Art {
         queue: Option<&crate::up_next::Layout>,
     ) -> Option<Self> {
         let key = &row.key;
-        let square = |address| Self {
+        let square = |address| Self::Image {
             address,
             aspect: (1., 1.),
         };
@@ -36,6 +39,12 @@ impl Art {
             };
             return crate::views_queue::service_cover(m.queue.get(pos)?).map(square);
         }
+        // Keep the same two-line artist layout even without an artwork ID.
+        if let Some(id) = key.strip_prefix("nd_artist:") {
+            return Some(Self::Portrait(views_navidrome::artist_art(
+                ui, m, id, index,
+            )));
+        }
         if key.starts_with("nd_") {
             return navidrome(ui, m, key, index).map(square);
         }
@@ -44,7 +53,11 @@ impl Art {
                 .abs_rows(m)
                 .and_then(|rows| rows.first_book(index).map(|id| format!("item:{id}")));
             let what = first.or_else(|| crate::audiobookshelf_select::cover_of_key(key))?;
-            return Some(square(crate::audiobookshelf_browse::cover_address(&what)));
+            let address = crate::audiobookshelf_browse::cover_address(&what);
+            if what.starts_with("author:") {
+                return Some(Self::Portrait(components::portrait_key(ui, address)));
+            }
+            return Some(square(address));
         }
         if m.screen == Screen::ImmichList {
             let asset = if let Some(album) = key
@@ -85,14 +98,19 @@ impl Art {
             return None;
         }
         let wide = item.kind == Some(MediaKind::Episode);
-        Some(Self {
+        Some(Self::Image {
             address: ui.scoped_poster(thumb(&item.id, wide)),
             aspect: if wide { (16., 9.) } else { (2., 3.) },
         })
     }
 
     pub(super) fn draw(&self, c: &mut Canvas, ui: &Ui, label: &str, b: super::Bx, tint: u32) {
-        let (key, url) = &self.address;
+        let (address, (w, h)) = match self {
+            Self::Portrait(Some(key)) => return portrait_picture(c, b, *key, tint),
+            Self::Portrait(None) => return components::portrait_initials(c, label, b.x, b.y, b.w),
+            Self::Image { address, aspect } => (address, *aspect),
+        };
+        let (key, url) = address;
         if !ui.thumb_resident(*key) {
             ui.want_logo(*key, url);
             if !components::service_fallback(c, ui, Some(*key), (b.x, b.y, b.w, b.w)) {
@@ -100,7 +118,6 @@ impl Art {
             }
             return;
         }
-        let (w, h) = self.aspect;
         let scale = b.w / w.max(h);
         let (w, h) = (w * scale, h * scale);
         c.draw.push(Quad {
@@ -110,18 +127,38 @@ impl Art {
     }
 }
 
+/// A skin's highlight can be a picture or gradient. Crop the thumbnail into
+/// horizontal spans so its corners reveal the actual row underneath.
+fn portrait_picture(c: &mut Canvas, b: super::Bx, key: u64, tint: u32) {
+    let rows = b.w.round().clamp(1., 160.) as usize;
+    let step = b.w / rows as f32;
+    let radius = b.w / 2.;
+    let inset = |i: usize| {
+        let dy = (i as f32 + 0.5) * step - radius;
+        (radius - (radius * radius - dy * dy).max(0.).sqrt()).round()
+    };
+    let unit = |v: f32| (v / b.w * reborn_graphics::CROP_UNIT).round() as u16;
+    let mut i = 0;
+    while i < rows {
+        let x = inset(i);
+        let start = i;
+        i += 1;
+        while i < rows && inset(i) == x {
+            i += 1;
+        }
+        let y = start as f32 * step;
+        let w = b.w - 2. * x;
+        let h = (i - start) as f32 * step;
+        c.draw.push(Quad {
+            tex: Tex::Thumb(key),
+            src: [unit(x), unit(y), unit(w), unit(h)],
+            ..Quad::rect(b.x + x, b.y + y, w, h, tint)
+        });
+    }
+}
+
 fn navidrome(ui: &Ui, m: &AppModel, key: &str, index: usize) -> Option<(u64, String)> {
-    let id = if let Some(id) = key.strip_prefix("nd_artist:") {
-        let artist = if m.screen == Screen::NavidromeArtists {
-            let Load::Ready(artists) = ui.nd.artists()? else {
-                return None;
-            };
-            artists.get(index)?
-        } else {
-            ui.nd.find_artist(id)?
-        };
-        views_navidrome::artist_art(ui, artist).or(artist.cover.as_deref())?
-    } else if let Some(id) = key
+    let id = if let Some(id) = key
         .strip_prefix("nd_album:")
         .or_else(|| key.strip_prefix("nd_synced:album:"))
     {

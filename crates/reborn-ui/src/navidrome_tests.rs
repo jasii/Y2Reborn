@@ -1308,12 +1308,29 @@ fn artist_tiles_prefer_portraits_and_fall_back_to_album_art_by_id() {
     ui.set_resident_thumbs([cover, portrait]);
     let frame = ui.draw(&m, &[], false);
     assert!(frame.iter().any(|q| q.tex == Tex::Thumb(portrait)));
+    // Both the portrait and the second artist's initials get Music's circular mask.
+    for y in [45., 98.] {
+        let mut expected = crate::canvas::Canvas::default();
+        crate::components::round_cover(&mut expected, 20., y, 38., false);
+        for corner in expected.draw {
+            assert!(frame.iter().any(|q| q.tex == Tex::Mask
+                && q.x == corner.x
+                && q.y == corner.y
+                && q.src == corner.src));
+        }
+    }
     assert!(!frame.iter().any(|q| q.tex == Tex::Thumb(cover)));
     ui.nd.apply(page(vec![]));
     assert_eq!(ui.nd.artist_cover(&artist("a", 1)), None);
     ui.nd.apply(Delivered::Artist {
         id: "a".into(),
-        albums: vec![record],
+        albums: vec![
+            NdAlbum {
+                cover: None,
+                ..album(8)
+            },
+            record,
+        ],
     });
     assert_eq!(ui.nd.artist_cover(&artist("a", 1)), Some("cv9"));
 }

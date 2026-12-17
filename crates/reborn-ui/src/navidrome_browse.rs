@@ -461,9 +461,9 @@ impl NdBrowse {
     pub(crate) fn artist_cover(&self, artist: &NdArtist) -> Option<&str> {
         if let Some(Load::Ready(albums)) = self.artist_albums(&artist.id) {
             if let Some(id) = albums
-                .first()
-                .and_then(|a| a.cover.as_deref())
-                .filter(|c| !c.is_empty())
+                .iter()
+                .filter_map(|a| a.cover.as_deref())
+                .find(|c| !c.is_empty())
             {
                 return Some(id);
             }

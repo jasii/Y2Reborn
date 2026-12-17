@@ -1397,6 +1397,10 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                 service.or_else(|| selected.as_ref().map(|(art, label)| (art, label.as_str())))
             {
                 art.draw(c, s.ui, label, b, tint);
+                // Portraits already reveal the background. Panning would replace their crops.
+                if matches!(art, super::service_art::Art::Portrait(_)) {
+                    return;
+                }
                 if *radius >= 2. {
                     c.round_off_any(b.x, b.y, b.w, *radius, s.skin.bg());
                 }
