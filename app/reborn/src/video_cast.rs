@@ -1037,6 +1037,11 @@ impl Runtime {
     }
 
     fn receiver_state(&mut self, state: plex::PlaybackState) {
+        if state == plex::PlaybackState::Playing {
+            if let Some(device) = &self.ui.video_output {
+                self.cast.played(device);
+            }
+        }
         self.video_cast.paused = state == plex::PlaybackState::Paused;
         if self.video_cast.plex_state != state
             && matches!(self.video_cast.source, Some(VideoSource::Plex { .. }))

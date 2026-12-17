@@ -387,6 +387,9 @@ impl Ui {
     }
 
     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
+        if m.screen == Screen::Cast {
+            return self.cast_options(m);
+        }
         if m.screen == Screen::ImmichViewer
             || (m.screen == Screen::NowPlaying && self.immich_takeover(m))
         {

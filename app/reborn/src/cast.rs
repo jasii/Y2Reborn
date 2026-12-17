@@ -129,6 +129,8 @@ impl Worker {
 struct Saved {
     #[serde(default)]
     last: Option<CastDevice>,
+    #[serde(default)]
+    recent: Vec<String>,
 }
 
 impl Saved {
@@ -168,6 +170,7 @@ pub(crate) struct Cast {
     network: Option<String>,
     unavailable: bool,
     last: Option<CastDevice>,
+    recent: Vec<String>,
 }
 
 fn kind_of(kind: Kind) -> CastKind {
@@ -239,8 +242,10 @@ impl Cast {
             .spawn(move || worker.run())
             .ok()
             .map(|_| requests);
+        let saved = Saved::load(&path);
         Cast {
-            last: Saved::load(&path).last,
+            last: saved.last,
+            recent: saved.recent,
             path,
             requests,
             replies,
@@ -331,8 +336,54 @@ impl Cast {
         self.last = Some(device.clone());
         Saved {
             last: self.last.clone(),
+            recent: self.recent.clone(),
         }
         .save(&self.path)
+    }
+
+    // Only successful playback changes the protocol preference. A cancelled PIN
+    // or a failed launch can still put a device first in the discovery list.
+    pub(crate) fn played(&mut self, device: &CastDevice) {
+        if self.recent.first() == Some(&device.id) {
+            return;
+        }
+        self.recent.retain(|id| *id != device.id);
+        self.recent.insert(0, device.id.clone());
+        self.recent.truncate(64);
+        let _ = self.remember(device);
+    }
+
+    fn endpoints(&self) -> Vec<reborn_ui::CastEndpoint> {
+        self.found
+            .iter()
+            .map(|d| {
+                // Avoid merging a Cast group or multiple virtual receivers at one host.
+                let mut same = self
+                    .found
+                    .iter()
+                    .filter(|other| other.address == d.address && other.id != d.id);
+                let peer = same.next().filter(|other| {
+                    same.next().is_none()
+                        && (other.kind == Kind::Chromecast) != (d.kind == Kind::Chromecast)
+                });
+                let rank = |id: &str| {
+                    self.recent
+                        .iter()
+                        .position(|s| s == id)
+                        .unwrap_or(usize::MAX)
+                };
+                let preferred = peer.is_none_or(|other| {
+                    rank(&d.id) < rank(&other.id)
+                        || (rank(&d.id) == rank(&other.id) && d.kind == Kind::Chromecast)
+                });
+                reborn_ui::CastEndpoint {
+                    id: d.id.clone(),
+                    address: d.address,
+                    peer: peer.map(|p| p.id.clone()),
+                    preferred,
+                }
+            })
+            .collect()
     }
 
     fn send(&mut self, request: Request) {
@@ -465,8 +516,16 @@ impl Runtime {
                     | Screen::ImmichTargets
             );
         self.cast.follow(wanted);
-        self.cast.collect();
+        let discovered = self.cast.collect();
         self.cast_route_tick();
+        if !self.ui.cast_video.active
+            && self.model.playback == PlaybackState::Playing
+            && (self.casting() || self.airplay.streaming())
+        {
+            if let Some(device) = self.model.cast_target.device() {
+                self.cast.played(device);
+            }
+        }
         if self.model.screen_off && self.cast.scan.is_none() {
             return;
         }
@@ -500,8 +559,22 @@ impl Runtime {
                 }
             }
         }
-        if view != self.ui.cast {
-            self.ui.update_cast(&mut self.model, view);
+        if !discovered
+            && view == self.ui.cast
+            && self.cast.recent.first().is_none_or(|id| {
+                !self
+                    .ui
+                    .cast_endpoints
+                    .iter()
+                    .any(|ep| ep.id == *id && !ep.preferred)
+            })
+        {
+            return;
+        }
+        let endpoints = self.cast.endpoints();
+        if view != self.ui.cast || endpoints != self.ui.cast_endpoints {
+            self.ui
+                .update_cast_endpoints(&mut self.model, view, endpoints);
             self.dirty.mark_render();
         }
     }
@@ -736,6 +809,7 @@ mod tests {
             routes: Default::default(),
             unavailable: false,
             last: None,
+            recent: Vec::new(),
         }
     }
 
@@ -870,6 +944,33 @@ mod tests {
         assert!(matches!(queue.try_recv(), Ok(Request::Stop)));
     }
 
+    #[test]
+    fn protocols_pair_by_address_and_remember_success_across_other_selections() {
+        let dir = std::env::temp_dir().join(format!("reborn-pairs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cast = cast_in(&dir);
+        cast.found = vec![
+            found("a", "LG", Kind::AirPlay2),
+            found("b", "Living Room", Kind::Chromecast),
+        ];
+        let endpoints = cast.endpoints();
+        assert_eq!(endpoints[0].peer.as_deref(), Some("b"));
+        assert!(endpoints[1].preferred);
+        cast.played(&remembered("a", "LG", CastKind::AirPlay2));
+        cast.played(&remembered("z", "Kitchen", CastKind::Chromecast));
+        cast.remember(&remembered("b", "LG", CastKind::Chromecast))
+            .unwrap();
+        cast.recent = Saved::load(&cast.path).recent;
+        assert!(cast.endpoints()[0].preferred);
+        cast.found.push(found("c", "LG", Kind::Chromecast));
+        assert!(cast.endpoints().iter().all(|e| e.peer.is_none()));
+        cast.found.pop();
+        cast.found[1].address = Ipv4Addr::new(10, 5, 6, 7);
+        cast.found[1].name = "LG".into();
+        assert!(cast.endpoints().iter().all(|e| e.peer.is_none()));
+        let _ = fs::remove_file(&cast.path);
+        let _ = fs::remove_dir(dir);
+    }
     #[test]
     fn the_last_receiver_is_saved_and_read_back() {
         let dir = std::env::temp_dir().join(format!("reborn-cast-save-{}", std::process::id()));
