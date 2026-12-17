@@ -40,7 +40,13 @@ impl Ui {
                     .unwrap_or(Effect::None)
             }
             Some(Modal::SleepTimer) => {
+                if key == "sleep_fade" {
+                    return Effect::CycleSleepFade;
+                }
                 Self::close_modal(m);
+                if key == "sleep_restart" {
+                    return self.restart_sleep_timer(m);
+                }
                 match key.strip_prefix("sleep_set:") {
                     Some("off") => Effect::SetSleepTimer(reborn_core::SleepChoice::Off),
                     Some("end") => Effect::SetSleepTimer(reborn_core::SleepChoice::EndOfItem),
@@ -215,6 +221,25 @@ impl Ui {
         };
         let start = reborn_core::BookStart::Chapter(chapter);
         Some(Effect::PlayBook(book.key.clone(), start))
+    }
+
+    pub(crate) fn restart_sleep_timer(&mut self, m: &AppModel) -> Effect {
+        if m.grace_minutes(Instant::now()).is_some() {
+            return Effect::ResumeSleepTimer;
+        }
+        let Some(n) = m.sleep_timer.and_then(|t| t.restart_minutes()) else {
+            if !m.screen_off {
+                self.flash("Choose a timer in minutes first");
+            }
+            return Effect::None;
+        };
+        if !m.screen_off {
+            self.flash(format!(
+                "Timer restarted for {}",
+                minutes_label(u64::from(n))
+            ));
+        }
+        Effect::SetSleepTimer(reborn_core::SleepChoice::Minutes(n))
     }
 
     /// The Sleep Timer picker (#29), from Now Playing's menu or the Quick

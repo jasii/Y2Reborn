@@ -36,7 +36,50 @@ pub struct SleepTimer {
     pub until: Option<std::time::Instant>,
     pub item: SleepItem,
 }
+/// Fade the live audio without changing the saved output volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SleepFade {
+    Off,
+    Short,
+    #[default]
+    Normal,
+    Long,
+}
+
+impl SleepFade {
+    pub fn seconds(self) -> u64 {
+        match self {
+            Self::Off => 0,
+            Self::Short => 15,
+            Self::Normal => 30,
+            Self::Long => 60,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Short,
+            Self::Short => Self::Normal,
+            Self::Normal => Self::Long,
+            Self::Long => Self::Off,
+        }
+    }
+}
+
 impl SleepTimer {
+    pub fn restart_minutes(self) -> Option<u16> {
+        match self.choice {
+            SleepChoice::Minutes(n) if n > 0 && self.until.is_some() => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Round up, including the last fraction of a second before pausing.
+    pub fn seconds_left(self, now: std::time::Instant) -> Option<u64> {
+        let left = self.until?.saturating_duration_since(now);
+        Some(left.as_secs() + u64::from(left.subsec_nanos() != 0))
+    }
+
     /// The timer after the listener moved from the item `before` to `now`
     /// (a skip, a song picked from a list, a new queue); `None`: it ends.
     /// Only "end of the song or chapter" follows items; the listener's own
@@ -57,7 +100,55 @@ impl SleepTimer {
         was_playing.then_some(Self { item: now, ..self })
     }
 }
+/// A short, one-shot continuation after a timed pause. Capture the transport
+/// after pausing because releasing a decoder can advance its generation.
+#[derive(Debug, Clone)]
+pub struct SleepGrace {
+    pub until: std::time::Instant,
+    minutes: u16,
+    item: SleepItem,
+    track: i64,
+    generation: u64,
+    output: crate::AudioOutput,
+    cast: crate::CastTarget,
+}
+
+impl SleepGrace {
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+    pub fn after_pause(
+        timer: SleepTimer,
+        model: &AppModel,
+        now: std::time::Instant,
+    ) -> Option<Self> {
+        if model.playback != crate::PlaybackState::Paused || model.sleep_timer.is_some() {
+            return None;
+        }
+        Some(Self {
+            until: now + Self::WINDOW,
+            minutes: timer.restart_minutes()?,
+            item: model.sleep_item(),
+            track: model.current()?.id,
+            generation: model.generation,
+            output: model.output.clone(),
+            cast: model.cast_target.clone(),
+        })
+    }
+}
+
 impl AppModel {
+    pub fn grace_minutes(&self, now: std::time::Instant) -> Option<u16> {
+        let grace = self.sleep_grace.as_ref()?;
+        (now < grace.until
+            && self.sleep_timer.is_none()
+            && self.playback == crate::PlaybackState::Paused
+            && self.generation == grace.generation
+            && self.output == grace.output
+            && self.cast_target == grace.cast
+            && self.current()?.id == grace.track
+            && self.sleep_item() == grace.item)
+            .then_some(grace.minutes)
+    }
+
     /// What plays now, as the sleep timer tells items apart.
     pub fn sleep_item(&self) -> SleepItem {
         (

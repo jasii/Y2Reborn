@@ -517,6 +517,7 @@ impl Ui {
                     .clamp(i16::from(reborn_core::BRIGHTNESS_MIN), 100);
                 Effect::SetBrightness(level as u8)
             }
+            Command::RestartSleepTimer => self.restart_sleep_timer(m),
             Command::SleepTimer => {
                 let steps = [
                     SleepChoice::Off,

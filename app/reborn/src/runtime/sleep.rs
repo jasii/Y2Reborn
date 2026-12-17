@@ -46,7 +46,8 @@ impl Runtime {
         {
             return Err("playback_active".into());
         }
-        if self.playback.has_pending_start()
+        if self.model.grace_minutes(Instant::now()).is_some()
+            || self.playback.has_pending_start()
             || self.pending_reconfiguration.is_some()
             || self.model.library.scanning
             || self.navidrome_syncing()

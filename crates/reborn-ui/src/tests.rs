@@ -974,6 +974,81 @@ fn now_playing_shows_the_chapter_the_book_and_what_is_left() {
 }
 
 #[test]
+fn a_timer_pause_has_ten_seconds_to_resume_the_same_track_in_the_dark() {
+    use reborn_core::{buttons::Command, SleepChoice, SleepGrace, SleepTimer};
+    let mut ui = radios();
+    let mut m = app(Screen::NowPlaying);
+    let now = Instant::now();
+    let expired = SleepTimer {
+        choice: SleepChoice::Minutes(45),
+        until: Some(now),
+        item: m.sleep_item(),
+    };
+    m.screen_off = true;
+    m.playback = PlaybackState::Paused;
+    m.sleep_grace = SleepGrace::after_pause(expired, &m, now);
+    assert_eq!(m.grace_minutes(now + Duration::from_millis(9999)), Some(45));
+    assert_eq!(m.grace_minutes(now + Duration::from_secs(10)), None);
+    let tap = Action::Command(Command::RestartSleepTimer);
+    assert_eq!(ui.model_action(&mut m, tap), Effect::ResumeSleepTimer);
+    assert!(m.screen_off);
+    assert_eq!(m.playback, PlaybackState::Paused);
+    m.queue_position = 1;
+    assert_eq!(ui.model_action(&mut m, tap), Effect::None);
+    m.queue_position = 0;
+    m.output = reborn_core::AudioOutput::Bluetooth("headphones".into());
+    assert_eq!(m.grace_minutes(now), None);
+    m.output = reborn_core::AudioOutput::Wired;
+    m.invalidate();
+    assert_eq!(m.grace_minutes(now), None);
+    m.playback = PlaybackState::Playing;
+    assert!(SleepGrace::after_pause(expired, &m, now).is_none());
+}
+
+#[test]
+fn restart_sleep_timer_keeps_the_original_duration_without_waking() {
+    use reborn_core::{buttons::Command, SleepChoice, SleepTimer};
+    let mut ui = radios();
+    let mut m = app(Screen::NowPlaying);
+    let restart = Action::Command(Command::RestartSleepTimer);
+    m.screen_off = true;
+    assert_eq!(ui.model_action(&mut m, restart), Effect::None);
+    m.sleep_timer = Some(SleepTimer {
+        choice: SleepChoice::EndOfItem,
+        until: None,
+        item: m.sleep_item(),
+    });
+    assert_eq!(ui.model_action(&mut m, restart), Effect::None);
+    let choice = SleepChoice::Minutes(75);
+    m.sleep_timer = Some(SleepTimer {
+        choice,
+        until: Some(Instant::now() + Duration::from_secs(12)),
+        item: m.sleep_item(),
+    });
+    assert_eq!(
+        ui.model_action(&mut m, restart),
+        Effect::SetSleepTimer(choice)
+    );
+    assert!(m.screen_off);
+    m.screen_off = false;
+    Ui::open_sleep_timer(&mut m);
+    let rows = ui.modal_rows_public(&m, &[]);
+    assert_eq!(rows[m.navigation.modal_focus].secondary, "12 sec left");
+    assert_eq!(rows.last().unwrap().secondary, "30 sec");
+    m.navigation.modal_focus = rows.len() - 1;
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::CycleSleepFade
+    );
+    assert_eq!(m.navigation.modal, Some(Modal::SleepTimer));
+    m.navigation.modal_focus = rows.len() - 2;
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetSleepTimer(choice)
+    );
+}
+
+#[test]
 fn the_sleep_timer_is_picked_with_the_wheel_and_shows_on_now_playing() {
     use reborn_core::SleepChoice;
     let mut ui = radios();
@@ -1009,7 +1084,8 @@ fn the_sleep_timer_is_picked_with_the_wheel_and_shows_on_now_playing() {
             "1 h 30 min",
             "2 h",
             "2 h 30 min",
-            "3 h"
+            "3 h",
+            "Fade Out"
         ]
     );
     assert_eq!(picker[m.navigation.modal_focus], "30 min");

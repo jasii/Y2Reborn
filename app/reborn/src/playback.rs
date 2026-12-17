@@ -427,6 +427,7 @@ pub struct Playback {
     event_sender: SyncSender<PlaybackEvent>,
     epoch: Arc<AtomicU64>,
     volume: Arc<AtomicU8>,
+    sleep_level: Arc<AtomicU64>,
     /// Left/right balance in dB, -10..=10 (negative: the left is louder).
     balance: Arc<AtomicI8>,
     /// Paused in place: the audio thread stops writing and pauses the open
@@ -521,6 +522,7 @@ impl Playback {
         let epoch = Arc::new(AtomicU64::new(0));
         let buffered = Arc::new(AtomicU64::new(0));
         let volume = Arc::new(AtomicU8::new(100));
+        let sleep_level = Arc::new(AtomicU64::new(1000));
         let sink_volume = volume.clone();
         let balance = Arc::new(AtomicI8::new(0));
         let sink_balance = balance.clone();
@@ -584,6 +586,7 @@ impl Playback {
             ab,
             sink_tempo,
             sink_volume,
+            sleep_level: sleep_level.clone(),
             sink_balance,
             sink_hold,
             sink_click,
@@ -606,6 +609,7 @@ impl Playback {
             event_sender,
             epoch,
             volume,
+            sleep_level,
             balance,
             hold,
             click,
@@ -779,6 +783,12 @@ impl Playback {
         self.balance
             .store(balance.clamp(-MAX_BALANCE, MAX_BALANCE), Ordering::Relaxed);
     }
+    /// Linear amplitude in thousandths. Never write a timer change to the DAC
+    /// or to a paired device's own volume.
+    pub(crate) fn set_sleep_level(&self, level: u64) {
+        self.sleep_level.store(level.min(1000), Ordering::Relaxed);
+    }
+
     pub(crate) fn set_volume(&self, volume: u8) {
         self.volume.store(volume.min(100), Ordering::Relaxed);
         self.observer

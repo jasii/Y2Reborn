@@ -106,7 +106,7 @@ impl VideoView {
         }
     }
 }
-pub use sleep::{SleepChoice, SleepItem, SleepTimer, SLEEP_MINUTES};
+pub use sleep::{SleepChoice, SleepFade, SleepGrace, SleepItem, SleepTimer, SLEEP_MINUTES};
 use std::{
     collections::HashMap,
     fs,
@@ -1406,6 +1406,8 @@ pub struct Settings {
     pub bluetooth_absolute_volume: bool,
     #[serde(default)]
     pub codec_preference: CodecPreference,
+    #[serde(default)]
+    pub sleep_fade: SleepFade,
     pub screen_timeout_seconds: u32,
     pub music_directory: PathBuf,
     #[serde(default)]
@@ -1867,6 +1869,7 @@ impl Default for Settings {
             balance: 0,
             bluetooth_absolute_volume: false,
             codec_preference: CodecPreference::Auto,
+            sleep_fade: SleepFade::default(),
             screen_timeout_seconds: 60,
             battery_saver: BatterySaver::Automatic,
             immich_cast_mode: video_cast::ImmichCastMode::Relay,
@@ -2192,6 +2195,9 @@ pub struct AppModel {
     /// The running sleep timer (a restart ends it).
     #[serde(skip)]
     pub sleep_timer: Option<SleepTimer>,
+    /// Only the pause issued by a timed sleep may be resumed by a timer shortcut.
+    #[serde(skip)]
+    pub sleep_grace: Option<SleepGrace>,
     /// Where the music goes: This Player, or the receiver chosen in Quick Menu > Cast.
     #[serde(skip)]
     pub cast_target: CastTarget,
@@ -2455,6 +2461,8 @@ pub enum Effect {
     /// The playing book's speed (kept for that book).
     SetBookSpeed(u16),
     SetSleepTimer(SleepChoice),
+    CycleSleepFade,
+    ResumeSleepTimer,
     /// Quick Menu > Cast: send the music to this target (and remember a receiver).
     SetCastTarget(CastTarget),
     RefreshCast,

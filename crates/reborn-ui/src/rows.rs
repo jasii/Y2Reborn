@@ -622,7 +622,7 @@ impl Ui {
                 use reborn_core::SleepChoice;
                 let set = m.sleep_timer.map(|t| t.choice);
                 let book = m.book_part().is_some();
-                SleepChoice::all()
+                let mut rows: Vec<_> = SleepChoice::all()
                     .into_iter()
                     .map(|c| {
                         let (key, running) = match c {
@@ -633,9 +633,8 @@ impl Ui {
                             }
                             SleepChoice::Minutes(n) => (
                                 format!("sleep_set:{n}"),
-                                sleep_minutes_left(m).map_or_else(String::new, |l| {
-                                    format!("{} left", minutes_label(l))
-                                }),
+                                sleep_remaining(m)
+                                    .map_or_else(String::new, |l| format!("{l} left")),
                             ),
                         };
                         // The running choice says so, a timed one how long it has left.
@@ -646,7 +645,27 @@ impl Ui {
                         };
                         Item::new(sleep_choice_label(c, book), key).with_secondary(detail)
                     })
-                    .collect()
+                    .collect();
+                if let Some(n) = m.grace_minutes(Instant::now()) {
+                    rows.push(
+                        Item::new("Resume and Restart", "sleep_restart")
+                            .with_secondary(minutes_label(u64::from(n))),
+                    );
+                } else if let Some(n) = m.sleep_timer.and_then(|t| t.restart_minutes()) {
+                    rows.push(
+                        Item::new("Restart Sleep Timer", "sleep_restart")
+                            .with_secondary(minutes_label(u64::from(n))),
+                    );
+                }
+                let seconds = m.settings.sleep_fade.seconds();
+                rows.push(
+                    Item::new("Fade Out", "sleep_fade").with_secondary(if seconds == 0 {
+                        "Off".into()
+                    } else {
+                        format!("{seconds} sec")
+                    }),
+                );
+                rows
             }
             Some(Modal::Confirm(action)) => {
                 let mut rows = vec![

@@ -400,6 +400,12 @@ impl Runtime {
                 self.checkpoint();
             }
             Effect::PlayBook(key, start) => self.start_book(&key, start)?,
+            Effect::ResumeSleepTimer => self.resume_sleep_timer()?,
+            Effect::CycleSleepFade => {
+                self.model.settings.sleep_fade = self.model.settings.sleep_fade.next();
+                self.sleep_timer_tick();
+                self.checkpoint();
+            }
             Effect::SetSleepTimer(choice) => self.set_sleep_timer(choice),
             Effect::SetCastTarget(target) => self.set_cast_target(target),
             Effect::CastLinks => self.cast_links(),

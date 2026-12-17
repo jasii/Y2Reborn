@@ -5,6 +5,13 @@ fn every_built_in_layout_passes_the_check_and_reborn_default_is_first() {
     let presets = built_in();
     assert_eq!(presets[0].0, REBORN_DEFAULT);
     assert_eq!(presets[0].3, Layout::default());
+    let pocket = &presets.iter().find(|p| p.0 == "pocket").unwrap().3;
+    for button in [Control::Select, Control::Back] {
+        assert_eq!(
+            pocket.resolve(Layer::ScreenOff, button, Gesture::Press),
+            Command::Nothing
+        );
+    }
     for (id, _, _, layout) in presets {
         assert_eq!(layout.check(), Ok(()), "{id}");
     }
@@ -22,10 +29,12 @@ fn now_playing_falls_back_to_the_menus_and_the_dark_does_not() {
         layout.resolve(Layer::NowPlaying, WheelForward, Gesture::Press),
         Command::VolumeUp
     );
-    assert_eq!(
-        layout.resolve(Layer::ScreenOff, Select, Gesture::Press),
-        Command::Nothing
-    );
+    for button in [Select, Back] {
+        assert_eq!(
+            layout.resolve(Layer::ScreenOff, button, Gesture::Press),
+            Command::RestartSleepTimer
+        );
+    }
     assert_eq!(
         layout.resolve(Layer::ScreenOff, WheelForward, Gesture::Hold),
         Command::Nothing

@@ -1110,8 +1110,15 @@ impl ActionRouter {
                 if held.at_once || held.long {
                     return vec![];
                 }
-                self.command(held.layer, held.protected, control, Gesture::Press)
-                    .actions(1)
+                let command = self.command(held.layer, held.protected, control, Gesture::Press);
+                // A press that straddles a wake must not restart paused audio.
+                if screen_on
+                    && held.layer == Layer::ScreenOff
+                    && command == Command::RestartSleepTimer
+                {
+                    return vec![];
+                }
+                command.actions(1)
             }
             NormalizedInput::Cancel(button) => {
                 self.held.remove(&button);
@@ -1420,7 +1427,10 @@ mod tests {
         let mut router = ActionRouter::default();
         let _ = input.feed(NAVIGATION_BUTTONS, EV_KEY, 158, 1, now);
         let back = input.feed(NAVIGATION_BUTTONS, EV_KEY, 158, 0, now);
-        assert_eq!(router.route(&back[0], false), Vec::<Action>::new());
+        assert_eq!(
+            router.route(&back[0], false),
+            [Action::Command(Command::RestartSleepTimer)]
+        );
         let _ = input.feed(PMIC_KEYS, EV_KEY, 116, 1, now);
         let power = input.feed(PMIC_KEYS, EV_KEY, 116, 0, now);
         assert_eq!(router.route(&power[0], false), vec![Action::ScreenWake]);
@@ -2340,7 +2350,7 @@ mod tests {
             out.extend(router.route(&nav(NormalizedInput::Release(control)), false));
             out
         };
-        // Buttons (the default): transport buttons work, wheel and centre rest.
+        // A centre or top tap restarts a timed sleep once, without waking or repeating.
         let mut router = ActionRouter::default();
         assert_eq!(tap(&mut router, Next), vec![Action::NextTrack]);
         assert_eq!(tap(&mut router, PlayPause), vec![Action::PlayPause]);
@@ -2348,7 +2358,13 @@ mod tests {
             hold(&mut router, Previous),
             vec![Action::SeekBackward, Action::SeekBackward]
         );
-        assert!(tap(&mut router, Select).is_empty());
+        for button in [Select, Back] {
+            assert_eq!(
+                tap(&mut router, button),
+                [Action::Command(Command::RestartSleepTimer)]
+            );
+            assert!(hold(&mut router, button).is_empty());
+        }
         assert!(turn(&mut router).is_empty());
         // Locked: nothing on the wheel, a hold does not seek either.
         router.set_screen_off_buttons(ScreenOffButtons::Locked);
@@ -2363,7 +2379,7 @@ mod tests {
             .route(&nav(NormalizedInput::Release(Next)), true)
             .is_empty());
         // Wheel and Buttons: the wheel is volume (one step a detent), the
-        // centre plays and pauses; Back still rests.
+        // centre plays and pauses, and Back restarts the timer.
         router.set_screen_off_buttons(ScreenOffButtons::WheelAndButtons);
         assert_eq!(
             turn(&mut router),
@@ -2371,8 +2387,11 @@ mod tests {
         );
         assert_eq!(tap(&mut router, Select), vec![Action::PlayPause]);
         assert_eq!(tap(&mut router, Next), vec![Action::NextTrack]);
-        assert!(tap(&mut router, Back).is_empty());
-        assert!(hold(&mut router, Select).is_empty(), "no menu in the dark");
+        assert_eq!(
+            tap(&mut router, Back),
+            [Action::Command(Command::RestartSleepTimer)]
+        );
+        assert!(hold(&mut router, Select).is_empty());
         // Every mode: volume keys and Power.
         for mode in [
             ScreenOffButtons::Locked,
@@ -2409,16 +2428,12 @@ mod tests {
             input,
             kernel_mono_us: None,
         };
-        router.route(
-            &event(NormalizedInput::Press(PhysicalControl::Select)),
-            false,
-        );
-        assert!(router
-            .route(
-                &event(NormalizedInput::Release(PhysicalControl::Select)),
-                true
-            )
-            .is_empty());
+        for button in [PhysicalControl::Select, PhysicalControl::Back] {
+            router.route(&event(NormalizedInput::Press(button)), false);
+            assert!(router
+                .route(&event(NormalizedInput::Release(button)), true)
+                .is_empty());
+        }
         router.route(
             &event(NormalizedInput::Press(PhysicalControl::Power)),
             false,
