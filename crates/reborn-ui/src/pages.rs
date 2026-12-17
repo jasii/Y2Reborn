@@ -1327,39 +1327,7 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
             .with_kind(RowKind::Check(true)),
         );
     }
-    rows.extend(ui.cast.devices.iter().map(|entry| {
-        let device = &entry.device;
-        let current = chosen.is_some_and(|d| d.id == device.id);
-        row(
-            &device.name,
-            &format!("cast_set:{}", device.id),
-            if offline {
-                "Waiting for Wi-Fi"
-            } else if entry.found {
-                device.kind.label()
-            } else if searching {
-                "Checking…"
-            } else {
-                "Unavailable"
-            },
-        )
-        .with_kind(RowKind::Check(current))
-    }));
-    if chosen.is_some() && !offline {
-        let info = &ui.cast_details;
-        if !info.route.is_empty() {
-            rows.push(row("Stream", "cast_route", info.route));
-        }
-        if let Some(label) = info.links {
-            rows.push(row("Public song links", "cast_links", label));
-        }
-        if let Some(label) = info.probe {
-            rows.push(row("Test audio URL", "cast_probe", label));
-        }
-        if info.retry_direct {
-            rows.push(row("Retry direct book", "cast_direct", ""));
-        }
-    }
+    ui.receiver_rows(m, &mut rows);
     let mut page = Page::rows(rows);
     page.status = match ui.cast.phase {
         CastPhase::Offline => Some(
@@ -1372,7 +1340,7 @@ fn cast(ui: &Ui, m: &AppModel) -> Page {
         ),
         CastPhase::Searching => Some("Searching for devices…".into()),
         CastPhase::Empty => Some("No devices found".into()),
-        CastPhase::Found => None,
+        CastPhase::Found => Some("Hold Select for device options".into()),
     };
     page
 }
@@ -1397,18 +1365,48 @@ impl Ui {
 
     /// Discovery can insert rows above the wheel selection between a turn and Select.
     pub fn update_cast(&mut self, m: &mut AppModel, view: CastView) {
+        self.update_cast_endpoints(m, view, Vec::new());
+    }
+
+    pub fn update_cast_endpoints(
+        &mut self,
+        m: &mut AppModel,
+        view: CastView,
+        endpoints: Vec<crate::CastEndpoint>,
+    ) {
         if m.screen != Screen::Cast {
+            self.cast_endpoints = endpoints;
             self.cast = view;
             return;
         }
         let old = cast(self, m);
         let key = old.rows.get(m.navigation.focus).map(|r| &r.key);
+        let modal_key = self
+            .cast_options(m)
+            .get(m.navigation.modal_focus)
+            .map(|r| r.key.clone());
+        self.cast_endpoints = endpoints;
         self.cast = view;
+        if m.navigation.modal == Some(reborn_core::Modal::ContextMenu) {
+            let options = self.cast_options(m);
+            if options.is_empty() {
+                Self::close_modal(m);
+            } else {
+                m.navigation.modal_focus = options
+                    .iter()
+                    .position(|r| Some(&r.key) == modal_key.as_ref())
+                    .unwrap_or(0);
+            }
+        }
+        let peer = key
+            .and_then(|k| k.strip_prefix("cast_set:"))
+            .and_then(|id| self.cast_peer(id))
+            .map(|id| format!("cast_set:{id}"));
         let page = cast(self, m);
         m.navigation.focus = page
             .rows
             .iter()
-            .position(|r| r.enabled && Some(&r.key) == key)
+            .position(|r| r.enabled && (Some(&r.key) == key || Some(&r.key) == peer.as_ref()))
             .or_else(|| {
                 page.rows
                     .iter()

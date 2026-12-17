@@ -8,6 +8,12 @@ impl Ui {
             return Effect::None;
         };
         let key = row.key.clone();
+        if m.screen == Screen::Cast && m.navigation.modal == Some(Modal::ContextMenu) {
+            if key.starts_with("cast_set:") {
+                Self::close_modal(m);
+            }
+            return self.setting(m, &key).unwrap_or(Effect::None);
+        }
         match m.navigation.modal.clone() {
             Some(Modal::OutputPicker) => {
                 Self::close_modal(m);

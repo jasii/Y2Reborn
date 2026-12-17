@@ -11279,3 +11279,66 @@ fn favorites_rows_carry_a_heart() {
     );
     assert_eq!(favorite_icon("play_next", "Play Next"), None);
 }
+
+#[test]
+fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
+    use reborn_core::{CastKind, CastTarget};
+    let mut ui = radios();
+    let mut m = app(Screen::Cast);
+    let air = cast_entry("ap", "LG TV", CastKind::AirPlay2, true);
+    let google = cast_entry("cc", "LG TV", CastKind::Chromecast, true);
+    ui.cast = CastView {
+        phase: CastPhase::Searching,
+        devices: vec![air.clone()],
+    };
+    m.navigation.focus = 2;
+    let endpoints = |preferred: &str| {
+        [("ap", "cc"), ("cc", "ap")]
+            .map(|(id, peer)| CastEndpoint {
+                id: id.into(),
+                peer: Some(peer.into()),
+                preferred: preferred == id,
+                address: [192, 168, 1, 2].into(),
+            })
+            .to_vec()
+    };
+    let view = CastView {
+        phase: CastPhase::Found,
+        devices: vec![air.clone(), google.clone()],
+    };
+    ui.update_cast_endpoints(&mut m, view.clone(), endpoints("cc"));
+    let rows = cast_page_rows(&ui, &m);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[m.navigation.focus].secondary, "Cast + AirPlay");
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetCastTarget(CastTarget::of(google.device))
+    );
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(m.navigation.modal, Some(Modal::ContextMenu));
+    assert_eq!(ui.modal_rows(&m, &[])[1].label, "AirPlay 2");
+    m.navigation.modal_focus = 1;
+    let target = CastTarget::of(air.device);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetCastTarget(target.clone())
+    );
+    assert_eq!(m.navigation.modal, None);
+    m.cast_target = target;
+    ui.update_cast_endpoints(&mut m, view, endpoints("ap"));
+    ui.cast_details.probe = Some("TV only");
+    ui.cast_details.route = "AirPlay ready";
+    assert!(matches!(
+        cast_page_rows(&ui, &m)[2].kind,
+        RowKind::Check(true)
+    ));
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(ui.cast_heading(&m).1, "192.168.1.2 • AirPlay ready");
+    m.navigation.modal_focus = 2;
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::CastProbe);
+    assert_eq!(m.navigation.modal, Some(Modal::ContextMenu));
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(m.navigation.focus, 2);
+    m.cast_target = CastTarget::ThisPlayer;
+    assert_eq!(cast_page_rows(&ui, &m)[2].key, "cast_set:ap");
+}

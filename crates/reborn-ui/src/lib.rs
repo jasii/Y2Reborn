@@ -62,7 +62,9 @@ mod quick_menu;
 mod reorder;
 pub use playlists_ui::{is_favorites as playlists_is_favorites, PlaylistsView};
 mod actions;
+mod cast_menu;
 mod context_menus;
+pub use cast_menu::CastEndpoint;
 mod drawing;
 pub mod media_info;
 mod media_paging;
@@ -743,6 +745,7 @@ pub struct Ui {
     pub audiobookshelf: AudiobookshelfView,
     /// The Cast page's receivers.
     pub cast: CastView,
+    pub cast_endpoints: Vec<CastEndpoint>,
     pub cast_details: CastDetails,
     /// Receiver reserved for the next audio load while video owns the transport.
     pub video_output: Option<reborn_core::CastDevice>,
