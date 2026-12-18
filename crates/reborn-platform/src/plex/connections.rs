@@ -319,12 +319,11 @@ esac"#;
     #[test]
     fn the_probe_sends_the_custom_headers() {
         let dir = sandbox("plex-probe-headers");
-        let seen = dir.join("seen");
-        let script = format!(
-            "cat > '{}'\nprintf '{{\"MediaContainer\":{{\"machineIdentifier\":\"abc\"}}}}\\n200'",
-            seen.display()
-        );
-        let curl = fake_curl(&dir, &script);
+        // Probes race in parallel and can outlive the winning route. Validate
+        // each request on its own stdin instead of sharing a capture file.
+        let script = r#"grep -Fx 'header = "X-Proxy: hdr-secret"' >/dev/null || exit 1
+printf '{"MediaContainer":{"machineIdentifier":"abc"}}\n200'"#;
+        let curl = fake_curl(&dir, script);
         let mut creds = creds();
         creds.machine_id = String::new();
         creds.net.external = vec!["http://pms.example:32400".into()];
@@ -332,8 +331,9 @@ esac"#;
             name: "X-Proxy".into(),
             value: "hdr-secret".into(),
         }];
-        assert!(probe(&creds, &curl).is_some());
-        let sent = std::fs::read_to_string(&seen).expect("seen");
-        assert!(sent.contains("X-Proxy: hdr-secret"), "{sent}");
+        assert_eq!(
+            probe(&creds, &curl).map(|(_, reach)| reach),
+            Some(Reach::Local)
+        );
     }
 }
