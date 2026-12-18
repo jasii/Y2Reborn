@@ -27,6 +27,8 @@ mod dac_volume;
 mod decode;
 mod media_state;
 mod output;
+mod preview;
+pub(crate) use preview::Listening;
 mod sink;
 /// Fade-in of the first stream after the headphone level went up.
 mod stream;
@@ -417,6 +419,7 @@ enum SinkCommand {
     Switch(SyncSender<Option<SinkSpec>>),
     /// A wheel click is waiting (it wakes a thread with no sink).
     Click,
+    Preview(SinkSpec, preview::Preview),
 }
 enum Stream {
     Pcm {

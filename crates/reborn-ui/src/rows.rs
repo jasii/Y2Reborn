@@ -102,7 +102,19 @@ impl Ui {
             Screen::Audiobooks => self.with_book_rows(m, tracks, <[Item]>::to_vec),
             Screen::Book => views_books::page_rows(self, m, tracks),
             Screen::Videos => self.with_video_rows(tracks, <[Item]>::to_vec),
-            Screen::Diagnostics => diagnostics::root(m),
+            Screen::Diagnostics => {
+                let mut rows = diagnostics::root(m);
+                if diagnostics::mic_build() || self.mic != diagnostics::Mic::Unavailable {
+                    rows.insert(
+                        1,
+                        Item::new("Microphone", "diag:mic").with_secondary("Signal test"),
+                    );
+                }
+                rows
+            }
+            Screen::DiagnosticSection if m.navigation.filter == "mic" => {
+                self.mic.rows(&self.mic_text)
+            }
             Screen::DiagnosticSection => diagnostics::section_rows(m, &m.navigation.filter),
             // A "more about" page offers the way back to how the setting came (Settings v2).
             Screen::ValueDetail if self.restorable(m).is_some() => vec![

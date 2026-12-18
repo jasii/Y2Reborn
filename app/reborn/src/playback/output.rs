@@ -86,6 +86,7 @@ impl SinkWorker {
         let open_spec: Option<(SinkSpec, u64)> = None;
         let kept: Option<KeptSink> = None;
         let mut st = Playing {
+            preview: None,
             click: Click::default(),
             clicking: None,
             sink,
@@ -144,7 +145,20 @@ impl SinkWorker {
         let commands: Vec<SinkCommand> =
             idle_command.into_iter().chain(self.sr.try_iter()).collect();
         for cmd in commands {
+            if !matches!(cmd, SinkCommand::Click) && st.preview.take().is_some() {
+                st.kept = None;
+            }
             match cmd {
+                SinkCommand::Preview(spec, preview) => {
+                    if st.sink.is_none() && st.opening.is_none() && !preview.cancelled() {
+                        st.forget_clicks();
+                        self.keep_for_clicks(st, spec);
+                        if let Some(k) = st.kept.as_mut() {
+                            k.until = Instant::now() + Duration::from_secs(8);
+                            st.preview = Some(preview);
+                        }
+                    }
+                }
                 SinkCommand::Shutdown(reply) => {
                     Self::cancel_opening(st);
                     drop(st.sink.take());
@@ -493,6 +507,18 @@ impl SinkWorker {
             self.click_while_held(st);
             let pace = if st.clicking.is_some() { 10 } else { 20 };
             thread::sleep(Duration::from_millis(pace));
+            return ControlFlow::Break(Pass::Again);
+        }
+        if let Some(preview) = st.preview.as_mut() {
+            self.sink_click.store(false, Ordering::Release);
+            let active = st.kept.as_mut().is_some_and(|k| {
+                let gain = self.click_gain(&*k.sink);
+                preview.feed(k.sink.as_mut(), k.spec.format, gain)
+            });
+            if !active {
+                st.preview = None;
+                st.kept = None;
+            }
             return ControlFlow::Break(Pass::Again);
         }
         if st.sink.is_none() {
@@ -985,6 +1011,7 @@ fn click_over_silence(
 /// The playing stream as the sink thread keeps it from one pass to the next. Declared in reverse: the
 /// fields drop as the thread's locals did, the kept sink before the playing one.
 pub(super) struct Playing {
+    preview: Option<preview::Preview>,
     /// The wheel click sounding (#67).
     click: Click,
     /// Paused in place, the stream plays for clicks: since the last one.
@@ -1016,6 +1043,9 @@ impl Playing {
     /// most a second, for the heartbeat), 10 ms while clicks play in it or while a kept Bluetooth
     /// sink needs its silence (`bridge`).
     fn idle_wait(&self) -> Duration {
+        if self.preview.is_some() {
+            return Duration::from_millis(6);
+        }
         if self.opening.is_some() {
             return Duration::from_millis(10);
         }

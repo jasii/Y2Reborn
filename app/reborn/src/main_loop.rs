@@ -161,6 +161,7 @@ pub(crate) fn run() -> Result<(), String> {
     startup_phase(&log, process_started, "graphics_ready");
     // The player animates (Beta 7.2); previews and tests draw still frames.
     let mut ui = Ui::default();
+    ui.mic = mic_test::initial_state();
     ui.ui_motion = !model.battery_saver_active();
     // The early splash keeps the display, showing real startup progress, until
     // the first complete UI frame below is ready. That frame is the hand-off:
@@ -550,6 +551,8 @@ pub(crate) fn run() -> Result<(), String> {
         performance,
         server,
         diagnostics,
+        mic: mic_test::Test::default(),
+        voice: voice_search::Search::new(),
         inputs,
         jack,
         motor,
@@ -837,6 +840,8 @@ pub(crate) struct MainLoop {
     performance: performance::Trace,
     server: reborn_control::Server,
     diagnostics: diagnostics::Diagnostics,
+    mic: mic_test::Test,
+    voice: voice_search::Search,
     inputs: Option<input::InputManager>,
     jack: Option<reborn_platform::jack::Jack>,
     motor: Option<reborn_platform::haptics::Motor>,
@@ -1756,7 +1761,8 @@ impl MainLoop {
         rt.audiobookshelf_tick();
         rt.jellyfin_tick();
         rt.plex_tick();
-        rt.ui.check_search_scope();
+        self.voice.tick(rt);
+        self.mic.tick(rt);
         rt.video_cast_tick();
         rt.video_player_tick();
         rt.web_setup_tick();
