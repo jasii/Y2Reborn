@@ -13,6 +13,16 @@ use std::path::PathBuf;
 /// `Track::source_id` of an audio file on the Audiobookshelf server.
 pub const ABS_SOURCE: &str = "audiobookshelf";
 
+/// The first part of a cover's address; the application fetches what
+/// follows it (`item:ID` or `author:ID`) from the server.
+pub const COVER_PREFIX: &str = "audiobookshelf:";
+
+/// The thumbnail key and address of a cover (`what`: `item:ID` or `author:ID`).
+pub fn cover_address(what: &str) -> (u64, String) {
+    let address = format!("{COVER_PREFIX}{what}");
+    (crate::logo_key(&address), address)
+}
+
 /// What a book's key starts with: the server's item id follows.
 pub const ABS_BOOK_KEY: &str = "abs:";
 
@@ -79,6 +89,9 @@ impl Track {
         Self {
             id: -(((hash >> 1) | 2) as i64),
             source_id: ABS_SOURCE.into(),
+            audiobookshelf_item_id: (!part.item.is_empty()
+                && item_of_address(&part.address) != Some(part.item.as_str()))
+            .then(|| part.item.clone().into_boxed_str()),
             path: PathBuf::from(&part.address),
             filename: format!("{}.{}", part.index, part.ext),
             size: part.size.max(1),
@@ -107,9 +120,12 @@ impl Track {
 
     /// The Audiobookshelf item an Audiobookshelf file belongs to.
     pub fn audiobookshelf_item(&self) -> Option<&str> {
-        self.is_audiobookshelf()
-            .then(|| item_of_address(self.path.to_str()?))
-            .flatten()
+        if !self.is_audiobookshelf() {
+            return None;
+        }
+        self.audiobookshelf_item_id
+            .as_deref()
+            .or_else(|| item_of_address(self.path.to_str()?))
     }
 }
 
@@ -301,6 +317,20 @@ mod tests {
         assert_eq!(track.audiobookshelf_item(), Some("li_1"));
         assert_ne!(track.id, Track::audiobookshelf(&part(3, 1.)).id);
         assert_eq!(track.id, Track::audiobookshelf(&part(2, 5.)).id);
+    }
+
+    #[test]
+    fn session_urls_keep_the_book_id_through_a_restart() {
+        let mut file = part(2, 90.5);
+        let direct = Track::audiobookshelf(&file);
+        assert!(direct.audiobookshelf_item_id.is_none());
+        file.address = "/public/session/x/track/2".into();
+        let track = Track::audiobookshelf(&file);
+        assert_eq!(track.audiobookshelf_item(), Some("li_1"));
+        let saved = serde_json::to_vec(&track).unwrap();
+        let restored: Track = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.audiobookshelf_item(), Some("li_1"));
+        assert_eq!(restored.path, track.path);
     }
 
     #[test]

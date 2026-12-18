@@ -37,6 +37,7 @@ fn setup_with_script(dir: &Path, script: &str) -> Setup {
     Setup {
         client,
         cache_dir,
+        browse_dir: dir.join("browse"),
         cap_bytes: 1 << 30,
     }
 }
@@ -214,4 +215,23 @@ fn ignoring_a_range_on_a_large_book_prompts_for_download() {
     assert!(result
         .err()
         .is_some_and(|e| e.0.contains("Download the book")));
+}
+
+#[test]
+fn playback_and_casting_reuse_browse_art_and_notice_late_covers() {
+    let dir = sandbox("cover");
+    let setup = setup_in(&dir, "unused");
+    let (key, _) = reborn_core::audiobookshelf_play::cover_address("item:book");
+    let browse = setup.browse_dir.join(format!("{key:016x}.img"));
+    fs::create_dir_all(&setup.browse_dir).unwrap();
+    fs::write(&browse, b"browse").unwrap();
+    assert_eq!(setup.cover_path("book").as_ref(), Some(&browse));
+    assert_eq!(setup.cast_cover("book").as_ref(), Some(&browse));
+    assert!(setup.cover_path("other").is_none());
+    assert!(setup.stream_cover("book").is_none());
+    let late = setup.cover_file("book");
+    fs::write(&late, b"late").unwrap();
+    assert_eq!(setup.stream_cover("book").as_ref(), Some(&late));
+    assert_eq!(setup.cover_path("book"), Some(late));
+    let _ = fs::remove_dir_all(dir);
 }

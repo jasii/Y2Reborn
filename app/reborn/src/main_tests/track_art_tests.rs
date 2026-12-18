@@ -74,7 +74,7 @@ fn streamed_covers_restore_before_play_and_keep_the_right_owner() {
 }
 
 #[test]
-fn stream_cache_miss_waits_for_browse_art_and_stops_on_play() {
+fn stream_cache_miss_waits_for_browse_art_and_checks_the_current_song() {
     let mut model = restored();
     model.queue[0].source_id = reborn_core::NAVIDROME_SOURCE.into();
     model.queue[0].path = "song".into();
@@ -103,8 +103,9 @@ fn stream_cache_miss_waits_for_browse_art_and_stops_on_play() {
     state.started(&job);
     state.finished(true);
     model.generation = 1;
+    model.queue[0].path = "different".into();
     assert!(state
-        .next(&model, asked, cache, true, |_| panic!("already playing"))
+        .next(&model, asked, cache, true, |_| panic!("different song"))
         .is_none());
 }
 
@@ -303,4 +304,54 @@ fn a_late_picture_is_shown_only_for_the_song_still_waiting_for_it() {
     let mut other = restored();
     other.queue[0].album = "Other".into();
     assert_eq!(restored_picture(&other, false, key, picture()), None);
+}
+
+#[test]
+fn playing_song_accepts_a_late_album_picture_only_until_skip() {
+    use reborn_ui::navidrome_browse::{Delivered, NdBrowse, NdSongs};
+    let mut model = restored();
+    model.generation = 1;
+    model.playback = PlaybackState::Playing;
+    let track = &mut model.queue[0];
+    track.source_id = reborn_core::NAVIDROME_SOURCE.into();
+    track.path = "one".into();
+    track.navidrome_links = Some(Box::new(reborn_core::NavidromeLinks {
+        album: Some("album".into()),
+        ..Default::default()
+    }));
+    let mut nd = NdBrowse::default();
+    nd.apply(Delivered::Album {
+        id: "album".into(),
+        page: NdSongs {
+            cover: Some("album-art".into()),
+            ..Default::default()
+        },
+    });
+    assert_eq!(album_cover(track, &nd), Some("album-art"));
+    let mut art = NowPlayingArt::default();
+    let mut asked = None;
+    art.follow(&model, &mut asked);
+    let key = asked.unwrap();
+    art.fallback.finished(true); // A late boot-time miss must not cancel this wait.
+    let StreamFallback::Waiting { due, .. } = &mut art.fallback else {
+        panic!("missing fallback")
+    };
+    *due = Instant::now();
+    let job = art
+        .fallback
+        .next(&model, asked, Path::new("cache"), true, |track| {
+            album_cover(track, &nd).map(PathBuf::from)
+        })
+        .unwrap();
+    assert_eq!(job.thumb, key);
+    let picture = || Some(vec![1, 2, 3, 4]);
+    assert!(restored_picture(&model, false, key, picture()).is_some());
+    assert!(restored_picture(&model, true, key, picture()).is_none());
+    art.follow(&model, &mut asked);
+    assert!(matches!(art.fallback, StreamFallback::Idle));
+    model.queue[0].path = "two".into();
+    model.queue_entry_ids[0] = QueueEntryId(2);
+    art.follow(&model, &mut asked);
+    assert_ne!(asked, Some(key));
+    assert!(restored_picture(&model, false, key, picture()).is_none());
 }

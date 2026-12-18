@@ -570,6 +570,9 @@ pub struct Track {
     /// stored in the library. None: `album_artist` is the song's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_album_artist: Option<String>,
+    /// Item identity for Audiobookshelf session URLs that omit the library item ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiobookshelf_item_id: Option<Box<str>>,
     /// Opaque Subsonic coverArt identifier, retained when restoring a streamed queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navidrome_cover: Option<String>,

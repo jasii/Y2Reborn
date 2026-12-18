@@ -641,7 +641,19 @@ fn load(key: &Key, source: &PinnedTrack, side: usize, cancel: &Cancel) -> (Optio
             }
         }
     }
+    if !cancel.is_cancelled() {
+        return (downloaded_book_art(&key.path, side as u32), false);
+    }
     (None, false)
+}
+
+/// A download can finish even when saving cover.jpg failed. Only consult the
+/// local cache for files belonging to a book in the download manifest.
+pub(crate) fn downloaded_book_art(path: &Path, side: u32) -> Option<Vec<u8>> {
+    let item = reborn_platform::audiobookshelf_sync::item_of_file(path)?;
+    let (book, _) = reborn_core::audiobookshelf_episode::split_item(&item);
+    let cover = reborn_platform::audiobookshelf_stream::setup()?.cover_path(book)?;
+    external_artwork(&cover, side).ok()
 }
 
 /// Bound negative network results without suppressing a cover for the whole session.

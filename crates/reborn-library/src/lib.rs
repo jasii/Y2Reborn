@@ -349,6 +349,7 @@ fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         series_part: r.get(22)?,
         book: false,
         own_album_artist: None,
+        audiobookshelf_item_id: None,
         navidrome_cover: None,
         navidrome_links: None,
     };
@@ -1753,6 +1754,7 @@ impl ScanBatch<'_> {
                     // Not stored: `from_row` derives it when the catalog loads.
                     book: false,
                     own_album_artist: None,
+                    audiobookshelf_item_id: None,
                     navidrome_cover: None,
                     navidrome_links: None,
                 }
