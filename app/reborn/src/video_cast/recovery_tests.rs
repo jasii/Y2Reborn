@@ -240,8 +240,11 @@ fn airplay_scrub_checks_the_tv_before_retrying_and_keeps_pause() {
     })
     .unwrap();
     let reply = || replies.recv_timeout(Duration::from_secs(4)).unwrap();
+    // A key event still queued for the previous movie cannot move this one.
+    jobs.send(AirPlayJob::Command(0, TransportCommand::SkipSeconds(30)))
+        .unwrap();
     let skip = |n| {
-        jobs.send(AirPlayJob::Command(TransportCommand::SkipSeconds(n)))
+        jobs.send(AirPlayJob::Command(1, TransportCommand::SkipSeconds(n)))
             .unwrap()
     };
     let poll = || {
@@ -399,9 +402,36 @@ fn temporary_mismatch_recovers_but_persistent_takeover_detaches() {
 }
 
 #[test]
+fn airplay_buffering_preserves_the_movie_and_has_a_deadline() {
+    let loading = "<key>readyToPlay</key><false/>";
+    let mut polls = vec![REVIEW_PAUSED];
+    polls.extend([loading; 12]);
+    polls.push(REVIEW_PAUSED);
+    let replies = review_poll(&polls);
+    assert!(replies[1..13]
+        .iter()
+        .all(|r| matches!(r, AirPlayReply::Preparing(1))));
+    assert!(matches!(replies.last(), Some(AirPlayReply::Info { .. })));
+    let stalled = review_poll(&[loading; 20]);
+    assert!(
+        matches!(&stalled[19], AirPlayReply::Disconnected(1, why) if why.contains("buffering"))
+    );
+}
+
+#[test]
+fn airplay_media_error_preserves_only_the_code() {
+    let replies = review_poll(&[
+        "<key>error</key><dict><key>code</key><integer>-11850</integer><key>url</key><string>secret</string></dict>"
+    ]);
+    assert!(
+        matches!(&replies[0], AirPlayReply::Disconnected(1, why) if why == "AirPlay video error -11850")
+    );
+}
+
+#[test]
 fn repeated_loss_offers_resume_instead_of_replaying() {
     let replies = review_poll(&[REVIEW_PAUSED, "", "", "", ""]);
-    assert!(matches!(replies[4], AirPlayReply::Disconnected(1)));
+    assert!(matches!(replies[4], AirPlayReply::Disconnected(1, _)));
 }
 
 #[test]
@@ -452,6 +482,7 @@ fn airplay_photos_acknowledge_each_display_and_stop_once() {
     });
     for (epoch, bytes) in [(1, b"one"), (2, b"two")] {
         jobs.send(AirPlayJob::Photo {
+            hints: Default::default(),
             epoch,
             mode: AirPlayMode::AirPlay1,
             address: Ipv4Addr::LOCALHOST,
@@ -472,4 +503,12 @@ fn airplay_photos_acknowledge_each_display_and_stop_once() {
     drop(jobs);
     server.join().expect("server");
     worker.join().expect("worker");
+}
+
+#[test]
+fn still_is_bounded_and_has_one_pixel_frame() {
+    assert!(super::still::encode(1280, 720, &[]).is_err());
+    let mp4 = super::still::encode(191, 319, &vec![255; 191 * 319 * 4]).unwrap();
+    assert!(mp4.windows(4).any(|v| v == b"avcC"));
+    assert!(mp4.len() < 110000);
 }

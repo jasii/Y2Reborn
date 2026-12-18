@@ -89,6 +89,11 @@ impl Ui {
             }
             subtitle.push_str(self.cast_details.route);
         }
+        if let Some((id, status)) = &self.cast_details.video_status {
+            if id == &e.device.id || self.cast_peer(&e.device.id) == Some(id) {
+                subtitle.clone_from(status);
+            }
+        }
         (Some(e.device.name.clone()), subtitle)
     }
 

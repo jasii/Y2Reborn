@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-mod photos;
+pub(crate) mod photos;
 use photos::{Clock, Picture};
 
 enum Job {
