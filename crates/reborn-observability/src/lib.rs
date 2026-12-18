@@ -266,6 +266,12 @@ pub fn sanitize(v: &Value, private_media: bool) -> Value {
 }
 impl Observer {
     pub fn new(dir: &Path) -> io::Result<Self> {
+        Self::with_writer(dir).map(|(observer, _)| observer)
+    }
+
+    /// Drop all observer clones before joining the writer. Once joined, the
+    /// log directory can be removed without racing a pending append.
+    pub fn with_writer(dir: &Path) -> io::Result<(Self, thread::JoinHandle<()>)> {
         let initial_error = fs::create_dir_all(dir).err();
         let (tx, rx) = sync_channel::<Vec<u8>>(256);
         let session = format!("{}-{}", wall_ms(), std::process::id());
@@ -302,7 +308,7 @@ impl Observer {
         }
         let weak = Arc::downgrade(&o.0);
         let path = dir.to_owned();
-        thread::Builder::new()
+        let writer = thread::Builder::new()
             .name("logger".into())
             .spawn(move || {
                 let mut log = RotatingLog::new(path, LOG_BYTES, LOG_FILES);
@@ -327,7 +333,7 @@ impl Observer {
                     }
                 }
             })?;
-        Ok(o)
+        Ok((o, writer))
     }
     pub fn context(&self, context: Value) {
         if let Ok(mut state) = self.0.state.lock() {

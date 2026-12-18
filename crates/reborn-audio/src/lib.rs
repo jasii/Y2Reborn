@@ -223,8 +223,8 @@ mod tests {
     }
     #[test]
     fn missing_sink_is_error() {
-        let p = std::env::temp_dir().join("reborn-alsa-test");
-        let o = reborn_observability::Observer::new(&p).unwrap();
+        let p = std::env::temp_dir().join(format!("reborn-alsa-test-{}", std::process::id()));
+        let (o, writer) = reborn_observability::Observer::with_writer(&p).unwrap();
         assert!(AlsaSink::open_named(
             "reborn-nonexistent-test-device",
             48000,
@@ -235,5 +235,7 @@ mod tests {
             1,
         )
         .is_err());
+        writer.join().unwrap();
+        std::fs::remove_dir_all(p).unwrap();
     }
 }
