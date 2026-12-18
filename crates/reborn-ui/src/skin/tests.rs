@@ -2335,6 +2335,7 @@ fn classic_artist_keeps_art_slot_without_a_portrait() {
     let mut ui = skinned(classic());
     let m = model(Screen::NavidromeArtists);
     ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        starred: false,
         id: "a".into(),
         name: "Velvet Zebra".into(),
         albums: 1,
@@ -2346,6 +2347,7 @@ fn classic_artist_keeps_art_slot_without_a_portrait() {
     ui.nd.apply(Delivered::Artist {
         id: "a".into(),
         albums: vec![NdAlbum {
+            starred: false,
             id: "record".into(),
             title: "Record".into(),
             artist: "Velvet Zebra".into(),
@@ -2421,6 +2423,7 @@ fn classic_artist_and_series_art_are_resolved_from_service_rows() {
     use reborn_core::AbsRead;
     let mut ui = skinned(classic());
     ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        starred: false,
         id: "a".into(),
         name: "Artist".into(),
         albums: 1,

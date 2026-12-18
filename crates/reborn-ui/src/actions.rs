@@ -561,7 +561,9 @@ impl Ui {
                 Screen::Tracks => m.navigation.filter.is_empty(),
                 Screen::AudiobookshelfList => Self::abs_lettered(m),
                 Screen::PlexList | Screen::JellyfinList => Self::video_library(m),
-                Screen::NavidromeArtists | Screen::NavidromeAlbumList => Self::nd_lettered(m),
+                Screen::NavidromeArtists
+                | Screen::NavidromeAlbumList
+                | Screen::NavidromePlaylist => Self::nd_lettered(m),
                 _ => false,
             }
     }
@@ -1047,6 +1049,13 @@ impl Ui {
                 return Effect::None;
             }
             Self::go(m, screen, "");
+            if screen == Screen::NavidromeRoot && !self.nd_online() && self.navidrome.signed_in {
+                m.navigation.focus = self
+                    .rows(m, tracks)
+                    .iter()
+                    .position(|r| r.key == "nd_synced")
+                    .unwrap_or(0);
+            }
             if screen == Screen::Balance {
                 // 21 rows: open on the current balance, not Left +10 dB.
                 m.navigation.focus =

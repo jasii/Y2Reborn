@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Edits {
     root: PathBuf,
     queue: Vec<NavidromeEdit>,
+    groups: HashSet<(bool, String)>,
     playlists: Vec<NdPlaylist>,
     sent: Option<(NavidromeEdit, bool)>,
     retry: Option<Instant>,
@@ -18,12 +19,15 @@ fn save(root: &Path, name: &str, rows: &impl serde::Serialize) -> std::io::Resul
 }
 
 const CHANGES: &str = "navidrome-edits.json";
+const GROUPS: &str = "navidrome-starred-groups.json";
 const LISTS: &str = "navidrome-playlists.json";
 
 fn replayable(edit: &NavidromeEdit) -> bool {
     matches!(
         edit,
-        NavidromeEdit::Favorite { .. } | NavidromeEdit::Add { .. }
+        NavidromeEdit::FavoriteGroup { .. }
+            | NavidromeEdit::Favorite { .. }
+            | NavidromeEdit::Add { .. }
     )
 }
 
@@ -68,7 +72,12 @@ impl Edits {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let groups = std::fs::read(root.join(GROUPS))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Self {
+            groups,
             root,
             queue,
             playlists,
@@ -90,10 +99,84 @@ impl Edits {
         lists
     }
 
+    pub(super) fn confirm_group(&mut self, artist: bool, id: &str, on: bool) {
+        let key = (artist, id.to_owned());
+        if on {
+            self.groups.insert(key);
+        } else {
+            self.groups.remove(&key);
+        }
+        let _ = save(&self.root, GROUPS, &self.groups);
+    }
+
+    pub(super) fn remember_groups(&mut self, found: &NdFound, lib: &mut offline::Library) {
+        let groups = found
+            .artists
+            .iter()
+            .map(|a| (true, a.id.clone()))
+            .chain(found.albums.iter().map(|a| (false, a.id.clone())))
+            .collect();
+        if self.groups != groups {
+            self.groups = groups;
+            let _ = save(&self.root, GROUPS, &self.groups);
+        }
+        self.apply_stars(lib);
+    }
+
     pub(super) fn apply_stars(&self, library: &mut offline::Library) {
+        for a in &mut library.artists {
+            a.starred = self.groups.contains(&(true, a.id.clone()));
+        }
+        for a in &mut library.albums {
+            a.starred = self.groups.contains(&(false, a.id.clone()));
+        }
         for change in &self.queue {
-            if let NavidromeEdit::Favorite { song, starred } = change {
-                library.star(song, *starred);
+            match change {
+                NavidromeEdit::Favorite { song, starred } => library.star(song, *starred),
+                NavidromeEdit::FavoriteGroup {
+                    artist,
+                    id,
+                    starred,
+                } => library.group_star(*artist, id, *starred),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn overlay(&self, found: &mut NdFound, lib: &offline::Library) {
+        for edit in &self.queue {
+            match edit {
+                NavidromeEdit::FavoriteGroup {
+                    artist: true,
+                    id,
+                    starred,
+                } => {
+                    found.artists.retain(|a| &a.id != id);
+                    if *starred {
+                        found
+                            .artists
+                            .extend(lib.artists.iter().find(|a| &a.id == id).cloned());
+                    }
+                }
+                NavidromeEdit::FavoriteGroup {
+                    artist: false,
+                    id,
+                    starred,
+                } => {
+                    found.albums.retain(|a| &a.id != id);
+                    if *starred {
+                        found
+                            .albums
+                            .extend(lib.albums.iter().find(|a| &a.id == id).cloned());
+                    }
+                }
+                NavidromeEdit::Favorite { song, starred } => {
+                    found.songs.retain(|s| &s.id != song);
+                    if *starred {
+                        found.songs.extend(lib.matching(|s| &s.id == song));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -112,6 +195,11 @@ impl Edits {
         let mut next = self.queue.clone();
         if let NavidromeEdit::Favorite { song, .. } = edit {
             next.retain(|e| !matches!(e,NavidromeEdit::Favorite{song:s,..} if song==s));
+        }
+        if let NavidromeEdit::FavoriteGroup { artist, id, .. } = edit {
+            next.retain(
+                |e| !matches!(e,NavidromeEdit::FavoriteGroup{artist:a,id:i,..} if artist==a&&id==i),
+            );
         }
         if !next.contains(edit) {
             next.push(edit.clone());
@@ -163,8 +251,19 @@ impl Runtime {
             });
         } else if self.navidrome.edits.defer(&edit).is_err() {
             self.ui.flash("Couldn't save change on player");
+        } else if let NavidromeEdit::FavoriteGroup {
+            artist,
+            id,
+            starred,
+        } = edit
+        {
+            self.navidrome.offline.group_star(artist, &id, starred);
+            self.ui.nd.group_stars.insert((artist, id), starred);
+            self.refresh_nd_favorites();
+            self.ui.flash("Favorite change queued");
         } else if let NavidromeEdit::Favorite { song, starred } = edit {
             self.nd_local_star(&song, starred);
+            self.refresh_nd_favorites();
             self.ui.flash("Favorite change queued");
         } else {
             self.ui.flash("Playlist addition queued");
@@ -198,6 +297,12 @@ impl Runtime {
             return;
         };
         let superseded = match &edit {
+            NavidromeEdit::FavoriteGroup { artist, id, .. } => {
+                self.navidrome.edits.queue.iter().any(|e| {
+                    matches!(e,NavidromeEdit::FavoriteGroup{artist:a,id:i,..}
+                    if artist==a&&id==i&&*e!=edit)
+                })
+            }
             NavidromeEdit::Favorite { song, .. } => self.navidrome.edits.queue.iter().any(
                 |e| matches!(e, NavidromeEdit::Favorite { song: s, .. } if s == song && *e != edit),
             ),
@@ -277,6 +382,36 @@ mod tests {
         assert!(Edits::load(&b.root).playlists.is_empty());
         assert!(restored.complete(&add));
         assert_eq!(Edits::load(&a.root).queue, [star(false)]);
+        restored.confirm_group(true, "same", true);
+        restored
+            .defer(&NavidromeEdit::FavoriteGroup {
+                artist: false,
+                id: "same".into(),
+                starred: true,
+            })
+            .unwrap();
+        let mut lib = offline::Library::default();
+        lib.artists.push(NdArtist {
+            starred: false,
+            id: "same".into(),
+            name: "A".into(),
+            albums: 1,
+            cover: None,
+        });
+        lib.albums.push(NdAlbum {
+            id: "same".into(),
+            title: "B".into(),
+            artist: "A".into(),
+            artist_id: None,
+            year: None,
+            songs: 1,
+            cover: None,
+            starred: false,
+        });
+        Edits::load(&a.root).apply_stars(&mut lib);
+        assert!(lib.artists[0].starred && lib.albums[0].starred);
+        Edits::load(&b.root).apply_stars(&mut lib);
+        assert!(!lib.artists[0].starred && !lib.albums[0].starred);
         let _ = std::fs::remove_dir_all(root);
     }
 

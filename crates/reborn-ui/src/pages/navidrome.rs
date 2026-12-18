@@ -73,7 +73,8 @@ pub(super) fn window<'a>(ui: &'a Ui, m: &AppModel) -> Option<Window<'a>> {
     match m.screen {
         Screen::NavidromeSynced => Window::new(ui.nd.sync.items.len(), move |i| {
             synced_row(&ui.nd.sync.items[i])
-        }),
+        })
+        .map(|w| w.with_tail(sync_control(ui))),
         Screen::NavidromeArtists => {
             let artists = ready(ui.nd.artists())?;
             Window::new(artists.len(), move |i| {
@@ -121,9 +122,24 @@ pub(super) fn window<'a>(ui: &'a Ui, m: &AppModel) -> Option<Window<'a>> {
             } else {
                 ui.nd.album(id)
             })?;
+            if playlist && id.is_empty() {
+                let artists = &ui.nd.favorite_artists;
+                let albums = &ui.nd.favorite_albums;
+                let count = songs.songs.len();
+                return Window::new(count + artists.len() + albums.len(), move |i| {
+                    if i < count {
+                        return song_row(&songs.songs[i], true);
+                    }
+                    if let Some(a) = artists.get(i - count) {
+                        return row(&a.name, &format!("nd_artist:{}", a.id), "Artist");
+                    }
+                    album_row(ui, &albums[i - count - artists.len()])
+                });
+            }
             Window::new(songs.songs.len(), move |i| {
                 song_row(&songs.songs[i], playlist)
             })
+            .map(|w| w.with_tail(ui.tracks_tail(id)))
         }
         _ => None,
     }
@@ -141,6 +157,19 @@ fn loaded<T>(state: Option<&Load<T>>, rows: impl FnOnce(&T) -> Page) -> Page {
 pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
     let (id, _) = id_and_name(&m.navigation.filter);
     match m.screen {
+        Screen::NavidromeRoot if m.navigation.filter == "menu:genres" => {
+            loaded(ui.nd.genres.as_ref(), |genres| {
+                if genres.is_empty() {
+                    return Page::hero("No Genres", "No songs with a genre here.");
+                }
+                Page::rows(
+                    genres
+                        .iter()
+                        .map(|g| row(g, &format!("nd_genre:{g}"), ""))
+                        .collect(),
+                )
+            })
+        }
         Screen::NavidromeRoot => root(ui),
         Screen::NavidromeAlbums => Page::rows(
             AlbumKind::ALL
@@ -199,7 +228,22 @@ pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
             rows.extend(lists.iter().map(|p| playlist_row(ui, p, add)));
             Page::rows(rows)
         }),
-        Screen::NavidromePlaylist => loaded(ui.nd.playlist(id), |list| songs(list, true)),
+        Screen::NavidromePlaylist => loaded(ui.nd.playlist(id), |list| {
+            if id.is_empty() {
+                if let Some(rows) = window(ui, m) {
+                    return Page::rows(rows.range(0, rows.len()).map(|(_, r)| r).collect());
+                }
+                return Page::hero(
+                    "No Favorites",
+                    "Hold Select on a song, album or artist to add it.",
+                );
+            }
+            let mut page = songs(list, true);
+            if let Some(tail) = ui.tracks_tail(id) {
+                page.rows.push(tail);
+            }
+            page
+        }),
         Screen::NavidromeSearch => search(ui, &m.navigation.filter),
         Screen::NavidromeSynced => synced(ui),
         _ => Page::default(),
@@ -215,38 +259,52 @@ fn root(ui: &Ui) -> Page {
         )
         .with_rows(vec![row("Open Navidrome Settings", "nd_settings", "")]);
     }
-    let sync = &ui.nd.sync;
     let mut rows = vec![
-        row("Artists", "nd_artists", "").with_kind(RowKind::Chevron),
-        row("Albums", "nd_albums", "").with_kind(RowKind::Chevron),
-        row("Playlists", "nd_playlists", "").with_kind(RowKind::Chevron),
-        row("Favorites", "nd_favorites", "").with_kind(RowKind::Chevron),
-        row("Search", "nd_search", "").with_kind(RowKind::Chevron),
-        row("On This Player", "nd_synced", on_player_count(ui)).with_kind(RowKind::Chevron),
+        row("Artists", "nd_artists", ""),
+        row("Albums", "nd_albums", ""),
+        row("Songs", "nd_songs", ""),
+        row("Playlists", "nd_playlists", ""),
+        row("Favorites", "nd_favorites", ""),
+        row("Genres", "nd_genres", ""),
+        row("Recently Added", "nd_list:newest", ""),
+        row("Recently Played", "nd_list:recent", ""),
+        row("Search", "nd_search", ""),
+        row(
+            if ui.nd_online() {
+                "Shuffle Mix"
+            } else {
+                "Shuffle All"
+            },
+            "nd_shuffle_all",
+            "",
+        ),
+        row("Downloaded", "nd_synced", on_player_count(ui)),
     ];
-    if !ui.nd_online() {
-        rows.rotate_right(1);
+    for r in &mut rows {
+        if r.key != "nd_shuffle_all" {
+            r.kind = RowKind::Chevron;
+        }
+        if !ui.nd_online() && matches!(r.key.as_str(), "nd_list:newest" | "nd_list:recent") {
+            r.enabled = false;
+            r.secondary = "Needs Wi-Fi".into();
+        }
+    }
+    let Some(saved) = rows.last_mut() else {
+        return Page::default();
+    };
+    if let Some(line) = &ui.nd.sync.line {
+        saved.secondary = line.clone();
+    } else if !ui.nd_online() {
         let status = if ui.navidrome.downloaded_only {
             "Downloaded Only"
         } else {
             ui.navidrome.unavailable.unwrap_or("Offline")
         };
-        rows[0].secondary = if rows[0].secondary.is_empty() {
+        saved.secondary = if saved.secondary.is_empty() {
             status.into()
         } else {
-            format!("{status} · {}", rows[0].secondary)
+            format!("{status} · {}", saved.secondary)
         };
-    }
-    if ui.nd_online() && !sync.items.is_empty() && !sync.active {
-        rows.push(row("Sync All Downloads", "nd_sync_all", ""));
-    }
-    if let Some(line) = &sync.line {
-        let mut progress = row(line, "nd_sync_line", "");
-        progress.enabled = false;
-        rows.push(progress);
-    }
-    if sync.active {
-        rows.push(row("Cancel Sync", "nd_cancel_sync", ""));
     }
     Page::rows(rows)
 }
@@ -266,6 +324,16 @@ fn on_player_count(ui: &Ui) -> String {
     parts.join(", ")
 }
 
+fn sync_control(ui: &Ui) -> Option<Item> {
+    if ui.nd.sync.active {
+        Some(row("Cancel Sync", "nd_cancel_sync", ""))
+    } else if ui.nd_online() && !ui.nd.sync.items.is_empty() {
+        Some(row("Sync All", "nd_sync_all", ""))
+    } else {
+        None
+    }
+}
+
 /// The albums and playlists on the player; hold Select on one for Remove from Player.
 fn synced(ui: &Ui) -> Page {
     let items = &ui.nd.sync.items;
@@ -273,9 +341,16 @@ fn synced(ui: &Ui) -> Page {
         return Page::hero(
             "Nothing Synced",
             "Hold Select on an album or playlist, then choose Sync to Player.",
-        );
+        )
+        .with_rows(sync_control(ui).into_iter().collect());
     }
-    Page::rows(items.iter().map(synced_row).collect())
+    Page::rows(
+        items
+            .iter()
+            .map(synced_row)
+            .chain(sync_control(ui))
+            .collect(),
+    )
 }
 
 fn synced_row(i: &crate::navidrome_browse::SyncedItem) -> Item {

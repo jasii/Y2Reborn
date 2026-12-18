@@ -7,21 +7,24 @@ use reborn_core::{
 
 #[derive(Deserialize)]
 struct Stars {
-    starred2: Songs,
-}
-#[derive(Deserialize)]
-struct Songs {
-    #[serde(default)]
-    song: Vec<Song>,
+    starred2: SearchResult,
 }
 
 impl Client {
-    pub fn favorites(&self) -> Result<Vec<Song>, Error> {
-        Ok(self.call::<Stars>("getStarred2", &[])?.starred2.song)
+    pub fn favorites(&self) -> Result<SearchResult, Error> {
+        Ok(self.call::<Stars>("getStarred2", &[])?.starred2)
     }
 
     pub fn edit(&self, edit: &NavidromeEdit) -> Result<(), Error> {
         let (endpoint, params) = match edit {
+            NavidromeEdit::FavoriteGroup {
+                artist,
+                id,
+                starred,
+            } => (
+                if *starred { "star" } else { "unstar" },
+                vec![(if *artist { "artistId" } else { "albumId" }, id.clone())],
+            ),
             NavidromeEdit::Favorite { song, starred } => (
                 if *starred { "star" } else { "unstar" },
                 vec![("id", song.clone())],

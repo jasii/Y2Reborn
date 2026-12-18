@@ -20,6 +20,7 @@ fn page(offset: u32, id: &str, more: bool) -> Delivered {
         offset,
         more,
         albums: vec![NdAlbum {
+            starred: false,
             artist_id: None,
             id: id.into(),
             title: id.into(),
@@ -52,6 +53,7 @@ fn cached_artist_order_matches_the_wheel_and_skips_only_the() {
         .iter()
         .enumerate()
         .map(|(i, name)| NdArtist {
+            starred: false,
             id: i.to_string(),
             name: (*name).into(),
             albums: 1,

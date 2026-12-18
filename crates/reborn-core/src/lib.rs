@@ -959,6 +959,8 @@ impl NavidromeSyncItem {
 /// Where the songs of a Play request come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavidromeWhat {
+    Artist(String),
+    ShuffleAll,
     /// Songs the page already has; `start` is the one that plays first.
     Songs {
         songs: Vec<NavidromeSong>,
@@ -1025,13 +1027,15 @@ pub struct NavidromeSong {
 /// The lists Navidrome's Albums page offers (`getAlbumList2` types).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlbumKind {
+    Recent,
     Newest,
     Frequent,
     Random,
     AlphabeticalByName,
 }
 impl AlbumKind {
-    pub const ALL: [AlbumKind; 4] = [
+    pub const ALL: [AlbumKind; 5] = [
+        AlbumKind::Recent,
         AlbumKind::Newest,
         AlbumKind::Frequent,
         AlbumKind::Random,
@@ -1039,6 +1043,7 @@ impl AlbumKind {
     ];
     pub fn label(self) -> &'static str {
         match self {
+            Self::Recent => "Recently Played",
             Self::Newest => "Recently Added",
             Self::Frequent => "Most Played",
             Self::Random => "Random",
@@ -1048,6 +1053,7 @@ impl AlbumKind {
     /// The page filter and row key of this list.
     pub fn key(self) -> &'static str {
         match self {
+            Self::Recent => "recent",
             Self::Newest => "newest",
             Self::Frequent => "frequent",
             Self::Random => "random",
@@ -1063,6 +1069,11 @@ impl AlbumKind {
 /// application drops an answer once the same read was asked for again.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Browse {
+    Genres,
+    Tracks {
+        genre: String,
+        offset: u32,
+    },
     Favorites,
     Artists,
     Artist(String),
@@ -1080,6 +1091,11 @@ pub enum Browse {
 /// One explicit server edit. Removing a playlist occurrence also checks its song id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NavidromeEdit {
+    FavoriteGroup {
+        artist: bool,
+        id: String,
+        starred: bool,
+    },
     Rename {
         playlist: String,
         name: String,
@@ -1517,6 +1533,13 @@ pub struct Settings {
     /// is Now Playing, Music, Playlists, Radio, Search and Settings.
     #[serde(default)]
     pub home_pins: Vec<String>,
+    /// Optional service menu rows and last chosen sort orders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_service_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub music_album_sort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub book_sort: String,
     /// Home's own places the listener took off Home, by key
     /// (`HOME_HIDEABLE`; Y2Reborn #52, #55). Now Playing and Settings stay.
     #[serde(default)]
@@ -1910,6 +1933,9 @@ impl Default for Settings {
             time_zone: default_time_zone(),
             time_zone_auto: None,
             home_pins: Vec::new(),
+            hidden_service_rows: Vec::new(),
+            music_album_sort: String::new(),
+            book_sort: String::new(),
             home_hidden: Vec::new(),
             plex_hidden: Vec::new(),
             plex_cover_view: false,

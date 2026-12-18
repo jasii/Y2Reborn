@@ -711,7 +711,7 @@ fn favorite_and_playlist_writes_use_the_subsonic_song_and_occurrence_parameters(
         r#"{"subsonic-response":{"status":"ok","starred2":{"song":[{"id":"a&b","starred":"2026-01-01T01:00:00Z"}]},"playlist":{"entry":[{"id":"x"},{"id":"a&b"}]}}}"#,
     );
     let args = || fs::read_to_string(dir.join("args")).unwrap();
-    assert!(c.favorites().unwrap()[0].starred.is_some());
+    assert!(c.favorites().unwrap().song[0].starred.is_some());
     assert!(args().contains("/rest/getStarred2?"));
     for (edit, endpoint, params) in [
         (
@@ -816,4 +816,27 @@ fn remote_lyrics_prefer_timestamps_and_fall_back_to_plain_text() {
     assert!(fs::read_to_string(dir.join("args"))
         .unwrap()
         .contains("&artist=A%20%26%20B&title=Title"));
+}
+
+#[test]
+fn album_cover_fills_only_missing_song_art() {
+    let mut album = Album {
+        cover_art: Some("album-art".into()),
+        song: vec![
+            Song::default(),
+            Song {
+                cover_art: Some(String::new()),
+                ..Default::default()
+            },
+            Song {
+                cover_art: Some("track-art".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    album.inherit_cover();
+    assert_eq!(album.song[0].cover_art.as_deref(), Some("album-art"));
+    assert_eq!(album.song[1].cover_art.as_deref(), Some("album-art"));
+    assert_eq!(album.song[2].cover_art.as_deref(), Some("track-art"));
 }

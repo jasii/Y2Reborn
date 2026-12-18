@@ -2,6 +2,7 @@
 //! states, paging, and Home's entry.
 use crate::navidrome_browse::{
     named, Delivered, Load, NdAlbum, NdArtist, NdPlaylist, NdSong, NdSongs, SyncedItem, OFFLINE,
+    TRACK_BATCH,
 };
 use crate::*;
 use reborn_core::{
@@ -50,6 +51,7 @@ fn browse(effect: Effect) -> Browse {
 
 fn album(n: u32) -> NdAlbum {
     NdAlbum {
+        starred: false,
         artist_id: None,
         id: format!("al{n}"),
         title: format!("Album {n}"),
@@ -156,16 +158,21 @@ fn home_opens_navidrome_and_the_root_leads_on_when_signed_in() {
     let mut m = at(Screen::Home, "");
     assert_eq!(select(&mut ui, &mut m, NAVIDROME_PLACE), Effect::None);
     assert_eq!(m.screen, Screen::NavidromeRoot);
-    assert_eq!(keys(&ui, &m)[0], "nd_synced");
+    assert_eq!(keys(&ui, &m)[m.navigation.focus], "nd_synced");
     ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         keys(&ui, &m),
         [
             "nd_artists",
             "nd_albums",
+            "nd_songs",
             "nd_playlists",
             "nd_favorites",
+            "nd_genres",
+            "nd_list:newest",
+            "nd_list:recent",
             "nd_search",
+            "nd_shuffle_all",
             "nd_synced"
         ]
     );
@@ -190,12 +197,14 @@ fn drilling_from_an_artist_to_an_album_and_back() {
 
     ui.nd.apply(Delivered::Artists(vec![
         NdArtist {
+            starred: false,
             cover: None,
             id: "ar1".into(),
             name: "Northark".into(),
             albums: 2,
         },
         NdArtist {
+            starred: false,
             cover: None,
             id: "ar2".into(),
             name: "Verdant".into(),
@@ -290,7 +299,7 @@ fn a_failed_page_says_why_and_tries_again() {
 }
 
 #[test]
-fn the_albums_page_offers_four_lists_and_opens_each() {
+fn the_albums_page_offers_five_lists_and_opens_each() {
     let mut ui = signed_in();
     let mut m = at(Screen::NavidromeAlbums, "");
     assert_eq!(rows(&ui, &m).len(), 1);
@@ -300,7 +309,13 @@ fn the_albums_page_offers_four_lists_and_opens_each() {
             .iter()
             .map(|r| r.label.as_str())
             .collect::<Vec<_>>(),
-        ["Recently Added", "Most Played", "Random", "A\u{2013}Z"]
+        [
+            "Recently Played",
+            "Recently Added",
+            "Most Played",
+            "Random",
+            "A\u{2013}Z"
+        ]
     );
     let effect = select(&mut ui, &mut m, "nd_list:frequent");
     assert_eq!(
@@ -398,6 +413,7 @@ fn search_groups_artists_albums_and_songs() {
         query: "north".into(),
         found: crate::navidrome_browse::NdFound {
             artists: vec![NdArtist {
+                starred: false,
                 cover: None,
                 id: "ar1".into(),
                 name: "Northark".into(),
@@ -607,6 +623,7 @@ fn an_album_and_a_playlist_play_whole_from_their_rows() {
             "Shuffle",
             "Play Next",
             "Add to Queue",
+            "Add to Favorites",
             "Sync to Player"
         ]
     );
@@ -617,6 +634,25 @@ fn an_album_and_a_playlist_play_whole_from_their_rows() {
     assert_eq!(play.what, NavidromeWhat::Album(album(1).id));
     assert_eq!(play.label, album(1).title);
     assert!(play.shuffle);
+
+    ui.nd.apply(Delivered::Album {
+        id: album(1).id,
+        page: NdSongs {
+            songs: vec![song(1), song(2)],
+            ..Default::default()
+        },
+    });
+    menu(&mut ui, &mut m, &key);
+    let Effect::Navidrome(NavidromeRequest::Play(play)) = choose(&mut ui, &mut m, "nd_play") else {
+        unreachable!("Play uses the cached album")
+    };
+    assert_eq!(
+        play.what,
+        NavidromeWhat::Songs {
+            songs: vec![song(1), song(2)],
+            start: 0
+        }
+    );
 }
 
 fn on_player(playlist: bool, id: &str, name: &str, artist: &str, complete: bool) -> SyncedItem {
@@ -712,12 +748,23 @@ fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
     ui.wifi.status = WifiStatus::Connected("home".into());
     let mut m = at(Screen::NavidromeArtists, "");
     ui.nd.apply(Delivered::Artists(vec![NdArtist {
+        starred: false,
         cover: None,
         id: "ar1".into(),
         name: "Northark".into(),
         albums: 2,
     }]));
-    assert_eq!(menu(&mut ui, &mut m, "nd_artist:ar1"), ["Sync to Player"]);
+    assert_eq!(
+        menu(&mut ui, &mut m, "nd_artist:ar1"),
+        [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Add to Queue",
+            "Add to Favorites",
+            "Sync to Player"
+        ]
+    );
     assert_eq!(
         choose(&mut ui, &mut m, "nd_sync"),
         Effect::Navidrome(NavidromeRequest::SyncArtist {
@@ -731,7 +778,15 @@ fn an_artists_menu_syncs_every_album_and_removes_the_synced_ones() {
     ]);
     assert_eq!(
         menu(&mut ui, &mut m, "nd_artist:ar1"),
-        ["Sync to Player", "Remove from Player"]
+        [
+            "Play",
+            "Shuffle",
+            "Play Next",
+            "Add to Queue",
+            "Add to Favorites",
+            "Sync to Player",
+            "Remove from Player"
+        ]
     );
     assert_eq!(
         choose(&mut ui, &mut m, "nd_unsync"),
@@ -753,17 +808,15 @@ fn the_root_shows_what_is_on_the_player_and_the_sync_progress() {
     ]);
     assert_eq!(
         on_player_row(&ui).map(|r| (r.label, r.secondary)),
-        Some(("On This Player".into(), "2 albums, 1 playlist".into()))
+        Some(("Downloaded".into(), "2 albums, 1 playlist".into()))
     );
     ui.nd.sync.line = Some("Syncing 3 of 12 \u{b7} Night Drive".into());
     ui.nd.sync.active = true;
-    let all = rows(&ui, &m);
-    let line = all
-        .iter()
-        .find(|r| r.key == "nd_sync_line")
-        .expect("progress row");
-    assert_eq!(line.label, "Syncing 3 of 12 \u{b7} Night Drive");
-    assert!(!line.enabled, "a line to read, not a row to press");
+    assert_eq!(
+        on_player_row(&ui).unwrap().secondary,
+        "Syncing 3 of 12 \u{b7} Night Drive"
+    );
+    select(&mut ui, &mut m, "nd_synced");
     assert_eq!(
         select(&mut ui, &mut m, "nd_cancel_sync"),
         Effect::Navidrome(NavidromeRequest::CancelSync)
@@ -785,7 +838,7 @@ fn on_this_player_lists_synced_items_removes_them_and_marks_the_browse_lists() {
         all[1].secondary,
         "Playlist \u{b7} 10 songs \u{b7} Incomplete"
     );
-    assert_eq!(screens::screen_title(&m), "On This Player");
+    assert_eq!(screens::screen_title(&m), "Downloaded");
     assert_eq!(
         menu(&mut ui, &mut m, "nd_synced:album:al1"),
         [
@@ -1044,6 +1097,7 @@ fn navidrome_artist_letters_skip_only_the() {
     ]
     .into_iter()
     .map(|name| NdArtist {
+        starred: false,
         id: name.into(),
         name: name.into(),
         cover: None,
@@ -1062,6 +1116,7 @@ fn fast_artist_scroll_jumps_both_ways_and_ignores_the_article() {
     let mut m = at(Screen::NavidromeArtists, "");
     let artists = (0..60)
         .map(|n| NdArtist {
+            starred: false,
             cover: None,
             id: n.to_string(),
             name: format!("The {} {n}", ["Alpha", "Bravo", "Charlie"][n / 20]),
@@ -1199,6 +1254,7 @@ fn artists_after_wake_offer_retry_and_reload_once_on_connection() {
     ui.nd_deliver(
         &mut m,
         Delivered::Artists(vec![NdArtist {
+            starred: false,
             cover: None,
             id: "id".into(),
             name: "Artist".into(),
@@ -1280,6 +1336,7 @@ fn artist_tiles_prefer_portraits_and_fall_back_to_album_art_by_id() {
     let mut ui = signed_in();
     let m = at(Screen::NavidromeArtists, "");
     let artist = |id: &str, albums| NdArtist {
+        starred: false,
         id: id.into(),
         name: "Same name".into(),
         cover: Some(format!("portrait-{id}")),
@@ -1327,6 +1384,7 @@ fn artist_tiles_prefer_portraits_and_fall_back_to_album_art_by_id() {
         id: "a".into(),
         albums: vec![
             NdAlbum {
+                starred: false,
                 cover: None,
                 ..album(8)
             },
@@ -1432,4 +1490,91 @@ fn format_can_be_changed_without_losing_the_sync_subject() {
         choose(&mut ui, &mut m, "nd_sync"),
         Effect::Navidrome(NavidromeRequest::Sync(_))
     ));
+}
+
+#[test]
+fn genres_and_songs_are_paged_and_never_edit_a_virtual_playlist() {
+    let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    let mut m = at(Screen::NavidromeRoot, "");
+    assert_eq!(browse(select(&mut ui, &mut m, "nd_genres")), Browse::Genres);
+    ui.nd.apply(Delivered::Genres(vec!["Jazz".into()]));
+    assert_eq!(
+        browse(select(&mut ui, &mut m, "nd_genre:Jazz")),
+        Browse::Tracks {
+            genre: "Jazz".into(),
+            offset: 0
+        }
+    );
+    ui.nd.apply(Delivered::Tracks {
+        genre: "Jazz".into(),
+        offset: 0,
+        songs: (0..=TRACK_BATCH).map(song).collect(),
+    });
+    let list = keys(&ui, &m);
+    assert_eq!(list.len(), TRACK_BATCH as usize + 1);
+    assert_eq!(list.last().unwrap(), "nd_next_tracks");
+    assert!(!ui
+        .navidrome_context_rows(&m, &list[0])
+        .iter()
+        .any(|i| matches!(i.key.as_str(), "nd_remove" | "nd_sync")));
+    assert_eq!(
+        browse(select(&mut ui, &mut m, "nd_next_tracks")),
+        Browse::Tracks {
+            genre: "Jazz".into(),
+            offset: TRACK_BATCH
+        }
+    );
+}
+
+#[test]
+fn track_pages_prefetch_in_place_and_retry_without_losing_the_first_page() {
+    let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    let mut m = at(Screen::NavidromeRoot, "");
+    select(&mut ui, &mut m, "nd_songs");
+    ui.nd.apply(Delivered::Tracks {
+        genre: String::new(),
+        offset: 0,
+        songs: (0..=TRACK_BATCH).map(song).collect(),
+    });
+    m.navigation.focus = 245;
+    let request = browse(ui.navidrome_paging(&m).unwrap());
+    assert!(ui.navidrome_paging(&m).is_none());
+    ui.nd.fail(&request, "timeout".into());
+    assert_eq!(keys(&ui, &m)[245], "nd_song:s245");
+    assert!(ui.navidrome_paging(&m).is_none());
+    assert_eq!(browse(select(&mut ui, &mut m, "nd_next_tracks")), request);
+    ui.nd_deliver(
+        &mut m,
+        Delivered::Tracks {
+            genre: String::new(),
+            offset: TRACK_BATCH,
+            songs: vec![song(250)],
+        },
+    );
+    assert_eq!(keys(&ui, &m)[m.navigation.focus], "nd_song:s250");
+    assert!(Ui::lettered(&m));
+    assert_eq!(ui.nd_letter(&m, 250), Some('S'));
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(m.screen, Screen::NavidromeRoot);
+}
+
+#[test]
+fn favorites_include_groups_without_songs() {
+    let mut ui = signed_in();
+    let m = at(Screen::NavidromePlaylist, &named("", "Favorites"));
+    ui.nd.apply(Delivered::Favorites(navidrome_browse::NdFound {
+        artists: vec![NdArtist {
+            id: "a".into(),
+            name: "Artist".into(),
+            starred: false,
+            albums: 1,
+            cover: None,
+        }],
+        albums: vec![album(1)],
+        songs: vec![],
+    }));
+    assert_eq!(keys(&ui, &m), ["nd_artist:a", "nd_album:al1"]);
+    assert!(ui.nd.find_artist("a").unwrap().starred);
 }
