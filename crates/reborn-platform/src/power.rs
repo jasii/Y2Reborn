@@ -484,6 +484,9 @@ mod sleep_owner_tests {
         assert!(!sleep_owner_at(&path).unwrap());
         owner.lock().unwrap();
         assert!(sleep_owner_at(&path).unwrap());
+        // A parallel test can fork while the lock is held. Its inherited
+        // descriptor may outlive ours until exec, so release the lock directly.
+        owner.unlock().unwrap();
         drop(owner);
         assert!(!sleep_owner_at(&path).unwrap());
         fs::remove_file(path).unwrap();
