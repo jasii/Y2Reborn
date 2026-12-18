@@ -63,7 +63,7 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
         rows.push(
             row(
                 format!("Playing on {}", ui.immich.slideshow.target_name),
-                "im_slideshow_here",
+                "im_show_current",
                 "Slideshow",
             )
             .with_kind(RowKind::Chevron),

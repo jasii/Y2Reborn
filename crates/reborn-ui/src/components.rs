@@ -582,7 +582,12 @@ impl<'a> SheetRow<'a> {
     pub fn from_item(item: &'a crate::Item) -> Self {
         Self {
             label: &item.label,
-            detail: &item.secondary,
+            detail: match item.kind {
+                crate::RowKind::Check(true) => "Selected",
+                crate::RowKind::Toggle(true) => "On",
+                crate::RowKind::Toggle(false) => "Off",
+                _ => &item.secondary,
+            },
             enabled: item.enabled,
             icon: favorite_icon(&item.key, &item.label),
         }

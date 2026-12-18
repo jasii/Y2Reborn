@@ -17,6 +17,11 @@ mod photos;
 use photos::{Clock, Picture};
 
 enum Job {
+    Favorite {
+        client: Client,
+        asset_id: String,
+        value: bool,
+    },
     Browse {
         client: Client,
         read: ImmichRead,
@@ -36,6 +41,7 @@ enum Job {
 }
 
 enum Reply {
+    Favorite(String, bool, Result<(), String>),
     Albums(Result<Vec<ImmichAlbum>, String>),
     Assets(String, Result<Vec<ImmichAsset>, String>),
     PhotoReady {
@@ -122,6 +128,14 @@ impl Immich {
 fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
     while let Ok(job) = jobs.recv() {
         let reply = match job {
+            Job::Favorite {
+                client,
+                asset_id,
+                value,
+            } => {
+                let result = client.favorite(&asset_id, value).map_err(|e| e.to_string());
+                Reply::Favorite(asset_id, value, result)
+            }
             Job::Browse { client, read } => match read {
                 ImmichRead::Albums => {
                     Reply::Albums(client.albums().map_err(|e| redact(&e.to_string())))
@@ -328,6 +342,21 @@ impl Runtime {
                 self.immich.client = None;
                 self.ui.immich = Default::default();
                 self.dirty.mark_both();
+            }
+            ImmichRequest::Favorite { asset_id, value } => {
+                let client = self
+                    .immich
+                    .client
+                    .clone()
+                    .ok_or("Sign in to Immich first")?;
+                self.immich
+                    .jobs
+                    .send(Job::Favorite {
+                        client,
+                        asset_id,
+                        value,
+                    })
+                    .map_err(|_| "Immich unavailable")?;
             }
             ImmichRequest::Browse(read) => {
                 let Some(client) = self.immich.client.clone() else {
@@ -665,6 +694,17 @@ impl Runtime {
     pub(crate) fn immich_tick(&mut self) {
         while let Ok(reply) = self.immich.replies.try_recv() {
             match reply {
+                Reply::Favorite(id, value, result) => match result {
+                    Ok(()) => {
+                        self.ui.immich.favorite_updated(&id, value);
+                        self.ui.flash(if value {
+                            "Added to Favorites"
+                        } else {
+                            "Removed from Favorites"
+                        });
+                    }
+                    Err(why) => self.ui.flash(format!("Favorite failed · {why}")),
+                },
                 Reply::Albums(res) => self.ui.immich.apply_albums(res),
                 Reply::Assets(key, res) => {
                     if let Some((list, page_str)) = key.split_once(':') {

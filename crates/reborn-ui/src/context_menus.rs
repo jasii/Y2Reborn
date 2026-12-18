@@ -281,6 +281,27 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if source_key.starts_with("im_photo:") && menu_key.starts_with("im_") {
+            Self::close_modal(m);
+            return match menu_key {
+                "im_open" => self.immich_select(m, &source_key),
+                "im_slide" => {
+                    self.immich_select(m, &source_key.replacen("im_photo:", "im_slide:", 1))
+                }
+                _ => self.immich_select(m, menu_key),
+            };
+        }
+        if let Some(key) = menu_key.strip_prefix("transfer:") {
+            Self::close_modal(m);
+            return if key.starts_with("nd_") {
+                self.navidrome_select(m, key)
+            } else {
+                self.abs_select(m, key)
+            };
+        }
+        if let Some(effect) = self.choose_sort(m, menu_key) {
+            return effect;
+        }
         if menu_key == "im_ss_interval" {
             return self.immich_select(m, menu_key);
         }

@@ -54,8 +54,10 @@ pub struct ImmichState {
     /// True once the user explicitly picks "This Y2" or a cast device, so discovery won't
     /// override their choice.
     pub target_chosen: bool,
+    pub(crate) photo_hint_seen: bool,
     pub targets: Load<Vec<CastTarget>>,
     pub albums: Load<Vec<ImmichAlbum>>,
+    pub(crate) albums_pending: bool,
     pub lists: HashMap<String, Load<Vec<ImmichAsset>>>,
     pub slideshow: SlideshowState,
     pub pages: HashMap<String, ListPageState>,
@@ -71,8 +73,10 @@ impl Default for ImmichState {
             video_target: None,
             loading_photo: false,
             target_chosen: false,
+            photo_hint_seen: false,
             targets: Load::Loading,
             albums: Load::Loading,
+            albums_pending: false,
             lists: HashMap::new(),
             slideshow: SlideshowState::default(),
             pages: HashMap::new(),
@@ -93,7 +97,22 @@ pub(crate) fn list_key(read: &ImmichRead) -> String {
 }
 
 impl ImmichState {
+    pub fn favorite_updated(&mut self, id: &str, value: bool) {
+        for (key, list) in &mut self.lists {
+            if let Load::Ready(items) = list {
+                for asset in items.iter_mut().filter(|a| a.id == id) {
+                    asset.is_favorite = value;
+                }
+                if key == "favorites" && !value {
+                    items.retain(|a| a.id != id);
+                    self.photo_counts
+                        .insert(key.clone(), items.iter().filter(|a| !a.is_video).count());
+                }
+            }
+        }
+    }
     pub fn apply_albums(&mut self, result: Result<Vec<ImmichAlbum>, String>) {
+        self.albums_pending = false;
         self.albums = match result {
             Ok(list) => Load::Ready(list),
             Err(why) => Load::Failed(why),
@@ -220,7 +239,13 @@ impl Ui {
 
     pub(crate) fn immich_ask(&mut self, read: ImmichRead) -> Effect {
         match &read {
-            ImmichRead::Albums => self.immich.albums = Load::Loading,
+            ImmichRead::Albums => {
+                if self.immich.albums_pending {
+                    return Effect::None;
+                }
+                self.immich.albums_pending = true;
+                self.immich.albums = Load::Loading;
+            }
             _ => {
                 self.immich.lists.insert(list_key(&read), Load::Loading);
             }
@@ -277,6 +302,12 @@ impl Ui {
                 m.settings.immich_screensaver_order = next;
                 self.flash(format!("Screensaver order: {}", next.label()));
                 return Effect::SetImmichScreensaverOrder(next);
+            }
+            "im_show_current" => {
+                if self.immich.slideshow.active {
+                    Self::go(m, Screen::ImmichViewer, "");
+                }
+                return Effect::None;
             }
             "im_slideshow_here" => {
                 let list_key = m
@@ -357,7 +388,16 @@ impl Ui {
             Self::go(m, Screen::ImmichList, format!("album:{id}\u{1f}{name}"));
             return self.immich_ask(ImmichRead::Album(id.to_owned()));
         }
-        if let Some(rest) = key.strip_prefix("im_photo:") {
+        if let Some((value, id)) = key.strip_prefix("im_fav:").and_then(|s| s.split_once(':')) {
+            return Effect::Immich(ImmichRequest::Favorite {
+                asset_id: id.into(),
+                value: value == "true",
+            });
+        }
+        if let Some(rest) = key
+            .strip_prefix("im_photo:")
+            .or_else(|| key.strip_prefix("im_slide:"))
+        {
             let (lkey, idx_str) = rest.split_once('\u{1f}').unwrap_or(("recent", "0"));
             let idx = idx_str.parse::<usize>().unwrap_or(0);
             let Some(Load::Ready(assets)) = self.immich.lists.get(lkey) else {
@@ -371,7 +411,7 @@ impl Ui {
             }
             let photos: Vec<ImmichAsset> = assets.iter().filter(|a| !a.is_video).cloned().collect();
             let photo_idx = photos.iter().position(|a| a.id == chosen.id).unwrap_or(0);
-            return self.start_immich_slideshow(m, photos, photo_idx, false);
+            return self.start_immich_slideshow(m, photos, photo_idx, key.starts_with("im_slide:"));
         }
         Effect::None
     }
@@ -772,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn slide_duration_lives_on_immich_root_and_slideshow_long_press_menu() {
+    fn slide_duration_lives_in_settings_and_slideshow_long_press_menu() {
         let mut ui = Ui::default();
         let mut m = AppModel {
             screen: Screen::ImmichRoot,
@@ -780,6 +820,7 @@ mod tests {
         };
         ui.immich.signed_in = true;
 
+        ui.app_menu_action(&mut m, "menu:settings");
         let root = crate::pages::page(&ui, &m, &[]);
         let dur = root
             .rows

@@ -48,6 +48,16 @@ fn progress_text(book: &AbsBook) -> Option<String> {
 
 fn listed_book(b: &AbsBook, read: &AbsRead) -> Item {
     let mut item = book_row(b, matches!(read, AbsRead::Series(_)));
+    if let Some(progress) = b.progress.as_ref().filter(|p| {
+        !p.finished
+            && b.seconds > p.seconds
+            && matches!(read,AbsRead::Shelf(s) if s=="continue-listening")
+    }) {
+        let left = hours(b.seconds - progress.seconds);
+        item.secondary = format!("{}% · {left} left · {}", progress.percent, b.author)
+            .trim_end_matches(" · ")
+            .into();
+    }
     if matches!(
         read,
         AbsRead::Books {
@@ -163,8 +173,26 @@ fn header(label: &str) -> Item {
 pub(super) fn page(ui: &Ui, m: &AppModel) -> Page {
     let filter = m.navigation.filter.as_str();
     match m.screen {
+        Screen::AudiobookshelfRoot if m.navigation.filter == "menu:discover" => {
+            let mut rows = vec![list_row("Narrators", &AbsRead::Narrators, "")];
+            if ui.abs_online() {
+                for (name, id) in [
+                    ("Recently Added", "recently-added"),
+                    ("Continue Series", "continue-series"),
+                ] {
+                    rows.push(list_row(name, &AbsRead::Shelf(id.into()), ""));
+                }
+            }
+            Page::rows(rows)
+        }
         Screen::AudiobookshelfRoot => root(ui),
-        Screen::AudiobookshelfList => list(ui, filter),
+        Screen::AudiobookshelfList => {
+            let mut page = list(ui, filter);
+            if matches!(AbsRead::from_filter(filter), Some(AbsRead::Downloaded)) {
+                page.rows.extend(download_status_rows(ui));
+            }
+            page
+        }
         Screen::AudiobookshelfBook => book(ui, filter),
         Screen::AudiobookshelfChapters => chapters(ui, filter),
         Screen::AudiobookshelfSearch => search(ui, filter),
@@ -196,12 +224,7 @@ fn root(ui: &Ui) -> Page {
             "",
         )]);
     };
-    let mut rows = download_status_rows(ui);
-    if ui.abs.libraries().len() > 1 {
-        rows.push(
-            row("Library", "abs_libraries", library.name.clone()).with_kind(RowKind::Chevron),
-        );
-    }
+    let mut rows = Vec::new();
     if library.podcasts {
         if ui.abs_online() {
             rows.push(list_row("Podcasts", &AbsRead::Podcasts { offset: 0 }, ""));
@@ -213,10 +236,9 @@ fn root(ui: &Ui) -> Page {
             &AbsRead::Downloaded,
             crate::components::count(count, "episode", "episodes"),
         ));
-        if !ui.abs_online() {
-            return Page::rows(rows);
+        if ui.abs_online() {
+            rows.push(list_row("Statistics", &AbsRead::Stats, ""));
         }
-        rows.push(list_row("Stats", &AbsRead::Stats, ""));
     } else {
         rows.push(
             row(
@@ -238,25 +260,31 @@ fn root(ui: &Ui) -> Page {
         } else {
             books_word(count as u32)
         };
-        let shelf = |label: &str, id: &str| list_row(label, &AbsRead::Shelf(id.into()), "");
-        if ui.abs_online() {
-            rows.push(shelf("Recently Added", "recently-added"));
-            rows.push(shelf("Continue Series", "continue-series"));
-        } else {
-            rows.push(list_row("Downloaded", &AbsRead::Downloaded, held.clone()));
-        }
         rows.push(row("Books", "abs_sorts", "").with_kind(RowKind::Chevron));
-        rows.push(list_row("Authors", &AbsRead::Authors, ""));
-        rows.push(list_row("Narrators", &AbsRead::Narrators, ""));
         rows.push(list_row("Series", &AbsRead::SeriesList, ""));
+        rows.push(list_row("Authors", &AbsRead::Authors, ""));
+        rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
+        rows.push(row("Search", "abs_search", "").with_kind(RowKind::Chevron));
         rows.push(list_row("Collections", &AbsRead::Collections, ""));
         rows.push(list_row("Playlists", &AbsRead::Playlists, ""));
+        rows.push(row("Discover", "menu:discover", "").with_kind(RowKind::Chevron));
         if ui.abs_online() {
-            rows.push(list_row("Downloaded", &AbsRead::Downloaded, held));
-            rows.push(list_row("Stats", &AbsRead::Stats, ""));
+            rows.push(list_row("Statistics", &AbsRead::Stats, ""));
         }
     }
-    rows.push(row("Search", "abs_search", "").with_kind(RowKind::Chevron));
+    if library.podcasts && ui.abs_online() {
+        rows.push(row("Search", "abs_search", "").with_kind(RowKind::Chevron));
+    }
+    if ui.abs.libraries().len() > 1 {
+        rows.push(
+            row("Library", "abs_libraries", library.name.clone()).with_kind(RowKind::Chevron),
+        );
+    }
+    if let Some(line) = &ui.abs.downloads.line {
+        if let Some(download) = rows.iter_mut().find(|r| r.label == "Downloaded") {
+            download.secondary = line.clone();
+        }
+    }
     Page::rows(rows)
 }
 
@@ -362,12 +390,17 @@ impl Ui {
             }
             _ => return None,
         };
+        let cancel = matches!(read, AbsRead::Downloaded) && self.abs.downloads.active();
         (count > 0).then(|| FlatList {
             read,
             data,
             count,
             letters: &entry.letters,
-            tail: batch_tail(entry),
+            tail: if cancel {
+                Some(row("Cancel Downloads", "abs_cancel_downloads", ""))
+            } else {
+                batch_tail(entry)
+            },
         })
     }
 }

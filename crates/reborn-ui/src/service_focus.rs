@@ -76,6 +76,23 @@ impl Ui {
         let entering = active
             .as_ref()
             .is_none_or(|(screen, key)| *screen != m.screen || key != filter);
+        if entering
+            && m.screen == Screen::ImmichList
+            && m.navigation
+                .history
+                .iter()
+                .rev()
+                .take(2)
+                .any(|f| f.screen == Screen::ImmichRoot && f.filter == "menu:slideshow")
+            && self
+                .row_at_plain(m, &[], 0)
+                .is_some_and(|r| r.key == "im_slideshow_here")
+        {
+            m.navigation.focus = 0;
+            m.navigation.scroll = 0;
+            *active = Some((m.screen, filter.clone()));
+            return;
+        }
         let mut places = positions.0.borrow_mut();
         let index = places
             .iter()
@@ -123,5 +140,80 @@ impl Ui {
             }
             places.push((scope, here));
         }
+    }
+}
+
+impl Ui {
+    // Keep the highlighted action when a service adds rows in front of it.
+    // New screens and deliberate wheel movement always win.
+    pub(crate) fn restore_menu_anchor(&self, m: &mut AppModel, tracks: &[reborn_core::Track]) {
+        let mut anchor = self.menu_anchor.borrow_mut();
+        if !crate::app_menus::root(m.screen)
+            && !matches!(
+                m.screen,
+                Screen::Search
+                    | Screen::Radio
+                    | Screen::PlexTargets
+                    | Screen::JellyfinTargets
+                    | Screen::ImmichTargets
+            )
+        {
+            *anchor = None;
+            return;
+        }
+        if m.navigation.focus == 0 && anchor.as_ref().is_none_or(|a| a.screen != m.screen) {
+            let key = match m.screen {
+                Screen::PlexTargets => self
+                    .plex
+                    .target
+                    .as_ref()
+                    .map(|t| format!("px_target:{}", t.id)),
+                Screen::JellyfinTargets => self
+                    .jf
+                    .target
+                    .as_ref()
+                    .map(|t| format!("jf_target:{}", t.id)),
+                Screen::ImmichTargets => self
+                    .immich
+                    .target
+                    .as_ref()
+                    .map(|t| format!("im_target:{}", t.id)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                if let Some(i) = self.rows(m, tracks).iter().position(|r| r.key == key) {
+                    m.navigation.focus = i;
+                }
+            }
+        }
+        let pos = m.navigation.focus;
+        let Some(row) = self.row_at_plain(m, tracks, pos).filter(|r| r.enabled) else {
+            *anchor = None;
+            return;
+        };
+        if let Some(old) = anchor.as_mut().filter(|a| {
+            a.screen == m.screen
+                && a.filter == m.navigation.filter
+                && a.position == pos
+                && a.key != row.key
+        }) {
+            if let Some(new) = self
+                .rows(m, tracks)
+                .iter()
+                .position(|r| r.key == old.key && r.enabled)
+            {
+                m.navigation.focus = new;
+                m.navigation.scroll = new.saturating_sub(old.above);
+                old.position = new;
+                return;
+            }
+        }
+        *anchor = Some(ServiceSelection {
+            screen: m.screen,
+            filter: m.navigation.filter.clone(),
+            key: row.key,
+            position: pos,
+            above: pos.saturating_sub(m.navigation.scroll),
+        });
     }
 }

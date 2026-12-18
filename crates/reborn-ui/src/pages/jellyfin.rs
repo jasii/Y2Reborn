@@ -13,7 +13,7 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
         Screen::JellyfinRoot => root(ui, m),
         Screen::JellyfinList => list(ui, m, &m.navigation.filter),
-        Screen::JellyfinItem => item_page(ui, &m.navigation.filter),
+        Screen::JellyfinItem => item_page(ui, m, &m.navigation.filter),
         Screen::JellyfinTargets => targets(ui),
         Screen::JellyfinRemote => remote(ui),
         _ => Page::default(),
@@ -25,9 +25,20 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
         return pages::no_account("Jellyfin");
     }
     let mut rows = vec![
-        row("Search", "svc_search", "").with_kind(RowKind::Chevron),
-        row("Continue Watching", "jf_continue", "").with_kind(RowKind::Chevron),
+        row(
+            "Continue Watching",
+            "jf_continue",
+            if !ui.online() {
+                "Offline"
+            } else if ui.jf.continue_stale {
+                "Refresh failed · Retry"
+            } else {
+                ""
+            },
+        )
+        .with_kind(RowKind::Chevron),
         row("Libraries", "jf_libraries", "").with_kind(RowKind::Chevron),
+        row("Search", "svc_search", "").with_kind(RowKind::Chevron),
     ];
     rows.extend(
         RecentList::ALL
@@ -38,18 +49,20 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
                     .with_kind(RowKind::Chevron)
             }),
     );
-    rows.extend(play_on_rows(ui));
+    rows.extend(play_on_rows(ui, m));
     rows.push(row("Customize", "jf_customize", "").with_kind(RowKind::Chevron));
     Page::rows(rows)
 }
 
 /// Where videos play: the chosen device, and what plays there now with Stop Casting.
-fn play_on_rows(ui: &Ui) -> Vec<Item> {
+fn play_on_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {
     let target_name = ui
         .jf
         .target
         .as_ref()
-        .map_or("Choose a device", |t| t.name.as_str());
+        .map(|t| t.name.as_str())
+        .or_else(|| ui.cast_receiver(m).map(|d| d.name.as_str()))
+        .unwrap_or("Choose a device");
     let mut rows = vec![row("Play On", "jf_targets", target_name).with_kind(RowKind::Chevron)];
     let remote = &ui.jf.remote;
     if remote.active {
@@ -86,6 +99,11 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     match ui.jf.entries.get(key) {
         None | Some(Load::Loading) => Page::busy("Loading…", "Asking the Jellyfin server."),
         Some(Load::Failed(why)) => pages::read_failed("Couldn't Reach Jellyfin", why, "jf_retry"),
+        Some(Load::Ready(items))
+            if items.is_empty() && key == "continue" && ui.jf.continue_stale =>
+        {
+            pages::read_failed("Refresh Failed", "Try again when connected.", "jf_retry")
+        }
         Some(Load::Ready(items)) if items.is_empty() => {
             Page::hero("Nothing Here", "This list is empty.")
         }
@@ -101,16 +119,26 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
 pub(super) fn media_row(item: &MediaItem, series_ctx: Option<&str>) -> Item {
     let row_key = media_key(item, series_ctx);
     let detail = if item.resume_ticks > 0 {
-        format!("{} · {}", item.subtitle, item.resume_clock())
-            .trim_start_matches(" · ")
+        if item.duration_ticks > item.resume_ticks {
+            format!(
+                "{} left · {}",
+                reborn_core::video_cast::ticks_clock(item.duration_ticks - item.resume_ticks),
+                item.subtitle
+            )
+            .trim_end_matches(" · ")
             .to_owned()
+        } else {
+            format!("{} · {}", item.subtitle, item.resume_clock())
+        }
+        .trim_start_matches(" · ")
+        .to_owned()
     } else {
         item.subtitle.clone()
     };
     row(&item.title, row_key, detail).with_kind(RowKind::Chevron)
 }
 
-fn item_page(ui: &Ui, filter: &str) -> Page {
+fn item_page(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     let id = filter.split('\u{1f}').next().unwrap_or(filter);
     match ui.jf.items.get(id) {
         None | Some(Load::Loading) => Page::busy("Loading…", "Reading item details."),
@@ -120,7 +148,9 @@ fn item_page(ui: &Ui, filter: &str) -> Page {
                 .jf
                 .target
                 .as_ref()
-                .map_or("Choose a device", |t| t.name.as_str());
+                .map(|t| t.name.as_str())
+                .or_else(|| ui.cast_receiver(m).map(|d| d.name.as_str()))
+                .unwrap_or("Choose a device");
             let mut rows = Vec::new();
             if item.resume_ticks > 0 {
                 rows.push(row(
@@ -153,7 +183,7 @@ fn targets(ui: &Ui) -> Page {
         Load::Failed(why) => pages::read_failed("Couldn't List Players", why, "jf_retry"),
         Load::Ready(list) if list.is_empty() => Page::hero(
             "No Players Found",
-            "Open Jellyfin on your TV or in a browser, then try again.",
+            "Open Jellyfin on your TV, or use Cast for AirPlay or Chromecast.",
         )
         .with_rows(vec![
             row("Try Again", "jf_retry", ""),
@@ -162,9 +192,6 @@ fn targets(ui: &Ui) -> Page {
         Load::Ready(list) => {
             let current = ui.jf.target.as_ref().map(|t| t.id.as_str());
             let mut rows = Vec::new();
-            if let Some(t) = &ui.jf.target {
-                rows.push(row("Clear Selection", "jf_target_clear", &t.name));
-            }
             rows.extend(list.iter().map(|t| {
                 let mark = if current == Some(t.id.as_str()) {
                     format!("{} \u{b7} Selected", t.client)
@@ -173,6 +200,9 @@ fn targets(ui: &Ui) -> Page {
                 };
                 row(&t.name, format!("jf_target:{}", t.id), mark)
             }));
+            if let Some(t) = &ui.jf.target {
+                rows.push(row("Clear Selection", "jf_target_clear", &t.name));
+            }
             Page::rows(rows)
         }
     }

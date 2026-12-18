@@ -115,7 +115,6 @@ impl Ui {
     pub(crate) fn abs_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         match key {
             "abs_libraries" => Self::go(m, Screen::AudiobookshelfList, "libraries"),
-            "abs_sorts" => Self::go(m, Screen::AudiobookshelfList, "sorts"),
             "abs_search" | "abs_search_again" => {
                 let typed = if key == "abs_search_again" {
                     m.navigation.filter.clone()
@@ -126,6 +125,15 @@ impl Ui {
                     keyboard::Purpose::AudiobookshelfSearch,
                     typed,
                 ));
+            }
+            "abs_sorts" => {
+                let sort = crate::app_menus::book_sort(self, m);
+                let read = AbsRead::Books {
+                    sort,
+                    collapse_series: self.audiobookshelf.collapse_series,
+                    offset: 0,
+                };
+                return self.abs_open(m, Screen::AudiobookshelfList, &named(&read.key(), "Books"));
             }
             "abs_retry" | "abs_more_retry" => {
                 let read = match self.abs_next_batch(m) {
@@ -299,6 +307,10 @@ impl Ui {
             return Vec::new();
         };
         let mut rows = play_rows(book);
+        if !book.podcast {
+            rows.push(Item::new("Chapters", "abs_chapters"));
+            rows.push(Item::new("Sleep Timer", "abs_sleep"));
+        }
         rows.extend(download_rows(self, book));
         let finished = book.progress.as_ref().is_some_and(|p| p.finished);
         rows.push(if finished {
@@ -327,6 +339,13 @@ impl Ui {
             return effect;
         }
         match choice {
+            "abs_chapters" => opened(key, "abs_book:").map_or(Effect::None, |filter| {
+                self.abs_open(m, Screen::AudiobookshelfChapters, filter)
+            }),
+            "abs_sleep" => {
+                Self::open_sleep_timer(m);
+                Effect::None
+            }
             "abs_finish" | "abs_unfinish" => {
                 self.abs_set_finished(m, Some(key), choice == "abs_finish")
             }
@@ -432,7 +451,7 @@ impl Ui {
 }
 
 /// The id of the book a row key names (`abs_book:book:ID\u{1f}Title`).
-fn book_id_of_key(key: &str) -> Option<String> {
+pub(crate) fn book_id_of_key(key: &str) -> Option<String> {
     book_id(key.strip_prefix("abs_book:")?)
 }
 

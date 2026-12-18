@@ -267,6 +267,7 @@ fn actions(v: &View) -> Vec<Item> {
     }
     let play = if out.is_empty() { "Play" } else { "From Start" };
     out.push(Item::new(play, format!("{prefix}_play:{}", t.id)));
+    out.push(Item::new("Play On", format!("{prefix}_targets")));
     out
 }
 
@@ -432,8 +433,13 @@ fn header(c: &mut Canvas, v: &View, focus: Option<usize>, accent: u32) {
         }
     }
     let mut x = COL_X;
-    for (i, action) in actions(v).iter().enumerate() {
-        let w = (text::width(Face::S13, &action.label) + 32.).clamp(96., 164.);
+    let buttons = actions(v);
+    for (i, action) in buttons.iter().enumerate() {
+        let w = if buttons.len() == 3 {
+            [COL_W - 212., 104., 88.][i]
+        } else {
+            (text::width(Face::S13, &action.label) + 32.).clamp(96., (COL_W - 10.) / 2.)
+        };
         let focused = focus == Some(i);
         components::button(
             c,

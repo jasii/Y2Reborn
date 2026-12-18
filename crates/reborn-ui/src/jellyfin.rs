@@ -146,9 +146,7 @@ impl JellyfinState {
     ) {
         match result {
             Ok(list) => {
-                if self.target.is_none() {
-                    self.target = list.first().cloned();
-                } else if let Some(cur) = &self.target {
+                if let Some(cur) = &self.target {
                     if let Some(updated) = list.iter().find(|t| t.id == cur.id) {
                         self.target = Some(updated.clone());
                     }

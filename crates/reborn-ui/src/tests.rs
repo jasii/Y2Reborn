@@ -11164,7 +11164,9 @@ fn media_service_pages_open_forget_and_set_up() {
     ui.model_action(&mut m, Action::Back);
     assert_eq!(
         select_key(&mut ui, &mut m, "jellyfin_library"),
-        Effect::None
+        Effect::Jellyfin(reborn_core::video_cast::JellyfinRequest::Browse(
+            reborn_core::video_cast::JellyfinRead::ContinueWatching
+        ))
     );
     assert_eq!(m.screen, Screen::JellyfinRoot);
     ui.model_action(&mut m, Action::Back);

@@ -467,6 +467,10 @@ pub enum ImmichRead {
 /// What `reborn-ui` asks the Immich worker to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImmichRequest {
+    Favorite {
+        asset_id: String,
+        value: bool,
+    },
     Browse(ImmichRead),
     CastPhoto {
         asset_id: String,

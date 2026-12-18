@@ -173,7 +173,8 @@ fn home_opens_navidrome_and_the_root_leads_on_when_signed_in() {
             "nd_list:recent",
             "nd_search",
             "nd_shuffle_all",
-            "nd_synced"
+            "nd_synced",
+            "menu:customize"
         ]
     );
     // Without an account the root says so and leads to the settings.

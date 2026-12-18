@@ -90,7 +90,11 @@ fn the_root_lists_downloaded_with_a_count_and_stops_with_a_status_line() {
     assert!(!keys(&ui, &m).contains(&"abs_download_status".to_owned()));
     ui.abs
         .set_downloads(downloads(&["b2", "b3"], &["b1"], Some(("b1", 45))));
-    assert_eq!(labels_of(&ui, &m, DOWNLOADED).1, "2 books");
+    assert_eq!(
+        labels_of(&ui, &m, DOWNLOADED).1,
+        "Downloading Dune \u{b7} 45 %"
+    );
+    let m = at(Screen::AudiobookshelfList, "downloaded");
     assert_eq!(
         labels_of(&ui, &m, "abs_download_status").0,
         "Downloading Dune \u{b7} 45 %"
@@ -135,7 +139,7 @@ fn selecting_download_and_remove_ask_the_application() {
     assert!(matches!(
         select(
             &mut ui,
-            &mut at(Screen::AudiobookshelfRoot, ""),
+            &mut at(Screen::AudiobookshelfList, "downloaded"),
             "abs_cancel_downloads"
         ),
         Effect::Audiobookshelf(Request::CancelDownloads)

@@ -19,6 +19,7 @@ impl Ui {
     }
 
     pub fn normalize(&self, m: &mut AppModel, tracks: &[Track]) {
+        self.restore_menu_anchor(m, tracks);
         self.restore_service_focus(m);
         let count = self.row_count(m, tracks);
         m.navigation.focus = m.navigation.focus.min(count.saturating_sub(1));
