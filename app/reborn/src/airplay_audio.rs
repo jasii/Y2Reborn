@@ -271,6 +271,7 @@ struct Monitor {
     playing: bool,
     target: Option<u64>,
     confirmed: bool,
+    missed: u8,
     progress: Instant,
 }
 
@@ -283,11 +284,15 @@ impl Monitor {
             playing: true,
             target: Some(position),
             confirmed: false,
+            missed: 0,
             progress: Instant::now(),
         }
     }
 
     fn observe(&mut self, info: PlaybackInfo) -> Option<Update> {
+        if info.failed {
+            return Some(Update::Failed);
+        }
         if info.ended || info.stopped || info.empty {
             if self.confirmed && self.target.is_none() {
                 return Some(
@@ -313,6 +318,9 @@ impl Monitor {
             return None;
         }
         let first_sample = self.target.take().is_some();
+        if !first_sample && self.confirmed && ms == self.last && self.playing != info.paused {
+            return None;
+        }
         if !first_sample && ms > self.last && !info.paused {
             self.confirmed = true;
             self.progress = Instant::now();
@@ -326,6 +334,17 @@ impl Monitor {
         }
         self.playing = !info.paused;
         Some(Update::Position(ms, info.paused))
+    }
+
+    // Paused sessions have no advancing clock to act as a watchdog. Bound
+    // consecutive transport failures even while the receiver is paused.
+    fn lost_contact(&mut self, answered: bool) -> bool {
+        self.missed = if answered {
+            0
+        } else {
+            self.missed.saturating_add(1)
+        };
+        self.missed >= 4
     }
 
     fn run(
@@ -367,7 +386,11 @@ impl Monitor {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if let Ok(info) = tv.playback_info() {
+            let status = tv.playback_info();
+            if self.lost_contact(status.is_ok()) {
+                return Update::Failed;
+            }
+            if let Ok(info) = status {
                 // Some TVs accept /play but ignore the initial fraction.
                 if self.serial == 0
                     && self.target.is_some_and(|ms| ms > 3000)
@@ -391,7 +414,7 @@ impl Monitor {
                     }
                 }
             }
-            if (self.playing || self.target.is_some())
+            if (self.playing || self.target.is_some() || !self.confirmed)
                 && self.progress.elapsed() > Duration::from_secs(10)
             {
                 return Update::Failed;
@@ -433,6 +456,36 @@ mod tests {
                 ..sample(220_000)
             }),
             Some(Update::Position(220_000, true))
+        ));
+    }
+
+    #[test]
+    fn paused_audio_does_not_repeat_ui_updates_or_poll_a_dead_receiver_forever() {
+        let mut m = Monitor::new(0, 60000);
+        m.observe(sample(0));
+        m.observe(sample(500));
+        let paused = PlaybackInfo {
+            paused: true,
+            ..sample(500)
+        };
+        assert!(matches!(
+            m.observe(paused.clone()),
+            Some(Update::Position(500, true))
+        ));
+        assert!(m.observe(paused).is_none());
+        assert!(!m.lost_contact(false));
+        assert!(!m.lost_contact(true));
+        for _ in 0..3 {
+            assert!(!m.lost_contact(false));
+        }
+        assert!(m.lost_contact(false));
+        assert!(matches!(
+            m.observe(PlaybackInfo {
+                failed: true,
+                stopped: true,
+                ..Default::default()
+            }),
+            Some(Update::Failed)
         ));
     }
 
