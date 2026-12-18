@@ -858,7 +858,7 @@ mod format_tests {
     fn readiness_and_recovery_preserve_pcm_frame_accounting() {
         let directory = std::env::temp_dir().join(format!("reborn-ready-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        let log = Observer::new(&directory).unwrap();
+        let (log, writer) = Observer::with_writer(&directory).unwrap();
         for format in [PcmFormat::S16LE, PcmFormat::S24LE, PcmFormat::S32LE] {
             let mut sink =
                 AlsaSink::open_named("null", 48_000, format, false, None, log.clone(), 1).unwrap();
@@ -876,6 +876,7 @@ mod format_tests {
             assert_eq!(sink.write(&pcm).unwrap(), 73);
         }
         drop(log);
+        writer.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -884,7 +885,7 @@ mod format_tests {
         let directory =
             std::env::temp_dir().join(format!("reborn-open-contract-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        let log = Observer::new(&directory).unwrap();
+        let (log, writer) = Observer::with_writer(&directory).unwrap();
         for rate in [44_100, 48_000] {
             // ALSA's null PCM exercises the real C probe/open boundary without
             // requiring a sound card, a Bluetooth peer, or the wired mixer.
@@ -931,6 +932,7 @@ mod format_tests {
             .is_err());
         }
         drop(log);
+        writer.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -957,7 +959,7 @@ mod format_tests {
     fn s32_alsa_contract_and_observed_bluetooth_plan_preserve_the_container() {
         assert_eq!(format_contract(2).unwrap(), PcmFormat::S32LE);
         let directory = std::env::temp_dir().join(format!("reborn-s32-{}", std::process::id()));
-        let log = Observer::new(&directory).unwrap();
+        let (log, writer) = Observer::with_writer(&directory).unwrap();
         let (spec, params) = AlsaSink::plan_named(
             "null",
             AudioOutput::Bluetooth("01:02:03:04:05:06".into()),
@@ -995,6 +997,7 @@ mod format_tests {
         assert_eq!(sink.write(&frames).unwrap(), 2);
         drop(sink);
         drop(log);
+        writer.join().unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 
