@@ -46,15 +46,16 @@ pub(super) fn radio_menu(ui: &Ui, internet: bool) -> Page {
     }
     rows.extend([
         row("Favorites", "radio_favorites", favorites),
+        row("Recently Played", "radio_recent", "This session"),
+        row("My Stations", "radio_own", "Your .m3u and .pls lists"),
+        row("Genres", "radio_genres", "Jazz, rock, news and more"),
         row("Popular", "radio_popular", "Most listened worldwide"),
         row(
             "Countries",
             "radio_countries",
             "Stations from every country",
         ),
-        row("Genres", "radio_genres", "Jazz, rock, news and more"),
         row("Search", "radio_search", "Find a station by name"),
-        row("My Stations", "radio_own", "Your .m3u and .pls lists"),
     ]);
     Page::rows(rows)
 }
@@ -194,6 +195,10 @@ pub(super) fn radio_stations(ui: &Ui) -> Page {
     }
     if r.stations.is_empty() {
         return match r.last_request {
+            Some(reborn_core::RadioRequest::Recent) => Page::hero(
+                "Nothing Played Yet",
+                "Stations you play this session will appear here.",
+            ),
             Some(reborn_core::RadioRequest::Favorites) => Page::hero(
                 "No Favorites Yet",
                 "Hold Select on a station, or on Now Playing, and choose Add to Favorites.",

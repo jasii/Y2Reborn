@@ -207,6 +207,7 @@ impl Ui {
                 self.flash("FM Radio is hidden. Settings › Customize › Browsing brings it back.");
                 Effect::Radio(RadioRequest::FmShow(false))
             }
+            "radio_recent" => list(m, self, "Recently Played", RadioRequest::Recent),
             "radio_favorites" => list(m, self, "Favorites", RadioRequest::Favorites),
             "radio_own" => list(m, self, "My Stations", RadioRequest::Own),
             "radio_popular" => list(m, self, "Popular", RadioRequest::Popular),

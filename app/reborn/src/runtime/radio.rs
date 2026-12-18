@@ -16,6 +16,10 @@ impl Runtime {
             | RadioRequest::FmScan
             | RadioRequest::FmCancel
             | RadioRequest::FmShow(_) => return self.fm_request(request),
+            RadioRequest::Recent => {
+                let stations = self.ui.radio.recent.clone();
+                local(&mut self.ui, stations);
+            }
             RadioRequest::Favorites => local(&mut self.ui, self.radio_favorites.clone()),
             RadioRequest::Own => {
                 let stations = self.own_stations_list();
@@ -184,6 +188,11 @@ impl Runtime {
         }
         self.log.emit(Level::Info, "radio", "station_started", "Internet radio station started", None,
             json!({"codec":station.codec,"bitrate":station.bitrate,"directory":!station.uuid.is_empty()}));
+        if !station.is_fm() {
+            self.ui.radio.recent.retain(|s| s.url != station.url);
+            self.ui.radio.recent.insert(0, station.clone());
+            self.ui.radio.recent.truncate(20);
+        }
         self.radio_current = Some(station);
         Ok(())
     }

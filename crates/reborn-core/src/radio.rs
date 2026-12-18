@@ -118,6 +118,7 @@ impl RadioStation {
 /// What the Radio screens ask the player for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RadioRequest {
+    Recent,
     Favorites,
     Own,
     Popular,
