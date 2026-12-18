@@ -80,19 +80,19 @@ impl Ui {
 fn rows(tracks: &[Track]) -> Vec<Item> {
     films(tracks)
         .into_iter()
-        .map(|i| {
-            let t = &tracks[i];
-            let secondary = if t.video_playable() {
-                crate::views_books::length(t.duration_ms)
-            } else {
-                unplayable_note(t)
-            };
-            let mut item =
-                Item::new(crate::track_title(t), format!("track:{i}")).with_secondary(secondary);
-            item.art = Some(i);
-            item
-        })
+        .map(|i| video_item(i, &tracks[i]))
         .collect()
+}
+
+pub(crate) fn video_item(i: usize, t: &Track) -> Item {
+    let secondary = if t.video_playable() {
+        crate::views_books::length(t.duration_ms)
+    } else {
+        unplayable_note(t)
+    };
+    let mut item = Item::new(crate::track_title(t), format!("track:{i}")).with_secondary(secondary);
+    item.art = Some(i);
+    item
 }
 
 /// Where a `width` x `height` picture stands on the screen: as large as fits, centred.

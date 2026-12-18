@@ -213,13 +213,6 @@ impl Ui {
             "radio_popular" => list(m, self, "Popular", RadioRequest::Popular),
             "radio_countries" => categories(m, self, false),
             "radio_genres" => categories(m, self, true),
-            "radio_search" => {
-                self.keyboard = Some(keyboard::Keyboard::new(
-                    keyboard::Purpose::RadioSearch,
-                    self.radio_query.clone(),
-                ));
-                Effect::None
-            }
             "radio_retry" => match self.radio.last_request.clone() {
                 Some(request) => {
                     self.radio.loading = true;

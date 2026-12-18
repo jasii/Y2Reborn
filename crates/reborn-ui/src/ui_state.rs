@@ -114,13 +114,13 @@ impl Ui {
 
     /// Motion that wants the panel's full frame rate: Cover Flow's glide and
     /// the cover's flight, and (Beta 7.2) every eased value on its way and a
-    /// screen sliding in. Spinners and the playing wave stay at the calm rate
+    /// screen sliding in. Long scans and the playing wave stay at the calm rate
     /// (Y2Reborn #197: the wave at the full rate doubled the CPU's work for
     /// the length of every song played with the screen on).
     pub fn gliding(&self) -> bool {
         // A film's pictures come at their own times: the loop looks for one at the panel's
         // rate, but only a new picture is a reason to draw (`in_motion` leaves films out).
-        self.film_running || self.in_motion()
+        self.film_running || self.in_motion() || (self.searching && self.spinner_drawn.get())
     }
 
     /// Something eased or gliding is on its way and needs the next frame drawn.
@@ -499,7 +499,11 @@ impl Ui {
             || m.platform
                 .busy
                 .is_some_and(reborn_core::PlatformTask::is_update_stage);
-        self.spinning = m.library.scanning || downloading || self.bt_busy.is_some();
+        self.searching = m.screen == Screen::Search
+            && !m.screen_off
+            && self.search_status(&m.navigation.filter) == catalog::SearchStatus::Searching;
+        self.spinning =
+            m.library.scanning || downloading || self.bt_busy.is_some() || self.searching;
         // Before Beta 7.6 the download drew at the spinners' calm rate
         // (≤ 29 fps): its sweep stepped ≈8 px a frame.
         self.download_shown =

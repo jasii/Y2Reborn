@@ -419,7 +419,7 @@ impl Ui {
             keyboard_wheel: self
                 .keyboard
                 .as_ref()
-                .is_some_and(crate::keyboard::Keyboard::live),
+                .is_some_and(|k| k.live() || k.recent.is_some()),
             station: m.current().is_some_and(Track::is_radio),
         }
     }
@@ -468,7 +468,7 @@ impl Ui {
                         self.open_up_next(m, tracks);
                     }
                 }
-                None => self.open_library_search(m, tracks),
+                None => return self.start_library_search(m, tracks),
             }
             return Effect::None;
         }

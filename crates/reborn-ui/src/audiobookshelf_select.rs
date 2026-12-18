@@ -115,17 +115,6 @@ impl Ui {
     pub(crate) fn abs_select(&mut self, m: &mut AppModel, key: &str) -> Effect {
         match key {
             "abs_libraries" => Self::go(m, Screen::AudiobookshelfList, "libraries"),
-            "abs_search" | "abs_search_again" => {
-                let typed = if key == "abs_search_again" {
-                    m.navigation.filter.clone()
-                } else {
-                    String::new()
-                };
-                self.keyboard = Some(keyboard::Keyboard::new(
-                    keyboard::Purpose::AudiobookshelfSearch,
-                    typed,
-                ));
-            }
             "abs_sorts" => {
                 let sort = crate::app_menus::book_sort(self, m);
                 let read = AbsRead::Books {

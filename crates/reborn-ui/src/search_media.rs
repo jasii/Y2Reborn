@@ -66,7 +66,68 @@ pub(crate) fn result_item(item: &MediaItem, key: String) -> Item {
     Item::new(&item.title, key).with_secondary(parts.join(" · "))
 }
 
+fn load_status<T>(load: Option<&Load<T>>) -> crate::catalog::SearchStatus {
+    use crate::catalog::SearchStatus;
+    match load {
+        Some(Load::Loading) => SearchStatus::Searching,
+        Some(Load::Failed(_)) => SearchStatus::Incomplete,
+        _ => SearchStatus::Complete,
+    }
+}
+
 impl Ui {
+    /// Only requests that can contribute rows to this query count. In particular,
+    /// fetching the library picker or finishing a previous keystroke must not
+    /// delay a final empty result. Pending work takes precedence over failures.
+    pub(crate) fn search_status(&self, filter: &str) -> crate::catalog::SearchStatus {
+        use crate::audiobookshelf_browse::AbsRead;
+        use crate::catalog::{SearchFilter, SearchStatus};
+        let (query, section) = crate::catalog::search_parts(filter);
+        let query = query.trim();
+        if section.is_some() || query.is_empty() {
+            return SearchStatus::Complete;
+        }
+        let mut status = SearchStatus::Complete;
+        let mut observe = |state| match state {
+            SearchStatus::Searching => status = state,
+            SearchStatus::Incomplete if status == SearchStatus::Complete => status = state,
+            _ => {}
+        };
+        if self.search_filter.includes_navidrome() && self.can_search_navidrome() {
+            observe(load_status(self.nd.found(query)));
+        }
+        if self.search_filter.includes_abs() && self.can_search_abs() {
+            if let Some(entry) = self.abs.entry(&AbsRead::Search(query.to_owned()).key()) {
+                // First reads have no data. The asking flag tracks later pages.
+                if entry.error.is_some() {
+                    observe(SearchStatus::Incomplete);
+                } else if entry.asking || entry.data.is_none() {
+                    observe(SearchStatus::Searching);
+                }
+            }
+        }
+        if self.online() {
+            if let (true, Some(scope)) = (self.plex.signed_in, self.search_filter.plex_scope()) {
+                let key = crate::plex::read_key(&plex_read(query, scope));
+                observe(load_status(self.plex.entries.get(&key)));
+            }
+            if let (true, Some(scope)) = (self.jf.signed_in, self.search_filter.jellyfin_scope()) {
+                let key = crate::jellyfin::read_key(&jellyfin_read(query, scope));
+                observe(load_status(self.jf.entries.get(&key)));
+            }
+            if matches!(self.search_filter, SearchFilter::All | SearchFilter::Immich)
+                && self.immich.signed_in
+            {
+                if self.immich.albums_pending {
+                    observe(SearchStatus::Searching);
+                } else if matches!(self.immich.albums, Load::Failed(_)) {
+                    observe(SearchStatus::Incomplete);
+                }
+            }
+        }
+        status
+    }
+
     pub(crate) fn can_search_abs(&self) -> bool {
         self.abs.library().is_some() && (self.abs_online() || !self.abs.downloads.ids.is_empty())
     }
@@ -81,6 +142,8 @@ impl Ui {
         SearchSources {
             navidrome: self.can_search_navidrome(),
             abs: self.can_search_abs(),
+            immich: online && self.immich.signed_in,
+            subwave: !self.radio.subwave_stations.is_empty(),
             jellyfin: (online && self.jf.signed_in)
                 .then(|| libraries(self.jf.entries.get("libraries"))),
             plex: (online && self.plex.signed_in)
@@ -91,42 +154,97 @@ impl Ui {
     /// The Jellyfin and Plex searches (and their library lists, for the
     /// filter) not yet asked for. They run on the services' own workers.
     pub(crate) fn media_search_asks(&mut self, query: &str) -> Vec<Effect> {
+        use crate::catalog::SearchFilter;
         let mut effects = Vec::new();
-        if self.jf.signed_in {
+        if matches!(self.search_filter, SearchFilter::All | SearchFilter::Immich)
+            && self.immich.signed_in
+            && !self.immich.albums_pending
+            && !matches!(self.immich.albums, Load::Ready(_))
+        {
+            effects.push(self.immich_ask(reborn_core::video_cast::ImmichRead::Albums));
+        }
+        if let (true, Some(scope)) = (self.jf.signed_in, self.search_filter.jellyfin_scope()) {
+            let read = jellyfin_read(query, scope);
+            if matches!(
+                self.jf.entries.get(&crate::jellyfin::read_key(&read)),
+                None | Some(Load::Failed(_))
+            ) {
+                effects.push(self.jellyfin_ask(read));
+            }
             if matches!(
                 self.jf.entries.get("libraries"),
                 None | Some(Load::Failed(_))
             ) {
                 effects.push(self.jellyfin_ask(JellyfinRead::Libraries));
             }
-            if let Some(scope) = self.search_filter.jellyfin_scope() {
-                let read = jellyfin_read(query, scope);
-                if matches!(
-                    self.jf.entries.get(&crate::jellyfin::read_key(&read)),
-                    None | Some(Load::Failed(_))
-                ) {
-                    effects.push(self.jellyfin_ask(read));
-                }
-            }
         }
-        if self.plex.signed_in {
+        if let (true, Some(scope)) = (self.plex.signed_in, self.search_filter.plex_scope()) {
+            let read = plex_read(query, scope);
+            if matches!(
+                self.plex.entries.get(&crate::plex::read_key(&read)),
+                None | Some(Load::Failed(_))
+            ) {
+                effects.push(self.plex_ask(read));
+            }
             if matches!(
                 self.plex.entries.get("libraries"),
                 None | Some(Load::Failed(_))
             ) {
                 effects.push(self.plex_ask(PlexRead::Libraries));
             }
-            if let Some(scope) = self.search_filter.plex_scope() {
-                let read = plex_read(query, scope);
-                if matches!(
-                    self.plex.entries.get(&crate::plex::read_key(&read)),
-                    None | Some(Load::Failed(_))
-                ) {
-                    effects.push(self.plex_ask(read));
+        }
+        effects
+    }
+
+    /// Match names already on the player. No search text goes to Immich or a station directory.
+    pub(crate) fn named_search_sections(&self, query: &str) -> Vec<(&'static str, Vec<Item>)> {
+        use crate::catalog::SearchFilter::*;
+        use reborn_core::sort::fold;
+        let mut sections = Vec::new();
+        let q = fold(query);
+        if q.trim().is_empty() {
+            return sections;
+        }
+        let matches = |name: &str| crate::search::words_match(&q, &fold(name));
+        if matches!(self.search_filter, All | Immich) && self.online() && self.immich.signed_in {
+            if let Load::Ready(albums) = &self.immich.albums {
+                let rows: Vec<_> = albums
+                    .iter()
+                    .filter(|a| matches(&a.name))
+                    .map(|a| Item::new(&a.name, format!("im_album:{}\u{1f}{}", a.id, a.name)))
+                    .collect();
+                if !rows.is_empty() {
+                    sections.push(("Immich Albums", rows));
                 }
             }
         }
-        effects
+        for (include, heading, prefix, stations) in [
+            (
+                matches!(self.search_filter, All | SubWave),
+                "SUB/WAVE",
+                "subwave_play",
+                &self.radio.subwave_stations,
+            ),
+            (
+                self.search_filter == All,
+                "Radio",
+                "station",
+                &self.radio.stations,
+            ),
+        ] {
+            if include {
+                let rows: Vec<_> = stations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| matches(&s.name))
+                    .map(|(i, s)| Item::new(&s.name, format!("{prefix}:{i}")))
+                    .collect();
+                if !rows.is_empty() {
+                    sections.push((heading, rows));
+                }
+            }
+        }
+        sections
     }
 
     /// The Jellyfin and Plex results found so far, each under its source.
@@ -171,6 +289,235 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::catalog::SearchFilter;
+
+    #[test]
+    fn menu_and_button_share_the_current_app_and_home_resets_it() {
+        use crate::keyboard::Purpose;
+        use reborn_core::{buttons::Command, AppModel, Screen};
+        for (screen, key, purpose) in [
+            (Screen::NavidromeRoot, "nd_search", Purpose::NavidromeSearch),
+            (
+                Screen::AudiobookshelfRoot,
+                "abs_search",
+                Purpose::AudiobookshelfSearch,
+            ),
+            (Screen::Radio, "radio_search", Purpose::RadioSearch),
+            (Screen::PlexRoot, "svc_search", Purpose::LibrarySearch),
+            (Screen::JellyfinRoot, "svc_search", Purpose::LibrarySearch),
+        ] {
+            for button in [true, false] {
+                let mut ui = Ui::default();
+                let mut m = AppModel {
+                    screen,
+                    ..Default::default()
+                };
+                let effect = if button {
+                    ui.run_command(&mut m, &[], Command::OpenSearch)
+                } else {
+                    ui.select_row(&mut m, &[], key)
+                };
+                assert_eq!(effect, Effect::None);
+                assert_eq!(ui.keyboard.as_ref().unwrap().purpose, purpose);
+                if screen == Screen::PlexRoot {
+                    assert_eq!(ui.search_filter, SearchFilter::Plex(None));
+                }
+                if screen == Screen::JellyfinRoot {
+                    assert_eq!(ui.search_filter, SearchFilter::Jellyfin(None));
+                }
+                ui.keyboard = None;
+                m.screen = Screen::Home;
+                ui.run_command(&mut m, &[], Command::OpenSearch);
+                assert_eq!(ui.search_filter, SearchFilter::All);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_results_wait_for_this_query_but_not_library_pickers_or_earlier_queries() {
+        use crate::catalog::SearchStatus;
+        use reborn_core::{AppModel, Screen};
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.plex.signed_in = true;
+        ui.jf.signed_in = true;
+        let mut m = AppModel {
+            screen: Screen::Search,
+            ..Default::default()
+        };
+        ui.search_remote("bi", 2);
+        ui.search_remote("bird", 1);
+        m.navigation.filter = "bird".into();
+        assert_eq!(
+            ui.search_summary(&m, &[]),
+            ("Searching…".into(), 0, SearchStatus::Searching)
+        );
+        ui.observe(&m);
+        ui.draw(&m, &[], false);
+        assert!(ui.spinner_drawn.get());
+        assert!(ui.gliding() && ui.animating());
+        assert!(
+            !ui.responding(),
+            "the spinner must not request the interactive CPU lease"
+        );
+        m.screen_off = true;
+        ui.observe(&m);
+        assert!(!ui.gliding());
+        m.screen_off = false;
+        ui.observe(&m);
+        ui.open_library_search(&mut m, &[]);
+        ui.draw(&m, &[], false);
+        assert!(!ui.gliding(), "the keyboard covers the ring");
+        ui.keyboard = None;
+        ui.plex
+            .entries
+            .insert("search:bird".into(), Load::Ready(vec![]));
+        assert_eq!(ui.search_status("bird"), SearchStatus::Searching);
+        ui.jf
+            .entries
+            .insert("search:bird".into(), Load::Ready(vec![]));
+        assert_eq!(
+            ui.search_summary(&m, &[]),
+            ("No matches".into(), 0, SearchStatus::Complete)
+        );
+        ui.observe(&m);
+        ui.draw(&m, &[], false);
+        assert!(
+            !ui.gliding(),
+            "the earlier query cannot keep the panel busy"
+        );
+        assert_eq!(ui.search_status("bi"), SearchStatus::Searching);
+        ui.search_filter = SearchFilter::Local;
+        assert_eq!(ui.search_status("bi"), SearchStatus::Complete);
+    }
+
+    #[test]
+    fn arriving_matches_are_browsable_while_another_service_is_pending() {
+        use crate::catalog::SearchStatus;
+        use reborn_core::{Action, AppModel};
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.plex.signed_in = true;
+        ui.navidrome.signed_in = true;
+        let mut m = AppModel::default();
+        ui.open_library_search(&mut m, &[]);
+        ui.keyboard.as_mut().unwrap().text = "film".into();
+        ui.search_typed(&mut m, &[]);
+        assert_eq!(ui.search_preview(&m, &[], 3).summary, "Searching…");
+        ui.plex.entries.insert(
+            "search:film".into(),
+            Load::Ready(vec![MediaItem {
+                id: "1".into(),
+                title: "Film".into(),
+                ..Default::default()
+            }]),
+        );
+        let preview = ui.search_preview(&m, &[], 3);
+        assert_eq!(preview.found, 1);
+        assert_eq!(preview.summary, "Searching…");
+        ui.entry(&mut m, &[], Action::WheelClockwise(1));
+        assert!(ui.keyboard.is_none());
+        ui.nd.apply(crate::navidrome_browse::Delivered::Search {
+            query: "film".into(),
+            found: Default::default(),
+        });
+        assert_eq!(ui.search_summary(&m, &[]).2, SearchStatus::Complete);
+    }
+
+    #[test]
+    fn first_audiobookshelf_page_and_failure_are_not_empty_matches() {
+        use crate::{
+            audiobookshelf_browse::{AbsLibrary, AbsRead},
+            catalog::SearchStatus,
+        };
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.abs.set_libraries(vec![AbsLibrary {
+            id: "books".into(),
+            name: "Books".into(),
+            podcasts: false,
+        }]);
+        ui.search_remote("book", 1);
+        assert_eq!(ui.search_status("book"), SearchStatus::Searching);
+        ui.abs
+            .fail(&AbsRead::Search("book".into()), "Unavailable".into());
+        assert_eq!(ui.search_status("book"), SearchStatus::Incomplete);
+        ui.search_remote("book", 1);
+        assert_eq!(ui.search_status("book"), SearchStatus::Searching);
+    }
+
+    #[test]
+    fn a_plex_query_does_not_contact_other_servers_even_for_library_lists() {
+        use reborn_core::{buttons::Command, AppModel, Screen};
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.plex.signed_in = true;
+        ui.jf.signed_in = true;
+        ui.immich.signed_in = true;
+        let mut m = AppModel {
+            screen: Screen::PlexItem,
+            ..Default::default()
+        };
+        ui.run_command(&mut m, &[], Command::OpenSearch);
+        ui.search_remote("sf", 2);
+        assert!(ui.plex.entries.contains_key("search:sf"));
+        assert!(ui.jf.entries.is_empty());
+        assert!(!ui.immich.albums_pending);
+    }
+
+    #[test]
+    fn global_matches_videos_albums_and_stations_and_opens_the_album() {
+        use reborn_core::{video_cast::ImmichAlbum, AppModel, RadioStation, Screen, Track};
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+        ui.immich.signed_in = true;
+        let tracks = [Track {
+            title: "Summer film".into(),
+            codec: "h264/aac".into(),
+            ..Default::default()
+        }];
+        let mut m = AppModel::default();
+        ui.open_library_search(&mut m, &tracks);
+        ui.keyboard.as_mut().unwrap().text = "sum".into();
+        assert!(matches!(
+            ui.search_typed(&mut m, &tracks),
+            Effect::Immich(_)
+        ));
+        assert!(matches!(ui.search_remote("summ", 2), Effect::None));
+        ui.immich.apply_albums(Ok(vec![ImmichAlbum {
+            id: "a".into(),
+            name: "Summer".into(),
+            count: 2,
+            thumb_id: None,
+        }]));
+        ui.radio.subwave_stations.push(RadioStation {
+            name: "Summer FM".into(),
+            ..Default::default()
+        });
+        ui.radio.stations.push(RadioStation {
+            name: "Summer Hits".into(),
+            ..Default::default()
+        });
+        ui.fold_search(&mut m, &tracks);
+        let items = ui.search_preview(&m, &tracks, 10).items;
+        for key in [
+            "track:0",
+            "subwave_play:0",
+            "station:0",
+            "im_album:a\u{1f}Summer",
+        ] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.key == key && !item.secondary.contains("Audiobook")),
+                "{key}"
+            );
+        }
+        assert!(matches!(
+            ui.select_row(&mut m, &tracks, "im_album:a\u{1f}Summer"),
+            Effect::Immich(_)
+        ));
+        assert_eq!(m.screen, Screen::ImmichList);
+    }
 
     #[test]
     fn lan_search_retries_failures_without_duplicating_pending_requests() {

@@ -158,7 +158,11 @@ impl Ui {
             } else {
                 Vec::new()
             };
-            c.set_search_remote(self.search_filter.clone(), sections);
+            c.set_search_remote(
+                self.search_filter.clone(),
+                sections,
+                self.search_status(&m.navigation.filter),
+            );
         }
         c.ensure(m, tracks);
     }

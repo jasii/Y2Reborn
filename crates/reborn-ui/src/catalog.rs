@@ -56,6 +56,8 @@ pub struct SearchLibrary {
 pub struct SearchSources {
     pub navidrome: bool,
     pub abs: bool,
+    pub immich: bool,
+    pub subwave: bool,
     /// Signed in to Jellyfin: its libraries, as far as they are known.
     pub jellyfin: Option<Vec<SearchLibrary>>,
     /// Signed in to Plex: its libraries, as far as they are known.
@@ -68,6 +70,9 @@ pub enum SearchFilter {
     #[default]
     All,
     Local,
+    Videos,
+    Immich,
+    SubWave,
     Navidrome,
     Audiobookshelf,
     /// Jellyfin: every library, or one.
@@ -81,6 +86,9 @@ impl SearchFilter {
         match self {
             Self::All => "All".into(),
             Self::Local => "Local".into(),
+            Self::Videos => "Videos".into(),
+            Self::Immich => "Immich".into(),
+            Self::SubWave => "SUB/WAVE".into(),
             Self::Navidrome => "Navidrome".into(),
             Self::Audiobookshelf => "Audiobookshelf".into(),
             Self::Jellyfin(None) => "Jellyfin".into(),
@@ -106,6 +114,12 @@ impl SearchFilter {
         if let Some(libs) = &sources.plex {
             out.push(Self::Plex(None));
             out.extend(libs.iter().cloned().map(|l| Self::Plex(Some(l))));
+        }
+        if sources.immich {
+            out.push(Self::Immich);
+        }
+        if sources.subwave {
+            out.push(Self::SubWave);
         }
         out
     }
@@ -159,6 +173,7 @@ pub enum Section {
     Albums,
     Playlists,
     Audiobooks,
+    Videos,
     Songs,
 }
 impl Section {
@@ -168,6 +183,7 @@ impl Section {
             Self::Albums => "albums",
             Self::Playlists => "playlists",
             Self::Audiobooks => "audiobooks",
+            Self::Videos => "videos",
             Self::Songs => "songs",
         }
     }
@@ -177,6 +193,7 @@ impl Section {
             Self::Albums => "Albums",
             Self::Playlists => "Playlists",
             Self::Audiobooks => "Audiobooks",
+            Self::Videos => "Videos",
             Self::Songs => "Songs",
         }
     }
@@ -186,6 +203,7 @@ impl Section {
             Self::Albums,
             Self::Playlists,
             Self::Audiobooks,
+            Self::Videos,
             Self::Songs,
         ]
         .into_iter()
@@ -246,8 +264,17 @@ impl Row {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SearchStatus {
+    #[default]
+    Complete,
+    Searching,
+    Incomplete,
+}
+
 #[derive(Default)]
 pub struct Catalog {
+    pub(crate) search_status: SearchStatus,
     stamp: Option<Stamp>,
     /// Shared with `whole` for a whole-library list: Songs opened again shows the kept rows, not
     /// a copy of 120 000 of them.
@@ -337,6 +364,17 @@ impl Catalog {
                 .cloned()
                 .collect()
         };
+        let videos: Vec<Row> =
+            if !blank && (include_local || self.search_filter == SearchFilter::Videos) {
+                tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.is_video() && named(crate::track_title(t)))
+                    .map(|(i, t)| Row::Item(crate::views_videos::video_item(i, t)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let remote_count: usize = if only.is_none() {
             self.remote_sections
                 .iter()
@@ -349,6 +387,7 @@ impl Catalog {
             (results.artists.len(), "artist", "artists"),
             (results.albums.len(), "album", "albums"),
             (playlists.len(), "playlist", "playlists"),
+            (videos.len(), "video", "videos"),
             (books.len(), "audiobook", "audiobooks"),
             (results.songs.len(), "song", "songs"),
         ]
@@ -357,18 +396,25 @@ impl Catalog {
         .map(|(n, one, many)| crate::components::count(n, one, many))
         .collect();
         if remote_count > 0 {
-            parts.push(crate::components::count(remote_count, "online", "online"));
+            parts.push(crate::components::count(
+                remote_count,
+                "service result",
+                "service results",
+            ));
         }
         self.found = results.artists.len()
             + results.albums.len()
             + playlists.len()
             + books.len()
             + results.songs.len()
+            + videos.len()
             + remote_count;
-        self.summary = if parts.is_empty() {
-            "No matches".into()
-        } else {
-            parts.join(" · ")
+        self.summary = match self.search_status {
+            SearchStatus::Searching => "Searching…".into(),
+            SearchStatus::Incomplete if parts.is_empty() => "Search incomplete".into(),
+            SearchStatus::Incomplete => "Partial results".into(),
+            SearchStatus::Complete if parts.is_empty() => "No matches".into(),
+            SearchStatus::Complete => parts.join(" · "),
         };
         self.search_songs = results.songs.clone();
         // One section alone has no field: Back returns to the whole page.
@@ -415,6 +461,7 @@ impl Catalog {
             })
             .collect();
         self.section(only, Section::Audiobooks, books, None);
+        self.section(only, Section::Videos, videos, None);
         let play_all = (results.songs.len() > 1).then(|| {
             Item::new("Play All", SEARCH_PLAY_ALL).with_secondary(crate::components::count(
                 results.songs.len(),
@@ -445,8 +492,13 @@ impl Catalog {
         &mut self,
         filter: SearchFilter,
         sections: Vec<(&'static str, Vec<Item>)>,
+        status: SearchStatus,
     ) {
-        if self.search_filter != filter || self.remote_sections != sections {
+        if self.search_filter != filter
+            || self.remote_sections != sections
+            || self.search_status != status
+        {
+            self.search_status = status;
             self.search_filter = filter;
             self.remote_sections = sections;
             self.stamp = None;

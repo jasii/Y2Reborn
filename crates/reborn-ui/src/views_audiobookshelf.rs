@@ -166,7 +166,7 @@ fn list<'a>(
                 y + 7.,
                 38.,
             );
-        } else {
+        } else if !crate::search_art::draw(c, ui, m, &row, 20., y + 7., 38.) {
             tile(c, ui, &row, 20., y + 7., selected);
         }
         let width = if let Some(count) = series_count {

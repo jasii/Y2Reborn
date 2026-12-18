@@ -651,13 +651,32 @@ impl Ui {
     /// mode. Playback buttons never reach here while it is open.
     pub(crate) fn entry(&mut self, m: &mut AppModel, tracks: &[Track], action: Action) -> Effect {
         use keyboard::{Outcome, Purpose};
+        // A worker may have delivered the first match since the last edit.
+        if matches!(
+            action,
+            Action::WheelClockwise(_) | Action::WheelCounterClockwise(_)
+        ) && self.keyboard.as_ref().is_some_and(|k| {
+            k.live() && !k.voice.active() && !k.voice_edit && !k.text.trim().is_empty()
+        }) {
+            let (_, found, _) = self.search_summary(m, tracks);
+            if let Some(k) = self.keyboard.as_mut() {
+                k.found = found;
+            }
+        }
         let Some(k) = self.keyboard.as_mut() else {
             return Effect::None;
         };
-        match k.action(action) {
+        let outcome = self
+            .recent_queries
+            .action(k, &self.search_filter, action)
+            .unwrap_or_else(|| k.action(action));
+        if matches!(outcome, Outcome::Done | Outcome::Browse) {
+            self.recent_queries.save(k, &self.search_filter);
+        }
+        match outcome {
             Outcome::Stay => Effect::None,
             Outcome::Edited => {
-                if k.purpose == Purpose::LibrarySearch {
+                if k.purpose == Purpose::LibrarySearch && !k.voice_edit {
                     return self.search_typed(m, tracks);
                 }
                 Effect::None

@@ -6,7 +6,7 @@ use crate::{
     maskdata as mask,
     text::{self, Face, Source},
 };
-use reborn_graphics::{Quad, Tex};
+use reborn_graphics::{Quad, Tex, Warp};
 
 /// The icon catalogue; every glyph the asset script draws, used or not.
 #[allow(dead_code)]
@@ -321,6 +321,45 @@ impl Default for Canvas {
     }
 }
 
+/// Rotate existing textured quads about a shared point, preserving the bounds
+/// used for clipping and any earlier per-corner transform.
+pub(crate) fn rotate(quads: &mut [Quad], angle: f32, cx: f32, cy: f32) {
+    if angle == 0. {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    for q in quads {
+        let (corners, colors) = match q.warp {
+            Some(w) => (w.corners, w.colors),
+            None => (
+                [
+                    [q.x, q.y],
+                    [q.x + q.w, q.y],
+                    [q.x + q.w, q.y + q.h],
+                    [q.x, q.y + q.h],
+                ],
+                [q.color; 4],
+            ),
+        };
+        let corners = corners.map(|[x, y]| {
+            let (dx, dy) = (x - cx, y - cy);
+            [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
+        });
+        let xs = corners.map(|p| p[0]);
+        let ys = corners.map(|p| p[1]);
+        let (x0, x1) = (
+            xs.iter().copied().fold(f32::MAX, f32::min),
+            xs.iter().copied().fold(f32::MIN, f32::max),
+        );
+        let (y0, y1) = (
+            ys.iter().copied().fold(f32::MAX, f32::min),
+            ys.iter().copied().fold(f32::MIN, f32::max),
+        );
+        (q.x, q.y, q.w, q.h) = (x0, y0, x1 - x0, y1 - y0);
+        q.warp = Some(Warp { corners, colors });
+    }
+}
+
 impl Canvas {
     pub fn new() -> Self {
         Self {
@@ -561,15 +600,18 @@ impl Canvas {
         self.masked(src, cx - r, cy - r, 2. * r, 2. * r, color);
     }
 
-    /// A spinner on a flat background: a bright segment that grows from 12
-    /// o'clock, slides round the ring and shrinks away, then repeats.
-    /// `track` is the opaque colour of the ring behind it; `phase` is 0..1.
+    /// Rotate a constant-length segment over the track. Sampling the arc
+    /// atlas for each endpoint steps by 7.5 degrees and stalls at the seam.
     pub fn spinner(&mut self, cx: f32, cy: f32, r: f32, bright: u32, track: u32, phase: f32) {
-        const LENGTH: f32 = 0.34;
-        let s = phase.rem_euclid(1.) * (1. + LENGTH);
         self.arc(cx, cy, r, 1., track);
-        self.arc(cx, cy, r, s.min(1.), bright);
-        self.arc(cx, cy, r, (s - LENGTH).max(0.), track);
+        let start = self.draw.len();
+        self.arc(cx, cy, r, 1. / 3., bright);
+        rotate(
+            &mut self.draw[start..],
+            phase.rem_euclid(1.) * std::f32::consts::TAU,
+            cx,
+            cy,
+        );
     }
 
     /// A soft radial glow; alpha falls from `color` at the centre to 0 at the edge.
@@ -727,6 +769,31 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spinner_advances_every_frame_and_wraps_without_blinking() {
+        let mut canvas = Canvas::new();
+        let mut last: Option<(f32, f32)> = None;
+        for frame in 0..=100 {
+            canvas.draw.clear();
+            canvas.spinner(
+                240.,
+                170.,
+                30.,
+                0xffff_ffff,
+                0x3333_33ff,
+                frame as f32 / 100.,
+            );
+            assert_eq!(canvas.draw.len(), 2);
+            let arc = &canvas.draw[1];
+            let [x, y] = arc.warp.map_or([arc.x, arc.y], |w| w.corners[0]);
+            if let Some((px, py)) = last {
+                let step = (x - px).hypot(y - py);
+                assert!((2.6..2.7).contains(&step), "frame {frame}: {step}");
+            }
+            last = Some((x, y));
+        }
+    }
 
     #[test]
     fn rounded_rectangles_do_not_overlap_so_glass_blends_once() {

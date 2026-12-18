@@ -1,10 +1,62 @@
 //! Library search: typing, folding the keyboard, the result heights and preview.
 use crate::*;
 
+#[derive(Default)]
+pub(crate) struct SearchPreview {
+    pub items: Vec<Item>,
+    pub summary: String,
+    pub found: usize,
+}
+
 impl Ui {
+    /// Menu rows and Open Search share the same destination, including on detail pages.
+    pub(crate) fn start_library_search(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
+        use keyboard::Purpose;
+        let purpose = match m.screen {
+            s if navidrome_browse::is_navidrome_screen(s) => Purpose::NavidromeSearch,
+            s if audiobookshelf_select::is_abs_screen(s) => Purpose::AudiobookshelfSearch,
+            Screen::Radio | Screen::RadioStations | Screen::RadioInfo | Screen::RadioCategories => {
+                Purpose::RadioSearch
+            }
+            _ => {
+                self.open_library_search(m, tracks);
+                if self.search_filter.includes_local()
+                    && !self.playlists.loaded
+                    && !self.playlists.loading
+                {
+                    self.playlists.loading = true;
+                    return Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Refresh));
+                }
+                return Effect::None;
+            }
+        };
+        let text = match m.screen {
+            Screen::NavidromeSearch | Screen::AudiobookshelfSearch => m.navigation.filter.clone(),
+            _ if purpose == Purpose::RadioSearch => self.radio_query.clone(),
+            _ => String::new(),
+        };
+        self.keyboard = Some(keyboard::Keyboard::new(purpose, text));
+        Effect::None
+    }
+
+    pub(crate) fn search_prompt(&self) -> &'static str {
+        use catalog::SearchFilter::*;
+        match self.search_filter {
+            All => "Search all libraries",
+            Immich => "Search Immich albums",
+            SubWave => "Search SUB/WAVE stations",
+            Videos => "Search videos",
+            Plex(_) => "Search Plex",
+            Jellyfin(_) => "Search Jellyfin",
+            Navidrome => "Search Navidrome",
+            Audiobookshelf => "Search Audiobookshelf",
+            Local => "Search on this player",
+        }
+    }
+
     pub(crate) fn search_remote(&mut self, query: &str, min_len: usize) -> Effect {
         let query = query.trim();
-        if query.len() < min_len {
+        if query.chars().count() < min_len {
             return Effect::None;
         }
         let mut effects = Vec::new();
@@ -167,6 +219,7 @@ impl Ui {
                 }
             }
         }
+        sections.extend(self.named_search_sections(query));
         if self.online() {
             sections.extend(self.media_search_sections(query));
         }
@@ -184,6 +237,43 @@ impl Ui {
             k.restore = Some(text);
             k
         } else {
+            use catalog::SearchFilter;
+            self.search_filter = match m.screen {
+                Screen::PlexRoot
+                | Screen::PlexItem
+                | Screen::PlexList
+                | Screen::PlexRemote
+                | Screen::PlexTargets
+                | Screen::PlexSearch => SearchFilter::Plex(None),
+                Screen::JellyfinRoot
+                | Screen::JellyfinItem
+                | Screen::JellyfinList
+                | Screen::JellyfinRemote
+                | Screen::JellyfinTargets
+                | Screen::JellyfinSearch => SearchFilter::Jellyfin(None),
+                Screen::Music
+                | Screen::Artists
+                | Screen::Albums
+                | Screen::Genres
+                | Screen::Tracks
+                | Screen::Folders
+                | Screen::Album
+                | Screen::Artist
+                | Screen::Playlists
+                | Screen::Playlist
+                | Screen::Audiobooks
+                | Screen::Book => SearchFilter::Local,
+                Screen::ImmichRoot
+                | Screen::ImmichList
+                | Screen::ImmichViewer
+                | Screen::ImmichTargets => SearchFilter::Immich,
+                Screen::SubWave
+                | Screen::SubWaveStations
+                | Screen::SubWaveLyrics
+                | Screen::SubWaveRequest => SearchFilter::SubWave,
+                Screen::Videos => SearchFilter::Videos,
+                _ => SearchFilter::All,
+            };
             Self::go(m, Screen::Search, "");
             keyboard::Keyboard::new(keyboard::Purpose::LibrarySearch, "")
         };
@@ -394,18 +484,26 @@ impl Ui {
     }
 
     /// What the search found, in words, and how many results.
-    pub(crate) fn search_summary(&self, m: &AppModel, tracks: &[Track]) -> (String, usize) {
+    pub(crate) fn search_summary(
+        &self,
+        m: &AppModel,
+        tracks: &[Track],
+    ) -> (String, usize, catalog::SearchStatus) {
         let mut catalog = self.catalog.borrow_mut();
         self.ensure_catalog(&mut catalog, m, tracks);
-        (catalog.summary.clone(), catalog.found)
+        (
+            catalog.summary.clone(),
+            catalog.found,
+            catalog.search_status,
+        )
     }
 
     /// The search page's first `n` results, each saying what it is: the
     /// preview above the keys, where there are no headings.
-    pub(crate) fn search_preview(&self, m: &AppModel, tracks: &[Track], n: usize) -> Vec<Item> {
+    pub(crate) fn search_preview(&self, m: &AppModel, tracks: &[Track], n: usize) -> SearchPreview {
         let mut catalog = self.catalog.borrow_mut();
         self.ensure_catalog(&mut catalog, m, tracks);
-        catalog
+        let items = catalog
             .rows
             .iter()
             .filter(|r| r.search_kind() == catalog::SearchKind::Result)
@@ -421,12 +519,25 @@ impl Ui {
                     _ if item.key.starts_with("playlist:") => {
                         format!("Playlist · {}", item.secondary)
                     }
+                    _ if item.key.starts_with("track:") => format!("Video · {}", item.secondary),
+                    _ if item.key.starts_with("im_album:") => "Immich album".into(),
+                    _ if item.key.starts_with("subwave_play:") => "SUB/WAVE station".into(),
+                    _ if item.key.starts_with("station:") => "Radio station".into(),
+                    _ if item.key.starts_with("nd_") => format!("Navidrome · {}", item.secondary),
+                    _ if item.key.starts_with("abs_") => {
+                        format!("Audiobookshelf · {}", item.secondary)
+                    }
                     _ if item.secondary == "Audiobook" => item.secondary,
                     _ if crate::search_media::is_media_key(&item.key) => item.secondary,
                     _ => format!("Audiobook · {}", item.secondary),
                 };
                 item
             })
-            .collect()
+            .collect();
+        SearchPreview {
+            items,
+            summary: catalog.summary.clone(),
+            found: catalog.found,
+        }
     }
 }

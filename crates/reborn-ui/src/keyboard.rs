@@ -8,10 +8,8 @@
 //! letters.
 //!
 //! The library search (Beta 8.32) is the Search page with the keys over it:
-//! its first results show above the keys as you type, and Up from the top
-//! row, a turn of the wheel or Search folds the keys away into the page.
-//! Cancel and a held Back leave the search, to the screen it was opened
-//! from (#51).
+//! its first results show above the keys as you type. The wheel or Search
+//! opens the results. Back from the search controls leaves the search.
 use crate::{
     canvas::{Canvas, Icon},
     components,
@@ -19,6 +17,9 @@ use crate::{
     theme::{alpha, color, WIDTH},
 };
 use reborn_core::Action;
+#[path = "keyboard_voice.rs"]
+mod voice;
+pub use voice::{ReviewAction, Voice};
 
 /// The longest name for the player, in bytes: the radio daemon's limit
 /// (`y2p_contract::radiod::NAME_MAX_BYTES`, checked by the app's tests).
@@ -383,6 +384,8 @@ pub enum Key {
     Shift,
     /// Switch to another page of keys.
     Page(Layer),
+    Mic,
+    Clear,
     Space,
     Delete,
     /// Show or hide the password.
@@ -401,7 +404,10 @@ const ACCENTS: [&str; 3] = ["äöüßéèêàâá", "íìîóòôúùû", "çñ�
 
 #[derive(Clone, Debug)]
 pub struct Keyboard {
+    pub voice: Voice,
+    pub(crate) voice_edit: bool,
     pub purpose: Purpose,
+    pub(crate) recent: Option<usize>,
     pub text: String,
     pub layer: Layer,
     pub shift: Shift,
@@ -453,8 +459,11 @@ impl Keyboard {
         } else {
             Layer::Letters
         };
-        Self {
+        let mut k = Self {
+            recent: None,
             purpose,
+            voice: Voice::Off,
+            voice_edit: false,
             text: text.into(),
             layer,
             shift: Shift::Off,
@@ -465,7 +474,12 @@ impl Keyboard {
             found: 0,
             restore: None,
             aim: None,
+        };
+        if k.search_input() && !k.text.is_empty() {
+            k.row = 3;
+            k.col = k.rows()[3].len() - 1;
         }
+        k
     }
 
     /// The rows of the current page, each 10 tenths wide.
@@ -509,13 +523,30 @@ impl Keyboard {
             keys(chars[0]),
             keys(chars[1]),
             third,
-            vec![
-                (page, 1.5),
-                (extra, 1.),
-                (Key::Space, 3.5),
-                (Key::Cancel, 1.5),
-                (Key::Done, 2.5),
-            ],
+            if self.search_input() {
+                let mut controls = vec![
+                    (page, 1.1),
+                    (extra, 1.),
+                    (Key::Space, 1.6),
+                    (Key::Clear, 1.4),
+                    (Key::Cancel, 1.7),
+                    (Key::Done, 2.),
+                ];
+                if self.voice == Voice::Off {
+                    controls[2].1 += 1.2;
+                } else {
+                    controls.insert(0, (Key::Mic, 1.2));
+                }
+                controls
+            } else {
+                vec![
+                    (page, 1.5),
+                    (extra, 1.),
+                    (Key::Space, 3.5),
+                    (Key::Cancel, 1.5),
+                    (Key::Done, 2.5),
+                ]
+            },
         ]
     }
 
@@ -561,8 +592,11 @@ impl Keyboard {
         x + w / 2.
     }
 
-    /// One button press. Wheel turns never reach here (`ActionRouter`).
+    /// One button press or a turn of the wheel in live search.
     pub fn action(&mut self, action: Action) -> Outcome {
+        if self.voice.active() {
+            return self.voice_action(action);
+        }
         // The Back button is the Up arrow here, as the router maps it
         // (#51: a Back of its own never reaches the open keys).
         let action = if action == Action::Back {
@@ -570,18 +604,26 @@ impl Keyboard {
         } else {
             action
         };
-        // Up from the top row goes on into the results above the keys, and
-        // the wheel browses them; with nothing found Up wraps to Done.
-        if self.live() && self.found > 0 {
-            let up = self.row == 0 && action == Action::NavigateUp;
-            if up
-                || matches!(
-                    action,
-                    Action::WheelClockwise(_) | Action::WheelCounterClockwise(_)
-                )
-            {
-                return Outcome::Browse;
-            }
+        // Search draws the function row above Q. At that edge Back
+        // returns to the caller, including before voice becomes available.
+        if self.search_input()
+            && action == Action::NavigateUp
+            && (self.row == 3
+                || (self.row == 0
+                    && self.col == 0
+                    && self.voice == Voice::Off
+                    && self.text.is_empty()))
+        {
+            return Outcome::Cancel;
+        }
+        if self.live()
+            && self.found > 0
+            && matches!(
+                action,
+                Action::WheelClockwise(_) | Action::WheelCounterClockwise(_)
+            )
+        {
+            return Outcome::Browse;
         }
         if !matches!(action, Action::NavigateUp | Action::NavigateDown) {
             self.aim = None;
@@ -616,6 +658,18 @@ impl Keyboard {
     fn press(&mut self) -> Outcome {
         match self.focused() {
             Key::Char(c) => self.type_char(c),
+            Key::Mic => {
+                self.voice = Voice::Start;
+                Outcome::Stay
+            }
+            Key::Clear => {
+                self.text.clear();
+                self.voice_edit = false;
+                self.note.clear();
+                self.row = 0;
+                self.col = 0;
+                Outcome::Edited
+            }
             Key::Space => self.type_char(' '),
             Key::Delete => {
                 if crate::clusters::pop(&mut self.text) {
@@ -746,7 +800,25 @@ fn draw_with(
     let at = if live { &COMPACT } else { &ROOMY };
     c.rect(0., 0., WIDTH, crate::theme::HEIGHT, color::BG);
     if header {
-        components::status_bar(c, ui, m, &k.purpose.title(), false);
+        components::status_bar(
+            c,
+            ui,
+            m,
+            &if live {
+                ui.search_prompt().to_owned()
+            } else {
+                k.purpose.title()
+            },
+            false,
+        );
+    }
+    if let Some(at) = k.recent {
+        ui.recent_queries.draw(c, k, &ui.search_filter, at, accent);
+        return;
+    }
+    if k.voice.active() {
+        k.voice.draw(c, accent);
+        return;
     }
     if !live {
         c.text(
@@ -764,14 +836,26 @@ fn draw_with(
     };
     // The live search names what it finds where the text will go.
     let placeholder = if live {
-        k.purpose.prompt()
+        ui.search_prompt().to_owned()
     } else {
         String::new()
     };
     // The search's field is the search page's, which leaves the rail room.
     let field_w = if live { WIDTH - 24. } else { 10. * UNIT };
     let counted = format!("{}/{REQUEST_MAX}", k.text.chars().count());
-    let note = if k.purpose == Purpose::SubWaveRequest && k.note.is_empty() {
+    // Deliveries can change both the rows and the count without another keystroke.
+    let preview = if live && !k.voice_edit && !k.text.trim().is_empty() {
+        ui.search_preview(m, tracks, LIVE_ROWS)
+    } else {
+        Default::default()
+    };
+    let note = if live {
+        if preview.found == 0 {
+            ""
+        } else {
+            preview.summary.as_str()
+        }
+    } else if k.purpose == Purpose::SubWaveRequest && k.note.is_empty() {
         &counted
     } else {
         &k.note
@@ -784,8 +868,16 @@ fn draw_with(
         &placeholder,
         Some(accent),
     );
-    if live {
-        draw_results(c, ui, m, tracks, k, accent);
+    if live && k.voice_edit {
+        c.text_mid_center(
+            WIDTH / 2.,
+            135.,
+            "Edit, then hold Select to search",
+            Face::S15,
+            color::MUTED,
+        );
+    } else if live {
+        draw_results(c, ui, m, tracks, k, &preview, accent);
     }
     // Keys coming back over the search's results rise into place.
     let dy = if live && k.restore.is_some() {
@@ -820,7 +912,9 @@ pub(crate) fn draw_folding(c: &mut Canvas, ui: &crate::Ui, k: &Keyboard, p: f32)
 fn draw_keys(c: &mut Canvas, k: &Keyboard, at: &Layout, dy: f32, focus: bool, accent: u32) {
     let rows = k.rows();
     for (r, row) in rows.iter().enumerate() {
-        let y = at.key_top + r as f32 * at.row_step + dy;
+        // Keep the same cyclic navigation and letter indices as normal entry.
+        let visual = if k.search_input() { (r + 1) % 4 } else { r };
+        let y = at.key_top + visual as f32 * at.row_step + dy;
         for (i, ((key, _), (x, w))) in row.iter().zip(Keyboard::spans(row)).enumerate() {
             let focused = focus && r == k.row && i == k.col.min(row.len() - 1);
             let (x, w) = (LEFT + x * UNIT + 2., w * UNIT - 4.);
@@ -894,19 +988,20 @@ fn draw_results(
     m: &reborn_core::AppModel,
     tracks: &[reborn_core::Track],
     k: &Keyboard,
+    preview: &crate::search_flow::SearchPreview,
     accent: u32,
 ) {
     let area = LIVE_ROWS as f32 * RESULT_H;
-    let items = if k.text.trim().is_empty() {
-        vec![]
-    } else {
-        ui.search_preview(m, tracks, LIVE_ROWS)
-    };
+    let items = &preview.items;
     if items.is_empty() {
         let line = if k.text.trim().is_empty() {
-            "Results appear as you type"
+            if k.voice == Voice::Idle && k.focused() == Key::Mic {
+                "Select to speak   •   Play/Pause to type   •   Back to exit"
+            } else {
+                "Results appear as you type"
+            }
         } else {
-            "No matches"
+            preview.summary.as_str()
         };
         let mid = RESULTS_TOP + area / 2.;
         c.text_center(
@@ -922,7 +1017,9 @@ fn draw_results(
         let y = RESULTS_TOP + i as f32 * RESULT_H;
         let art = item.art.and_then(|a| tracks.get(a).map(|t| (a, t)));
         let size = RESULT_H - 9.;
-        components::cover(c, ui, art, LEFT + 6., y + 4.5, size);
+        if !crate::search_art::draw(c, ui, m, item, LEFT + 6., y + 4.5, size) {
+            components::cover(c, ui, art, LEFT + 6., y + 4.5, size);
+        }
         if item.key.starts_with("artist:") {
             c.round_off(LEFT + 6., y + 4.5, size, size / 2., color::BG);
         }
@@ -951,7 +1048,7 @@ fn draw_results(
         RESULTS_TOP + 2.,
         area - 4.,
         0,
-        k.found,
+        preview.found,
         LIVE_ROWS,
         accent,
     );
@@ -973,7 +1070,7 @@ fn draw_key(
     let lit = match key {
         Key::Shift => k.shift != Shift::Off,
         Key::Reveal => k.reveal,
-        Key::Done => true,
+        Key::Done | Key::Mic => true,
         _ => false,
     };
     let (fill, ink) = if focused {
@@ -1025,6 +1122,8 @@ fn draw_key(
         Key::Page(Layer::Digits) => word(c, "123"),
         Key::Page(Layer::Symbols) => word(c, "#+="),
         Key::Page(Layer::Accents) => word(c, "àé"),
+        Key::Mic => word(c, "Mic"),
+        Key::Clear => word(c, if k.text.is_empty() { "Recent" } else { "Clear" }),
         Key::Space => word(c, "space"),
         Key::Cancel => word(c, "Cancel"),
         Key::Done => word(c, k.purpose.done_label()),
@@ -1035,6 +1134,153 @@ fn draw_key(
 }
 
 /// The end of `s` that fits `width`, with "…" in front when cut.
+// Only submitted queries are kept. Never persist speech, credentials or a draft.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct RecentQueries(Vec<(Option<crate::catalog::SearchFilter>, String)>);
+impl RecentQueries {
+    fn scope(
+        k: &Keyboard,
+        filter: &crate::catalog::SearchFilter,
+    ) -> Option<crate::catalog::SearchFilter> {
+        use crate::catalog::SearchFilter;
+        match k.purpose {
+            Purpose::RadioSearch => None,
+            Purpose::NavidromeSearch => Some(SearchFilter::Navidrome),
+            Purpose::AudiobookshelfSearch => Some(SearchFilter::Audiobookshelf),
+            _ => Some(filter.clone()),
+        }
+    }
+    pub(crate) fn save(&mut self, k: &Keyboard, filter: &crate::catalog::SearchFilter) {
+        let text = k.text.trim();
+        if !k.search_input() || text.is_empty() {
+            return;
+        }
+        let scope = Self::scope(k, filter);
+        self.0
+            .retain(|(s, t)| *s != scope || !t.eq_ignore_ascii_case(text));
+        self.0.insert(0, (scope, text.into()));
+        self.0.truncate(48);
+    }
+    pub(crate) fn action(
+        &mut self,
+        k: &mut Keyboard,
+        filter: &crate::catalog::SearchFilter,
+        a: Action,
+    ) -> Option<Outcome> {
+        if !k.search_input() || k.voice.active() {
+            return None;
+        }
+        let Some(at) = k.recent else {
+            if a == Action::Select && k.text.is_empty() && k.focused() == Key::Clear {
+                k.recent = Some(0);
+                return Some(Outcome::Stay);
+            }
+            return None;
+        };
+        let scope = Self::scope(k, filter);
+        let mut indexes = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.0 == scope)
+            .map(|(i, _)| i);
+        let index = indexes.nth(at);
+        let count = self.0.iter().filter(|r| r.0 == scope).count();
+        match a {
+            Action::WheelClockwise(_) | Action::NavigateRight | Action::NavigateDown => {
+                k.recent = Some((at + 1).min(count))
+            }
+            Action::WheelCounterClockwise(_) | Action::NavigateLeft => {
+                k.recent = Some(at.saturating_sub(1))
+            }
+            Action::Back | Action::NavigateUp => k.recent = None,
+            Action::ContextMenu => {
+                if let Some(i) = index {
+                    self.0.remove(i);
+                    k.recent = Some(at.min(count.saturating_sub(2)));
+                } else {
+                    self.0.retain(|r| r.0 != scope);
+                    k.recent = None;
+                }
+            }
+            Action::Select => {
+                if index.is_none() && count > 0 {
+                    return Some(Outcome::Stay);
+                }
+                k.recent = None;
+                if let Some(i) = index {
+                    k.text.clone_from(&self.0[i].1);
+                    k.row = 3;
+                    k.col = k.rows()[3].len() - 1;
+                    return Some(Outcome::Edited);
+                }
+            }
+            _ => {}
+        }
+        Some(Outcome::Stay)
+    }
+    fn draw(
+        &self,
+        c: &mut Canvas,
+        k: &Keyboard,
+        filter: &crate::catalog::SearchFilter,
+        at: usize,
+        accent: u32,
+    ) {
+        let scope = Self::scope(k, filter);
+        let terms: Vec<_> = self
+            .0
+            .iter()
+            .filter(|r| r.0 == scope)
+            .map(|r| r.1.as_str())
+            .collect();
+        let end = if terms.is_empty() {
+            "No recent searches"
+        } else {
+            "Hold to Clear History"
+        };
+        let source = scope.as_ref().map_or_else(|| "Radio".into(), |s| s.label());
+        let count = terms.len();
+        c.text(
+            22.,
+            62.,
+            &text::fit(Face::S15, &format!("Recent · {source}"), 388.),
+            Face::S15,
+            color::TEXT,
+        );
+        for (i, term) in terms
+            .into_iter()
+            .chain([end])
+            .skip(at.saturating_sub(4))
+            .take(5)
+            .enumerate()
+        {
+            let y = 76. + i as f32 * 40.;
+            if count > 0 && i + at.saturating_sub(4) == count {
+                c.rect(20., y - 1., 380., 1., color::DIM);
+            }
+            let selected = i == at.min(4);
+            if selected {
+                c.rrect(14., y, 392., 38., 7., accent);
+            }
+            c.text(
+                24.,
+                y + 24.,
+                &text::fit(Face::R15, term, 370.),
+                Face::R15,
+                if selected { color::BG } else { color::TEXT },
+            );
+        }
+        c.text(
+            22.,
+            303.,
+            "Select to edit with Search ready · Hold to remove",
+            Face::R13,
+            color::MUTED,
+        );
+    }
+}
+
 fn tail(face: Face, s: &str, width: f32) -> String {
     if text::width(face, s) <= width {
         return s.to_owned();
@@ -1142,10 +1388,10 @@ mod tests {
         press(&mut k, &[Action::NavigateUp]);
         assert_eq!(k.focused(), Key::Char('w'), "and up comes back");
         press(&mut k, &[Action::NavigateDown]);
-        // Up from the top row wraps to the bottom row: Done is one press away.
+        // Up from the letters reaches the action row.
         press(&mut k, &[Action::NavigateUp, Action::NavigateUp]);
         assert_eq!(k.row, 3);
-        k.col = 4;
+        k.col = k.rows()[3].len() - 1;
         assert_eq!(k.focused(), Key::Done);
         assert_eq!(k.action(Action::Select), Outcome::Done);
         assert_eq!(k.text, "w");
@@ -1228,7 +1474,7 @@ mod tests {
         assert_eq!(k.action(Action::ContextMenu), Outcome::Done);
         assert_eq!(k.action(Action::Home), Outcome::Cancel);
         k.row = 3;
-        k.col = 3;
+        k.col = k.rows()[3].len() - 2;
         assert_eq!(k.focused(), Key::Cancel);
         assert_eq!(k.action(Action::Select), Outcome::Cancel);
         // The wheel never types or moves.
@@ -1251,33 +1497,27 @@ mod tests {
     }
 
     #[test]
-    fn the_search_folds_into_its_results_from_the_top_row_and_with_the_wheel() {
+    fn search_back_leaves_from_the_controls_and_the_wheel_browses() {
         let mut k = kb(Purpose::LibrarySearch);
-        assert!(k.live());
-        // Nothing found: Up from the top row wraps to the bottom keys as
-        // before, and the wheel does nothing.
-        k.action(Action::NavigateUp);
-        assert_eq!(k.row, 3);
+        assert_eq!(k.action(Action::Back), Outcome::Cancel);
         assert_eq!(k.action(Action::WheelClockwise(1)), Outcome::Stay);
-        k.row = 0;
+        k.text = "music".into();
         k.found = 5;
-        // Results: Up from the top row goes on into them, and so does Back,
-        // which is the Up arrow on the keys (#51)…
-        assert_eq!(k.action(Action::NavigateUp), Outcome::Browse);
-        assert_eq!(k.action(Action::Back), Outcome::Browse);
-        // …a lower row only moves up…
+        assert_eq!(k.action(Action::NavigateUp), Outcome::Stay);
+        assert_eq!(k.row, 3);
+        assert_eq!(k.action(Action::Back), Outcome::Cancel);
+        // Lower rows move up until the controls are reached.
         k.row = 2;
         assert_eq!(k.action(Action::NavigateUp), Outcome::Stay);
         assert_eq!(k.row, 1);
-        // …and the wheel either way browses them.
+        // Either wheel direction browses results.
         assert_eq!(k.action(Action::WheelClockwise(3)), Outcome::Browse);
         assert_eq!(k.action(Action::WheelCounterClockwise(1)), Outcome::Browse);
         // Passwords and station search have no results to go to.
         let mut station = kb(Purpose::RadioSearch);
         station.found = 5;
         assert!(!station.live());
-        assert_eq!(station.action(Action::NavigateUp), Outcome::Stay);
-        assert_eq!(station.row, 3);
+        assert_eq!(station.action(Action::NavigateUp), Outcome::Cancel);
     }
 
     #[test]
@@ -1286,5 +1526,79 @@ mod tests {
         let shown = tail(Face::S20, long, 120.);
         assert!(shown.starts_with('…') && shown.ends_with("fit"));
         assert!(text::width(Face::S20, &shown) <= 120.);
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    use crate::catalog::SearchFilter;
+    #[test]
+    fn history_requires_hold_and_clears_on_profile_change() {
+        let mut ui = crate::Ui::default();
+        ui.check_search_scope();
+        let mut k = Keyboard::new(Purpose::LibrarySearch, "Dune");
+        let scope = SearchFilter::Plex(None);
+        ui.recent_queries.save(&k, &scope);
+        ui.recent_queries.save(&k, &SearchFilter::All);
+        k.recent = Some(1);
+        ui.recent_queries.action(&mut k, &scope, Action::Select);
+        assert_eq!(ui.recent_queries.0.len(), 2);
+        ui.recent_queries
+            .action(&mut k, &scope, Action::ContextMenu);
+        assert_eq!(ui.recent_queries.0.len(), 1);
+        ui.plex.poster_scope = 17;
+        ui.check_search_scope();
+        assert!(ui.recent_queries.0.is_empty());
+    }
+
+    #[test]
+    fn only_search_queries_are_recalled_and_can_be_removed() {
+        let mut history = RecentQueries::default();
+        let mut k = Keyboard::new(Purpose::LibrarySearch, "Dune");
+        history.save(&k, &SearchFilter::Plex(None));
+        history.save(&k, &SearchFilter::Plex(None));
+        history.save(
+            &Keyboard::new(Purpose::DeviceName, "private"),
+            &SearchFilter::All,
+        );
+        assert_eq!(history.0.len(), 1);
+        k.text.clear();
+        k.recent = Some(0);
+        history.action(&mut k, &SearchFilter::All, Action::Select);
+        assert!(k.text.is_empty());
+        k.recent = Some(0);
+        history.action(&mut k, &SearchFilter::Plex(None), Action::Select);
+        assert_eq!(k.text, "Dune");
+        assert_eq!(k.focused(), Key::Done);
+        k.recent = Some(0);
+        history.action(&mut k, &SearchFilter::Plex(None), Action::ContextMenu);
+        assert!(history.0.is_empty());
+    }
+}
+
+impl crate::Ui {
+    pub fn clear_search_history(&mut self) {
+        self.recent_queries = Default::default();
+        if let Some(k) = self.keyboard.as_mut().filter(|k| k.search_input()) {
+            k.recent = None;
+            k.text.clear();
+        }
+    }
+    pub fn check_search_scope(&mut self) {
+        let scope = [
+            self.plex.poster_scope,
+            self.jf.poster_scope,
+            self.abs
+                .library()
+                .map_or(0, |l| reborn_core::logo_key(&l.id)),
+        ];
+        if self
+            .search_accounts
+            .replace(scope)
+            .is_some_and(|previous| previous != scope)
+        {
+            self.clear_search_history();
+        }
     }
 }

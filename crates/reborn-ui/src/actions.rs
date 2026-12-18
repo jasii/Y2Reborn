@@ -725,16 +725,6 @@ impl Ui {
         }
     }
 
-    /// Open the library search; the playlists are searched too, so read them if not yet.
-    fn start_library_search(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
-        self.open_library_search(m, tracks);
-        if !self.playlists.loaded && !self.playlists.loading {
-            self.playlists.loading = true;
-            return Effect::Playlist(Box::new(reborn_core::PlaylistRequest::Refresh));
-        }
-        Effect::None
-    }
-
     pub(crate) fn select_row(&mut self, m: &mut AppModel, tracks: &[Track], key: &str) -> Effect {
         if key == "back" {
             Self::back(m);
@@ -774,7 +764,15 @@ impl Ui {
             Self::go(m, screen, "");
             return Effect::None;
         }
-        if key == "svc_search" {
+        if matches!(
+            key,
+            "svc_search"
+                | "nd_search"
+                | "nd_search_again"
+                | "abs_search"
+                | "abs_search_again"
+                | "radio_search"
+        ) {
             return self.start_library_search(m, tracks);
         }
         if crate::audiobookshelf_select::is_abs_screen(m.screen) {
@@ -1112,6 +1110,10 @@ impl Ui {
                 let (query, _) = catalog::search_parts(&m.navigation.filter);
                 let query = query.to_owned();
                 return self.search_remote(&query, 1);
+            }
+            Screen::Search if key.starts_with("im_album:") => return self.immich_select(m, key),
+            Screen::Search if key.starts_with("subwave_play:") || key.starts_with("station:") => {
+                return self.radio_select(m, key)
             }
             Screen::Search if key.starts_with("nd_") => return self.navidrome_select(m, key),
             Screen::Search if key.starts_with("abs_") => return self.abs_select(m, key),

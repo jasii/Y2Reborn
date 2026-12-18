@@ -16,7 +16,7 @@
 pub(crate) mod atlas;
 mod compile;
 mod draw;
-mod service_art;
+pub(crate) mod service_art;
 
 use crate::{canvas::Icon, text::Face, theme};
 use serde::Deserialize;

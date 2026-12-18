@@ -908,17 +908,6 @@ impl Ui {
                 return self.navidrome_open(m, Screen::NavidromePlaylist, named("", "Favorites"))
             }
             "nd_artists" => return self.navidrome_open(m, Screen::NavidromeArtists, ""),
-            "nd_search" | "nd_search_again" => {
-                let typed = if key == "nd_search_again" {
-                    m.navigation.filter.clone()
-                } else {
-                    String::new()
-                };
-                self.keyboard = Some(keyboard::Keyboard::new(
-                    keyboard::Purpose::NavidromeSearch,
-                    typed,
-                ));
-            }
             "nd_albums" => {
                 let kind = AlbumKind::from_key(&m.settings.music_album_sort)
                     .filter(|_| self.nd_online())

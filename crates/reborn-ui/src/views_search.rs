@@ -124,7 +124,7 @@ fn field_row(
         } else {
             summary
         },
-        "Artist, album or song",
+        "Search",
         selected.then_some(accent),
     );
 }
@@ -138,14 +138,28 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
         crate::screens::screen_title(m)
     };
     components::status_bar(c, ui, m, &title, true);
-    let heights = ui.search_heights(m, tracks);
-    let (summary, found) = ui.search_summary(m, tracks);
+    // Use one catalog snapshot for layout and every visible row. Resolving
+    // the catalog again per row repeats service matching on every spinner frame.
+    let (rows, summary, found, status) = {
+        let mut catalog = ui.catalog.borrow_mut();
+        ui.ensure_catalog(&mut catalog, m, tracks);
+        (
+            catalog.rows.clone(),
+            catalog.summary.clone(),
+            catalog.found,
+            catalog.search_status,
+        )
+    };
+    let heights: Vec<_> = rows
+        .iter()
+        .map(|row| row_height(row.search_kind()))
+        .collect();
     let count = heights.len();
     let focus = m.navigation.focus.min(count.saturating_sub(1));
     // The field stays at the top; the results scroll under it (8.37).
-    let fixed = ui
-        .row_at(m, tracks, 0)
-        .is_some_and(|r| r.key == crate::catalog::SEARCH_FIELD);
+    let fixed = rows
+        .first()
+        .is_some_and(|r| matches!(r.search_kind(), SearchKind::Field));
     let skip = usize::from(fixed);
     let first = search_first(&heights, focus, m.navigation.scroll, fixed);
     let mut tops = Vec::with_capacity(count + 1);
@@ -167,12 +181,10 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
     let rows_start = c.draw.len();
     let mut index = from;
     while index < count && tops[index] - offset < reach {
-        let Some(row) = ui.row_at(m, tracks, index) else {
-            break;
-        };
+        let row = rows[index].item(tracks);
         let y = list_top + tops[index] - offset;
         let selected = interactive && index == focus;
-        match row_kind(&row.key, row.enabled) {
+        match rows[index].search_kind() {
             // Drawn over the results below.
             SearchKind::Field => {}
             SearchKind::Heading => {
@@ -226,7 +238,7 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
                     .is_some_and(|p| crate::playlists_ui::is_favorites(&p.path));
                 if favorites {
                     components::icon_tile(c, 20., y + 7., 38., 9., 0xFF5A7AFF, Icon::HeartOn, 20.);
-                } else {
+                } else if !crate::search_art::draw(c, ui, m, &row, 20., y + 7., 38.) {
                     cover(c, ui, art, 20., y + 7., 38.);
                 }
                 if row.key.starts_with("artist:") {
@@ -293,28 +305,29 @@ pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive
         .is_empty()
         && found == 0
     {
-        components::empty_state(
-            c,
-            150.,
-            components::Mark::Icon(Icon::Search),
-            "No Matches",
-            "Check the spelling, or type less of the name.",
-        );
+        use crate::catalog::SearchStatus;
+        let (mark, title, body) = match status {
+            SearchStatus::Searching => (
+                components::Mark::Busy(ui.spin_phase()),
+                "Searching…",
+                "Waiting for library results.",
+            ),
+            SearchStatus::Incomplete => (
+                components::Mark::Icon(Icon::Search),
+                "Search Incomplete",
+                "A service didn't respond. Submit the search again to retry.",
+            ),
+            SearchStatus::Complete => (
+                components::Mark::Icon(Icon::Search),
+                "No Matches",
+                "Check the spelling, or type less of the name.",
+            ),
+        };
+        components::empty_state(c, 170., mark, title, body);
     }
     // The rail follows the results' place on the page, not their count.
     let field = tops[skip.min(count)];
     components::page_rail(c, list_top, offset - field, tops[count] - field, accent);
-}
-
-fn row_kind(key: &str, enabled: bool) -> SearchKind {
-    match key {
-        crate::catalog::SEARCH_FIELD => SearchKind::Field,
-        crate::catalog::SEARCH_PLAY_ALL => SearchKind::PlayAll,
-        crate::catalog::SEARCH_FILTER => SearchKind::SeeAll,
-        k if k.starts_with(crate::catalog::SEARCH_SEE_ALL) => SearchKind::SeeAll,
-        _ if !enabled => SearchKind::Heading,
-        _ => SearchKind::Result,
-    }
 }
 
 /// A row's title and the line under it, leaving `tail` free at the right.
