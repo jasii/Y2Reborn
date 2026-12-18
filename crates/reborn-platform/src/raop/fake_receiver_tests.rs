@@ -303,7 +303,10 @@ fn a_receiver_that_wants_encryption_gets_a_wrapped_key() {
     wait_for("encrypted audio", || fake.audio_packets().len() >= 3);
     let packet = &fake.audio_packets()[0];
     assert_eq!(packet.len(), 12 + alac::FRAME_BYTES);
-    assert!(alac::decode(&packet[12..]).is_none());
+    // The test decoder accepts any seven matching header bits. Random
+    // ciphertext can pass that check, so compare the actual plaintext.
+    let clear = alac::verbatim(&music(alac::PCM_BYTES / 4)).unwrap();
+    assert_ne!(&packet[12..], clear.as_slice());
 }
 
 #[test]
