@@ -156,7 +156,7 @@ pub struct Halves {
 #[derive(Default)]
 struct VideoEvents {
     item: std::sync::OnceLock<String>,
-    terminal: std::sync::OnceLock<bool>,
+    terminal: std::sync::OnceLock<crate::airplay_video::Terminal>,
 }
 
 /// Acknowledge notifications without interpreting their contents as player commands.
@@ -194,12 +194,12 @@ fn answer_event(
     // Record the first terminal event before ACK. The TV can close both sockets
     // immediately after it, even when the ordinary status queue is full.
     if line.starts_with("POST /command ") {
-        if let Some(ended) = terminal
+        if let Some(outcome) = terminal
             .item
             .get()
             .and_then(|id| crate::airplay_video::terminal_for(&body, id))
         {
-            let _ = terminal.terminal.set(ended);
+            let _ = terminal.terminal.set(outcome);
         }
     }
     writer.write_all(reply.as_bytes())?;
@@ -353,7 +353,7 @@ impl Client {
         let _ = self.terminal.item.set(item.to_owned());
     }
 
-    pub(crate) fn terminal(&self) -> Option<bool> {
+    pub(crate) fn terminal(&self) -> Option<crate::airplay_video::Terminal> {
         self.terminal.terminal.get().copied()
     }
 

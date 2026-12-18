@@ -430,7 +430,10 @@ struct Config {
     play_404: bool,
     no_events: bool,
     reject_flush: bool,
+    decline_queue: bool,
+    photo_status: u16,
     volume_status: u16,
+    info_status: u16,
     reject_image: bool,
     finish: Option<bool>,
     sparse: bool,
@@ -448,7 +451,10 @@ impl Default for Config {
             play_404: false,
             no_events: false,
             reject_flush: false,
+            decline_queue: false,
+            photo_status: 200,
             volume_status: 200,
+            info_status: 200,
             reject_image: false,
             finish: None,
             sparse: false,
@@ -835,7 +841,7 @@ fn serve(
                 (415, Vec::new())
             }
             "GET /playback-info" => (
-                200,
+                config.info_status,
                 bplist::encode(&Value::dict(vec![
                     ("duration", Value::Real(90.0)),
                     ("position", Value::Real(12.5)),
@@ -860,13 +866,17 @@ fn serve(
                     Some("AA:BB:CC:DD:EE:FF-RCS-2")
                 );
                 assert!(socket.is_some());
-                player.stream = true;
-                let stream =
-                    Value::dict(vec![("streamID", Value::Int(7)), ("type", Value::Int(130))]);
-                (
-                    200,
-                    bplist::encode(&Value::dict(vec![("streams", Value::Array(vec![stream]))])),
-                )
+                if config.decline_queue {
+                    (501, Vec::new())
+                } else {
+                    player.stream = true;
+                    let stream =
+                        Value::dict(vec![("streamID", Value::Int(7)), ("type", Value::Int(130))]);
+                    (
+                        200,
+                        bplist::encode(&Value::dict(vec![("streams", Value::Array(vec![stream]))])),
+                    )
+                }
             }
             "SETUP" => {
                 if let Some(streams) = request.plist().get("streams") {
@@ -885,6 +895,7 @@ fn serve(
                 };
                 setup_answer(&request, &config, ports, port)
             }
+            "PUT /photo" => (config.photo_status, Vec::new()),
             "RECORD"
             | "POST /feedback"
             | "POST /play"
@@ -1501,12 +1512,104 @@ fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
     let hints = crate::cast_discovery::VideoHints {
         features: 1 << 49,
         device_id: Some("AA:BB:CC:DD:EE:FF".into()),
+        ..Default::default()
     };
     v2.play_discovered("https://media.example/file.mp4", 8000, 90000, &hints)
         .unwrap();
     assert_eq!(v2.playback_info().unwrap().position_ms, 8000);
     assert!(!remote.names(0).iter().any(|n| n == "POST /play"));
     v2.stop().unwrap();
+    let apple = Receiver::start(Config {
+        video_v2: true,
+        sparse: true,
+        ..paired.clone()
+    });
+    let target = apple.target();
+    let mut tv =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    let dual = crate::cast_discovery::VideoHints {
+        apple_tv: true,
+        features: 0x3C17_7FDE_4A7F_DFD5,
+        ..hints.clone()
+    };
+    tv.play_movie("https://media.example/file.mp4", 8000, 90000, &dual)
+        .unwrap();
+    assert!(tv.uses_queue());
+    assert_eq!(tv.playback_info().unwrap().position_ms, 8000);
+    assert!(!apple.names(0).iter().any(|n| n == "POST /play"));
+    for _ in 0..12 {
+        tv.keep_alive().unwrap();
+        assert!(tv.playback_info().unwrap().active);
+    }
+    assert_eq!(apple.names(0).iter().filter(|n| *n == "RECORD").count(), 1);
+    tv.stop().unwrap();
+    let hybrid = Receiver::start(Config {
+        decline_queue: true,
+        video_v2: true,
+        sparse: true,
+        ..paired.clone()
+    });
+    let target = hybrid.target();
+    let mut http =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    http.play_movie("https://media.example/file.mp4", 8000, 90000, &dual)
+        .unwrap();
+    assert!(!http.uses_queue());
+    assert!(http.playback_info().unwrap().active);
+    assert_eq!(
+        hybrid
+            .names(0)
+            .iter()
+            .filter(|n| *n == "POST /play")
+            .count(),
+        1
+    );
+    http.stop().unwrap();
+    let legacy_photo = Receiver::start(Config {
+        photo_status: 405,
+        video_v2: true,
+        sparse: true,
+        ..paired.clone()
+    });
+    let target = legacy_photo.target();
+    let mut slideshow =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    assert!(!slideshow.try_photo(&[255, 216, 255, 217]).unwrap());
+    assert_eq!(legacy_photo.request("PUT /photo", 1).protocol, "RTSP/1.0");
+    slideshow
+        .play_movie("https://media.example/file.mp4", 8000, 90000, &dual)
+        .unwrap();
+    assert!(slideshow.playback_info().unwrap().active);
+    slideshow.stop().unwrap();
+    let photos = Receiver::start(paired.clone());
+    let target = photos.target();
+    let mut sender =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+    sender.show_photo(&jpeg).unwrap();
+    let photo = photos.request("PUT /photo", 0);
+    assert_eq!(photo.protocol, "HTTP/1.1");
+    assert_eq!(photo.header("Content-Type"), Some("image/jpeg"));
+    assert!(photo.header("X-Apple-Session-ID").is_some());
+    assert_eq!(photo.body, jpeg);
+    for info_status in [403, 500, 401] {
+        let tv = Receiver::start(Config {
+            info_status,
+            ..paired.clone()
+        });
+        let target = tv.target();
+        let mut player =
+            AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing))
+                .unwrap();
+        player.play("https://media.example/movie", 0, 0).unwrap();
+        let probe = player.probe_movie();
+        if info_status == 401 {
+            assert!(probe.is_err());
+        } else {
+            assert!(matches!(probe, Ok(None)));
+        }
+        assert!(player.playback_info().is_err());
+    }
     let known = Receiver::start(paired);
     let target = known.target();
     let mut client =

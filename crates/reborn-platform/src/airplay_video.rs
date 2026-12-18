@@ -2,14 +2,13 @@
 //!
 //! - AirPlay 1: plain HTTP `POST /play`, `/rate`, `/scrub`, `/stop`, `GET /playback-info` on
 //!   port 7000 (or the advertised `_airplay._tcp` port).
-//! - AirPlay 2: HAP-authenticated & encrypted control connection via
-//!   `raop::airplay2::session::video_control`, sending binary-plist `/play` and `/scrub` /
-//!   `/rate` / `/stop` / `/playback-info`.
+//! - AirPlay 2 uses encrypted HAP control for binary-plist /play or a
+//!   type 130 remote-control queue (see remote). JPEG uses PUT /photo.
 
 mod remote;
 use crate::raop::airplay2::session::VideoControl;
 use crate::raop::airplay2::{self, bplist, Pairing};
-pub(crate) use remote::terminal_for;
+pub(crate) use remote::{terminal_for, Terminal};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
@@ -32,6 +31,9 @@ pub struct PlaybackInfo {
     pub duration_ms: u64,
     pub paused: bool,
     pub active: bool,
+    pub loading: bool,
+    pub failed: bool,
+    pub error_code: Option<i64>,
     pub ended: bool,
     pub stopped: bool,
     pub empty: bool,
@@ -47,7 +49,49 @@ pub struct AirPlayVideo {
     remote: Option<remote::Remote>,
 }
 
+// tvOS can accept /play without fetching the URL (pyatv #2846).
+// A v2-only TV (including LG) always uses the queue, even with a stale profile.
+fn queue_first(features: u64, apple: bool, preference: Option<bool>) -> bool {
+    let modern = features & (1 << 49) != 0;
+    let legacy = features & 1 != 0;
+    (modern && !legacy)
+        || ((modern || (apple && features & (1 << 38) != 0)) && preference.unwrap_or(apple))
+}
+
 impl AirPlayVideo {
+    /// A worker may miss the UI's normal status poll during a slow operation.
+    pub fn keep_alive(&mut self) -> Result<(), String> {
+        if let Some(c) = &mut self.hap {
+            c.feedback().map_err(|e| e.text())?;
+        }
+        Ok(())
+    }
+
+    pub fn uses_queue(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn is_apple_tv(&self) -> bool {
+        self.hap
+            .as_ref()
+            .is_some_and(|c| c.info.model.starts_with("AppleTV"))
+    }
+
+    pub fn play_movie(
+        &mut self,
+        url: &str,
+        start_ms: u64,
+        duration_ms: u64,
+        hints: &crate::cast_discovery::VideoHints,
+    ) -> Result<(), String> {
+        self.start_url(url, start_ms, duration_ms, hints, true)
+    }
+
+    /// Upgrade an idle legacy session without re-pairing or sending a late /stop.
+    pub fn upgrade_movie(&mut self, url: &str, start: u64, duration: u64) -> Result<(), String> {
+        self.start_remote(url, start, duration)
+    }
+
     pub fn connect(
         mode: Mode,
         address: Ipv4Addr,
@@ -111,6 +155,17 @@ impl AirPlayVideo {
         duration_ms: u64,
         hints: &crate::cast_discovery::VideoHints,
     ) -> Result<(), String> {
+        self.start_url(url, start_ms, duration_ms, hints, false)
+    }
+
+    fn start_url(
+        &mut self,
+        url: &str,
+        start_ms: u64,
+        duration_ms: u64,
+        hints: &crate::cast_discovery::VideoHints,
+        movie: bool,
+    ) -> Result<(), String> {
         let start_fraction = if duration_ms > 0 {
             (start_ms as f64 / duration_ms as f64).clamp(0.0, 0.99)
         } else {
@@ -134,8 +189,30 @@ impl AirPlayVideo {
                 if !control.info.has(49) && !control.info.has(0) {
                     control.info.features |= hints.features & ((1 << 49) | 1);
                 }
-                if control.info.has(49) && !control.info.has(0) {
-                    return self.start_remote(url, start_ms, duration_ms);
+                let apple = movie && (hints.apple_tv || control.info.model.starts_with("AppleTV"));
+                let features = control.info.features
+                    | if apple {
+                        hints.features & ((1 << 49) | (1 << 38))
+                    } else {
+                        0
+                    };
+                if queue_first(
+                    features,
+                    apple,
+                    if movie { hints.prefer_queue } else { None },
+                ) {
+                    if features & 1 == 0 {
+                        return self.start_remote(url, start_ms, duration_ms);
+                    }
+                    if !control.info.device_id.is_empty() && control.client().has_events() {
+                        if let Some(remote) =
+                            remote::Remote::start(control, url, start_ms, duration_ms)?
+                        {
+                            self.remote = Some(remote);
+                            self.started = true;
+                            return Ok(());
+                        }
+                    }
                 }
                 let plist = bplist::encode(&bplist::Value::Dict(vec![
                     (
@@ -155,6 +232,7 @@ impl AirPlayVideo {
                     "POST",
                     "/play",
                     Some(("application/x-apple-binary-plist", &plist)),
+                    true,
                 )?;
                 // Only an explicit unsupported endpoint permits a second start.
                 if matches!(response.status, 404 | 405 | 501) {
@@ -203,8 +281,31 @@ impl AirPlayVideo {
 
     /// Display a JPEG photo on an AirPlay 1 or 2 receiver (`PUT /photo`).
     pub fn show_photo(&mut self, jpeg: &[u8]) -> Result<(), String> {
-        self.send("PUT", "/photo", Some(("image/jpeg", jpeg)))?;
-        Ok(())
+        if self.try_photo(jpeg)? {
+            Ok(())
+        } else {
+            Err("AirPlay receiver declined photos".into())
+        }
+    }
+
+    /// False means the endpoint or image format was explicitly refused.
+    pub fn try_photo(&mut self, jpeg: &[u8]) -> Result<bool, String> {
+        let body = Some(("image/jpeg", jpeg));
+        if self.mode == Mode::AirPlay2 {
+            let mut reply = self.hap_exchange("PUT", "/photo", body, true)?;
+            // Preserve the RTSP path for TVs that explicitly decline HTTP.
+            // A timeout is ambiguous and must not cause a second upload.
+            if matches!(reply.status, 404 | 405 | 501) {
+                reply = self.hap_exchange("PUT", "/photo", body, false)?;
+            }
+            if matches!(reply.status, 404 | 405 | 413 | 415 | 501) {
+                return Ok(false);
+            }
+            check_status("/photo", reply)?;
+        } else {
+            self.http_plain("PUT", "/photo", body)?;
+        }
+        Ok(true)
     }
 
     /// Reopen control after a missed poll. Never repeat /play or a transport command.
@@ -227,10 +328,11 @@ impl AirPlayVideo {
     pub fn playback_info(&mut self) -> Result<PlaybackInfo, String> {
         if let Some(remote) = &mut self.remote {
             let control = self.hap.as_mut().ok_or("AirPlay session closed")?;
-            let finished = |ended: bool| {
+            let finished = |end: Terminal| {
                 Ok(PlaybackInfo {
-                    ended,
-                    stopped: !ended,
+                    ended: end == Terminal::Ended,
+                    stopped: end == Terminal::Stopped,
+                    failed: end == Terminal::Failed,
                     ..Default::default()
                 })
             };
@@ -243,11 +345,32 @@ impl AirPlayVideo {
                 .and_then(|_| remote.poll(control));
             return control.client().terminal().map_or(result, finished);
         }
-        if let Some(control) = self.hap.as_mut() {
-            control.feedback().map_err(|e| e.text())?;
-        }
-        let body = self.send("GET", "/playback-info", None)?;
+        let body = match self.mode {
+            Mode::AirPlay1 => self.http_plain("GET", "/playback-info", None)?,
+            Mode::AirPlay2 => check_status("/playback-info", self.paired_status()?)?,
+        };
         Ok(parse_playback_info(&body))
+    }
+
+    fn paired_status(&mut self) -> Result<crate::raop::rtsp::Response, String> {
+        self.keep_alive()?;
+        self.hap_exchange("GET", "/playback-info", None, true)
+    }
+
+    /// Only for an unconfirmed Apple TV /play. Some tvOS releases accept
+    /// the load but refuse status. None permits one queue attempt.
+    pub fn probe_movie(&mut self) -> Result<Option<PlaybackInfo>, String> {
+        if self.mode != Mode::AirPlay2 || self.uses_queue() {
+            return self.playback_info().map(Some);
+        }
+        let reply = self.paired_status()?;
+        if matches!(reply.status, 403 | 500) {
+            return Ok(None);
+        }
+        Ok(Some(parse_playback_info(&check_status(
+            "/playback-info",
+            reply,
+        )?)))
     }
 
     fn send(
@@ -258,13 +381,16 @@ impl AirPlayVideo {
     ) -> Result<Vec<u8>, String> {
         match self.mode {
             Mode::AirPlay1 => self.http_plain(method, path, body),
-            Mode::AirPlay2 => check_status(path, self.hap_exchange(method, path, body)?),
+            Mode::AirPlay2 => check_status(path, self.hap_exchange(method, path, body, false)?),
         }
     }
 
     fn start_remote(&mut self, url: &str, start: u64, duration: u64) -> Result<(), String> {
         let control = self.hap.as_mut().ok_or("AirPlay session closed")?;
-        self.remote = Some(remote::Remote::start(control, url, start, duration)?);
+        self.remote = Some(
+            remote::Remote::start(control, url, start, duration)?
+                .ok_or("AirPlay play queue unsupported")?,
+        );
         self.started = true;
         Ok(())
     }
@@ -274,12 +400,12 @@ impl AirPlayVideo {
         method: &str,
         path: &str,
         body: Option<(&str, &[u8])>,
+        http: bool,
     ) -> Result<crate::raop::rtsp::Response, String> {
         let client = self
             .hap
             .as_mut()
             .ok_or_else(|| "AirPlay 2 session closed".to_owned())?;
-        let http = matches!(path, "/play" | "/playback-info");
         let mut headers = vec![("X-Apple-Session-ID", client.id.clone())];
         if http {
             headers.push(("Host", format!("{}:{}", self.address, self.port)));
@@ -448,7 +574,26 @@ pub fn parse_playback_info(raw: &[u8]) -> PlaybackInfo {
         )
     };
     let state = string("playbackState").or_else(|| string("state"));
-    let stopped = matches!(state, Some("stopped" | "failed" | "error"));
+    // Only surface the numeric code. Receiver error descriptions may include a signed URL.
+    let error = binary.as_ref().and_then(|dict| dict.get("error"));
+    let xml_error = text.split_once("<key>error</key>").and_then(|(_, rest)| {
+        rest.trim_start()
+            .strip_prefix("<dict>")
+            .and_then(|s| s.split_once("</dict>"))
+            .map(|(s, _)| s)
+    });
+    let error_code = error
+        .and_then(|e| e.get("code"))
+        .and_then(bplist::Value::as_int)
+        .or_else(|| {
+            xml_error
+                .and_then(|s| plist_real(s, "code"))
+                .map(|n| n as i64)
+        });
+    let failed = matches!(state, Some("failed" | "error"))
+        || matches!(error, Some(bplist::Value::Dict(_)))
+        || xml_error.is_some();
+    let stopped = state == Some("stopped") || failed;
     let ended = stopped && string("reason") == Some("ended");
     let empty = matches!(&binary,Some(bplist::Value::Dict(items)) if items.is_empty())
         || text.split_once("<dict").is_some_and(|(_, tail)| {
@@ -468,6 +613,10 @@ pub fn parse_playback_info(raw: &[u8]) -> PlaybackInfo {
         ended,
         stopped: stopped && !ended,
         empty,
+        failed,
+        error_code,
+        loading: !stopped
+            && (ready == Some(false) || matches!(state, Some("loading" | "buffering"))),
         active: !stopped
             && ready != Some(false)
             && !matches!(state, Some("loading" | "buffering"))
@@ -509,6 +658,20 @@ mod tests {
         assert_eq!(info.position_ms, 12_250);
         assert_eq!(info.duration_ms, 600_000);
         assert!(!parse_playback_info(b"<key>readyToPlay</key><false/>").active);
+    }
+
+    #[test]
+    fn binary_video_error_is_not_buffering_or_completion() {
+        let status = bplist::Value::dict(vec![
+            ("readyToPlay", bplist::Value::Bool(false)),
+            (
+                "error",
+                bplist::Value::dict(vec![("code", bplist::Value::Int(-11850))]),
+            ),
+        ]);
+        let info = parse_playback_info(&bplist::encode(&status));
+        assert_eq!(info.error_code, Some(-11850));
+        assert!(info.failed && !info.loading && !info.ended && !info.active);
     }
 
     #[test]
@@ -601,4 +764,15 @@ mod tests {
         assert_eq!(err, Err("AirPlay HTTP 500".to_owned()));
         let _ = handle.join();
     }
+}
+
+#[test]
+fn movie_route_respects_lg_and_apple_capabilities() {
+    let queue = 1 << 49;
+    assert!(queue_first(queue, false, Some(false)));
+    assert!(queue_first(queue | 1, true, None));
+    assert!(!queue_first(queue | 1, false, None));
+    assert!(!queue_first(queue | 1, true, Some(false)));
+    assert!(!queue_first(1, true, Some(true)));
+    assert!(queue_first(1 | (1 << 38), true, None));
 }
