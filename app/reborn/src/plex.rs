@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+mod watching;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Least time between two connection probes that found nothing.
 const REPROBE_GAP: Duration = Duration::from_secs(30);
@@ -111,11 +113,12 @@ pub(crate) struct Plex {
     /// Bumped whenever the credentials change, so an older probe's answer is dropped.
     generation: u64,
     probing: bool,
+    watching: watching::Watching,
     /// The connection must be chosen again (new sign-in, network change, failed read).
     probe_stale: bool,
     last_probe: Option<Instant>,
     /// The Wi-Fi state the last probe ran under.
-    last_network: String,
+    last_network: Option<String>,
     pub(crate) plezy: crate::plezy::Plezy,
     /// The account's other servers, as the Servers list last read them.
     others: Vec<account::Server>,
@@ -149,9 +152,10 @@ impl Plex {
             poll_inflight: false,
             generation: 0,
             probing: false,
+            watching: Default::default(),
             probe_stale: true,
             last_probe: None,
-            last_network: String::new(),
+            last_network: None,
             plezy: crate::plezy::Plezy::load(root),
             others: Vec::new(),
             other_clients: HashMap::new(),
@@ -272,7 +276,7 @@ fn browse(client: &Client, read: PlexRead, scope: Option<&str>) -> Option<Reply>
         .map_err(|e| redact(&e.to_string()))
     };
     Some(match &read {
-        PlexRead::ContinueWatching => Reply::List(read, list(client.continue_watching())),
+        PlexRead::ContinueWatching => return None, // Handled by watching::Watching.
         PlexRead::Libraries => Reply::List(read, list(client.libraries())),
         PlexRead::Library(id) => page(client, scope, &bare(id), 0, read),
         PlexRead::LibraryPage { library, start } => {
@@ -404,6 +408,7 @@ impl Runtime {
         }
         // A late list or opened server from the old profile must not repopulate the new one.
         (self.plex.jobs, self.plex.replies) = Plex::worker();
+        self.plex.watching = Default::default();
         self.plex.poll_inflight = false;
         self.plex.companions.clear();
         self.plex.client = creds
@@ -420,6 +425,7 @@ impl Runtime {
         self.ui.plex.targets = reborn_ui::navidrome_browse::Load::Loading;
         self.ui.plex.users = None;
         self.ui.plex.entries.clear();
+        self.ui.plex.continue_stale = false;
         self.ui.plex.items.clear();
         self.ui
             .media_info
@@ -446,9 +452,12 @@ impl Runtime {
     /// Queue a connection probe when the choice is stale, at most every [`REPROBE_GAP`]
     /// after one that found nothing.
     fn plex_maybe_probe(&mut self) {
-        let network = format!("{:?}", self.ui.wifi.status);
-        if network != self.plex.last_network {
-            self.plex.last_network = network;
+        let network = self.ui.wifi.status.network().filter(|_| self.ui.online());
+        if network != self.plex.last_network.as_deref() {
+            self.plex.last_network = network.map(str::to_owned);
+            self.plex.generation += 1;
+            self.plex.probing = false;
+            self.plex.watching = Default::default();
             self.plex.probe_stale = true;
             self.plex.last_probe = None;
         }
@@ -460,7 +469,13 @@ impl Runtime {
             .plex
             .last_probe
             .is_none_or(|t| t.elapsed() >= REPROBE_GAP);
-        if !on_plex || self.plex.probing || !self.plex.probe_stale || !waited {
+        if !on_plex
+            || !self.ui.online()
+            || self.model.screen_off
+            || self.plex.probing
+            || !self.plex.probe_stale
+            || !waited
+        {
             return;
         }
         let Some(creds) = self.plex.creds.clone() else {
@@ -470,7 +485,14 @@ impl Runtime {
         self.plex.last_probe = Some(Instant::now());
         let generation = self.plex.generation;
         let creds = Box::new(creds);
-        let _ = self.plex.jobs.send(Job::Probe { creds, generation });
+        if self
+            .plex
+            .jobs
+            .send(Job::Probe { creds, generation })
+            .is_err()
+        {
+            self.plex.probing = false;
+        }
         self.plex_show_account();
         self.dirty.mark_render();
     }
@@ -536,6 +558,7 @@ impl Runtime {
                 let _ = self.plex.jobs.send(Job::Switch { creds, uuid, pin });
                 self.ui.flash("Switching Plex user…");
             }
+            PlexRequest::Browse(PlexRead::ContinueWatching) => self.plex.watching.requested = true,
             PlexRequest::Browse(read) => self.plex_browse(read),
             PlexRequest::Cast {
                 item_id,
@@ -685,6 +708,7 @@ impl Runtime {
 
     pub(crate) fn plex_report_progress(&self, item_id: &str, report: plex::PlaybackReport) {
         if let Some((client, item_id)) = self.plex.client_for(item_id) {
+            self.plex.watching.invalidate();
             let _ = self.plex.jobs.send(Job::ReportProgress {
                 client,
                 item_id,
@@ -767,7 +791,7 @@ impl Runtime {
                     }
                 }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
-                Reply::CastDone(Ok(())) => {}
+                Reply::CastDone(Ok(())) => self.plex.watching.invalidate(),
                 Reply::Poll {
                     target_id,
                     remote,
@@ -791,6 +815,7 @@ impl Runtime {
             }
             self.dirty.mark_both();
         }
+        self.plex_watch_tick();
         if self.model.screen == Screen::PlexRemote
             && self.ui.plex.remote.active
             && self.plex.last_poll.elapsed() >= POLL_INTERVAL

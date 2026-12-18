@@ -442,3 +442,32 @@ fn server_sort_initial_wins_over_display_title() {
         .apply_page(&PlexRead::Library("1".into()), Ok((rows, Some(2))));
     assert_eq!(ui.row_letter(&m, &[], 1), Some('N'));
 }
+
+#[test]
+fn continue_watching_keeps_the_last_good_page_during_a_refresh() {
+    let (mut ui, _) = signed_in();
+    let read = PlexRead::ContinueWatching;
+    ui.plex.apply_list(&read, Ok(vec![]));
+    assert!(matches!(
+        ui.plex_ask(read.clone()),
+        Effect::Plex(PlexRequest::Browse(_))
+    ));
+    assert!(matches!(
+        ui.plex.entries.get("continue"),
+        Some(Load::Ready(_))
+    ));
+    ui.plex.apply_list(&read, Err("timeout".into()));
+    assert!(matches!(
+        ui.plex.entries.get("continue"),
+        Some(Load::Ready(_))
+    ));
+    assert!(ui.plex.continue_stale);
+    ui.plex.apply_list(&read, Ok(vec![]));
+    assert!(!ui.plex.continue_stale);
+    ui.plex.entries.clear();
+    ui.plex.apply_list(&read, Err("timeout".into()));
+    assert!(matches!(
+        ui.plex.entries.get("continue"),
+        Some(Load::Failed(_))
+    ));
+}
