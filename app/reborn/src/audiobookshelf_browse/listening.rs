@@ -3,6 +3,68 @@ use super::*;
 use reborn_core::audiobookshelf_episode::is_episode;
 use reborn_ui::audiobookshelf_browse::CONTINUE_LISTENING;
 
+/// Read only the saved shelf on entering the menu. Keep server requests
+/// for actual visits so opening Books never waits behind personalized + me.
+#[derive(Default)]
+pub(super) struct Warm {
+    library: Option<String>,
+    reply: Option<Receiver<AbsDelivered>>,
+    pub(super) fresh: Option<(String, Instant)>,
+}
+
+impl Warm {
+    pub(super) fn recent(&self, library: &str, now: Instant) -> bool {
+        self.fresh.as_ref().is_some_and(|(id, at)| {
+            id == library && now.duration_since(*at) < Duration::from_secs(30)
+        })
+    }
+}
+
+impl Runtime {
+    pub(super) fn abs_warm_listening(&mut self) {
+        let browser = &mut self.audiobookshelf.browser;
+        if let Some(reply) = &browser.warm.reply {
+            let page = match reply.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                result => result.ok(),
+            };
+            browser.warm.reply = None;
+            if let (Some(page), Some(id)) = (page, browser.warm.library.clone()) {
+                if browser.listening.as_ref().is_none_or(|(old, _)| *old != id) {
+                    self.abs_listening_received(&id, page);
+                }
+            }
+            return;
+        }
+        if self.model.screen != Screen::AudiobookshelfRoot || self.model.screen_off {
+            return;
+        }
+        let Some(lib) = self.ui.abs.library().filter(|l| !l.podcasts) else {
+            return;
+        };
+        if browser.warm.library.as_ref() == Some(&lib.id) {
+            return;
+        }
+        let (Some(jobs), Some(credentials)) =
+            (&browser.jobs, &self.audiobookshelf.state.credentials)
+        else {
+            return;
+        };
+        let (tx, rx) = channel();
+        if jobs
+            .send(Work::Warm {
+                credentials: Box::new(credentials.clone()),
+                library: lib.id.clone(),
+                reply: tx,
+            })
+            .is_ok()
+        {
+            browser.warm.library = Some(lib.id.clone());
+            browser.warm.reply = Some(rx);
+        }
+    }
+}
+
 pub(super) fn is(read: &AbsRead) -> bool {
     matches!(read, AbsRead::Shelf(id) if id == CONTINUE_LISTENING)
 }
@@ -139,6 +201,7 @@ impl Runtime {
     }
 
     pub(crate) fn abs_refresh_listening(&mut self) {
+        self.audiobookshelf.browser.warm.fresh = None;
         if let Some(library) = self.ui.abs.library().map(|l| l.id.clone()) {
             let read = AbsRead::Shelf(CONTINUE_LISTENING.into());
             if self.ui.abs.library().is_some_and(|l| !l.podcasts) {
@@ -190,6 +253,19 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recent_server_results_in_the_same_library_skip_refresh() {
+        let now = Instant::now();
+        let warm = Warm {
+            fresh: Some(("books".into(), now)),
+            ..Default::default()
+        };
+        assert!(warm.recent("books", now));
+        assert!(!warm.recent("other", now));
+        assert!(!warm.recent("books", now + Duration::from_secs(30)));
+        assert!(!Warm::default().recent("books", now));
+    }
 
     fn book(id: &str, at: i64, local: bool) -> AbsBook {
         AbsBook {
