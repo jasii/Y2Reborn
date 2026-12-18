@@ -601,6 +601,15 @@ impl Runtime {
     /// output the jack calls for, else in a headphone or speaker sink the sink thread keeps (or
     /// opens) for clicks. Bluetooth never clicks; neither does an empty jack with the speaker off.
     pub(crate) fn wheel_click(&mut self) {
+        if self.ui.mic.running()
+            || self
+                .ui
+                .keyboard
+                .as_ref()
+                .is_some_and(|k| k.voice.recording())
+        {
+            return;
+        }
         let speaker = self.speaker_route();
         if !matches!(self.model.output, AudioOutput::Wired)
             || !(speaker || self.headphones == Some(true))
@@ -620,7 +629,7 @@ impl Runtime {
     }
     /// The wired sink a click opens: planned once (a probe of the headphone output, as a start
     /// makes), on the speaker or not.
-    fn click_spec(&mut self, speaker: bool) -> Option<reborn_audio::SinkSpec> {
+    pub(crate) fn click_spec(&mut self, speaker: bool) -> Option<reborn_audio::SinkSpec> {
         if self.click_spec.is_none() {
             let id = self.log.correlation();
             match reborn_audio::AlsaSink::plan(&AudioOutput::Wired, self.log.clone(), id) {

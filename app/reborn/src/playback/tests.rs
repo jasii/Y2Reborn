@@ -2267,3 +2267,39 @@ fn a_bluetooth_sink_is_topped_up_with_silence_not_left_to_run_dry() {
         0
     );
 }
+
+#[test]
+fn mic_preview_is_local_and_handles_partial_writes_and_cancel() {
+    let root = std::env::temp_dir().join(format!("reborn-mic-output-{}", std::process::id()));
+    let frames = Arc::new(AtomicU64::new(0));
+    let count = frames.clone();
+    let mut p = Playback::with_sink(
+        Observer::new(&root).unwrap(),
+        root,
+        Box::new(move |_, _, _| {
+            Ok(Box::new(Sink {
+                frames: count.clone(),
+                fail: false,
+                rate: 44100,
+                samples: None,
+            }))
+        }),
+    )
+    .unwrap();
+    let wired = spec(AudioOutput::Wired, 44100);
+    let voice: Arc<[i16]> = vec![300i16; 4410].into();
+    assert!(p
+        .preview(SinkSpec::airplay("test"), voice.clone())
+        .is_none());
+    let play = p.preview(wired.clone(), voice).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while play.poll() == Err(TryRecvError::Empty) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(frames.load(Ordering::Relaxed), 4410);
+    let play = p.preview(wired, vec![100i16; 220500].into()).unwrap();
+    drop(play);
+    p.stop_and_wait(1).unwrap();
+    assert!(frames.load(Ordering::Relaxed) < 224910);
+    p.shutdown(2).unwrap();
+}

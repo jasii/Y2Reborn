@@ -376,6 +376,11 @@ const HELP: &[Help] = &[
         "",
     ),
     help(
+        "diag:mic",
+        "Record five seconds for playback or offline English transcription.",
+        "Pause playback and stop FM. Speak in Voice Search Test. Back discards the clip.",
+    ),
+    help(
         "date_time",
         "The time zone and the clock. With Wi-Fi the time sets itself.",
         "",

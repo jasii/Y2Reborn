@@ -823,7 +823,30 @@ impl Ui {
             Self::go(m, Screen::ValueDetail, key.trim_start_matches("value:"));
             return Effect::None;
         }
+        if m.screen == Screen::DiagnosticSection && m.navigation.filter == "mic" {
+            use crate::diagnostics::Mic;
+            match key {
+                "mic_digital" if !self.mic.running() => self.mic = Mic::Digital,
+                "mic_record" if !self.mic.running() => self.mic = Mic::Record,
+                "mic_left_play" | "mic_right_play" if self.mic == Mic::Recorded => {
+                    self.mic = Mic::Listen(key == "mic_right_play")
+                }
+                "mic_transcribe" if self.mic == Mic::Recorded => self.mic = Mic::Transcribe,
+                "mic_quick" if !self.mic.running() => self.mic = Mic::Quick,
+                "mic_two" if self.mic == Mic::Recorded => self.mic = Mic::Benchmark(2),
+                "mic_four" if self.mic == Mic::Recorded => self.mic = Mic::Benchmark(4),
+                "mic_clear" => self.mic = Mic::Ready,
+                "mic_toggle" => self.mic.toggle(),
+                _ => return Effect::None,
+            }
+            self.mic_text.clear();
+            m.navigation.focus = 0;
+            return Effect::None;
+        }
         if let Some(id) = key.strip_prefix("diag:") {
+            if id == "mic" {
+                self.mic = crate::diagnostics::Mic::Ready;
+            }
             Self::go(m, Screen::DiagnosticSection, id);
             return Effect::None;
         }

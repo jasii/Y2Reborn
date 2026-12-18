@@ -725,6 +725,8 @@ pub struct CastDetails {
 
 #[derive(Default)]
 pub struct Ui {
+    pub mic: diagnostics::Mic,
+    pub mic_text: String,
     /// The cast video player Now Playing can show.
     pub cast_video: reborn_core::video_player::VideoPlayer,
     /// When local music last started, on `np_seq`'s count.
