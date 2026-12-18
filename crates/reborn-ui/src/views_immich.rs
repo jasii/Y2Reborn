@@ -177,7 +177,17 @@ fn grid(
     interactive: bool,
 ) {
     let accent = ui.accent();
-    components::status_bar(c, ui, m, &screen_title(m), true);
+    let hint = !ui.immich.photo_hint_seen
+        && rows.get(m.navigation.focus).is_some_and(|r| {
+            ui.media_actions(&r.key)
+                .is_some_and(|items| items.iter().any(|r| r.key == "im_slide"))
+        });
+    let title = if hint {
+        "Hold Select for slideshow".into()
+    } else {
+        screen_title(m)
+    };
+    components::status_bar(c, ui, m, &title, true);
     let g = Grid::new(
         rows.len(),
         rows.get(0).is_some_and(|r| r.key == "im_slideshow_here"),

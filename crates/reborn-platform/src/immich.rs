@@ -184,6 +184,16 @@ impl Client {
         Err(last_err)
     }
 
+    pub fn favorite(&self, id: &str, value: bool) -> Result<(), Error> {
+        let path = format!("/api/assets/{}", encode_component(id));
+        let body = serde_json::json!({"isFavorite":value}).to_string();
+        match self.send_raw("PATCH", &path, Some(&body), 1024 * 1024) {
+            Err(Error::Http(404 | 405)) => self.send_raw("PUT", &path, Some(&body), 1024 * 1024),
+            result => result,
+        }
+        .map(|_| ())
+    }
+
     pub fn albums(&self) -> Result<Vec<ImmichAlbum>, Error> {
         let raw = self.send_raw("GET", "/api/albums", None, subsonic::JSON_MAX_BYTES)?;
         let records: Vec<AlbumRecord> =

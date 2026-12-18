@@ -13,7 +13,7 @@ pub fn page(ui: &Ui, m: &AppModel) -> Page {
     match m.screen {
         Screen::PlexRoot => root(ui, m),
         Screen::PlexList => list(ui, m, &m.navigation.filter),
-        Screen::PlexItem => item_page(ui, &m.navigation.filter),
+        Screen::PlexItem => item_page(ui, m, &m.navigation.filter),
         Screen::PlexTargets => targets(ui),
         Screen::PlexRemote => remote(ui),
         _ => Page::default(),
@@ -28,15 +28,22 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
         page.rows.push(plezy);
         return page;
     }
-    let mut rows = Vec::new();
-    if ui.plex.reach == "Unreachable" {
-        rows.push(row("Plex Not Reachable", "px_reprobe", "Try Again"));
-    }
-    rows.push(row("Search", "svc_search", "").with_kind(RowKind::Chevron));
-    rows.extend([
-        row("Continue Watching", "px_continue", "").with_kind(RowKind::Chevron),
+    let mut rows = vec![
+        row(
+            "Continue Watching",
+            "px_continue",
+            if !ui.online() {
+                "Offline"
+            } else if ui.plex.continue_stale {
+                "Refresh failed · Retry"
+            } else {
+                ""
+            },
+        )
+        .with_kind(RowKind::Chevron),
         row("Libraries", "px_libraries", "").with_kind(RowKind::Chevron),
-    ]);
+        row("Search", "svc_search", "").with_kind(RowKind::Chevron),
+    ];
     rows.extend(
         PlexRecent::ALL
             .into_iter()
@@ -46,20 +53,21 @@ fn root(ui: &Ui, m: &AppModel) -> Page {
                     .with_kind(RowKind::Chevron)
             }),
     );
-    rows.extend(play_on_rows(ui));
+    rows.extend(play_on_rows(ui, m));
     rows.extend(service_rows(ui, m));
-    rows.push(plezy);
     rows.push(row("Customize", "px_customize", "").with_kind(RowKind::Chevron));
     Page::rows(rows)
 }
 
 /// Where videos play: the chosen device, and what plays there now with Stop Casting.
-fn play_on_rows(ui: &Ui) -> Vec<Item> {
+fn play_on_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {
     let target_name = ui
         .plex
         .target
         .as_ref()
-        .map_or("Choose a device", |t| t.name.as_str());
+        .map(|t| t.name.as_str())
+        .or_else(|| ui.cast_receiver(m).map(|d| d.name.as_str()))
+        .unwrap_or("Choose a device");
     let mut rows = vec![row("Play On", "px_targets", target_name).with_kind(RowKind::Chevron)];
     let remote = &ui.plex.remote;
     if remote.active {
@@ -142,6 +150,11 @@ fn list(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     match ui.plex.entries.get(key) {
         None | Some(Load::Loading) => Page::busy("Loading…", "Asking the Plex server."),
         Some(Load::Failed(why)) => pages::read_failed("Couldn't Reach Plex", why, "px_retry"),
+        Some(Load::Ready(items))
+            if items.is_empty() && key == "continue" && ui.plex.continue_stale =>
+        {
+            pages::read_failed("Refresh Failed", "Try again when connected.", "px_retry")
+        }
         Some(Load::Ready(items)) if items.is_empty() => {
             Page::hero("Nothing Here", "This list is empty.")
         }
@@ -181,16 +194,26 @@ fn users(ui: &Ui) -> Page {
 pub(super) fn media_row(item: &MediaItem) -> Item {
     let row_key = media_key(item);
     let detail = if item.resume_ticks > 0 {
-        format!("{} · {}", item.subtitle, item.resume_clock())
-            .trim_start_matches(" · ")
+        if item.duration_ticks > item.resume_ticks {
+            format!(
+                "{} left · {}",
+                reborn_core::video_cast::ticks_clock(item.duration_ticks - item.resume_ticks),
+                item.subtitle
+            )
+            .trim_end_matches(" · ")
             .to_owned()
+        } else {
+            format!("{} · {}", item.subtitle, item.resume_clock())
+        }
+        .trim_start_matches(" · ")
+        .to_owned()
     } else {
         item.subtitle.clone()
     };
     row(&item.title, row_key, detail).with_kind(RowKind::Chevron)
 }
 
-fn item_page(ui: &Ui, filter: &str) -> Page {
+fn item_page(ui: &Ui, m: &AppModel, filter: &str) -> Page {
     let id = filter.split('\u{1f}').next().unwrap_or(filter);
     match ui.plex.items.get(id) {
         None | Some(Load::Loading) => Page::busy("Loading…", "Reading item details."),
@@ -200,7 +223,9 @@ fn item_page(ui: &Ui, filter: &str) -> Page {
                 .plex
                 .target
                 .as_ref()
-                .map_or("Choose a device", |t| t.name.as_str());
+                .map(|t| t.name.as_str())
+                .or_else(|| ui.cast_receiver(m).map(|d| d.name.as_str()))
+                .unwrap_or("Choose a device");
             let mut rows = Vec::new();
             if item.resume_ticks > 0 {
                 rows.push(row(
@@ -233,7 +258,7 @@ fn targets(ui: &Ui) -> Page {
         Load::Failed(why) => pages::read_failed("Couldn't List Players", why, "px_retry"),
         Load::Ready(list) if list.is_empty() => Page::hero(
             "No Players Found",
-            "Open Plex on your TV or Apple TV, then try again.",
+            "Open Plex on your TV, or use Cast for AirPlay or Chromecast.",
         )
         .with_rows(vec![
             row("Try Again", "px_retry", ""),
@@ -242,9 +267,6 @@ fn targets(ui: &Ui) -> Page {
         Load::Ready(list) => {
             let current = ui.plex.target.as_ref().map(|t| t.id.as_str());
             let mut rows = Vec::new();
-            if let Some(t) = &ui.plex.target {
-                rows.push(row("Clear Selection", "px_target_clear", &t.name));
-            }
             rows.extend(list.iter().map(|t| {
                 let mark = if current == Some(t.id.as_str()) {
                     format!("{} \u{b7} Selected", t.client)
@@ -253,6 +275,9 @@ fn targets(ui: &Ui) -> Page {
                 };
                 row(&t.name, format!("px_target:{}", t.id), mark)
             }));
+            if let Some(t) = &ui.plex.target {
+                rows.push(row("Clear Selection", "px_target_clear", &t.name));
+            }
             Page::rows(rows)
         }
     }

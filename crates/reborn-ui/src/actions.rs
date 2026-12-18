@@ -389,6 +389,9 @@ impl Ui {
         else {
             return;
         };
+        if row.key.starts_with("im_photo:") {
+            self.immich.photo_hint_seen = true;
+        }
         if m.screen == Screen::Cast {
             self.cast_tests = false;
         }
@@ -401,11 +404,16 @@ impl Ui {
         }
         m.navigation.context_target = Some(m.navigation.focus);
         m.navigation.context_key = Some(row.key);
-        if self.context_rows(m, tracks).is_empty() {
+        let rows = self.context_rows(m, tracks);
+        if rows.is_empty() {
             m.navigation.context_target = None;
             m.navigation.context_key = None;
         } else {
             Self::open_modal(m, Modal::ContextMenu);
+            m.navigation.modal_focus = rows
+                .iter()
+                .position(|r| matches!(r.kind, crate::RowKind::Check(true)))
+                .unwrap_or(0);
         }
     }
 
@@ -759,6 +767,9 @@ impl Ui {
             Self::home(m);
             return Effect::None;
         }
+        if let Some(effect) = self.app_menu_action(m, key) {
+            return effect;
+        }
         if let Some(screen) = pages::service_shortcut(key) {
             Self::go(m, screen, "");
             return Effect::None;
@@ -1055,6 +1066,16 @@ impl Ui {
                     .iter()
                     .position(|r| r.key == "nd_synced")
                     .unwrap_or(0);
+            }
+            if screen == Screen::JellyfinRoot
+                && self.jf.signed_in
+                && self.online()
+                && !matches!(
+                    self.jf.entries.get("continue"),
+                    Some(crate::navidrome_browse::Load::Loading)
+                )
+            {
+                return self.jellyfin_ask(reborn_core::video_cast::JellyfinRead::ContinueWatching);
             }
             if screen == Screen::Balance {
                 // 21 rows: open on the current balance, not Left +10 dB.

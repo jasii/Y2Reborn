@@ -62,7 +62,7 @@ fn holding_select_on_a_movie_opens_its_info_and_asks_once() {
     );
     // Loading: the title from the list and Play.
     let keys: Vec<String> = ui.rows(&m, &[]).into_iter().map(|r| r.key).collect();
-    assert_eq!(keys, ["px_play:m1"]);
+    assert_eq!(keys, ["px_play:m1", "px_targets"]);
     ui.apply_media_info(VideoService::Plex, "m1", Ok(long_details()));
     ui.model_action(&mut m, Action::Back);
     assert_eq!(m.screen, Screen::PlexList);
@@ -131,10 +131,10 @@ fn the_wheel_scrolls_the_body_one_line_per_detent_past_the_actions() {
     let lines = body_lines(&v);
     assert!(lines.len() > BODY_LINES, "{}", lines.len());
     let rows = ui.rows(&m, &[]);
-    assert_eq!(rows.len(), 1 + lines.len() - BODY_LINES);
+    assert_eq!(rows.len(), 2 + lines.len() - BODY_LINES);
     assert_eq!(first_line(0, 1), 0);
     assert_eq!(first_line(1, 1), 1);
-    assert_eq!(first_line(rows.len() - 1, 1), lines.len() - BODY_LINES);
+    assert_eq!(first_line(rows.len() - 1, 2), lines.len() - BODY_LINES);
     for _ in 0..3 {
         ui.model_action(&mut m, Action::WheelClockwise(1));
     }

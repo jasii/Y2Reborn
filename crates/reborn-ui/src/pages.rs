@@ -335,6 +335,7 @@ pub(crate) const STORAGE_USAGE: &str = "usage";
 
 pub fn page(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
     let mut page = page_of(ui, m, tracks);
+    crate::app_menus::arrange(ui, m, &mut page);
     if page.status.is_none() && crate::settings_help::explained(m) {
         page.status = page
             .rows

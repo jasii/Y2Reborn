@@ -139,23 +139,22 @@ fn selecting_the_home_entry_opens_the_root() {
 fn a_book_library_root_lists_the_shelves_and_the_lists() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let m = at(Screen::AudiobookshelfRoot, "");
-    assert_eq!(labels(&ui, &m)[..2], ["Continue Listening", "Downloaded"]);
+    assert_eq!(labels(&ui, &m)[..2], ["Continue Listening", "Books"]);
     ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
         labels(&ui, &m),
         [
             "Continue Listening",
-            "Recently Added",
-            "Continue Series",
             "Books",
-            "Authors",
-            "Narrators",
             "Series",
+            "Authors",
+            "Downloaded",
+            "Search",
             "Collections",
             "Playlists",
-            "Downloaded",
-            "Stats",
-            "Search",
+            "Discover",
+            "Statistics",
+            "Customize",
         ]
     );
 }
@@ -171,8 +170,9 @@ fn a_podcast_library_root_lists_podcasts_and_latest_episodes() {
             "Podcasts",
             "Latest Episodes",
             "Downloaded",
-            "Stats",
-            "Search"
+            "Statistics",
+            "Search",
+            "Customize"
         ]
     );
     ui.audiobookshelf.downloaded_only = true;
@@ -189,15 +189,15 @@ fn a_second_library_adds_a_switcher_that_changes_the_pages() {
         library("l2", "Shows", true),
     ]);
     let mut m = at(Screen::AudiobookshelfRoot, "");
-    assert_eq!(labels(&ui, &m)[0], "Library");
+    assert!(labels(&ui, &m).iter().any(|s| s == "Library"));
     select(&mut ui, &mut m, "abs_libraries");
     assert_eq!(m.screen, Screen::AudiobookshelfList);
     assert_eq!(keys(&ui, &m), ["abs_pick:l1", "abs_pick:l2"]);
     select(&mut ui, &mut m, "abs_pick:l2");
     assert_eq!(m.screen, Screen::AudiobookshelfRoot);
-    assert_eq!(labels(&ui, &m)[1], "Downloaded");
+    assert_eq!(labels(&ui, &m)[0], "Downloaded");
     ui.wifi.status = WifiStatus::Connected("Home".into());
-    assert_eq!(labels(&ui, &m)[1], "Podcasts");
+    assert_eq!(labels(&ui, &m)[0], "Podcasts");
 }
 
 #[test]
@@ -237,8 +237,12 @@ fn opening_a_list_asks_the_server_and_shows_loading_then_the_rows() {
     let items = rows(&ui, &m);
     assert_eq!(items[0].label, "The Hobbit");
     assert!(items[0].secondary.contains("Ann Author"), "{:?}", items[0]);
-    assert!(items[0].secondary.contains("2 h"), "{:?}", items[0]);
-    assert!(items[0].secondary.contains("45 %"), "{:?}", items[0]);
+    assert!(
+        items[0].secondary.contains("1 h 6 min left"),
+        "{:?}",
+        items[0]
+    );
+    assert!(items[0].secondary.contains("45%"), "{:?}", items[0]);
 }
 
 fn continue_listening_filter_for_test() -> String {
@@ -320,19 +324,29 @@ fn offline_books_resume_once_when_visible_on_wifi() {
 fn a_book_list_has_sorts_and_reads_in_batches_as_the_listener_nears_the_end() {
     let mut ui = signed_in(vec![library("l1", "Books", false)]);
     let mut m = at(Screen::AudiobookshelfRoot, "");
-    select(&mut ui, &mut m, "abs_sorts");
     ui.wifi.status = WifiStatus::Connected("home".into());
     assert_eq!(
-        labels(&ui, &m),
-        ["Title", "Author", "Recently Added", "Longest First"]
+        ui.sort_menu(&m, "abs_sorts")
+            .unwrap()
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Title",
+            "Author",
+            "Recently Added",
+            "Longest First",
+            "Collapse Series"
+        ]
     );
+    ui.audiobookshelf.collapse_series = false;
+    select(&mut ui, &mut m, "abs_sorts");
     let by_title = AbsRead::Books {
         collapse_series: false,
         sort: AbsSort::Title,
         offset: 0,
     };
-    let key = format!("abs_list:{}", named(&by_title.key(), "Title"));
-    select(&mut ui, &mut m, &key);
+    assert_eq!(ui.abs_read(&m), Some(by_title.clone()));
     let books: Vec<AbsBook> = (0..30)
         .map(|n| book(&format!("b{n}"), &format!("Book {n:02}"), 0))
         .collect();
@@ -520,7 +534,14 @@ fn the_row_menu_of_a_finished_book_offers_not_finished_and_no_removal() {
         .collect();
     assert_eq!(
         menu,
-        ["abs_play", "abs_restart", "abs_download", "abs_unfinish"]
+        [
+            "abs_play",
+            "abs_restart",
+            "abs_chapters",
+            "abs_sleep",
+            "abs_download",
+            "abs_unfinish"
+        ]
     );
 }
 

@@ -14,6 +14,26 @@ use reborn_core::{
 /// The top strip (Beta 7.5): optional back arrow, the screen's name beside
 /// it and the status cluster (clock, radios, charging, battery) on the right.
 pub fn status_bar(c: &mut Canvas, ui: &Ui, m: &AppModel, title: &str, back: bool) {
+    use reborn_core::Screen;
+    let title = match m.screen {
+        Screen::NavidromeRoot if ui.nd.sync.active => {
+            ui.nd.sync.line.as_deref().unwrap_or("Syncing…")
+        }
+        Screen::AudiobookshelfRoot if ui.abs.downloads.active() => {
+            ui.abs.downloads.line.as_deref().unwrap_or("Downloading…")
+        }
+        Screen::PlexList
+            if ui.plex.continue_stale && m.navigation.filter.starts_with("continue") =>
+        {
+            "Cached · Reopen to retry"
+        }
+        Screen::JellyfinList
+            if ui.jf.continue_stale && m.navigation.filter.starts_with("continue") =>
+        {
+            "Cached · Reopen to retry"
+        }
+        _ => title,
+    };
     if back {
         c.icon(Icon::Back, 22., 18., 22., color::TEXT);
     }

@@ -62,6 +62,7 @@ mod quick_menu;
 mod reorder;
 pub use playlists_ui::{is_favorites as playlists_is_favorites, PlaylistsView};
 mod actions;
+mod app_menus;
 mod cast_menu;
 mod context_menus;
 pub use cast_menu::CastEndpoint;
@@ -771,6 +772,7 @@ pub struct Ui {
     pub(crate) home_moving: Option<reorder::Carry>,
     /// The full-screen keyboard, while it is open.
     pub keyboard: Option<keyboard::Keyboard>,
+    menu_anchor: std::cell::RefCell<Option<ServiceSelection>>,
     /// The network and password of the join being checked, in memory only:
     /// a wrong password reopens the keyboard with it, to fix one letter.
     wifi_typed: Option<selects::TypedJoin>,

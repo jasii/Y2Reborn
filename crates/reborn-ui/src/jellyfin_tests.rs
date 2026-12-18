@@ -31,9 +31,17 @@ fn the_main_screen_lists_recent_rows_and_customize() {
     let shown = keys(&ui, &m);
     for list in RecentList::ALL {
         let key = format!("jf_recent:{}", list.key());
+        m.navigation.filter = if key.ends_with("added") {
+            "menu:added"
+        } else {
+            "menu:released"
+        }
+        .into();
+        let shown = keys(&ui, &m);
         assert!(shown.contains(&key), "{key} in {shown:?}");
     }
     assert_eq!(shown.last().map(String::as_str), Some("jf_customize"));
+    m.navigation.filter = "menu:added".into();
     m.settings.show_jellyfin_row("recent_movies_added", false);
     let shown = keys(&ui, &m);
     assert!(!shown.iter().any(|k| k == "jf_recent:recent_movies_added"));
@@ -78,6 +86,7 @@ fn customize_switches_each_row() {
 #[test]
 fn a_recent_row_asks_for_its_list_and_its_items_open() {
     let (mut ui, mut m) = signed_in();
+    select(&mut ui, &mut m, "menu:added");
     let effect = select(&mut ui, &mut m, "jf_recent:recent_tv_added");
     let read = JellyfinRead::Recent(RecentList::TvAdded);
     assert_eq!(

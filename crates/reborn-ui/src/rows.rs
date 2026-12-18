@@ -428,6 +428,10 @@ impl Ui {
                 .and_then(|target| self.row_at(m, tracks, target).map(|item| item.key))
         });
         let key = selected_key.as_deref();
+        if let Some(rows) = key.and_then(|k| self.media_actions(k).or_else(|| self.sort_menu(m, k)))
+        {
+            return rows;
+        }
         if crate::audiobookshelf_select::is_abs_screen(m.screen) {
             return key.map_or_else(Vec::new, |k| self.abs_context_rows(k));
         }
@@ -730,6 +734,25 @@ impl Ui {
     }
 
     pub(crate) fn modal_copy(&self, m: &AppModel) -> (String, String) {
+        if m.navigation.modal == Some(Modal::ContextMenu) {
+            match m.navigation.context_key.as_deref() {
+                Some("nd_albums") => return ("Sort Albums".into(), String::new()),
+                Some("abs_sorts") => return ("Sort Books".into(), String::new()),
+                Some("nd_synced") => {
+                    return (
+                        "Downloaded".into(),
+                        self.nd.sync.line.clone().unwrap_or_default(),
+                    )
+                }
+                Some(k) if k.starts_with("abs_list:downloaded") => {
+                    return (
+                        "Downloaded".into(),
+                        self.abs.downloads.line.clone().unwrap_or_default(),
+                    )
+                }
+                _ => {}
+            }
+        }
         let (title, body) = match m.navigation.modal {
             Some(Modal::OutputPicker) => ("Output", "Choose where music plays."),
             Some(Modal::CodecPicker) => (

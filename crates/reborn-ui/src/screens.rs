@@ -791,6 +791,13 @@ fn modal(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track]) {
 
 /// For a song's options sheet: the song's title and artist.
 pub(crate) fn context_song(ui: &Ui, m: &AppModel, tracks: &[Track]) -> (Option<String>, String) {
+    if m.navigation
+        .context_key
+        .as_deref()
+        .is_some_and(|k| k == "nd_synced" || k.starts_with("abs_list:downloaded"))
+    {
+        return (None, ui.modal_copy(m).1);
+    }
     if m.screen == Screen::Cast {
         return ui.cast_heading(m);
     }
@@ -908,6 +915,9 @@ fn in_settings(screen: Screen) -> bool {
 
 /// The title of `screen` with the navigation filter `filter`.
 fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
+    if let Some(title) = crate::app_menus::title(screen, filter) {
+        return title.into();
+    }
     match screen {
         Screen::Home => String::new(),
         Screen::Music => "Music".into(),

@@ -30,12 +30,7 @@ fn select(ui: &mut Ui, m: &mut AppModel, key: &str) -> Effect {
 fn the_main_screen_lists_recent_rows_servers_and_customize() {
     let (ui, mut m) = signed_in();
     let shown = keys(&ui, &m);
-    for key in [
-        "px_recent:recent_tv_added",
-        "px_recent:recent_albums_released",
-        "px_servers",
-        "px_customize",
-    ] {
+    for key in ["menu:added", "menu:released", "px_servers", "px_customize"] {
         assert!(shown.iter().any(|k| k == key), "{key} in {shown:?}");
     }
     assert_eq!(shown.last().map(String::as_str), Some("px_customize"));
@@ -43,6 +38,8 @@ fn the_main_screen_lists_recent_rows_servers_and_customize() {
     m.settings.show_plex_row("recent_movies_added", false);
     let shown = keys(&ui, &m);
     assert!(!shown.iter().any(|k| k == "px_servers"));
+    m.navigation.filter = "menu:added".into();
+    let shown = keys(&ui, &m);
     assert!(!shown.iter().any(|k| k == "px_recent:recent_movies_added"));
     assert!(shown.iter().any(|k| k == "px_recent:recent_tv_added"));
 }
@@ -77,6 +74,7 @@ fn customize_switches_each_row() {
 #[test]
 fn a_recent_row_asks_for_its_list_and_its_items_open() {
     let (mut ui, mut m) = signed_in();
+    select(&mut ui, &mut m, "menu:added");
     let effect = select(&mut ui, &mut m, "px_recent:recent_movies_added");
     let read = PlexRead::Recent(reborn_core::video_cast::PlexRecent::MoviesAdded);
     assert_eq!(effect, Effect::Plex(PlexRequest::Browse(read.clone())));
@@ -470,4 +468,64 @@ fn continue_watching_keeps_the_last_good_page_during_a_refresh() {
         ui.plex.entries.get("continue"),
         Some(Load::Failed(_))
     ));
+}
+
+#[test]
+fn holding_a_paged_movie_offers_resume_while_details_load() {
+    let (mut ui, mut m) = signed_in();
+    m.screen = Screen::PlexList;
+    m.navigation.filter = "lib:movies\u{1f}Movies".into();
+    ui.plex.entries.insert(
+        "lib:movies".into(),
+        Load::Ready(vec![MediaItem {
+            id: "film".into(),
+            title: "Film".into(),
+            kind: Some(MediaKind::Movie),
+            resume_ticks: 60_000_000,
+            duration_ticks: 600_000_000,
+            ..Default::default()
+        }]),
+    );
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert_eq!(m.screen, Screen::MediaInfo);
+    assert_eq!(
+        ui.rows(&m, &[])
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect::<Vec<_>>(),
+        ["px_resume:film", "px_play:film", "px_targets"]
+    );
+}
+
+#[test]
+fn switching_cast_state_keeps_the_highlighted_action() {
+    let (mut ui, mut m) = signed_in();
+    m.navigation.focus = keys(&ui, &m).iter().position(|k| k == "px_users").unwrap();
+    ui.normalize(&mut m, &[]);
+    ui.plex.remote.active = true;
+    ui.normalize(&mut m, &[]);
+    assert_eq!(keys(&ui, &m)[m.navigation.focus], "px_users");
+}
+
+#[test]
+fn receiver_focus_follows_id_and_clear_is_last() {
+    use reborn_core::video_cast::{CastTarget, CastTargetKind};
+    let (mut ui, mut m) = signed_in();
+    select(&mut ui, &mut m, "px_targets");
+    assert!(keys(&ui, &m).is_empty());
+    let target = |id: &str| CastTarget {
+        id: id.into(),
+        name: id.into(),
+        client: "TV".into(),
+        kind: CastTargetKind::PlexClient,
+        supports_volume: true,
+    };
+    ui.plex.target = Some(target("b"));
+    ui.plex.apply_clients(Ok(vec![target("a"), target("b")]));
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 1);
+    ui.plex.apply_clients(Ok(vec![target("b"), target("a")]));
+    ui.normalize(&mut m, &[]);
+    assert_eq!(m.navigation.focus, 0);
+    assert_eq!(keys(&ui, &m).last().unwrap(), "px_target_clear");
 }

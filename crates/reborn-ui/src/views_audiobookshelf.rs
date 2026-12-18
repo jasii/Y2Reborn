@@ -181,6 +181,21 @@ fn list<'a>(
         } else {
             320.
         };
+        if m.navigation.filter.starts_with("shelf:continue-listening") {
+            if let Some(p) = crate::audiobookshelf_select::book_id_of_key(&row.key)
+                .and_then(|id| ui.abs.find_book(&id))
+                .and_then(|b| b.progress.as_ref())
+            {
+                c.rect(72., y + ROW_H - 4., width, 2., color::DIM);
+                c.rect(
+                    72.,
+                    y + ROW_H - 4.,
+                    width * f32::from(p.percent.min(100)) / 100.,
+                    2.,
+                    accent,
+                );
+            }
+        }
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let face = if selected { Face::S15 } else { Face::R15 };
         if row.secondary.is_empty() {
