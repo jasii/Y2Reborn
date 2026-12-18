@@ -30,6 +30,7 @@ pub mod jack;
 pub mod jellyfin;
 pub mod kernel_events;
 pub mod lastfm;
+pub mod microphone;
 mod native;
 pub mod navidrome;
 pub mod navidrome_scrobble;
