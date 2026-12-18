@@ -2388,9 +2388,6 @@ fn system_menu(ui: &Ui, m: &AppModel) -> Page {
     if let Some(name) = &ui.bluetooth.name {
         rows.push(row("Name", "device_name", name));
     }
-    if crate::diagnostics::mic_build() {
-        rows.push(row("Microphone Test", "diag:mic", "UX 15").with_kind(RowKind::Chevron));
-    }
     // #53: a player without Wi-Fi keeps the time set here; the time zone is on its page.
     rows.push(
         row("Date & Time", "date_time", crate::date_time::summary(ui, m))

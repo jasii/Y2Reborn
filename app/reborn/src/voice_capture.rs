@@ -138,9 +138,35 @@ fn collect(mut pipe: impl Read, finish: Receiver<()>) -> Audio {
     }
     // Keep the same bounded frame protocol as the diagnostic. Silence
     // padding is stripped before inference and never sent to the model.
-    let mut pcm = crate::mic_test::speech_pcm(clip).to_vec();
+    let mut pcm = speech_pcm(clip);
     pcm.resize(160000, 0);
     Ok(pcm)
+}
+
+/// Convert 48 kHz mono samples to 16 kHz signed little-endian speech frames.
+pub(super) fn speech_pcm(mono: &[f32]) -> Vec<u8> {
+    // Symmetric, windowed low-pass filter. Zero-pad only at clip edges.
+    const FIR: [f32; 15] = [
+        -0.001, -0.006, -0.015, -0.017, 0.019, 0.113, 0.249, 0.316, 0.249, 0.113, 0.019, -0.017,
+        -0.015, -0.006, -0.001,
+    ];
+    (0..mono.len())
+        .step_by(3)
+        .flat_map(|i| {
+            let filtered: f32 = FIR
+                .iter()
+                .enumerate()
+                .map(|(k, weight)| {
+                    weight
+                        * mono
+                            .get((i + k).wrapping_sub(7))
+                            .copied()
+                            .unwrap_or_default()
+                })
+                .sum();
+            (filtered as i16).to_le_bytes()
+        })
+        .collect()
 }
 
 #[cfg(test)]

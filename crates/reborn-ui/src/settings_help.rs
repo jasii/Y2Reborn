@@ -377,8 +377,8 @@ const HELP: &[Help] = &[
     ),
     help(
         "diag:mic",
-        "Record five seconds for playback or offline English transcription.",
-        "Pause playback and stop FM. Speak in Voice Search Test. Back discards the clip.",
+        "Check that the microphone picks up your voice.",
+        "Pause playback and stop FM. Stay quiet until asked to speak. No audio is saved.",
     ),
     help(
         "date_time",

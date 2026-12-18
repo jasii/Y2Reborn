@@ -2516,7 +2516,7 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
     let mut m = app(Screen::Settings);
     ui.bluetooth.name = Some("Car Player".into());
     select_key(&mut ui, &mut m, "update");
-    let mut expected = vec![
+    let expected = vec![
         "software_update",
         "device_name",
         "date_time",
@@ -2524,9 +2524,6 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
         "maintenance",
         "about",
     ];
-    if crate::diagnostics::mic_build() {
-        expected.insert(2, "diag:mic");
-    }
     assert_eq!(keys(&ui, &m), expected);
 }
 

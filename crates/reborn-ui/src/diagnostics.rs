@@ -153,12 +153,6 @@ pub fn section_rows(m: &AppModel, id: &str) -> Vec<Item> {
     rows
 }
 
-/// In a diagnostic image the test must remain accessible even if ALSA
-/// never enumerates the capture link. Check the hardware on Start Test.
-pub(crate) fn mic_build() -> bool {
-    option_env!("Y2_MIC_DIAGNOSTIC") == Some("1")
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mic {
     #[default]
@@ -192,6 +186,9 @@ pub enum Mic {
     },
 }
 
+fn increased(quiet: [u32; 2], speech: [u32; 2], clipped: [bool; 2]) -> bool {
+    (0..2).any(|i| !clipped[i] && speech[i] > 50 && speech[i] >= 3 * quiet[i])
+}
 impl Mic {
     pub fn running(self) -> bool {
         matches!(
@@ -210,7 +207,7 @@ impl Mic {
 
     pub(crate) fn toggle(&mut self) {
         *self = match self {
-            Self::Unavailable if !mic_build() => return,
+            Self::Unavailable if !reborn_core::mic_developer_tools() => return,
             Self::Listen(_) | Self::Benchmark(_) | Self::Transcribe | Self::Transcript { .. } => {
                 Self::Recorded
             }
@@ -237,6 +234,41 @@ impl Mic {
 
     pub(crate) fn rows(self, text: &str) -> Vec<Item> {
         let hint = |text: &str| action(text, "mic_note", "", false);
+        if !reborn_core::mic_developer_tools() {
+            let button = |text| action(text, "mic_toggle", "", true);
+            return match self {
+                Self::Start | Self::Quiet | Self::Speak => vec![
+                    button("Stop Test"),
+                    hint(match self {
+                        Self::Start => "Opening microphone…",
+                        Self::Quiet => "Stay quiet…",
+                        _ => "Speak now",
+                    }),
+                    hint("No recording saved"),
+                ],
+                Self::Failed(msg) => vec![button("Try Again"), hint(msg)],
+                Self::Result {
+                    quiet,
+                    speech,
+                    clipped,
+                    ..
+                } => {
+                    let result = if increased(quiet, speech, clipped) {
+                        "Voice detected"
+                    } else if clipped.contains(&true) {
+                        "Try speaking more softly"
+                    } else {
+                        "No clear increase. Try speaking closer."
+                    };
+                    vec![button("Test Again"), hint(result)]
+                }
+                _ => vec![
+                    button("Start Test"),
+                    hint("Stay quiet, then speak when asked."),
+                    hint("No recording saved"),
+                ],
+            };
+        }
         let route_status = |route: Option<i32>| match route {
             None => "Readback unavailable".into(),
             Some(0) => "Route registers match".into(),
@@ -341,8 +373,7 @@ impl Mic {
                 speech,
                 clipped,
             } => {
-                let clear =
-                    (0..2).any(|i| !clipped[i] && speech[i] > 50 && speech[i] >= 3 * quiet[i]);
+                let clear = increased(quiet, speech, clipped);
                 let level = |i: usize| {
                     format!(
                         "{} → {}{}",
@@ -405,30 +436,21 @@ mod mic_tests {
     use reborn_core::Screen;
 
     #[test]
-    fn diagnostic_build_opens_mic_from_system_without_a_capture_device() {
-        let mut ui = Ui::default();
+    fn microphone_is_only_in_diagnostics() {
+        let mut ui = Ui {
+            mic: Mic::Ready,
+            ..Default::default()
+        };
         let mut m = AppModel {
             screen: Screen::Settings,
             ..Default::default()
         };
         ui.select_row(&mut m, &[], "update");
-        let rows = ui.rows(&m, &[]);
-        if !mic_build() {
-            assert!(!rows.iter().any(|r| r.key == "diag:mic"));
-            return;
-        }
-        let row = rows.iter().find(|r| r.label == "Microphone Test").unwrap();
-        ui.select_row(&mut m, &[], &row.key);
-        assert_eq!(m.screen, Screen::DiagnosticSection);
-        assert_eq!(m.navigation.filter, "mic");
-        let start = &ui.rows(&m, &[])[0];
-        assert_eq!(start.label, "Start Test");
-        ui.select_row(&mut m, &[], &start.key);
-        assert_eq!(ui.mic, Mic::Start);
+        assert!(!ui.rows(&m, &[]).iter().any(|r| r.key == "diag:mic"));
     }
 
     #[test]
-    fn voice_recording_stays_available_after_other_tests() {
+    fn recording_and_register_details_are_developer_only() {
         for mic in [
             Mic::Ready,
             Mic::Failed("Error"),
@@ -444,7 +466,20 @@ mod mic_tests {
                 clipped: [false; 2],
             },
         ] {
-            assert!(mic.rows("").iter().any(|row| row.key == "mic_record"));
+            let rows = mic.rows("");
+            assert_eq!(
+                rows.iter().any(|row| row.key == "mic_record"),
+                reborn_core::mic_developer_tools()
+            );
+            if !reborn_core::mic_developer_tools() {
+                assert!(rows
+                    .iter()
+                    .all(|r| r.key == "mic_toggle" || r.key == "mic_note"));
+                assert!(!rows.iter().any(|r| r.label.contains("register")));
+                if matches!(mic, Mic::Result { .. }) {
+                    assert_eq!(rows[1].label, "Voice detected");
+                }
+            }
         }
     }
 
@@ -459,6 +494,21 @@ mod mic_tests {
             ..Default::default()
         };
         ui.select_row(&mut m, &[], "diag:mic");
+        if !reborn_core::mic_developer_tools() {
+            for key in [
+                "mic_record",
+                "mic_quick",
+                "mic_digital",
+                "mic_transcribe",
+                "mic_two",
+                "mic_four",
+                "mic_left_play",
+            ] {
+                ui.select_row(&mut m, &[], key);
+                assert_eq!(ui.mic, Mic::Ready);
+            }
+            return;
+        }
         ui.select_row(&mut m, &[], "mic_quick");
         assert_eq!(ui.mic, Mic::Quick);
         ui.select_row(&mut m, &[], "mic_toggle");
@@ -507,7 +557,7 @@ mod mic_tests {
         };
         assert_eq!(
             ui.rows(&m, &[]).iter().any(|i| i.key == "diag:mic"),
-            mic_build()
+            reborn_core::mic_developer_tools()
         );
         ui.mic = Mic::Ready;
         assert_eq!(ui.rows(&m, &[])[1].key, "diag:mic");
@@ -522,6 +572,10 @@ mod mic_tests {
         ui.select_row(&mut m, &[], "mic_toggle");
         assert_eq!(ui.mic, Mic::Ready);
         ui.select_row(&mut m, &[], "mic_digital");
+        if !reborn_core::mic_developer_tools() {
+            assert_eq!(ui.mic, Mic::Ready);
+            return;
+        }
         assert_eq!(ui.mic, Mic::Digital);
         ui.select_row(&mut m, &[], "mic_toggle");
         assert_eq!(ui.mic, Mic::Ready);
