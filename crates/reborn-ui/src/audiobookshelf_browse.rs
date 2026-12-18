@@ -10,15 +10,7 @@ pub use crate::audiobookshelf_bookmarks::AbsBookmark;
 pub use crate::audiobookshelf_downloads::{AbsDownloads, DownloadState};
 pub use crate::navidrome_browse::{named, OFFLINE};
 
-/// The first part of a cover's address in `Ui::take_wanted_logos`; the application fetches what
-/// follows it (`item:ID` or `author:ID`) from the server.
-pub const COVER_PREFIX: &str = "audiobookshelf:";
-
-/// The thumbnail key and address of a cover (`what`: `item:ID` or `author:ID`).
-pub fn cover_address(what: &str) -> (u64, String) {
-    let address = format!("{COVER_PREFIX}{what}");
-    (reborn_core::logo_key(&address), address)
-}
+pub use reborn_core::audiobookshelf_play::{cover_address, COVER_PREFIX};
 
 /// How far the listener is in a book or an episode.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]

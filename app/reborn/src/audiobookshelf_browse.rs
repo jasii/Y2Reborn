@@ -33,7 +33,7 @@ mod refresh;
 const COVER_SIZE: u32 = 256;
 
 /// Covers on disk, under the player's cache folder.
-const COVER_DIR: &str = "audiobookshelf-covers";
+pub(crate) const COVER_DIR: &str = "audiobookshelf-covers";
 
 /// What a search asks for of each kind.
 const SEARCH_LIMIT: u32 = 12;

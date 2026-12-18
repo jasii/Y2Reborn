@@ -121,7 +121,7 @@ pub(crate) fn publish_artwork(
             let _ = reborn_core::atomic_write(&path, bytes);
         }
     }
-    embedded
+    embedded.or_else(|| crate::artwork::downloaded_book_art(&track.path, ART_SIZE as u32))
 }
 
 /// A Navidrome song's picture: the server's cover when it has arrived, else the song's own

@@ -728,6 +728,10 @@ impl Runtime {
             .map(|client| Setup {
                 client,
                 cache_dir: now.directory.clone(),
+                browse_dir: self
+                    .root
+                    .join("cache")
+                    .join(crate::audiobookshelf_browse::COVER_DIR),
                 cap_bytes: u64::from(now.cache_mb) * 1_000_000,
             });
         if first {

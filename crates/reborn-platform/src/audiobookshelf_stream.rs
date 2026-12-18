@@ -25,6 +25,8 @@ const COVER_SIZE: u32 = 256;
 pub struct Setup {
     pub client: Client,
     pub cache_dir: PathBuf,
+    /// The browser requests the same 256-pixel item artwork.
+    pub browse_dir: PathBuf,
     pub cap_bytes: u64,
 }
 
@@ -103,8 +105,17 @@ impl Setup {
         }
     }
 
-    /// The Now Playing picture of a book, once it has been fetched.
+    /// Playback, casting and the artwork worker can all reuse the browser's image.
     pub fn cover_path(&self, item: &str) -> Option<PathBuf> {
+        self.stream_cover(item).or_else(|| {
+            let (key, _) = reborn_core::audiobookshelf_play::cover_address(&format!("item:{item}"));
+            let path = self.browse_dir.join(format!("{key:016x}.img"));
+            path.is_file().then_some(path)
+        })
+    }
+
+    /// A late stream download can satisfy a browse request too.
+    pub fn stream_cover(&self, item: &str) -> Option<PathBuf> {
         let path = self.cover_file(item);
         path.is_file().then_some(path)
     }
@@ -174,10 +185,10 @@ impl Setup {
 
     /// Fetch the cover in the background; the book's own tags are used until it is there.
     fn fetch_cover(&self, item: &str) {
-        let dest = self.cover_file(item);
-        if dest.exists() {
+        if self.cover_path(item).is_some() {
             return;
         }
+        let dest = self.cover_file(item);
         let client = self.client.clone();
         let path = Client::cover_path(item, Some(COVER_SIZE));
         let _ = thread::Builder::new()
