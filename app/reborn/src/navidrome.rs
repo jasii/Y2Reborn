@@ -20,7 +20,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[path = "navidrome_catalog.rs"]
-mod catalog;
+pub(crate) mod catalog;
+mod continuation;
 mod edits;
 mod offline;
 
@@ -47,6 +48,7 @@ pub enum Call {
     Replay(NavidromeEdit),
     /// Read the songs of an album or playlist a Play asked for.
     Songs(NavidromePlay),
+    More(continuation::Read),
     /// Read an artist's albums to sync them.
     ArtistAlbums(String),
     /// Save a cover to `dest`; `key` is the thumbnail it becomes.
@@ -68,6 +70,7 @@ pub enum Key {
     Cover(u64),
     /// Only the newest Play is carried out.
     Songs,
+    More,
     SyncArtist,
 }
 
@@ -80,6 +83,7 @@ impl Call {
             Call::Browse(browse) => Key::Browse(browse.clone()),
             Call::Cover { key, .. } => Key::Cover(*key),
             Call::Songs(_) => Key::Songs,
+            Call::More(_) => Key::More,
             Call::ArtistAlbums(_) => Key::SyncArtist,
         }
     }
@@ -92,6 +96,8 @@ pub enum Answer {
     Edited(NavidromeEdit),
     Pong(ServerInfo),
     Browsed(Delivered),
+    Albums(Vec<String>),
+    Batch(Vec<NdSong>),
     /// The Play with its songs read.
     Songs(NavidromePlay),
     /// The cover is on disk (`true`) or could not be fetched.
@@ -118,6 +124,7 @@ pub struct Reply {
 #[derive(Default)]
 struct Pending {
     fallback: Option<NavidromePlay>,
+    source: Option<continuation::Anchor>,
     catalog_after: u64,
     last: u64,
     newest: HashMap<Key, u64>,
@@ -146,6 +153,7 @@ impl Pending {
     fn forget(&mut self) {
         self.newest.clear();
         self.fallback = None;
+        self.source = None;
         self.catalog_after = self.last;
     }
 }
@@ -223,7 +231,8 @@ impl Worker {
             Call::Replay(edit) => edits::replay(&client, edit),
             Call::Probe | Call::Ping => client.ping().map(Answer::Pong),
             Call::Browse(browse) => read(&client, browse).map(Answer::Browsed),
-            Call::Songs(play) => songs_of(&client, play).map(Answer::Songs),
+            Call::More(read) => read.fetch(&client).map(Answer::Batch),
+            Call::Songs(play) => songs_of(&client, play),
             Call::ArtistAlbums(id) => client.artist(id).map(|artist| {
                 Answer::SyncAlbums(
                     artist
@@ -252,6 +261,7 @@ impl Worker {
 
 fn artist(a: &subsonic::Artist) -> NdArtist {
     NdArtist {
+        starred: a.starred.is_some(),
         id: a.id.clone(),
         name: a.name.clone(),
         albums: a.album_count,
@@ -261,6 +271,7 @@ fn artist(a: &subsonic::Artist) -> NdArtist {
 
 fn album(a: &subsonic::Album) -> NdAlbum {
     NdAlbum {
+        starred: a.starred.is_some(),
         id: a.id.clone(),
         title: a.name.clone(),
         artist: a.artist.clone(),
@@ -274,22 +285,39 @@ fn album(a: &subsonic::Album) -> NdAlbum {
 use sync::song;
 
 /// A Play of an album or a playlist, with its songs read from the server.
-fn songs_of(client: &Client, play: &NavidromePlay) -> Result<NavidromePlay, Error> {
+fn songs_of(client: &Client, play: &NavidromePlay) -> Result<Answer, Error> {
     let songs: Vec<NavidromeSong> = match &play.what {
+        NavidromeWhat::Artist(id) => {
+            let mut ids: Vec<_> = client.artist(id)?.album.into_iter().map(|a| a.id).collect();
+            if play.shuffle {
+                shuffle_from(&mut ids, 0, shuffle_seed());
+            }
+            if play.how == QueueHow::Replace {
+                return Ok(Answer::Albums(ids));
+            }
+            let mut tracks = Vec::new();
+            for id in ids {
+                if let Ok(album) = client.album(&id) {
+                    tracks.extend(album.song.iter().map(song));
+                }
+            }
+            tracks
+        }
+        NavidromeWhat::ShuffleAll => client.random_tracks()?.iter().map(song).collect(),
         NavidromeWhat::Songs { songs, .. } => songs.clone(),
         NavidromeWhat::Album(id) => client.album(id)?.song.iter().map(song).collect(),
         NavidromeWhat::Playlist(id) => client.playlist(id)?.entry.iter().map(song).collect(),
     };
     let start = match &play.what {
         NavidromeWhat::Songs { start, .. } => *start,
-        NavidromeWhat::Album(_) | NavidromeWhat::Playlist(_) => 0,
+        _ => 0,
     };
-    Ok(NavidromePlay {
+    Ok(Answer::Songs(NavidromePlay {
         what: NavidromeWhat::Songs { songs, start },
         how: play.how,
         shuffle: play.shuffle,
         label: play.label.clone(),
-    })
+    }))
 }
 
 /// The server can file "the bird and the bee" under T. Order the complete
@@ -303,6 +331,22 @@ fn artist_list(mut artists: Vec<NdArtist>) -> Delivered {
 /// One read of the library, as the pages show it.
 fn read(client: &Client, browse: &Browse) -> Result<Delivered, Error> {
     Ok(match browse {
+        Browse::Genres => {
+            let mut genres = client.genres()?;
+            genres.retain(|g| !g.trim().is_empty() && !g.contains(char::is_control));
+            genres.sort_by_cached_key(|g| g.to_lowercase());
+            genres.dedup();
+            Delivered::Genres(genres)
+        }
+        Browse::Tracks { genre, offset } => Delivered::Tracks {
+            genre: genre.clone(),
+            offset: *offset,
+            songs: client
+                .tracks(genre, *offset, nd::TRACK_BATCH + 1)?
+                .iter()
+                .map(song)
+                .collect(),
+        },
         Browse::Artists => artist_list(
             client
                 .artists()?
@@ -329,6 +373,7 @@ fn read(client: &Client, browse: &Browse) -> Result<Delivered, Error> {
         }
         Browse::AlbumList { kind, offset } => {
             let order = match kind {
+                AlbumKind::Recent => AlbumList::Recent,
                 AlbumKind::Newest => AlbumList::Newest,
                 AlbumKind::Frequent => AlbumList::Frequent,
                 AlbumKind::Random => AlbumList::Random,
@@ -354,21 +399,14 @@ fn read(client: &Client, browse: &Browse) -> Result<Delivered, Error> {
                 })
                 .collect(),
         ),
-        Browse::Favorites => Delivered::Playlist {
-            id: String::new(),
-            page: NdSongs {
-                songs: client
-                    .favorites()?
-                    .iter()
-                    .map(|entry| {
-                        let mut row = song(entry);
-                        row.links.starred = true;
-                        row
-                    })
-                    .collect(),
-                ..Default::default()
-            },
-        },
+        Browse::Favorites => {
+            let starred = client.favorites()?;
+            Delivered::Favorites(NdFound {
+                artists: starred.artist.iter().map(artist).collect(),
+                albums: starred.album.iter().map(album).collect(),
+                songs: starred.song.iter().map(song).collect(),
+            })
+        }
         Browse::Playlist(id) => {
             let p = client.playlist(id)?;
             Delivered::Playlist {
@@ -421,6 +459,7 @@ pub struct Navidrome {
     refresh_check: Instant,
     catalog_home: bool,
     pub(crate) replies: Receiver<Reply>,
+    continuation: Option<continuation::Plan>,
     pending: Pending,
     check: Check,
     /// Covers in flight, temporarily unavailable, or rejected by the decoder.
@@ -610,6 +649,7 @@ impl Navidrome {
             refresh_check: Instant::now(),
             catalog_home: false,
             replies,
+            continuation: None,
             pending: Pending::default(),
             check: Check::Untested,
             fetching: HashSet::new(),
@@ -747,6 +787,7 @@ impl Runtime {
             n.sync = sync::Handle::spawn();
             n.configured = None;
             n.pending.forget();
+            n.continuation = None;
             self.ui.nd.sync = Default::default();
             self.ui.nd.clear();
         }
@@ -821,6 +862,17 @@ impl Runtime {
             if !self.navidrome.pending.accept(&reply.key, reply.sequence) {
                 continue;
             }
+            if reply.key == Key::Songs
+                && self
+                    .navidrome
+                    .pending
+                    .source
+                    .take()
+                    .is_some_and(|s| !s.matches(&self.model))
+            {
+                self.navidrome.pending.fallback = None;
+                continue;
+            }
             if matches!(
                 reply.key,
                 Key::Ping | Key::Probe | Key::Browse(_) | Key::Songs | Key::Refresh
@@ -862,7 +914,13 @@ impl Runtime {
                     self.navidrome.check = Check::Said(said);
                     self.navidrome_view();
                 }
-                (Key::Browse(_) | Key::Refresh, Ok(Answer::Browsed(delivered))) => {
+                (Key::Browse(_) | Key::Refresh, Ok(Answer::Browsed(mut delivered))) => {
+                    if let Delivered::Favorites(found) = &mut delivered {
+                        self.navidrome
+                            .edits
+                            .remember_groups(found, &mut self.navidrome.offline);
+                        self.navidrome.edits.overlay(found, &self.navidrome.offline);
+                    }
                     if let Delivered::Playlists(lists) = &delivered {
                         self.navidrome.edits.remember(lists);
                     }
@@ -890,6 +948,13 @@ impl Runtime {
                     self.ui.mark_cover_missing(thumb);
                     self.dirty.mark_render();
                 }
+                (Key::Songs, Ok(Answer::Albums(ids))) => {
+                    if let Some(play) = self.navidrome.pending.fallback.take() {
+                        self.navidrome.continuation =
+                            Some(continuation::Plan::artist(&self.model, play, ids));
+                    }
+                }
+                (Key::More, result) => self.nd_batch(result),
                 (Key::Songs, Ok(Answer::Songs(play))) => {
                     self.navidrome.pending.fallback = None;
                     // Worker replies run outside effect(). Register the pending sink
@@ -900,13 +965,22 @@ impl Runtime {
                 }
                 (Key::Songs, Err(error)) => {
                     let saved = self.navidrome.pending.fallback.take();
+                    let artist = saved.as_ref().and_then(|p| match &p.what {
+                        NavidromeWhat::Artist(id) => Some(id.clone()),
+                        _ => None,
+                    });
                     if let Some(play) = saved.filter(|_| !self.ui.nd_online()) {
                         if self.with_model_action(|rt| rt.navidrome_play(play)).is_ok() {
                             self.ui.flash("Playing saved songs");
                             continue;
                         }
                     }
-                    self.fail("navidrome", error.to_string());
+                    if artist.is_some() {
+                        self.ui.nd.retry_artist = artist;
+                        self.ui.flash("Couldn't load artist · Hold Select to retry");
+                    } else {
+                        self.fail("navidrome", error.to_string());
+                    }
                 }
                 (Key::SyncArtist, Ok(Answer::SyncAlbums(items))) => {
                     if let Err(error) = self.navidrome_sync_request(items) {
@@ -923,6 +997,7 @@ impl Runtime {
             self.navidrome_browse(browse);
             self.dirty.mark_render();
         }
+        self.nd_fill_queue();
         self.flush_nd_edits();
         self.navidrome_check_visible();
         self.navidrome_follow();
@@ -1414,8 +1489,31 @@ impl Runtime {
         self.dirty.mark_persistence();
     }
 
+    fn refresh_nd_favorites(&mut self) {
+        if self.model.screen == Screen::NavidromePlaylist
+            && nd::id_and_name(&self.model.navigation.filter).0.is_empty()
+        {
+            self.navidrome_browse(Browse::Favorites);
+        }
+    }
+
     fn navidrome_edited(&mut self, edit: NavidromeEdit) {
         match edit {
+            NavidromeEdit::FavoriteGroup {
+                artist,
+                id,
+                starred,
+            } => {
+                self.navidrome.edits.confirm_group(artist, &id, starred);
+                self.navidrome.offline.group_star(artist, &id, starred);
+                self.ui.nd.group_stars.insert((artist, id), starred);
+                self.refresh_nd_favorites();
+                self.ui.flash(if starred {
+                    "Added to Favorites"
+                } else {
+                    "Removed from Favorites"
+                });
+            }
             NavidromeEdit::Favorite { song, starred } => {
                 self.nd_local_star(&song, starred);
                 if let Some(handle) = &self.navidrome.sync {
@@ -1527,6 +1625,8 @@ impl Runtime {
     /// A Play, Play Next or Add to Queue. An album or a playlist is read first.
     fn navidrome_play(&mut self, mut play: NavidromePlay) -> Result<(), String> {
         // A late album reply must not replace a newer selection of a saved song.
+        self.navidrome.continuation = None;
+        self.navidrome.pending.newest.remove(&Key::More);
         self.navidrome.pending.newest.remove(&Key::Songs);
         self.navidrome.pending.fallback = None;
         if !self.ui.nd_online()
@@ -1538,6 +1638,8 @@ impl Runtime {
         {
             let library = &self.navidrome.offline;
             let songs = match &play.what {
+                NavidromeWhat::Artist(id) => library.by_artist(id),
+                NavidromeWhat::ShuffleAll => library.matching(|_| true),
                 NavidromeWhat::Album(id) => library.songs(&format!("album:{}", offline::raw(id))),
                 NavidromeWhat::Playlist(id) => {
                     library.songs(&format!("playlist:{}", offline::raw(id)))
@@ -1549,8 +1651,17 @@ impl Runtime {
             }
             play.what = NavidromeWhat::Songs { songs, start: 0 };
         }
-        if matches!(play.what, NavidromeWhat::Songs { .. }) {
-            return self.navidrome_enqueue(play);
+        if let NavidromeWhat::Songs { songs, .. } = &play.what {
+            let next = self
+                .ui
+                .track_continuation(&self.model)
+                .filter(|(_, offset)| {
+                    play.how == QueueHow::Replace && *offset as usize == songs.len()
+                });
+            self.navidrome_enqueue(play)?;
+            self.navidrome.continuation =
+                next.map(|(genre, offset)| continuation::Plan::tracks(&self.model, genre, offset));
+            return Ok(());
         }
         let credentials = self
             .navidrome
@@ -1561,6 +1672,11 @@ impl Runtime {
         if self.ui.wifi.status == WifiStatus::Disconnected {
             return Err(nd::OFFLINE.into());
         }
+        if matches!(play.what, NavidromeWhat::Artist(_)) {
+            self.ui.flash(format!("Loading {}…", play.label));
+        }
+        self.ui.nd.retry_artist = None;
+        self.navidrome.pending.source = Some(continuation::Anchor::new(&self.model));
         self.navidrome.pending.fallback = Some(play.clone());
         if !self.navidrome.send(credentials, Call::Songs(play)) {
             return Err("The network worker isn't running".into());
@@ -1570,6 +1686,7 @@ impl Runtime {
 
     /// The account changed: what was read and fetched for the old one is gone.
     fn navidrome_forget(&mut self) {
+        self.navidrome.continuation = None;
         let n = &mut self.navidrome;
         n.pending.forget();
         n.edits.reset_request();

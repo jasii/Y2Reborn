@@ -323,6 +323,7 @@ pub struct ServerInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Artist {
+    pub starred: Option<String>,
     pub id: String,
     pub name: String,
     pub album_count: u32,
@@ -355,10 +356,29 @@ pub struct Artists {
     pub index: Vec<ArtistIndex>,
 }
 
+impl Album {
+    // Keep track-specific pictures. Some servers only return the album's cover.
+    fn inherit_cover(&mut self) {
+        let Some(cover) = self.cover_art.as_ref().filter(|id| !id.trim().is_empty()) else {
+            return;
+        };
+        for song in &mut self.song {
+            if song
+                .cover_art
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                song.cover_art = Some(cover.clone());
+            }
+        }
+    }
+}
+
 /// An album; `song` is filled by `getAlbum` only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Album {
+    pub starred: Option<String>,
     pub id: String,
     pub name: String,
     pub artist: String,
@@ -863,9 +883,11 @@ impl Client {
 
     /// An album with its tracks.
     pub fn album(&self, id: &str) -> Result<Album, Error> {
-        Ok(self
+        let mut album = self
             .call::<AlbumBody>("getAlbum", &[("id", id.into())])?
-            .album)
+            .album;
+        album.inherit_cover();
+        Ok(album)
     }
 
     /// `size` albums (the server allows up to 500) from `offset`.
@@ -903,6 +925,76 @@ impl Client {
             ("songCount", limits.songs.to_string()),
         ];
         Ok(self.call::<SearchBody>("search3", &params)?.result)
+    }
+
+    /// Read genre labels without fetching every album on the player.
+    pub fn genres(&self) -> Result<Vec<String>, Error> {
+        #[derive(Deserialize)]
+        struct Genre {
+            value: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct Genres {
+            #[serde(default)]
+            genre: Vec<Genre>,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(default)]
+            genres: Genres,
+        }
+        Ok(self
+            .call::<Reply>("getGenres", &[])?
+            .genres
+            .genre
+            .into_iter()
+            .map(|g| g.value)
+            .collect())
+    }
+
+    pub fn tracks(&self, genre: &str, offset: u32, count: u32) -> Result<Vec<Song>, Error> {
+        if genre.is_empty() {
+            return Ok(self
+                .call::<SearchBody>(
+                    "search3",
+                    &[
+                        ("query", String::new()),
+                        ("artistCount", "0".into()),
+                        ("albumCount", "0".into()),
+                        ("songOffset", offset.to_string()),
+                        ("songCount", count.to_string()),
+                    ],
+                )?
+                .result
+                .song);
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(rename = "songsByGenre", default)]
+            songs: SearchResult,
+        }
+        Ok(self
+            .call::<Reply>(
+                "getSongsByGenre",
+                &[
+                    ("genre", genre.into()),
+                    ("offset", offset.to_string()),
+                    ("count", count.to_string()),
+                ],
+            )?
+            .songs
+            .song)
+    }
+    pub fn random_tracks(&self) -> Result<Vec<Song>, Error> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(rename = "randomSongs", default)]
+            songs: SearchResult,
+        }
+        Ok(self
+            .call::<Reply>("getRandomSongs", &[("size", "500".into())])?
+            .songs
+            .song)
     }
 
     /// Report a play. `submission = false` is a "now playing" notice; `time_ms` is the

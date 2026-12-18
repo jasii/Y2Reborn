@@ -15,7 +15,12 @@ use reborn_core::{AppModel, Screen, Track};
 
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
     if let Some(rows) = ui.window(m) {
-        if matches!(m.screen, Screen::NavidromeAlbum | Screen::NavidromePlaylist) {
+        let id = id_and_name(&m.navigation.filter).0;
+        if m.screen == Screen::NavidromeAlbum
+            || (m.screen == Screen::NavidromePlaylist
+                && !id.is_empty()
+                && nd::tracks_page(id).is_none())
+        {
             return songs(c, ui, m, &rows, interactive);
         }
         return list(c, ui, m, &rows, interactive);
@@ -130,6 +135,8 @@ fn tile(c: &mut Canvas, ui: &Ui, row: &Item, x: f32, y: f32) {
         );
     } else if row.key.starts_with("nd_playlist:") || row.key.starts_with("nd_synced:playlist:") {
         components::icon_tile(c, x, y, 38., 8., 0x6EA0FFFF, Icon::Note, 20.);
+    } else if row.key == "nd_next_tracks" {
+        c.icon(Icon::Chevron, x + 19., y + 19., 18., color::MUTED);
     } else if row.key.starts_with("nd_song:") {
         components::icon_tile(c, x, y, 38., 8., color::MUTED, Icon::Note, 18.);
     } else {
@@ -163,7 +170,12 @@ fn list(
         if selected {
             components::focus_row(c, 10., y + 1., WIDTH - 24., ROW_H - 3.);
         }
-        if let Some(id) = row.key.strip_prefix("nd_artist:") {
+        if row.key.starts_with("nd_song:")
+            && m.screen == Screen::NavidromePlaylist
+            && nd::tracks_page(id_and_name(&m.navigation.filter).0).is_some()
+        {
+            c.text_center(39., y + 30., &(i + 1).to_string(), Face::R13, color::MUTED);
+        } else if let Some(id) = row.key.strip_prefix("nd_artist:") {
             let key = artist_art(ui, m, id, i);
             components::portrait_row(c, key, &row.label, 20., y + 7., selected);
         } else if let Some(album) = album_at(ui, m, i) {

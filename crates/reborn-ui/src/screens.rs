@@ -973,7 +973,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::NavidromeAlbums => "Albums".into(),
         Screen::NavidromePlaylists if filter.starts_with("add:") => "Add to Playlist".into(),
         Screen::NavidromePlaylists => "Playlists".into(),
-        Screen::NavidromeSynced => "On This Player".into(),
+        Screen::NavidromeSynced => "Downloaded".into(),
         Screen::NavidromeArtist | Screen::NavidromeAlbum | Screen::NavidromePlaylist => {
             let name = crate::navidrome_browse::id_and_name(filter).1;
             if name.is_empty() {

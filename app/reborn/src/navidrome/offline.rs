@@ -7,8 +7,8 @@ pub(super) struct Library {
     songs: HashMap<String, NdSong>,
     pub(super) covers: HashMap<String, PathBuf>,
     search: HashMap<String, String>,
-    albums: Vec<NdAlbum>,
-    artists: Vec<NdArtist>,
+    pub(super) albums: Vec<NdAlbum>,
+    pub(super) artists: Vec<NdArtist>,
     playlists: Vec<NdPlaylist>,
     order: HashMap<String, Vec<String>>,
 }
@@ -128,6 +128,7 @@ impl Library {
                     artists
                         .entry(artist_id.clone())
                         .or_insert_with(|| NdArtist {
+                            starred: false,
                             id: artist_id.clone(),
                             name: artist.clone(),
                             albums: 0,
@@ -135,6 +136,7 @@ impl Library {
                         })
                         .albums += 1;
                     NdAlbum {
+                        starred: false,
                         id: album_id.clone(),
                         title: row.album.clone(),
                         artist,
@@ -197,6 +199,15 @@ impl Library {
             .collect()
     }
 
+    pub(super) fn group_star(&mut self, artist: bool, id: &str, starred: bool) {
+        if artist {
+            if let Some(a) = self.artists.iter_mut().find(|a| a.id == id) {
+                a.starred = starred;
+            }
+        } else if let Some(a) = self.albums.iter_mut().find(|a| a.id == id) {
+            a.starred = starred;
+        }
+    }
     pub(super) fn star(&mut self, song: &str, starred: bool) {
         if let Some(row) = self.songs.get_mut(song) {
             row.links.starred = starred;
@@ -205,6 +216,28 @@ impl Library {
 
     pub(super) fn read(&self, b: &Browse) -> Delivered {
         match b {
+            Browse::Genres => {
+                let mut names: Vec<_> = self
+                    .songs
+                    .values()
+                    .map(|s| s.genre.clone())
+                    .filter(|s| !s.trim().is_empty() && !s.contains(char::is_control))
+                    .collect();
+                names.sort_by_cached_key(|s| s.to_lowercase());
+                names.dedup();
+                Delivered::Genres(names)
+            }
+            Browse::Tracks { genre, offset } => {
+                let mut songs = self.matching(|s| genre.is_empty() || s.genre == *genre);
+                songs.sort_by_cached_key(|s| (s.title.to_lowercase(), s.id.clone()));
+                Delivered::Playlist {
+                    id: format!("tracks:{offset}:{genre}"),
+                    page: NdSongs {
+                        songs,
+                        ..Default::default()
+                    },
+                }
+            }
             Browse::Artists => Delivered::Artists(self.artists.clone()),
             Browse::Artist(id) => Delivered::Artist {
                 id: id.clone(),
@@ -241,13 +274,11 @@ impl Library {
                     ..Default::default()
                 },
             },
-            Browse::Favorites => Delivered::Playlist {
-                id: String::new(),
-                page: NdSongs {
-                    songs: self.matching(|s| s.links.starred),
-                    ..Default::default()
-                },
-            },
+            Browse::Favorites => Delivered::Favorites(NdFound {
+                artists: self.artists.iter().filter(|a| a.starred).cloned().collect(),
+                albums: self.albums.iter().filter(|a| a.starred).cloned().collect(),
+                songs: self.matching(|s| s.links.starred),
+            }),
             Browse::Search(q) => {
                 let needle = q.to_lowercase();
                 let hit = |s: &str| s.to_lowercase().contains(&needle);
@@ -273,7 +304,14 @@ impl Library {
         }
     }
 
-    fn matching(&self, include: impl Fn(&NdSong) -> bool) -> Vec<NdSong> {
+    pub(super) fn by_artist(&self, id: &str) -> Vec<NdSong> {
+        self.albums
+            .iter()
+            .filter(|a| a.artist_id.as_deref() == Some(id))
+            .flat_map(|a| self.songs(&format!("album:{}", raw(&a.id))))
+            .collect()
+    }
+    pub(super) fn matching(&self, include: impl Fn(&NdSong) -> bool) -> Vec<NdSong> {
         let mut rows: Vec<_> = self
             .songs
             .values()

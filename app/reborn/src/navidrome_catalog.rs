@@ -33,7 +33,7 @@ fn stale(browse: &Browse, saved: u64, draft: bool) -> bool {
 /// None means the combined Subsonic view and cannot collide with a folder ID.
 /// Only the combined view is requested today. A folder selector must supply the
 /// same musicFolderId to both the endpoint and this key.
-pub(super) fn scope(credentials: &Credentials, folder: Option<&str>) -> String {
+pub(crate) fn scope(credentials: &Credentials, folder: Option<&str>) -> String {
     let primary = credentials.url.trim().trim_end_matches('/');
     serde_json::json!([primary, credentials.user, folder]).to_string()
 }

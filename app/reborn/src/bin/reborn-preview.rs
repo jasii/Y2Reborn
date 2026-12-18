@@ -52,12 +52,14 @@ fn navidrome_library() -> reborn_ui::navidrome_browse::NdBrowse {
         Delivered, NdAlbum, NdArtist, NdBrowse, NdFound, NdPlaylist, NdSong, NdSongs,
     };
     let artist = |id: &str, name: &str, albums| NdArtist {
+        starred: false,
         cover: None,
         id: id.into(),
         name: name.into(),
         albums,
     };
     let album = |id: &str, title: &str, who: &str, year| NdAlbum {
+        starred: false,
         artist_id: None,
         id: id.into(),
         title: title.into(),
