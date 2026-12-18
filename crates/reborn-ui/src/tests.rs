@@ -5569,11 +5569,12 @@ fn radio_menu_lists_own_and_directory_sources_and_explains_wifi() {
         labels,
         [
             "Favorites",
+            "Recently Played",
+            "My Stations",
+            "Genres",
             "Popular",
             "Countries",
-            "Genres",
-            "Search",
-            "My Stations"
+            "Search"
         ]
     );
     assert_eq!(

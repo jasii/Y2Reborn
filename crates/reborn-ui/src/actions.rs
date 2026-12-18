@@ -1016,7 +1016,6 @@ impl Ui {
                 .subwave_default
                 .as_deref()
                 .and_then(|url| self.radio.subwave_stations.iter().find(|s| s.url == url))
-                .or_else(|| self.radio.subwave_stations.first())
                 .cloned();
             if let Some(station) = default {
                 self.radio.now = Some(station.clone());
