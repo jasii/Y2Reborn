@@ -6,6 +6,7 @@ mod boot;
 mod buttons_page;
 mod canvas;
 mod catalog;
+pub use catalog::SearchFilter;
 pub mod charge;
 mod clusters;
 mod components;
@@ -74,6 +75,7 @@ mod rows;
 mod screens;
 mod scrub;
 mod search;
+mod search_art;
 mod search_flow;
 mod search_media;
 mod selects;
@@ -772,6 +774,8 @@ pub struct Ui {
     pub(crate) home_moving: Option<reorder::Carry>,
     /// The full-screen keyboard, while it is open.
     pub keyboard: Option<keyboard::Keyboard>,
+    search_accounts: Option<[u64; 3]>,
+    recent_queries: keyboard::RecentQueries,
     menu_anchor: std::cell::RefCell<Option<ServiceSelection>>,
     /// The network and password of the join being checked, in memory only:
     /// a wrong password reopens the keyboard with it, to fix one letter.
@@ -792,7 +796,7 @@ pub struct Ui {
     /// The last station search, offered again when reopened (a library
     /// search starts empty, #44).
     radio_query: String,
-    search_filter: catalog::SearchFilter,
+    pub search_filter: catalog::SearchFilter,
     pub jf: jellyfin::JellyfinState,
     pub plex: plex::PlexState,
     /// The Info screens' details, kept for the session.
@@ -918,6 +922,8 @@ pub struct Ui {
     battery_seen: Option<u8>,
     /// Work that shows a spinner runs (a scan, a Bluetooth request, a download).
     spinning: bool,
+    /// A pending foreground search can use the panel rate while its ring is visible.
+    searching: bool,
     /// The frame last drawn shows a spinner: it asked `spin_phase` or `download_fill`. While
     /// `spinning`, only such a frame asks for the next; Home or a list on screen during a scan
     /// is no longer drawn again about 29 times a second.

@@ -81,6 +81,10 @@ pub(crate) fn artist_art(ui: &Ui, m: &AppModel, id: &str, index: usize) -> Optio
     } else {
         ui.nd.find_artist(id)?
     };
+    artist_picture(ui, artist)
+}
+
+pub(crate) fn artist_picture(ui: &Ui, artist: &nd::NdArtist) -> Option<u64> {
     let resident = |id: &str| components::portrait_key(ui, nd::cover_address(id));
     artist
         .cover
@@ -180,7 +184,7 @@ fn list(
             components::portrait_row(c, key, &row.label, 20., y + 7., selected);
         } else if let Some(album) = album_at(ui, m, i) {
             cover(c, ui, album.cover.as_deref(), &row.label, 20., y + 7., 38.);
-        } else {
+        } else if !crate::search_art::draw(c, ui, m, &row, 20., y + 7., 38.) {
             tile(c, ui, &row, 20., y + 7.);
         }
         let tint = if row.enabled { color::TEXT } else { color::DIM };

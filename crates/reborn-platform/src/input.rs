@@ -936,9 +936,6 @@ pub struct ActionRouter {
     keyboard_held: HashSet<PhysicalControl>,
     /// Held Previous/Next move every other repeat (180 ms), not every 90 ms.
     keyboard_repeat: u32,
-    /// Back was pressed as the Up arrow on the library search's keys: held,
-    /// it leaves the search even when that press folded the keys (#51).
-    keyboard_search_back: bool,
     /// The start-up escape: Back held this long in the first minute brings back Reborn Default.
     born: Option<Instant>,
     escaped: bool,
@@ -974,10 +971,6 @@ impl ActionRouter {
     /// as soon as they are pressed; holding Back cancels, holding Previous
     /// or Next keeps moving; the wheel does nothing. Select is unchanged
     /// (hold: done). Volume and Power keep their meaning.
-    ///
-    /// The library search's Up from the top row folds its keys into the
-    /// results at the press; holding that Back still leaves the search: it
-    /// goes Back (from the results to the keys) and then Home (Cancel).
     pub fn set_keyboard(&mut self, open: bool) {
         self.context.keyboard = open;
     }
@@ -1227,9 +1220,6 @@ impl ActionRouter {
                 let action = arrow(control)?;
                 self.keyboard_held.insert(control);
                 self.keyboard_repeat = 0;
-                if control == PhysicalControl::Back {
-                    self.keyboard_search_back = self.context.keyboard_wheel;
-                }
                 Some(vec![action])
             }
             NormalizedInput::Repeat(control) if self.keyboard_held.contains(&control) => {
@@ -1247,10 +1237,6 @@ impl ActionRouter {
             NormalizedInput::LongPress(control) if self.keyboard_held.contains(&control) => {
                 Some(match control {
                     PhysicalControl::Back if self.context.keyboard => vec![Action::Home],
-                    // The press folded the search's keys into its results.
-                    PhysicalControl::Back if self.keyboard_search_back && screen_on => {
-                        vec![Action::Back, Action::Home]
-                    }
                     _ => vec![],
                 })
             }
@@ -1535,7 +1521,7 @@ mod tests {
     /// the keys into the results: Back reopens them, Home cancels. Other
     /// keyboards keep a hold of Back that only cancels while they are open.
     #[test]
-    fn held_back_leaves_the_search_even_when_its_press_folded_the_keys() {
+    fn held_back_does_not_escape_the_parent_after_a_tap_closed_search() {
         let hold = |search: bool, folds: bool| -> Vec<Action> {
             let mut input = InputManager::empty();
             let mut router = ActionRouter::default();
@@ -1562,10 +1548,7 @@ mod tests {
             actions
         };
         assert_eq!(hold(true, false), vec![Action::NavigateUp, Action::Home]);
-        assert_eq!(
-            hold(true, true),
-            vec![Action::NavigateUp, Action::Back, Action::Home]
-        );
+        assert_eq!(hold(true, true), vec![Action::NavigateUp]);
         assert_eq!(hold(false, false), vec![Action::NavigateUp, Action::Home]);
         assert_eq!(hold(false, true), vec![Action::NavigateUp]);
     }

@@ -1756,6 +1756,7 @@ impl MainLoop {
         rt.audiobookshelf_tick();
         rt.jellyfin_tick();
         rt.plex_tick();
+        rt.ui.check_search_scope();
         rt.video_cast_tick();
         rt.video_player_tick();
         rt.web_setup_tick();

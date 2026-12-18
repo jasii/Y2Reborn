@@ -9,7 +9,7 @@ use crate::{
 use reborn_core::{video_cast::MediaKind, AppModel, Screen};
 use reborn_graphics::{Quad, Tex};
 
-pub(super) enum Art {
+pub(crate) enum Art {
     Portrait(Option<u64>),
     Image {
         address: (u64, String),
@@ -38,6 +38,9 @@ impl Art {
                 _ => return None,
             };
             return crate::views_queue::service_cover(m.queue.get(pos)?).map(square);
+        }
+        if crate::search_art::is_search(m) {
+            return crate::search_art::resolve(ui, m, row);
         }
         // Keep the same two-line artist layout even without an artwork ID.
         if let Some(id) = key.strip_prefix("nd_artist:") {
@@ -94,6 +97,14 @@ impl Art {
             return None;
         };
         let item = items.get(index)?;
+        Self::poster(ui, item, thumb)
+    }
+
+    pub(crate) fn poster(
+        ui: &Ui,
+        item: &reborn_core::video_cast::MediaItem,
+        thumb: crate::views_plex::ThumbAddress,
+    ) -> Option<Self> {
         if item.kind == Some(MediaKind::Library) {
             return None;
         }
@@ -104,7 +115,7 @@ impl Art {
         })
     }
 
-    pub(super) fn draw(&self, c: &mut Canvas, ui: &Ui, label: &str, b: super::Bx, tint: u32) {
+    pub(crate) fn draw(&self, c: &mut Canvas, ui: &Ui, label: &str, b: super::Bx, tint: u32) {
         let (address, (w, h)) = match self {
             Self::Portrait(Some(key)) => return portrait_picture(c, b, *key, tint),
             Self::Portrait(None) => return components::portrait_initials(c, label, b.x, b.y, b.w),

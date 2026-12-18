@@ -6300,7 +6300,7 @@ fn the_search_page_previews_while_typing_and_folds_the_keys_into_its_results() {
     // The search page, with the keys over it.
     assert_eq!(m.screen, Screen::Search);
     assert_eq!(m.navigation.stack.last(), Some(&Screen::Home));
-    assert!(ui.search_preview(&m, &tracks, 3).is_empty());
+    assert!(ui.search_preview(&m, &tracks, 3).items.is_empty());
     // b, e: the song shows above the keys while typing.
     for a in [
         Action::NavigateDown,
@@ -6323,12 +6323,12 @@ fn the_search_page_previews_while_typing_and_folds_the_keys_into_its_results() {
     ui.model_action(&mut m, Action::Select);
     assert_eq!(ui.keyboard.as_ref().unwrap().text, "be");
     assert_eq!(m.navigation.filter, "be");
-    let preview = ui.search_preview(&m, &tracks, 3);
+    let preview = ui.search_preview(&m, &tracks, 3).items;
     assert_eq!(preview[0].key, "track:4");
     assert_eq!(preview[0].secondary, "Song · Michael Jackson");
     assert_eq!(ui.keyboard.as_ref().unwrap().found, 1);
-    // Up from the top row: the keys fold away, the first result has the focus.
-    ui.model_action(&mut m, Action::NavigateUp);
+    // Turning the wheel folds the keys and focuses the first result.
+    ui.model_action(&mut m, Action::WheelClockwise(1));
     assert!(ui.keyboard.is_none());
     assert_eq!(m.screen, Screen::Search);
     let rows = ui.rows(&m, &tracks);
@@ -6350,7 +6350,7 @@ fn the_search_page_previews_while_typing_and_folds_the_keys_into_its_results() {
         k.col = 8;
     }
     ui.model_action(&mut m, Action::Select);
-    assert!(ui.search_preview(&m, &tracks, 3)[0]
+    assert!(ui.search_preview(&m, &tracks, 3).items[0]
         .key
         .starts_with("artist:"));
     // The wheel folds the keys away too.
@@ -6379,27 +6379,20 @@ fn the_search_page_previews_while_typing_and_folds_the_keys_into_its_results() {
     }
     ui.model_action(&mut m, Action::Select);
     assert_eq!(m.navigation.filter, "Él");
-    // Back goes up one level (#44): Back from the keys is the Up arrow (the
-    // router's mapping), so the top row folds into the results; Back from
-    // the results comes back to typing, with the text.
-    ui.keyboard.as_mut().unwrap().row = 0;
-    ui.model_action(&mut m, Action::Back);
+    // Submit from the keys. Back returns to the same query with Search focused.
+    ui.model_action(&mut m, Action::ContextMenu);
     assert!(ui.keyboard.is_none());
     assert_eq!(m.screen, Screen::Search);
     ui.model_action(&mut m, Action::Back);
     assert_eq!(m.screen, Screen::Search);
     assert_eq!(ui.keyboard.as_ref().unwrap().text, "Él");
-    assert_eq!(
-        ui.keyboard.as_ref().unwrap().row,
-        0,
-        "the keys rise on their top row"
-    );
+    assert_eq!(ui.keyboard.as_ref().unwrap().focused(), keyboard::Key::Done);
     // #51: Cancel leaves the search, text typed or not, to the screen the
     // search was opened from, its row in focus (not into the results).
     {
         let k = ui.keyboard.as_mut().unwrap();
         k.row = 3;
-        k.col = 3;
+        k.col = k.rows()[3].len() - 2;
         assert_eq!(k.focused(), keyboard::Key::Cancel);
     }
     ui.model_action(&mut m, Action::Select);
@@ -6486,7 +6479,10 @@ fn the_search_page_lists_each_kind_under_a_heading_with_play_all() {
     // Nothing found: the field and filter, and the page says so.
     m.navigation.filter = "zzq".into();
     assert_eq!(ui.row_count(&m, &tracks), 2);
-    assert_eq!(ui.search_summary(&m, &tracks), ("No matches".into(), 0));
+    assert_eq!(
+        ui.search_summary(&m, &tracks),
+        ("No matches".into(), 0, catalog::SearchStatus::Complete)
+    );
 }
 
 #[test]
@@ -9434,7 +9430,7 @@ fn the_search_preview_calls_a_playlist_a_playlist() {
     let tracks = m.library.tracks.clone();
     m.screen = Screen::Search;
     m.navigation.filter = "road".into();
-    let preview = ui.search_preview(&m, &tracks, 3);
+    let preview = ui.search_preview(&m, &tracks, 3).items;
     let road = preview
         .iter()
         .find(|r| r.key.starts_with("playlist:"))

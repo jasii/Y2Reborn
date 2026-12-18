@@ -256,6 +256,7 @@ impl Runtime {
     pub(crate) fn audiobookshelf_view(&mut self) {
         let owner = identity(&self.audiobookshelf.state);
         if self.audiobookshelf.storage.identity != owner {
+            self.ui.clear_search_history();
             self.abs_write(true);
             self.abs_local_detach();
             self.abs_continue.forget();

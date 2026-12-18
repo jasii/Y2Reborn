@@ -775,6 +775,7 @@ impl Runtime {
     pub(crate) fn navidrome_view(&mut self) {
         let owner = identity(&self.navidrome.state);
         if self.navidrome.storage.identity != owner {
+            self.ui.clear_search_history();
             let storage = crate::service_storage::Storage::new(&self.root, "navidrome", owner);
             let n = &mut self.navidrome;
             n.plays = crate::navidrome_plays::Plays::load(&storage.root);

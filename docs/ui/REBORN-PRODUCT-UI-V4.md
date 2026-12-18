@@ -340,18 +340,17 @@ text out of the field, round artist covers showed grey square corners while the 
 
 * **One page.** Search is the Search screen with the keys over it. The field stays in
   place; the first three results show above the keys, each saying what it is ("Artist · 2
-  albums"). Up from the top key row, a turn of the wheel, Search or holding Select folds the
-  keys away (180 ms) and the focus lands on the first result. Up through a lower row only
-  moves up; with nothing found Up still wraps to Done.
+  albums"). A turn of the wheel with results, Search or holding Select folds the
+  keys away (180 ms) and the focus lands on the first result. Search controls sit above
+  the letters. See [Search on the Y2](SEARCH-AND-VOICE.md) for voice review.
 * **The page:** the field (Select brings the keys back with the text, rising into place),
   then ARTISTS, ALBUMS, AUDIOBOOKS and SONGS
   headings with counts. Headings are not stops; the window keeps a result's heading and the
   first heading's field in view. Songs start with **Play All** (two or more songs), which
   plays the songs found in the page's order. Songs show "artist · album".
 * **Back:** from an opened artist or album to the page with the same focus; from the page
-  back to the keys with the text (#44). On the keys Back is the Up arrow. Cancel, or holding
-  Back while typing (also when its press already folded the keys), leaves Search, text or
-  not, to the screen it was opened from (#51).
+  back to the keys with the text (#44). Back moves up through the letters and exits
+  from the search controls. Cancel or holding Back also returns to the original screen.
 * **Matching:** audiobooks match as music does (every typed word begins a word of title or
   author); the count includes them.
 * **Motion:** typing changes the page's text without a screen slide; list scrolling uses

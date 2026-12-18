@@ -17,7 +17,7 @@ use reborn_core::{
     platform::{ChargingState, LowBattery, UsbTransfer},
     AppModel, PlaybackState, RepeatMode, Screen, Track,
 };
-use reborn_graphics::{Quad, Tex, Warp};
+use reborn_graphics::{Quad, Tex};
 use std::{sync::OnceLock, time::Instant};
 
 /// What a layout is drawn from, besides the model.
@@ -909,41 +909,7 @@ fn spin_position_ms(ui: &Ui, position_ms: u64, playing: bool) -> f64 {
 /// Turn quads about the element's point (`Turn`, in the element's coordinates at `ox oy`): each
 /// becomes a warped quad with the same texture, which the renderer draws as two triangles.
 fn turn(quads: &mut [Quad], t: Turn, ox: f32, oy: f32) {
-    if t.angle == 0. {
-        return;
-    }
-    let (sin, cos) = t.angle.sin_cos();
-    let (cx, cy) = (t.x + ox, t.y + oy);
-    for q in quads {
-        let (corners, colors) = match q.warp {
-            Some(w) => (w.corners, w.colors),
-            None => (
-                [
-                    [q.x, q.y],
-                    [q.x + q.w, q.y],
-                    [q.x + q.w, q.y + q.h],
-                    [q.x, q.y + q.h],
-                ],
-                [q.color; 4],
-            ),
-        };
-        let corners = corners.map(|[x, y]| {
-            let (dx, dy) = (x - cx, y - cy);
-            [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
-        });
-        let xs = corners.map(|p| p[0]);
-        let ys = corners.map(|p| p[1]);
-        let (x0, x1) = (
-            xs.iter().copied().fold(f32::MAX, f32::min),
-            xs.iter().copied().fold(f32::MIN, f32::max),
-        );
-        let (y0, y1) = (
-            ys.iter().copied().fold(f32::MAX, f32::min),
-            ys.iter().copied().fold(f32::MIN, f32::max),
-        );
-        (q.x, q.y, q.w, q.h) = (x0, y0, x1 - x0, y1 - y0);
-        q.warp = Some(Warp { corners, colors });
-    }
+    crate::canvas::rotate(quads, t.angle, t.x + ox, t.y + oy);
 }
 
 /// When the skin was loaded: sprite sheets step from here (#141).

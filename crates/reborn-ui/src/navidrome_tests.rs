@@ -1494,6 +1494,63 @@ fn format_can_be_changed_without_losing_the_sync_subject() {
 }
 
 #[test]
+fn search_preview_and_results_request_service_covers_and_round_portraits() {
+    use reborn_graphics::Tex;
+    let mut ui = signed_in();
+    ui.wifi.status = crate::WifiStatus::NoInternet("LAN".into());
+    let mut m = at(Screen::Search, "");
+    ui.open_library_search(&mut m, &[]);
+    let mut track = song(1);
+    track.links.album = Some("al1".into());
+    ui.nd.apply(Delivered::Search {
+        query: "north".into(),
+        found: crate::navidrome_browse::NdFound {
+            artists: vec![NdArtist {
+                starred: false,
+                id: "ar1".into(),
+                name: "Northark".into(),
+                albums: 1,
+                cover: Some("portrait".into()),
+            }],
+            albums: vec![album(1)],
+            songs: vec![track],
+        },
+    });
+    ui.keyboard.as_mut().unwrap().text = "north".into();
+    ui.search_typed(&mut m, &[]);
+    ui.draw(&m, &[], false);
+    let wanted = ui.take_wanted_logos();
+    let portrait = crate::navidrome_browse::cover_address("portrait");
+    let cover = crate::navidrome_browse::cover_address("cv1");
+    assert!(
+        wanted.contains(&portrait) && wanted.contains(&cover),
+        "{wanted:?}"
+    );
+    let artist = Item::new("Northark", "nd_artist:ar1");
+    assert!(matches!(
+        crate::search_art::resolve(&ui, &m, &artist),
+        Some(crate::skin::service_art::Art::Portrait(None))
+    ));
+    ui.set_resident_thumbs([portrait.0, cover.0]);
+    let preview = ui.draw(&m, &[], false);
+    assert!(
+        preview
+            .iter()
+            .filter(|q| q.tex == Tex::Thumb(portrait.0))
+            .count()
+            > 1
+    );
+    ui.fold_search(&mut m, &[]);
+    let results = ui.draw(&m, &[], false);
+    assert!(results.iter().any(|q| q.tex == Tex::Thumb(portrait.0)));
+    assert!(results.iter().any(|q| q.tex == Tex::Thumb(cover.0)));
+    let track = Item::new("Song 1", "nd_song:s1");
+    assert!(
+        matches!(crate::search_art::resolve(&ui,&m,&track),Some(crate::skin::service_art::Art::Image{address,..}) if address==cover)
+    );
+}
+
+#[test]
 fn genres_and_songs_are_paged_and_never_edit_a_virtual_playlist() {
     let mut ui = signed_in();
     ui.wifi.status = WifiStatus::Connected("home".into());
@@ -1526,6 +1583,23 @@ fn genres_and_songs_are_paged_and_never_edit_a_virtual_playlist() {
             offset: TRACK_BATCH
         }
     );
+}
+
+#[test]
+fn albums_open_directly_and_hold_changes_the_default() {
+    let mut ui = signed_in();
+    ui.wifi.status = WifiStatus::Connected("home".into());
+    let mut m = at(Screen::NavidromeRoot, "");
+    assert!(menu(&mut ui, &mut m, "nd_albums").contains(&"Most Played".to_string()));
+    assert_eq!(ui.modal_copy(&m).0, "Sort Albums");
+    assert!(matches!(
+        ui.context_rows(&m, &[])[m.navigation.modal_focus].kind,
+        RowKind::Check(true)
+    ));
+    choose(&mut ui, &mut m, "album_sort:frequent");
+    assert_eq!(m.screen, Screen::NavidromeAlbumList);
+    assert_eq!(m.navigation.filter, "frequent");
+    assert_eq!(m.settings.music_album_sort, "frequent");
 }
 
 #[test]
@@ -1578,4 +1652,16 @@ fn favorites_include_groups_without_songs() {
     }));
     assert_eq!(keys(&ui, &m), ["nd_artist:a", "nd_album:al1"]);
     assert!(ui.nd.find_artist("a").unwrap().starred);
+}
+
+#[test]
+fn downloads_hold_exposes_cancel() {
+    let mut ui = signed_in();
+    let mut m = at(Screen::NavidromeRoot, "");
+    ui.nd.sync.active = true;
+    assert!(menu(&mut ui, &mut m, "nd_synced").contains(&"Cancel Sync".into()));
+    assert_eq!(
+        choose(&mut ui, &mut m, "transfer:nd_cancel_sync"),
+        Effect::Navidrome(NavidromeRequest::CancelSync)
+    );
 }

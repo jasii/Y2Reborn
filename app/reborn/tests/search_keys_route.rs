@@ -131,12 +131,10 @@ impl Device {
 }
 
 #[test]
-fn back_moves_between_the_keys_and_the_results() {
+fn wheel_opens_results_and_back_returns_to_the_keys() {
     let mut d = Device::new();
     d.search_for_b();
-    // Back is the Up arrow: off the top row it goes into the results…
-    d.up_to_the_top_row();
-    d.click(PhysicalControl::Back);
+    d.event(NormalizedInput::WheelClockwise(1));
     assert!(d.ui.keyboard.is_none());
     assert_eq!(d.m.screen, Screen::Search);
     // …and Back from the results returns to the search box, with the text.
@@ -155,8 +153,7 @@ fn cancel_leaves_the_search_with_text_typed() {
     assert_eq!(d.focused_row(), "search");
     // Also when the keys came back over the results.
     d.search_for_b();
-    d.up_to_the_top_row();
-    d.click(PhysicalControl::Back);
+    d.type_key(Key::Done);
     d.click(PhysicalControl::Back);
     assert!(d.ui.keyboard.is_some());
     d.type_key(Key::Cancel);
@@ -174,24 +171,51 @@ fn a_held_back_leaves_the_search_while_typing() {
     assert!(d.ui.keyboard.is_none());
     assert_eq!(d.m.screen, Screen::Home);
     assert_eq!(d.focused_row(), "search");
-    // From the top row the press already folded the keys into the results;
-    // the hold still leaves the search, not into the results.
-    let mut d = Device::new();
-    d.search_for_b();
-    d.up_to_the_top_row();
-    d.event(NormalizedInput::Press(PhysicalControl::Back));
-    assert!(d.ui.keyboard.is_none());
-    assert_eq!(d.m.screen, Screen::Search);
-    d.event(NormalizedInput::LongPress(PhysicalControl::Back));
-    d.event(NormalizedInput::Release(PhysicalControl::Back));
-    assert!(d.ui.keyboard.is_none());
-    assert_eq!(d.m.screen, Screen::Home);
-    assert_eq!(d.focused_row(), "search");
     // Held Back on the results (keys folded away) is Home as everywhere.
     let mut d = Device::new();
     d.search_for_b();
-    d.up_to_the_top_row();
-    d.click(PhysicalControl::Back);
+    d.type_key(Key::Done);
     d.hold(PhysicalControl::Back);
     assert_eq!(d.m.screen, Screen::Home);
+}
+
+#[test]
+fn search_tap_exits_and_a_hold_cannot_pop_the_parent() {
+    for voice in [false, true] {
+        let mut d = Device::new();
+        d.open("search");
+        if voice {
+            d.ui.keyboard.as_mut().unwrap().enable_voice();
+        }
+        assert_eq!(
+            d.event(NormalizedInput::Press(PhysicalControl::Back)),
+            vec![Action::NavigateUp]
+        );
+        assert!(d.ui.keyboard.is_none());
+        assert_eq!(d.m.screen, Screen::Home);
+        assert!(d
+            .event(NormalizedInput::LongPress(PhysicalControl::Back))
+            .is_empty());
+        assert!(d
+            .event(NormalizedInput::Release(PhysicalControl::Back))
+            .is_empty());
+    }
+}
+
+#[test]
+fn down_from_mic_types_and_clear_resets_the_results() {
+    let mut d = Device::new();
+    d.open("search");
+    d.ui.keyboard.as_mut().unwrap().enable_voice();
+    d.click(PhysicalControl::PlayPause);
+    assert_eq!(d.ui.keyboard.as_ref().unwrap().focused(), Key::Char('q'));
+    d.type_key(Key::Char('b'));
+    d.up_to_the_top_row();
+    d.click(PhysicalControl::Back);
+    assert_eq!(d.ui.keyboard.as_ref().unwrap().row, 3);
+    d.type_key(Key::Clear);
+    let k = d.ui.keyboard.as_ref().unwrap();
+    assert!(k.text.is_empty() && k.found == 0);
+    assert!(d.m.navigation.filter.is_empty());
+    assert_eq!(k.focused(), Key::Char('q'));
 }
