@@ -432,6 +432,7 @@ pub struct Navidrome {
     /// The next song being fetched into the cache, and what it was started for.
     prefetch: Option<Prefetch>,
     prefetch_for: Option<(String, Network)>,
+    prefetch_check: crate::navidrome::PrefetchCheck,
     pub(crate) network: Option<Network>,
     /// The sync worker, and what it last said it was doing.
     sync: Option<sync::Handle>,
@@ -483,7 +484,13 @@ impl Navidrome {
 
     /// Queue a call; whether the worker took it.
     fn send(&mut self, credentials: Credentials, call: Call) -> bool {
-        let sequence = self.pending.issue(call.key());
+        let key = call.key();
+        if matches!(&key, Key::Browse(read) if catalog::supported(read))
+            && self.pending.newest.contains_key(&key)
+        {
+            return true;
+        }
+        let sequence = self.pending.issue(key.clone());
         let job = Job {
             sequence,
             credentials,
@@ -494,9 +501,14 @@ impl Navidrome {
                 return covers.send(job).is_ok();
             }
         }
-        self.jobs
+        let sent = self
+            .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok())
+            .is_some_and(|jobs| jobs.send(Work::Request(Box::new(job))).is_ok());
+        if !sent {
+            self.pending.newest.remove(&key);
+        }
+        sent
     }
 
     /// A cover that does not decode is not asked for again.
@@ -606,6 +618,7 @@ impl Navidrome {
             configured: None,
             prefetch: None,
             prefetch_for: None,
+            prefetch_check: Default::default(),
             network: None,
             sync: sync::Handle::spawn(),
             sync_status: sync::Status::default(),
@@ -660,6 +673,25 @@ pub(crate) fn start_needs(
         Err(navidrome_stream::WIFI_NEEDED.into())
     } else {
         Ok(Start::Ready)
+    }
+}
+
+/// File sizes can change while a stream fills. Check at most once a second
+/// for a stable queue, but respond immediately to skips and network changes.
+#[derive(Default)]
+pub(crate) struct PrefetchCheck {
+    last: std::cell::Cell<Option<(i64, i64, Network, Instant)>>,
+}
+
+impl PrefetchCheck {
+    pub(crate) fn due(&self, current: i64, next: i64, net: Network, now: Instant) -> bool {
+        if self.last.get().is_some_and(|(a, b, n, at)| {
+            (a, b, n) == (current, next, net) && now.duration_since(at) < Duration::from_secs(1)
+        }) {
+            return false;
+        }
+        self.last.set(Some((current, next, net, now)));
+        true
     }
 }
 
@@ -980,6 +1012,7 @@ impl Runtime {
         }
         self.navidrome.prefetch = None;
         self.navidrome.prefetch_for = None;
+        self.navidrome.prefetch_check = Default::default();
         self.navidrome.configured = Some(now);
     }
 
@@ -1007,17 +1040,29 @@ impl Runtime {
     }
 
     fn navidrome_prefetch(&mut self) {
-        let Some((next, setup)) = self
+        let net = self.navidrome.network.unwrap_or(Network::Offline);
+        let Some(next) = self
             .next_to_prefetch()
-            .filter(|track| track.is_navidrome())
-            .and_then(|track| Some((track, navidrome_stream::setup()?)))
+            .filter(|track| net == Network::Online && track.is_navidrome())
         else {
             self.navidrome.prefetch = None;
             self.navidrome.prefetch_for = None;
+            self.navidrome.prefetch_check = Default::default();
             return;
         };
-        let want = prefetch_wanted(&setup, self.model.current(), std::slice::from_ref(next));
-        let net = self.navidrome.network.unwrap_or(Network::Offline);
+        let current = self.model.current();
+        if !self.navidrome.prefetch_check.due(
+            current.map_or(0, |t| t.id),
+            next.id,
+            net,
+            Instant::now(),
+        ) {
+            return;
+        }
+        let Some(setup) = navidrome_stream::setup() else {
+            return;
+        };
+        let want = prefetch_wanted(&setup, current, std::slice::from_ref(next));
         let key = want.as_ref().map(|song| (song.id.clone(), net));
         if key == self.navidrome.prefetch_for {
             return;
@@ -1409,13 +1454,13 @@ impl Runtime {
     }
 
     fn navidrome_check_visible(&mut self) {
-        let home = self.model.screen == Screen::NavidromeRoot;
+        let home = !self.model.screen_off && self.model.screen == Screen::NavidromeRoot;
         let n = &mut self.navidrome;
         let entered = home && !n.catalog_home;
         n.catalog_home = home;
         let now = Instant::now();
         // set_online makes the check due immediately on a Wi-Fi reconnect.
-        if !n.catalog_online || (!entered && now < n.catalog_check) {
+        if self.model.screen_off || !n.catalog_online || (!entered && now < n.catalog_check) {
             return;
         }
         n.catalog_check = now + Duration::from_secs(60);
@@ -1870,6 +1915,17 @@ mod tests {
         // Dark playback: the idle power-down is undone, not refused.
         assert_eq!(start_needs(false, &off, true), Ok(Start::WifiBack));
         assert_eq!(navidrome_stream::WIFI_NEEDED, "Connect to Wi-Fi to stream");
+    }
+
+    #[test]
+    fn prefetch_checks_follow_queue_changes_without_polling_storage_every_tick() {
+        let check = PrefetchCheck::default();
+        let now = Instant::now();
+        assert!(check.due(1, 2, Network::Online, now));
+        assert!(!check.due(1, 2, Network::Online, now + Duration::from_millis(50)));
+        assert!(check.due(1, 2, Network::Online, now + Duration::from_secs(1)));
+        assert!(check.due(1, 3, Network::Online, now + Duration::from_secs(1)));
+        assert!(check.due(3, 4, Network::Online, now + Duration::from_secs(1)));
     }
 
     #[test]

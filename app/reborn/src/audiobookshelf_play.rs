@@ -59,6 +59,7 @@ pub(crate) struct AbsPlay {
     configured: Option<Configured>,
     prefetch: Option<Prefetch>,
     prefetch_for: Option<(String, Network)>,
+    prefetch_check: crate::navidrome::PrefetchCheck,
 }
 
 impl AbsPlay {
@@ -89,6 +90,7 @@ impl AbsPlay {
             configured: None,
             prefetch: None,
             prefetch_for: None,
+            prefetch_check: Default::default(),
         }
     }
 }
@@ -745,23 +747,36 @@ impl Runtime {
         }
         self.abs_play.prefetch = None;
         self.abs_play.prefetch_for = None;
+        self.abs_play.prefetch_check = Default::default();
         self.abs_play.configured = Some(now);
     }
 
     /// The file after the one playing is fetched into the cache while it is not there yet; a
     /// change of the queue drops the fetch (which ends it) and starts the new one.
     fn abs_prefetch(&mut self) {
-        let Some((next, setup)) = self
+        let net = network_for(&self.ui.wifi.status, self.wifi_idle_off);
+        let Some(next) = self
             .next_to_prefetch()
-            .filter(|track| track.is_audiobookshelf())
-            .and_then(|track| Some((track, audiobookshelf_stream::setup()?)))
+            .filter(|track| net == Network::Online && track.is_audiobookshelf())
         else {
             self.abs_play.prefetch = None;
             self.abs_play.prefetch_for = None;
+            self.abs_play.prefetch_check = Default::default();
             return;
         };
-        let want = prefetch_wanted(&setup, self.model.current(), std::slice::from_ref(next));
-        let net = network_for(&self.ui.wifi.status, self.wifi_idle_off);
+        let current = self.model.current();
+        if !self.abs_play.prefetch_check.due(
+            current.map_or(0, |t| t.id),
+            next.id,
+            net,
+            Instant::now(),
+        ) {
+            return;
+        }
+        let Some(setup) = audiobookshelf_stream::setup() else {
+            return;
+        };
+        let want = prefetch_wanted(&setup, current, std::slice::from_ref(next));
         let key = want.as_ref().map(|file| (file.address.clone(), net));
         if key == self.abs_play.prefetch_for {
             return;

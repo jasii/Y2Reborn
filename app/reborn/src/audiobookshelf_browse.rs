@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[path = "audiobookshelf_catalog.rs"]
-mod catalog;
+pub(crate) mod catalog;
 mod listening;
 pub(crate) mod offline;
 mod refresh;
@@ -117,6 +117,11 @@ pub(crate) enum Answer {
 }
 
 enum Work {
+    Warm {
+        credentials: Box<Credentials>,
+        library: String,
+        reply: Sender<AbsDelivered>,
+    },
     Network(bool),
     Request(Box<Job>),
     Clear,
@@ -184,6 +189,7 @@ pub(crate) struct Browser {
     replies: Receiver<Reply>,
     pending: Pending,
     listening: Option<(String, Vec<AbsBook>)>,
+    warm: listening::Warm,
     positions: HashMap<String, usize>,
     saved: Option<Sender<offline::Projection>>,
     fetching: HashSet<u64>,
@@ -244,6 +250,21 @@ impl Browser {
                     match work {
                         Work::Network(connected) => online = connected,
                         Work::Clear => cache.clear(),
+                        Work::Warm {
+                            credentials,
+                            library,
+                            reply,
+                        } => {
+                            let read = AbsRead::Shelf(
+                                reborn_ui::audiobookshelf_browse::CONTINUE_LISTENING.into(),
+                            );
+                            if let Some(snapshot) = Client::from_credentials(&credentials)
+                                .ok()
+                                .and_then(|client| cache.snapshot(&client, &library, &read))
+                            {
+                                let _ = reply.send(snapshot);
+                            }
+                        }
                         Work::Request(job) => {
                             catalog_sequence = job.sequence;
                             let reply = run(*job, Some(&mut cache), online, &replies_tx);
@@ -267,6 +288,7 @@ impl Browser {
             replies,
             pending: Pending::default(),
             listening: None,
+            warm: Default::default(),
             saved,
             positions: HashMap::new(),
             fetching: HashSet::new(),
@@ -324,6 +346,7 @@ impl Browser {
         self.pending.forget();
         self.retry = Default::default();
         self.listening = None;
+        self.warm = Default::default();
         self.positions.clear();
         self.selection = None;
         self.clear_catalog();
@@ -1329,6 +1352,14 @@ impl Runtime {
                     .is_some_and(|(id, _)| id == &library)
                 {
                     self.abs_render_listening(&library);
+                    if self
+                        .audiobookshelf
+                        .browser
+                        .warm
+                        .recent(&library, Instant::now())
+                    {
+                        return;
+                    }
                 }
                 self.abs_listening_downloads(&library).collect()
             } else {
@@ -1412,6 +1443,7 @@ impl Runtime {
 
     /// Answers from the browse worker.
     pub(crate) fn audiobookshelf_browse_tick(&mut self) {
+        self.abs_warm_listening();
         self.abs_retry_visible();
         if self.ui.online() && self.audiobookshelf.availability.due() {
             if let Some(c) = self.audiobookshelf.state.credentials.clone() {
@@ -1422,6 +1454,7 @@ impl Runtime {
         if self.audiobookshelf.browser.showing_offline != offline {
             self.audiobookshelf.browser.showing_offline = offline;
             if offline {
+                self.audiobookshelf.browser.warm.fresh = None;
                 self.audiobookshelf.browser.retry = Default::default();
                 self.abs_invalidate_offline();
             }
@@ -1464,6 +1497,8 @@ impl Runtime {
             match (key, result) {
                 (Key::Browse(library, read), Ok(Answer::Browsed(mut delivered))) => {
                     if listening::is(&read) {
+                        self.audiobookshelf.browser.warm.fresh =
+                            Some((library.clone(), Instant::now()));
                         self.abs_listening_received(&library, delivered);
                         continue;
                     }

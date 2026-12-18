@@ -1,4 +1,4 @@
-//! Disk-backed Books, Authors and Series lists. Only the browse worker opens SQLite.
+//! Disk-backed Books, Authors and Series lists. Only the browse worker writes SQLite.
 //! Each sort keeps the exact server order. A replacement is published in one
 //! transaction, so interrupted scans never overwrite the last complete list.
 use super::*;
@@ -26,11 +26,14 @@ pub(super) fn supported(read: &AbsRead) -> bool {
 }
 
 fn scope(client: &Client, library: &str, read: &AbsRead) -> String {
-    let c = client.credentials();
+    account_scope(&client.credentials(), library, read)
+}
+
+pub(crate) fn account_scope(c: &Credentials, library: &str, read: &AbsRead) -> String {
     // Store no token, headers or server address in the index.
     use std::hash::{Hash, Hasher};
     let mut key = std::collections::hash_map::DefaultHasher::new();
-    (c.url, c.user_id, c.user, library, read.key()).hash(&mut key);
+    (&c.url, &c.user_id, &c.user, library, read.key()).hash(&mut key);
     let prefix = if matches!(read, AbsRead::Collections | AbsRead::Playlists) {
         "groups-"
     } else if listening::is(read) {
