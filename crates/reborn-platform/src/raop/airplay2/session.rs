@@ -440,15 +440,18 @@ fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result
     let (data_port, control_to, latency) = stream_setup(&mut conn.client, &uri, control_port, &key)
         .map_err(|e| stage("stream setup", e))?;
     let level = format!("volume: {:.6}\r\n", volume_db(target.volume));
-    ok(
-        "SET_PARAMETER",
-        conn.client.call(Request {
-            method: "SET_PARAMETER",
-            uri: &uri,
-            headers: Vec::new(),
-            body: Some(("text/parameters", level.into_bytes())),
-        })?,
-    )?;
+    let reply = conn.client.call(Request {
+        method: "SET_PARAMETER",
+        uri: &uri,
+        headers: Vec::new(),
+        body: Some(("text/parameters", level.into_bytes())),
+    })?;
+    // Samsung Q70 applies the requested volume but answers 500 (pyatv #2660).
+    // Keep remote control there. Unsupported parameters need local gain instead.
+    let volume_status = reply.status;
+    if !matches!(volume_status, 405 | 451 | 500 | 501) {
+        ok("SET_PARAMETER volume", reply)?;
+    }
 
     let wire = Wire {
         audio: UdpSocket::bind((local, 0))?,
@@ -463,7 +466,7 @@ fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result
         clock,
         ssrc: random_u32()?,
     };
-    Stream::start(
+    let stream = Stream::start(
         wire,
         setup,
         seq,
@@ -472,7 +475,9 @@ fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result
         uri,
         stream::command_channel(),
     )
-    .map_err(Error::Io)
+    .map_err(Error::Io)?;
+    stream.configure_volume(volume_status, target.volume);
+    Ok(stream)
 }
 
 /// The PTP peer list includes the receiver and sender addresses.

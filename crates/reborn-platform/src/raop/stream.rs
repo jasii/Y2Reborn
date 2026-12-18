@@ -167,6 +167,8 @@ struct Core {
     last_sync: Option<Instant>,
     sync_first: bool,
     last_write: Instant,
+    gain: Option<f32>,
+    protect_mute: bool,
     paused: bool,
     /// Something was sent since the receiver was last flushed.
     dirty: bool,
@@ -197,6 +199,8 @@ impl Core {
             last_sync: None,
             sync_first: true,
             last_write: Instant::now(),
+            gain: None,
+            protect_mute: false,
             paused: false,
             dirty: false,
             history: VecDeque::new(),
@@ -345,7 +349,22 @@ impl Core {
     fn cut(&mut self, setup: &Setup) -> Result<Vec<u8>, String> {
         let pcm: Vec<u8> = self.pcm.drain(..alac::PCM_BYTES).collect();
         let mut frame = [0; alac::FRAME_BYTES];
-        alac::pack(&pcm, &mut frame);
+        // Keep the original PCM in history so a flush never applies gain twice.
+        if let Some(gain) = self.gain {
+            let mut scaled = [0; alac::PCM_BYTES];
+            for (raw, out) in pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(scaled.as_chunks_mut::<2>().0)
+            {
+                let sample = i16::from_le_bytes([raw[0], raw[1]]);
+                out.copy_from_slice(&((f32::from(sample) * gain) as i16).to_le_bytes());
+            }
+            alac::pack(&scaled, &mut frame);
+        } else {
+            alac::pack(&pcm, &mut frame);
+        }
         let head = |payload: &[u8]| {
             rtp::audio(
                 self.fresh,
@@ -536,6 +555,14 @@ pub fn volume_db(percent: u8) -> f32 {
     }
 }
 
+fn local_gain(percent: u8) -> f32 {
+    if percent == 0 {
+        0.0
+    } else {
+        10f32.powf(volume_db(percent) / 20.0)
+    }
+}
+
 impl Stream {
     pub(super) fn start(
         mut wire: Wire,
@@ -655,8 +682,28 @@ impl Stream {
         u64::from(self.inner.setup.latency) * 1000 / u64::from(SAMPLE_RATE)
     }
 
+    pub(super) fn configure_volume(&self, status: u16, percent: u8) {
+        let mut core = self.inner.core();
+        match status {
+            405 | 451 | 501 => core.gain = Some(local_gain(percent)),
+            500 => {
+                core.protect_mute = true;
+                core.gain = (percent == 0).then_some(0.0);
+            }
+            _ => {}
+        }
+    }
+
     /// The receiver's volume, 0 to 100 as the player's.
     pub fn set_volume(&self, percent: u8) {
+        let mut core = self.inner.core();
+        if core.protect_mute {
+            core.gain = (percent == 0).then_some(0.0);
+        } else if core.gain.is_some() {
+            core.gain = Some(local_gain(percent));
+            return;
+        }
+        drop(core);
         self.inner.command(Command::Volume(percent));
     }
 
@@ -1207,6 +1254,9 @@ mod tests {
 
     #[test]
     fn volume_runs_from_minus_thirty_to_zero_and_mutes_at_nothing() {
+        assert_eq!(local_gain(0), 0.);
+        assert_eq!(local_gain(100), 1.);
+        assert!((local_gain(50) - 0.17783).abs() < 0.001);
         assert_eq!(volume_db(0), -144.0);
         assert_eq!(volume_db(100), 0.0);
         assert_eq!(volume_db(50), -15.0);

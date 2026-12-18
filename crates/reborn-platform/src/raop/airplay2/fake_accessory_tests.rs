@@ -430,6 +430,7 @@ struct Config {
     play_404: bool,
     no_events: bool,
     reject_flush: bool,
+    volume_status: u16,
     reject_image: bool,
     finish: Option<bool>,
     sparse: bool,
@@ -447,6 +448,7 @@ impl Default for Config {
             play_404: false,
             no_events: false,
             reject_flush: false,
+            volume_status: 200,
             reject_image: false,
             finish: None,
             sparse: false,
@@ -824,6 +826,9 @@ fn serve(
                     .is_some();
                 (if accepted { 200 } else { 400 }, Vec::new())
             }
+            "SET_PARAMETER" if request.body.starts_with(b"volume:") => {
+                (config.volume_status, Vec::new())
+            }
             "SET_PARAMETER"
                 if config.reject_image && request.header("Content-Type") == Some("image/png") =>
             {
@@ -1035,6 +1040,38 @@ fn play(stream: &Stream, pcm: &[u8]) {
     }
     // Keep the pipe: dropping it would discard what is not sent yet.
     std::mem::forget(pipe);
+}
+
+#[test]
+fn volume_refusals_do_not_hide_pairing_errors() {
+    let receiver = Receiver::start(Config {
+        volume_status: 500,
+        ..Default::default()
+    });
+    let stream = connect(&receiver.target(), None).unwrap();
+    stream.set_volume(60);
+    wait_for("later volume", || {
+        receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body.starts_with(b"volume: -12."))
+    });
+    let unsupported = Receiver::start(Config {
+        volume_status: 451,
+        ..Default::default()
+    });
+    let local = connect(&unsupported.target(), None).unwrap();
+    local.set_volume(0);
+    let locked = Receiver::start(Config {
+        volume_status: 470,
+        ..Default::default()
+    });
+    assert!(matches!(
+        connect(&locked.target(), None),
+        Err(Error::Unpaired)
+    ));
 }
 
 #[test]
