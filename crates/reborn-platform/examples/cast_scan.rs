@@ -44,11 +44,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if device.airplay_video.is_some() {
             let hints = device.video_hints();
             println!(
-                "AirPlay paired video {} features {:#x} device {:?} endpoint {:?}",
+                "Paired {} flags {:#x} ID {:?} endpoint {:?} Apple TV {} queue {:?}",
                 device.paired_video(),
                 hints.features,
                 hints.device_id,
-                device.video_endpoint()
+                device.video_endpoint(),
+                hints.apple_tv,
+                hints.prefer_queue
             );
         }
         let raop = device

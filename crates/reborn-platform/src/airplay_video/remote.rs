@@ -100,23 +100,34 @@ fn matches_item(event: &Value, expected: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Terminal {
+    Ended,
+    Stopped,
+    Failed,
+}
+
 #[cfg(test)]
-fn terminal_event(body: &[u8]) -> Option<bool> {
+fn terminal_event(body: &[u8]) -> Option<Terminal> {
     terminal_for(body, "movie")
 }
 
-/// True only for natural completion. An interruption must never advance a queue.
-pub(crate) fn terminal_for(body: &[u8], item: &str) -> Option<bool> {
+/// Only natural completion should advance the queue.
+pub(crate) fn terminal_for(body: &[u8], item: &str) -> Option<Terminal> {
     let event = decode_event(body)?;
     if !matches_item(&event, item) {
         return None;
     }
     match (event.get("type")?.as_str()?, event.get("name")?.as_str()?) {
-        ("notification", "itemPlayedToEnd") => Some(true),
-        ("playbackState", "stopped") => {
-            Some(event.get("reason").and_then(Value::as_str) == Some("ended"))
-        }
-        ("playbackState", "failed" | "error") => Some(false),
+        ("notification", "itemPlayedToEnd") => Some(Terminal::Ended),
+        ("playbackState", "stopped") => Some(
+            if event.get("reason").and_then(Value::as_str) == Some("ended") {
+                Terminal::Ended
+            } else {
+                Terminal::Stopped
+            },
+        ),
+        ("playbackState", "failed" | "error") => Some(Terminal::Failed),
         _ => None,
     }
 }
@@ -127,7 +138,7 @@ impl Remote {
         url: &str,
         start: u64,
         duration: u64,
-    ) -> Result<Self, String> {
+    ) -> Result<Option<Self>, String> {
         if !c.client().has_events() {
             return Err("AirPlay video requires a receiver event channel".into());
         }
@@ -153,9 +164,15 @@ impl Remote {
             ),
         ]);
         let setup = Value::dict(vec![("streams", Value::Array(vec![channel]))]);
-        let response = c
-            .video_stream(&setup)
-            .map_err(|e| format!("AirPlay video control: {}", e.text()))?;
+        // No media command has been sent at this point. Only an explicit
+        // unsupported SETUP permits the caller to choose legacy playback.
+        let response = match c.video_stream(&setup) {
+            Err(super::airplay2::Error::Refused {
+                status: 404 | 405 | 461 | 501,
+                ..
+            }) => return Ok(None),
+            result => result.map_err(|e| format!("AirPlay video control: {}", e.text()))?,
+        };
         let stream = response
             .get("streams")
             .and_then(Value::as_array)
@@ -188,7 +205,7 @@ impl Remote {
             ],
         )?;
         v.rate(c, true)?;
-        Ok(v)
+        Ok(Some(v))
     }
 
     fn send(
@@ -282,7 +299,7 @@ impl Remote {
             .and_then(Value::as_str)
             .unwrap_or(name);
         match state {
-            "loading" => self.info.active = false,
+            "loading" | "buffering" => self.info.active = false,
             "playing" | "paused" => {
                 self.info.active = true;
                 self.info.paused = state == "paused";
@@ -291,6 +308,7 @@ impl Remote {
                 self.info.ended = true
             }
             "stopped" | "failed" | "error" => {
+                self.info.failed = state != "stopped";
                 self.info.stopped = true;
                 return Ok(Event::Reply);
             }
@@ -300,6 +318,7 @@ impl Remote {
         if data.get("readyToPlay").and_then(Value::as_bool) == Some(false) {
             self.info.active = false;
         }
+        self.info.loading = !self.info.active && !self.info.ended;
         let position = data.get("position").and_then(millis);
         self.info.has_position = position.is_some();
         if let Some(pos) = position {
@@ -371,7 +390,7 @@ mod tests {
             5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 54, 8, 11, 18, 21, 26, 0, 0, 0, 0, 0,
             0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120,
         ];
-        assert_eq!(terminal_event(bytes), Some(true));
+        assert_eq!(terminal_event(bytes), Some(Terminal::Ended));
     }
 
     #[test]
@@ -399,7 +418,8 @@ mod tests {
         assert_eq!(remote.event(&late).unwrap(), Event::Ignored);
         assert!(remote.info.paused);
         assert_eq!(remote.info.position_ms, 0);
-        assert_eq!(terminal_event(&state("stopped")), Some(false));
+        assert_eq!(terminal_event(&state("failed")), Some(Terminal::Failed));
+        assert_eq!(terminal_event(&state("stopped")), Some(Terminal::Stopped));
         assert_eq!(remote.event(&state("stopped")).unwrap(), Event::Reply);
         assert!(remote.info.stopped);
         remote.info.stopped = false;
@@ -408,7 +428,7 @@ mod tests {
             ("type", Value::text("notification")),
             ("name", Value::text("itemPlayedToEnd")),
         ]));
-        assert_eq!(terminal_event(&done), Some(true));
+        assert_eq!(terminal_event(&done), Some(Terminal::Ended));
         assert_eq!(remote.event(&done).unwrap(), Event::Reply);
         assert!(remote.info.ended);
     }

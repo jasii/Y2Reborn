@@ -84,6 +84,9 @@ pub struct CastDevice {
 /// Video capabilities are independent of the RAOP audio protocol.
 #[derive(Clone, Default)]
 pub struct VideoHints {
+    pub apple_tv: bool,
+    /// Last confirmed movie route, never applied to audio.
+    pub prefer_queue: Option<bool>,
     pub features: u64,
     pub device_id: Option<String>,
 }
@@ -120,9 +123,17 @@ impl CastDevice {
                     .join(":")
             });
         VideoHints {
+            apple_tv: self.apple_tv(),
+            prefer_queue: None,
             features,
             device_id,
         }
+    }
+
+    fn apple_tv(&self) -> bool {
+        ["model", "am"]
+            .iter()
+            .any(|key| txt_value(&self.txt, key).is_some_and(|model| model.starts_with("AppleTV")))
     }
 
     /// AirPlay advertises still photos separately from video and mirroring.
@@ -132,7 +143,12 @@ impl CastDevice {
             return self.can_show_video();
         }
         let flags = self.video_flags();
-        flags == 0 || flags & ((1 << 1) | (1 << 13)) != 0
+        // Some Apple TVs advertise video without either legacy photo bit.
+        // Let the actual photo request decide, without probing speakers.
+        flags == 0
+            || flags & ((1 << 1) | (1 << 13)) != 0
+            || self.apple_tv()
+            || (self.paired_video() && flags & (1 | (1 << 4) | (1 << 49)) != 0)
     }
 
     pub fn paired_video(&self) -> bool {
@@ -992,6 +1008,40 @@ mod tests {
     }
 
     #[test]
+    fn apple_tv_4k_advertises_both_video_routes_without_legacy_photos() {
+        // tvOS 26.3, pyatv #2837. Replay both services through the DNS parser.
+        let mut directory = Directory::default();
+        let raop = Name::instance_for_test(RAOP_SERVICE, "2811A5B364DF@Den");
+        let airplay = Name::instance_for_test(AIRPLAY_SERVICE, "Den");
+        let flags = "0x4A7FDFD5,0x3C177FDE";
+        let mut packet = Packet::default();
+        packet.ptr(RAOP_SERVICE, &raop);
+        packet.srv(&raop, 7000, "Den.local");
+        packet.txt(&raop, &[("am", "AppleTV14,1"), ("ft", flags)]);
+        packet.ptr(AIRPLAY_SERVICE, &airplay);
+        packet.srv(&airplay, 7000, "Den.local");
+        packet.txt(
+            &airplay,
+            &[
+                ("deviceid", "28:11:A5:B3:64:DF"),
+                ("features", flags),
+                ("fex", "1d9/St5/Fzw4oY58"),
+                ("model", "AppleTV14,1"),
+                ("osvers", "26.3"),
+            ],
+        );
+        packet.a("Den.local", [10, 0, 0, 40]);
+        assert!(hear(&mut directory, packet.finish()));
+        let devices = directory.devices();
+        assert_eq!(devices.len(), 1);
+        let tv = &devices[0];
+        let hints = tv.video_hints();
+        assert_eq!(hints.features, 0x3C17_7FDE_4A7F_DFD5);
+        assert_eq!(hints.features & ((1 << 1) | (1 << 13)), 0);
+        assert!(hints.apple_tv && tv.paired_video() && tv.can_show_video() && tv.can_show_photo());
+    }
+
+    #[test]
     fn video_targets_exclude_speakers_but_keep_unknown_receivers() {
         let mut directory = Directory::default();
         chromecast(&mut directory);
@@ -1017,6 +1067,17 @@ mod tests {
         device.txt = vec![("features".into(), "0x201".into())];
         assert!(device.can_show_video());
         assert!(!device.can_show_photo());
+        device.txt.push(("model".into(), "AppleTV14,1".into()));
+        assert!(device.can_show_photo());
+        device.txt[0].1 = "0x200".into();
+        assert!(
+            device.can_show_photo(),
+            "Apple TV with sparse audio advertisement"
+        );
+        device.txt.pop();
+        assert!(!device.can_show_photo(), "audio-only speaker");
+        device.txt[0].1 = "0x200,0x20000".into();
+        assert!(device.can_show_photo());
         device.txt = vec![("features".into(), "0x202".into())];
         assert!(device.can_show_photo());
         assert!(!device.can_show_video());
