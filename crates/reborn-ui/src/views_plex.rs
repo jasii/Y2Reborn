@@ -304,6 +304,14 @@ pub(crate) fn cover_list(
         };
         let face = if selected { Face::S15 } else { Face::R15 };
         let w = LIST_W - text_x;
+        if let Some(item) = items
+            .get(i)
+            .filter(|it| it.resume_ticks > 0 && it.duration_ticks > 0)
+        {
+            let fraction = (item.resume_ticks as f32 / item.duration_ticks as f32).min(1.);
+            c.rect(text_x, y + ROW_H - 4., w, 2., color::DIM);
+            c.rect(text_x, y + ROW_H - 4., w * fraction, 2., ui.accent());
+        }
         if row.secondary.is_empty() {
             crate::skin::service_text(
                 c,

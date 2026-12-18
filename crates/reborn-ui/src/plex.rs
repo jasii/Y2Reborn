@@ -17,6 +17,7 @@ pub struct PlexState {
     pub signed_in: bool,
     pub poster_scope: u64,
     pub target: Option<CastTarget>,
+    pub continue_stale: bool,
     pub targets: Load<Vec<CastTarget>>,
     pub remote: RemoteState,
     pub entries: HashMap<String, Load<Vec<MediaItem>>>,
@@ -83,6 +84,9 @@ fn read_for(screen: Screen, filter: &str) -> Option<PlexRead> {
 impl PlexState {
     pub fn apply_list(&mut self, read: &PlexRead, result: Result<Vec<MediaItem>, String>) {
         let key = read_key(read);
+        if key == "continue" {
+            self.continue_stale = result.is_err();
+        }
         match result {
             Ok(list) => {
                 for item in &list {
@@ -91,6 +95,9 @@ impl PlexState {
                 }
                 self.entries.insert(key, Load::Ready(list));
             }
+            Err(_)
+                if matches!(read, PlexRead::ContinueWatching)
+                    && matches!(self.entries.get(&key), Some(Load::Ready(_))) => {}
             Err(why) => {
                 self.entries.insert(key, Load::Failed(why));
             }
@@ -162,6 +169,8 @@ impl PlexState {
 impl Ui {
     pub(crate) fn plex_ask(&mut self, read: PlexRead) -> Effect {
         match &read {
+            PlexRead::ContinueWatching
+                if matches!(self.plex.entries.get("continue"), Some(Load::Ready(_))) => {}
             PlexRead::Clients => self.plex.targets = Load::Loading,
             PlexRead::Item(id) => {
                 self.plex.items.insert(id.clone(), Load::Loading);

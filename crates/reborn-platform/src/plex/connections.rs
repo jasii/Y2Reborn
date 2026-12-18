@@ -132,20 +132,26 @@ pub(crate) fn first_uri(connections: &[Connection]) -> String {
 /// Blocking: run it on the Plex worker, never the UI thread.
 pub fn probe(creds: &Credentials, curl: &str) -> Option<(String, Reach)> {
     let list = candidates(creds);
-    let answered: Vec<bool> = std::thread::scope(|scope| {
-        let handles: Vec<_> = list
-            .iter()
-            .map(|(base, reach)| scope.spawn(move || answers(base, *reach, creds, curl)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or(false))
-            .collect()
-    });
-    let (base, reach) = list
+    // Start together but only wait for higher-priority addresses. A working
+    // local route must not wait for a relay's six-second timeout.
+    let creds = std::sync::Arc::new(creds.clone());
+    let checks: Vec<_> = list
         .into_iter()
-        .zip(answered)
-        .find_map(|(candidate, ok)| ok.then_some(candidate))?;
+        .map(|(base, reach)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let creds = creds.clone();
+            let curl = curl.to_owned();
+            let _ = std::thread::Builder::new()
+                .name("plex-route".into())
+                .spawn(move || {
+                    if answers(&base, reach, &creds, &curl) {
+                        let _ = tx.send((base, reach));
+                    }
+                });
+            rx
+        })
+        .collect();
+    let (base, reach) = checks.into_iter().find_map(|rx| rx.recv().ok())?;
     // A typed public address that answered reaches the server over the internet.
     let reach = if reach == Reach::Unknown {
         Reach::Remote

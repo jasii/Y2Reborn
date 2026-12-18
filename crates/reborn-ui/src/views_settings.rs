@@ -456,6 +456,32 @@ pub(crate) fn group_window_rows(
         |c, start, end| {
             let shown: Vec<_> = rows.range(start, end - start).map(|(_, r)| r).collect();
             group(c, ui, &shown, start, focus, interactive, y);
+            use crate::navidrome_browse::Load;
+            let entries = match m.screen {
+                Screen::PlexList => &ui.plex.entries,
+                Screen::JellyfinList => &ui.jf.entries,
+                _ => return,
+            };
+            let key = m
+                .navigation
+                .filter
+                .split('\u{1f}')
+                .next()
+                .unwrap_or_default();
+            if let Some(Load::Ready(items)) = entries.get(key) {
+                for (i, item) in items.iter().skip(start).take(end - start).enumerate() {
+                    if item.resume_ticks > 0 && item.duration_ticks > 0 {
+                        let portion =
+                            (item.resume_ticks as f32 / item.duration_ticks as f32).min(1.);
+                        let ink = if interactive && start + i == focus {
+                            color::TEXT
+                        } else {
+                            ui.accent()
+                        };
+                        c.rect(28., y + i as f32 * 50. + 46., portion * 410., 2., ink);
+                    }
+                }
+            }
         },
     );
 }
