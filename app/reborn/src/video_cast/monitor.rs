@@ -4,6 +4,7 @@ use super::{compatible_duration, AirPlayReply, AirPlayVideo, PlaybackInfo, Timel
 pub(super) struct Monitor {
     pub missed: u8,
     pub suspect: bool,
+    pub loading: u8,
     pub duration: u64,
     previous: Option<u64>,
     startup: u8,
@@ -19,19 +20,39 @@ impl Monitor {
             startup: 6,
             seen_active: false,
             empty: 0,
+            loading: 0,
             suspect: false,
             missed: 0,
         }
     }
 
-    fn missed_poll(&mut self, epoch: u64) -> AirPlayReply {
+    pub fn idle_start(&self, result: &Result<Option<PlaybackInfo>, String>) -> bool {
+        if self.seen_active || self.suspect || self.missed != 0 || self.previous.is_some() {
+            return false;
+        }
+        match result {
+            Err(_) => false,
+            Ok(None) => true,
+            Ok(Some(s)) => {
+                s.empty
+                    && self.startup == 0
+                    && !s.loading
+                    && !s.active
+                    && !s.stopped
+                    && !s.failed
+                    && !s.ended
+            }
+        }
+    }
+
+    fn missed_poll(&mut self, epoch: u64, reason: &str) -> AirPlayReply {
         self.missed += 1;
         if self.missed < 4 {
             AirPlayReply::PollMissed { epoch }
         } else if self.suspect {
             AirPlayReply::Stopped { epoch }
         } else {
-            AirPlayReply::Disconnected(epoch)
+            AirPlayReply::Disconnected(epoch, reason.to_owned())
         }
     }
 
@@ -45,8 +66,12 @@ impl Monitor {
         if !result.as_ref().is_ok_and(|s| s.empty) {
             self.empty = 0;
         }
-        let Ok(info) = result else {
-            return self.missed_poll(epoch);
+        let info = match result {
+            Ok(info) => info,
+            Err(why) => {
+                self.loading = 0;
+                return self.missed_poll(epoch, &why);
+            }
         };
         let matches = compatible_duration(self.duration, info.duration_ms);
         if info.duration_ms > 0 && !matches {
@@ -70,14 +95,30 @@ impl Monitor {
             return AirPlayReply::PollMissed { epoch };
         }
         if self.suspect && !(info.active && matches) {
-            return self.missed_poll(epoch);
+            return self.missed_poll(epoch, "AirPlay status unavailable");
         }
         self.suspect = false;
+        if info.failed {
+            let why = match info.error_code {
+                Some(code) => format!("AirPlay video error {code}"),
+                None => "AirPlay could not play video".into(),
+            };
+            return AirPlayReply::Disconnected(epoch, why);
+        }
         if info.stopped {
             return AirPlayReply::Stopped { epoch };
         }
         if info.ended {
             return AirPlayReply::Ended(epoch);
+        }
+        // A receiver still loading the item is answering. Keep its original
+        // control connection alive and give remote streams up to a minute.
+        if info.loading {
+            self.loading += 1;
+            if self.loading >= 20 {
+                return AirPlayReply::Disconnected(epoch, "AirPlay buffering timed out".into());
+            }
+            return AirPlayReply::Preparing(epoch);
         }
         if !info.active {
             if timeline.buffering() {
@@ -95,12 +136,13 @@ impl Monitor {
                 self.startup -= 1;
                 return AirPlayReply::Preparing(epoch);
             }
-            return self.missed_poll(epoch);
+            return self.missed_poll(epoch, "AirPlay status unavailable");
         }
         if self.missed > 0 && !matches {
-            return self.missed_poll(epoch);
+            return self.missed_poll(epoch, "AirPlay status unavailable");
         }
         self.missed = 0;
+        self.loading = 0;
         self.seen_active = true;
         self.startup = 0;
         if self.duration == 0 {
@@ -119,4 +161,22 @@ impl Monitor {
             }
         }
     }
+}
+
+#[test]
+fn only_idle_initial_status_permits_upgrade() {
+    let mut m = Monitor::new(60000, None);
+    let refused = Ok(None);
+    assert!(m.idle_start(&refused));
+    assert!(!m.idle_start(&Err("socket closed".into())));
+    let empty = Ok(Some(PlaybackInfo {
+        empty: true,
+        ..Default::default()
+    }));
+    assert!(!m.idle_start(&empty));
+    m.startup = 0;
+    assert!(m.idle_start(&empty));
+    m.seen_active = true;
+    assert!(!m.idle_start(&refused));
+    assert!(!m.idle_start(&empty));
 }

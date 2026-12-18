@@ -179,10 +179,14 @@ fn format_of(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn to_jpeg(bytes: &[u8], mime: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_cast(bytes: &[u8], mime: &str) -> Result<(u32, u32, Vec<u8>), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let ext = if mime == "image/png" { "png" } else { "webp" };
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        _ => "webp",
+    };
     let path = std::env::temp_dir().join(format!(
         "immich-{}-{}.{}",
         std::process::id(),
@@ -203,7 +207,10 @@ fn to_jpeg(bytes: &[u8], mime: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
         .and_then(|()| reborn_media::decode_photo(&path, 1280, 720));
     let _ = std::fs::remove_file(path);
-    let (w, h, rgba) = decoded?;
+    decoded
+}
+fn to_jpeg(bytes: &[u8], mime: &str) -> Result<Vec<u8>, String> {
+    let (w, h, rgba) = decode_cast(bytes, mime)?;
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, 88)
         .encode(&rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)

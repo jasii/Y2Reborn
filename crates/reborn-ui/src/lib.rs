@@ -716,6 +716,7 @@ pub struct ServiceNetView {
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct CastDetails {
+    pub video_status: Option<(String, String)>,
     pub route: &'static str,
     pub links: Option<&'static str>,
     pub audio_mode: Option<&'static str>,

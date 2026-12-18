@@ -22,6 +22,8 @@ pub(crate) struct Routes {
 }
 #[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Profile {
+    #[serde(default)]
+    queue: Option<bool>,
     mode: AudioMode,
     tested: [Option<bool>; 6],
 }
@@ -35,6 +37,17 @@ enum AudioMode {
 }
 
 impl Routes {
+    pub(crate) fn video_preference(&self, id: &str) -> Option<bool> {
+        self.profiles.get(id)?.queue
+    }
+
+    pub(crate) fn remember_video(&mut self, id: &str, queue: bool, root: &std::path::Path) {
+        if !id.is_empty() && self.video_preference(id) != Some(queue) {
+            self.profiles.entry(id.to_owned()).or_default().queue = Some(queue);
+            let _ = self.save(root);
+        }
+    }
+
     pub(crate) fn load(root: &std::path::Path) -> Self {
         let profiles = std::fs::read(root.join("airplay-audio.json"))
             .ok()
@@ -257,6 +270,7 @@ impl Runtime {
                 });
             }
         }
+        details.video_status = self.video_cast.diagnostic.clone();
         if self.ui.cast_details != details {
             self.ui.cast_details = details;
             self.dirty.mark_render();
@@ -526,7 +540,12 @@ mod tests {
         p.tested[1] = Some(true);
         routes.air_links = true;
         routes.save(&dir).unwrap();
+        routes.remember_video("tv", true, &dir);
+        routes.remember_video("other", false, &dir);
         let mut restored = Routes::load(&dir);
+        assert_eq!(restored.video_preference("tv"), Some(true));
+        assert_eq!(restored.video_preference("other"), Some(false));
+        assert_eq!(restored.video_preference("new"), None);
         assert!(!restored.air_links);
         assert!(restored.allows("tv", 1));
         assert!(!restored.allows("tv", 4));
