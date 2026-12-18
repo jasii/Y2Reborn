@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+/// Extra microphone controls are opt-in. Voice search uses runtime capabilities.
+pub fn mic_developer_tools() -> bool {
+    option_env!("Y2_MIC_DIAGNOSTIC") == Some("1")
+}
+
 pub mod albums;
 pub mod audiobookshelf;
 pub use audiobookshelf::{AbsRead, AbsSort, ABS_BATCH};

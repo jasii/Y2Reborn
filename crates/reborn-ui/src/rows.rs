@@ -104,7 +104,7 @@ impl Ui {
             Screen::Videos => self.with_video_rows(tracks, <[Item]>::to_vec),
             Screen::Diagnostics => {
                 let mut rows = diagnostics::root(m);
-                if diagnostics::mic_build() || self.mic != diagnostics::Mic::Unavailable {
+                if reborn_core::mic_developer_tools() || self.mic != diagnostics::Mic::Unavailable {
                     rows.insert(
                         1,
                         Item::new("Microphone", "diag:mic").with_secondary("Signal test"),

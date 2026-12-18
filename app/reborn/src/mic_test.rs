@@ -1,4 +1,4 @@
-//! Explicit five-second, RAM-only test for the experimental Y2 capture link.
+//! Five-second signal test. Developer builds also support RAM-only clip review.
 use crate::Runtime;
 use reborn_core::{PlaybackState, Screen};
 use reborn_ui::diagnostics::Mic;
@@ -65,7 +65,7 @@ fn record(mut pipe: impl Read) -> std::io::Result<Clip> {
     let mono = (0..frames.len())
         .map(|i| (sample(i, 0) - mean[0]) as f32 * gain)
         .collect::<Vec<_>>();
-    let speech = speech_pcm(&mono);
+    let speech = crate::voice_capture::speech_pcm(&mono).into();
     let playback = std::array::from_fn(|ch| {
         (0..n)
             .map(|out| {
@@ -80,32 +80,6 @@ fn record(mut pipe: impl Read) -> std::io::Result<Clip> {
             .into()
     });
     Ok(Clip { playback, speech })
-}
-
-pub(super) fn speech_pcm(mono: &[f32]) -> Arc<[u8]> {
-    // Symmetric, windowed low-pass filter. Zero-pad only at clip edges.
-    const FIR: [f32; 15] = [
-        -0.001, -0.006, -0.015, -0.017, 0.019, 0.113, 0.249, 0.316, 0.249, 0.113, 0.019, -0.017,
-        -0.015, -0.006, -0.001,
-    ];
-    (0..mono.len())
-        .step_by(3)
-        .flat_map(|i| {
-            let filtered: f32 = FIR
-                .iter()
-                .enumerate()
-                .map(|(k, weight)| {
-                    weight
-                        * mono
-                            .get((i + k).wrapping_sub(7))
-                            .copied()
-                            .unwrap_or_default()
-                })
-                .sum();
-            (filtered as i16).to_le_bytes()
-        })
-        .collect::<Vec<_>>()
-        .into()
 }
 
 type Response = Result<(u32, String), &'static str>;
@@ -360,6 +334,23 @@ impl Test {
 
     pub(super) fn tick(&mut self, rt: &mut Runtime) {
         let state = rt.ui.mic;
+        if !reborn_core::mic_developer_tools()
+            && !matches!(
+                state,
+                Mic::Unavailable
+                    | Mic::Ready
+                    | Mic::Start
+                    | Mic::Quiet
+                    | Mic::Speak
+                    | Mic::Failed(_)
+                    | Mic::Result { .. }
+            )
+        {
+            *self = Self::default();
+            rt.ui.mic = Mic::Ready;
+            rt.ui.mic_text.clear();
+            return;
+        }
         // A multi-pass decode can outlast the idle timeout. Explicit sleep,
         // Back and shutdown still cancel it immediately.
         if state.running() && !rt.model.screen_off {

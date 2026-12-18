@@ -825,6 +825,9 @@ impl Ui {
         }
         if m.screen == Screen::DiagnosticSection && m.navigation.filter == "mic" {
             use crate::diagnostics::Mic;
+            if key != "mic_toggle" && !reborn_core::mic_developer_tools() {
+                return Effect::None;
+            }
             match key {
                 "mic_digital" if !self.mic.running() => self.mic = Mic::Digital,
                 "mic_record" if !self.mic.running() => self.mic = Mic::Record,

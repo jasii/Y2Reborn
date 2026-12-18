@@ -100,6 +100,12 @@ int main(int argc, char **argv) {
     struct rlimit no_core = {0, 0};
     if (setrlimit(RLIMIT_CORE, &no_core) || argc != 2) return 1;
     int serve = !strcmp(argv[1], "serve");
+#if Y2_MIC_DIAGNOSTIC
+    if (!serve && strcmp(argv[1], "quick") && strcmp(argv[1], "2") && strcmp(argv[1], "4"))
+        return 1;
+#else
+    if (!serve) return 1;
+#endif
     int bench = !serve && strcmp(argv[1], "quick") != 0;
     int threads = !strcmp(argv[1], "2") ? 2 : 4;
     long long begin = now_ms();
