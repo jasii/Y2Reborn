@@ -1,4 +1,73 @@
-# AirPlay sender review
+# AirPlay sender guide
+
+Reviewed against jasii.35 with the pending sender changes. This is a maintenance guide based on source, simulated receivers and field reports. It cannot establish compatibility with a particular firmware. The [earlier investigation](#earlier-investigation) preserves the original findings.
+
+## Where to start
+
+| Symptom | First check | What to record |
+| --- | --- | --- |
+| Audio works, movies disconnect | Check the video route and whether the TV fetched the URL | Model, firmware, queue or /play, first status and media server response |
+| Immich says photos are unsupported immediately | Check discovery and the selected endpoint | AirPlay model, features and RAOP ft |
+| TV accepts a photo but stays blank | Distinguish JPEG acceptance from a video fallback | PUT status, local MP4 range requests, first active status |
+| SET_PARAMETER refused | Identify the parameter before changing pairing | Volume, progress, artwork or metadata, status and actual TV volume |
+| Video stops after about 25 seconds | Check feedback and terminal notifications | Elapsed wall time, last advancing position, screen state and TV behavior |
+
+A saved resume position on the Y2 cannot prove playback reached the TV. Keep PINs, pairing records, signed URLs, query strings and personal media out of reports.
+
+## Discovery and capability decisions
+
+[Discovery](../../crates/reborn-platform/src/cast_discovery.rs) reads hexadecimal feature words low first. Keep AirPlay and RAOP endpoint roles distinct even when the menu groups them with Chromecast. Check the actual advertised ports. Pairing, remote video control and accepting a JPEG are separate capabilities.
+
+| Bit | Interpretation used for troubleshooting |
+| --- | --- |
+| 0, 49 | Legacy video and newer video control respectively |
+| 1, 13 | Photo display and photo caching respectively |
+| 4, 7, 9 | HLS, mirroring and audio respectively |
+| 38, 48 | Authentication hints used in paired route selection |
+
+See the [observed flag map](https://openairplay.github.io/airplay-spec/features.html) and [paired video examples](https://github.com/postlund/pyatv/pull/2941). A [tvOS 26.3 AppleTV14,1 capture](https://github.com/postlund/pyatv/issues/2837) reports `0x4A7FDFD5,0x3C177FDE`. It sets bits 0 and 49 and clears both photo bits. This is a regression fixture. The sender reads `features` and `ft`. A receiver offering only extended `fex` data needs separate investigation.
+
+## Audio
+
+[Real-time audio](../../crates/reborn-platform/src/raop/stream.rs) sends packets from the Y2. Check timing, resend handling and track metadata independently. [Paired setup](../../crates/reborn-platform/src/raop/airplay2/session.rs) handles the encrypted session. Compare [pyatv](https://github.com/postlund/pyatv/blob/master/pyatv/protocols/raop/protocols/airplayv2.py) and [OwnTone](https://github.com/owntone/owntone-server/blob/master/src/outputs/airplay.c).
+
+A [Samsung Q70 report](https://github.com/postlund/pyatv/issues/2660) describes volume taking effect despite a 500 reply. The reported Q6 needs its own test. Keep remote volume on that ambiguous initial response. For explicit unsupported volume responses (405, 451, 501), apply gain locally to outgoing audio. Never turn an authentication, busy or transport failure into success. Test at low TV volume, including mute and unmute.
+
+[URL audio](../../app/reborn/src/airplay_audio.rs) lets eligible receivers fetch media, avoiding continuous decoding and transmission by the Y2. See [source and credential rules](AUDIO-CAST-ROUTING.md). Position must advance near the requested start. Acknowledge seeks against the current command serial. Poll at 350 ms during confirmation, 1 s while playing and 2 s while paused. Four consecutive status errors end the attempt even when paused. A ten-second progress guard applies during startup, pending commands and playback. Suppress unchanged position events. Receiver failure must never advance the queue as a completed track.
+
+## Movies
+
+The [worker](../../app/reborn/src/video_cast/airplay.rs) owns one presentation per session. Epochs isolate late commands and replies. [Status monitoring](../../app/reborn/src/video_cast/monitor.rs) and [seek tracking](../../app/reborn/src/video_cast/seeking.rs) belong to a movie. [Platform control](../../crates/reborn-platform/src/airplay_video.rs) owns transport and reply parsing.
+
+- AirPlay 1 uses HTTP /play with fractional start position. Paired /play uses a binary plist with seconds. See the [historical protocol notes](https://nto.github.io/AirPlay.html).
+- A v2-only receiver such as the [reported LG OLED](https://github.com/postlund/pyatv/pull/2941) always uses the [remote queue](../../crates/reborn-platform/src/airplay_video/remote.rs). SETUP negotiates stream type 130. Use the returned stream ID for /command, insert the item, set end behavior, control rate and seek, and monitor events. Preserve the distinction between HLS and file URLs.
+- A dual-route Apple TV defaults to the queue. Learn a route from playback evidence. A [successful /play can still yield status 403 or 500](https://github.com/postlund/pyatv/issues/2906). Only an eligible unconfirmed Apple TV start may switch once on those numeric replies or sustained empty startup. A socket error, 401, active playback, user transport command or replacement movie must never trigger that replay.
+- Queue status polls send feedback. A separate eight-second heartbeat covers delayed UI polling. Bound loading and lost contact separately. [tvOS field results](https://github.com/postlund/pyatv/pull/2846) vary by release. Longer playback needs a physical test even after startup succeeds.
+
+## Immich stills
+
+[Apple documents sharing photos](https://support.apple.com/guide/iphone/wirelessly-stream-videos-photos-apple-tv-4k-iphd29858fd3/ios) without promising the [legacy JPEG endpoint](https://openairplay.github.io/airplay-spec/photos/http_requests.html). [Luch](https://github.com/Luch-stream/luch-linux/blob/main/docs/airplay.md#videos-and-photos-by-link) also describes mirroring a still. The Y2 uses its existing movie player for compatibility.
+
+1. Attempt JPEG on an eligible receiver, including video-capable Apple TVs without legacy photo flags. For paired PUT /photo, retry 404, 405 or 501 with RTSP framing. Explicit refusal including 413 or 415 permits a fallback. Preserve authentication and transport errors.
+2. [Encode one still](../../app/reborn/src/video_cast/still.rs) as a five-minute, one-frame-per-second silent MP4. One H.264 I_PCM picture is followed by tiny skipped frames. Write directly into the MP4 buffer and drop decoded pixels before publication. This trades a large first frame for low encoder cost. Check decoder limits on hardware.
+3. [Slide management](../../app/reborn/src/video_cast/slides.rs) reuses the local HTTP listener for consecutive fallback slides, restricts access by receiver IP and rotates the random path. Range requests must work. A guest network can prevent reverse connections. This local link uses HTTP. Treat the path as sensitive.
+4. Confirm active playback before acknowledging a fallback slide. Poll twice at 600 ms, then every three seconds until active, then every eight seconds. Stop after seven waiting responses or four consecutive misses. A single fallback slide expires after five minutes. Native JPEG gets a request acknowledgement only.
+
+## Verification before claiming hardware support
+
+Run `cargo test -p reborn-platform airplay` and `cargo test -p reborn video_cast` plus the workspace checks. Decode portrait and landscape MP4 samples to the end with FFmpeg. These checks cannot verify visible output, speaker levels or battery life.
+
+| Receiver | Exercise | Success criteria |
+| --- | --- | --- |
+| LG webOS | Music → Plex → second movie → audiobook | Correct route, title, cover, sound and advancing position. No late stop |
+| Apple TV | Plex and Jellyfin from zero and resume, seek both ways, sleep screen for two minutes | TV fetches each URL, advances past 30 seconds, seeks once and stays connected |
+| Apple TV | Two portrait and landscape Immich photos, then video | Correct image, retired path inaccessible to new requests, no lingering listener after stop |
+| Samsung Q6 | Start quietly, mute, unmute, change tracks | No startup abort on volume 500, no double attenuation or unexpected loudness |
+| AirPlay 1 and audio-only speaker | Legacy playback, pause and remove Wi-Fi | No unsupported photo probe on speaker, bounded disconnect, offline playback usable |
+
+Compare [screen-off Wi-Fi behavior](Y2-CAST-WIFI.md) under identical network and output conditions. Measure battery drain and bytes sent over equal intervals for real-time audio, direct URL, video and photos. Reduced polls and copies are implementation changes. Energy savings remain unmeasured.
+
+## Earlier investigation
 
 Reviewed 2026-12-15 against main bc16af10 (jasii.27) and the pending audio metadata
 and video v2 changes. This is a source and test review. No receiver capture or LG
