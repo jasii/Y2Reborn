@@ -571,6 +571,30 @@ fn serve_photo(mut stream: std::net::TcpStream, state: &std::sync::Mutex<HostSta
             });
             serve_video_relay(stream, &video, range.as_deref(), head_only);
         }
+        Published::Photo(bytes, "video/mp4") => {
+            use crate::cast_http::{span, Span};
+            let range = head_str.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("range").then_some(value.trim())
+            });
+            let len = bytes.len();
+            let (status, extra, content) = match span(range, len as u64) {
+                Span::Whole => ("200 OK", String::new(), &bytes[..]),
+                Span::Part { start, end } => (
+                    "206 Partial Content",
+                    format!("Content-Range: bytes {start}-{end}/{len}\r\n"),
+                    &bytes[start as usize..=end as usize],
+                ),
+                Span::Unsatisfiable => (
+                    "416 Range Not Satisfiable",
+                    format!("Content-Range: bytes */{len}\r\n"),
+                    &bytes[..0],
+                ),
+            };
+            if write!(stream,"HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",content.len()).is_ok()&&!head_only{
+                let _=stream.write_all(content);
+            }
+        }
         Published::Photo(bytes, mime) => {
             let head = format!(
                 concat!(
@@ -747,6 +771,7 @@ impl PhotoHost {
             "image/webp" => "webp",
             "image/png" => "png",
             "image/jpeg" => "jpg",
+            "video/mp4" if !bytes.is_empty() => "mp4",
             _ => return None,
         };
         self.replace(receiver, Published::Photo(bytes.into(), mime), ext)
@@ -960,6 +985,39 @@ mod tests {
                 assert!(headers.contains("Content-Type: image/webp"));
             }
             assert_eq!(content, body);
+        }
+    }
+
+    #[test]
+    fn photo_movie_supports_apple_range_probes() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let state = std::sync::Mutex::new(HostState {
+            current: Some((
+                Ipv4Addr::LOCALHOST,
+                "/s.mp4".into(),
+                Published::Photo(b"abcdef".as_slice().into(), "video/mp4"),
+            )),
+        });
+        for (method, range, status, body) in [
+            ("GET", "0-1", 206, "ab"),
+            ("GET", "-2", 206, "ef"),
+            ("HEAD", "0-", 206, ""),
+            ("GET", "9-", 416, ""),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            write!(
+                client,
+                "{method} /s.mp4 HTTP/1.1\r\nRange: bytes={range}\r\n\r\n"
+            )
+            .unwrap();
+            serve_photo(server, &state);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
         }
     }
 

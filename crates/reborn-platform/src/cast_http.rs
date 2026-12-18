@@ -580,7 +580,7 @@ fn parse(head: &str) -> Option<Request> {
 
 /// Which bytes of a file the `Range` header asks for.
 #[derive(Debug, PartialEq, Eq)]
-enum Span {
+pub(crate) enum Span {
     /// The whole file (no header, or one that is not a single byte range).
     Whole,
     /// `start..=end`, inside the file.
@@ -592,7 +592,7 @@ enum Span {
 /// The first and last byte asked for, or `None` when it lies outside a file of `len` bytes.
 type Bounds = Option<(u64, u64)>;
 
-fn span(header: Option<&str>, len: u64) -> Span {
+pub(crate) fn span(header: Option<&str>, len: u64) -> Span {
     let Some(spec) = header.and_then(|h| h.strip_prefix("bytes=")) else {
         return Span::Whole;
     };
