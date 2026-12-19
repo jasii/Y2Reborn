@@ -284,6 +284,8 @@ pub(crate) fn home_card(c: &mut Canvas, ui: &Ui, m: &AppModel, cx: f32, width: f
 /// The title of a video options page.
 pub fn options_title(filter: &str) -> &'static str {
     match filter {
+        "tv_audio" => "TV Audio",
+        "tv_text" => "TV Subtitles",
         "audio" => "Audio",
         "subs" => "Subtitles",
         "chapters" => "Chapters",
@@ -308,6 +310,21 @@ pub fn options_page(ui: &Ui, m: &AppModel) -> Page {
     let v = &ui.cast_video;
     let d = v.details.as_ref();
     let rows = match m.navigation.filter.as_str() {
+        kind @ ("tv_audio" | "tv_text") => {
+            let audio = kind == "tv_audio";
+            let mut rows = Vec::new();
+            if !audio {
+                rows.push(check(
+                    "Off",
+                    "vp_tv_off",
+                    !v.receiver_tracks.iter().any(|t| !t.audio && t.selected),
+                ));
+            }
+            for t in v.receiver_tracks.iter().filter(|t| t.audio == audio) {
+                rows.push(check(&t.label, format!("vp_{kind}:{}", t.id), t.selected));
+            }
+            rows
+        }
         "audio" => d.map_or_else(Vec::new, |d| {
             d.audio
                 .iter()
@@ -383,6 +400,15 @@ fn main_rows(ui: &Ui, m: &AppModel) -> Vec<Item> {
         open("Audio", "audio", audio),
         open("Subtitles", "subs", subs),
     ];
+    for (audio, key) in [(true, "tv_audio"), (false, "tv_text")] {
+        let mut tracks = v.receiver_tracks.iter().filter(|t| t.audio == audio);
+        if tracks.clone().next().is_some() {
+            let selected = tracks
+                .find(|t| t.selected)
+                .map_or(if audio { "" } else { "Off" }, |t| t.label.as_str());
+            rows.push(open(options_title(key), key, selected));
+        }
+    }
     if d.is_some_and(|d| !d.chapters.is_empty()) {
         rows.push(open("Chapters", "chapters", ""));
     }

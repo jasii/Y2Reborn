@@ -68,7 +68,7 @@ impl Session {
             self.load(Load {
                 current,
                 next,
-                start_ms: self.position_ms(),
+                start_ms: self.replacement_position(),
                 autoplay,
             })?;
             self.restore_rate = rate;
@@ -200,6 +200,11 @@ impl Session {
                 if !self.load_in_flight && self.idle_since.is_none() {
                     self.reconcile_edit()?;
                 }
+                if let std::net::IpAddr::V4(ip) = self.address.ip() {
+                    if events.iter().any(|e| matches!(e, Event::Status(_))) {
+                        events.insert(0, Event::VerifiedPeer(ip));
+                    }
+                }
                 return Ok(events);
             }
             fresh.handle(message, &mut events)?;
@@ -278,11 +283,13 @@ mod tests {
         };
         assert_eq!(check_media(&queue, 42, &status), Err(Loss::Unreachable));
         status.media = Some(msg::MediaInfo {
+            tracks: None,
             content_id: queue[0].media.url.clone(),
         });
         assert_eq!(check_media(&queue, 42, &status), Ok(()));
         assert_eq!(check_media(&queue, 43, &status), Err(Loss::TakenOver));
         status.media = Some(msg::MediaInfo {
+            tracks: None,
             content_id: "other".into(),
         });
         assert_eq!(check_media(&queue, 42, &status), Err(Loss::TakenOver));

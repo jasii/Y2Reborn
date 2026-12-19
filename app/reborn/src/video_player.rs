@@ -556,8 +556,11 @@ impl Runtime {
                 self.video_cast_command(&target_id, &seek);
             }
             VideoCommand::Speed(percent) => {
-                self.ui.cast_video.speed = percent;
+                // The receiver reports the effective speed in MEDIA_STATUS.
                 self.video_cast_rate(percent);
+            }
+            VideoCommand::ReceiverTrack { audio, id } => {
+                self.video_cast_track(audio, id);
             }
             VideoCommand::Audio(id) => {
                 self.ui.cast_video.options.audio = Some(id);

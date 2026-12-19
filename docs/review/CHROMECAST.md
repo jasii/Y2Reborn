@@ -1,5 +1,7 @@
 # Chromecast sender review
 
+See the [follow-up continuity and photo review](CHROMECAST-CONTINUITY.md) for the current findings.
+
 15 December 2026 · main bc16af10 (jasii.27) · Default Media Receiver
 
 The review used the committed tree in WSL, isolated from the pending AirPlay

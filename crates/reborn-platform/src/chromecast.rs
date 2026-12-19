@@ -112,6 +112,15 @@ pub enum Request {
     Volume(f32),
     /// Playback speed (1.0 normal). Best effort: a receiver may ignore it.
     Rate(f32),
+    Track {
+        epoch: u64,
+        audio: bool,
+        id: Option<i64>,
+    },
+    /// Release only this owner after a terminal media event.
+    Release {
+        epoch: u64,
+    },
     /// Leave the receiver; `stop_app` also ends its player, so its screen goes back to rest.
     Close {
         stop_app: bool,
@@ -153,6 +162,9 @@ pub enum Loss {
 
 impl From<Error> for Loss {
     fn from(error: Error) -> Loss {
+        if let Error::Protocol("Cast message too large") = error {
+            return Loss::Refused(error.text());
+        }
         Loss::Disconnected(error.text())
     }
 }
@@ -161,6 +173,9 @@ impl From<Error> for Loss {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Status(Status),
+    Tracks(Vec<reborn_core::video_player::ReceiverTrack>),
+    SpeedSupported(bool),
+    ControlRefused(&'static str),
     /// A receiver stop is distinct from a completed item.
     Stopped {
         entry: u64,
@@ -185,6 +200,7 @@ pub enum Event {
     },
     /// The receiver's volume, 0.0 to 1.0.
     Volume(f32),
+    VerifiedPeer(std::net::Ipv4Addr),
     Reconnecting,
     Lost(Loss),
 }
@@ -330,6 +346,14 @@ impl Worker {
                     Err(loss) => return self.say(epoch, Event::Lost(loss)).is_ok(),
                 }
             }
+            Request::Release { epoch } => {
+                if open.as_ref().is_some_and(|(active, _)| *active == epoch) {
+                    if let Some((_, mut old)) = open.take() {
+                        old.close(false);
+                    }
+                }
+                Ok(())
+            }
             Request::Close { stop_app } => {
                 if let Some((_, mut old)) = open.take() {
                     old.close(stop_app);
@@ -375,6 +399,10 @@ impl Worker {
                         .rx
                         .recv_timeout(due.saturating_duration_since(Instant::now()))
                     {
+                        Ok(Request::Release { epoch: owner }) if owner == epoch => {
+                            deferred.clear();
+                            return true;
+                        }
                         Ok(request @ (Request::Open { .. } | Request::Close { .. })) => {
                             deferred.clear();
                             deferred.push_back(request);
@@ -438,8 +466,14 @@ impl Worker {
                 Ok(())
             }
             Request::Volume(level) => session.set_volume(f64::from(level)),
+            Request::Track {
+                epoch: asked,
+                audio,
+                id,
+            } if epoch == asked => session.select_track(audio, id),
+            Request::Track { .. } => Ok(()),
             Request::Rate(rate) => session.set_rate(f64::from(rate)),
-            Request::Open { .. } | Request::Close { .. } => Ok(()),
+            Request::Open { .. } | Request::Release { .. } | Request::Close { .. } => Ok(()),
         }
     }
 }

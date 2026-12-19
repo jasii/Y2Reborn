@@ -2503,6 +2503,7 @@ pub enum Effect {
     CastLinks,
     CastProbe(u8),
     CastAudioMode,
+    ChromecastPhotos(String),
     CastDirectBook,
     SetShuffle(ShuffleMode),
     /// How a playlist's page orders its songs (its file's path).

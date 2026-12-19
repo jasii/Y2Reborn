@@ -232,6 +232,20 @@ impl Ui {
 
 /// A row choosing a stream, chapter, speed or quality.
 fn video_choice(key: &str) -> Option<VideoCommand> {
+    if key == "vp_tv_off" {
+        return Some(VideoCommand::ReceiverTrack {
+            audio: false,
+            id: None,
+        });
+    }
+    for (audio, prefix) in [(true, "vp_tv_audio:"), (false, "vp_tv_text:")] {
+        if let Some(id) = key.strip_prefix(prefix) {
+            return Some(VideoCommand::ReceiverTrack {
+                audio,
+                id: Some(id.parse().ok()?),
+            });
+        }
+    }
     if let Some(id) = key.strip_prefix("vp_audio:") {
         return Some(VideoCommand::Audio(id.to_owned()));
     }

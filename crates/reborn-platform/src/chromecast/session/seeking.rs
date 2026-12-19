@@ -18,11 +18,14 @@ impl Session {
     }
 
     pub(crate) fn skip_seconds(&mut self, delta: i32) -> Result<(), Loss> {
-        let from = self
-            .want_seek
-            .or_else(|| self.pending_seek.as_ref().map(|s| s.target))
-            .unwrap_or_else(|| self.position_ms());
+        let from = self.replacement_position();
         self.seek(from.saturating_add_signed(i64::from(delta) * 1000))
+    }
+
+    pub(super) fn replacement_position(&self) -> u64 {
+        self.want_seek
+            .or_else(|| self.pending_seek.as_ref().map(|s| s.target))
+            .unwrap_or_else(|| self.position_ms())
     }
 
     pub(super) fn limit_video_seek(&self, ms: u64) -> u64 {

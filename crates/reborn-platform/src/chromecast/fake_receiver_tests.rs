@@ -471,10 +471,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             if urls.iter().any(|u| u.contains("mute")) {
                 return true;
             }
-            if urls
-                .iter()
-                .any(|u| u.contains("bad") || (state.media_id > 0 && u.contains("fail-reload")))
-            {
+            // A random hexadecimal relay token can also contain "bad".
+            if urls.iter().any(|u| {
+                u.ends_with("/bad.mp3") || (state.media_id > 0 && u.contains("fail-reload"))
+            }) {
                 let failed = json!({"type": "LOAD_FAILED", "requestId": request});
                 return reply(stream, "web-1", ns, failed);
             }
@@ -491,11 +491,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
                 .unwrap_or(true);
             state.finished = false;
             state.position = body
-                .get("items")
-                .and_then(|i| i.get(0))
-                .and_then(|i| i.get("startTime"))
+                .get("currentTime")
                 .and_then(Value::as_f64)
-                .unwrap_or_else(|| time(body));
+                .or_else(|| body["items"][0]["startTime"].as_f64())
+                .unwrap_or_default();
             if state.queue[0].1.contains("no-ack") {
                 return true;
             }
@@ -792,6 +791,8 @@ fn handoff_keeps_one_connection_across_songs_a_book_and_two_plex_videos() {
                 epoch,
                 address: h.fake.address,
             });
+            // A terminal event from the previous owner must leave this handoff intact.
+            h.send(Request::Release { epoch: epoch - 1 });
         }
         let mut current = item(1, name);
         current.media.content_type = mime.into();
@@ -906,7 +907,8 @@ fn it_connects_launches_the_media_receiver_and_loads_the_queue() {
     let queue = &log[4].body;
     let items = queue.get("items").and_then(Value::as_array).unwrap();
     assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["startTime"], json!(12.5));
+    assert_eq!(items[0]["startTime"], json!(0.0));
+    assert_eq!(queue["currentTime"], json!(12.5));
     assert_eq!(items[0]["media"]["metadata"]["metadataType"], json!(3));
     assert_eq!(items[0]["media"]["metadata"]["title"], json!("one"));
     assert_eq!(
@@ -1564,7 +1566,7 @@ fn changed_player_address_moves_the_verified_queue_once_and_preserves_pause() {
         "http://10.0.0.7:6100/tok/two.mp3"
     );
     assert_eq!(items[0]["autoplay"], false);
-    assert!(items[0]["startTime"].as_f64().unwrap() >= 12.);
+    assert!(loads[1].body["currentTime"].as_f64().unwrap() >= 12.);
     assert_eq!(h.fake.got("LAUNCH").len(), 1);
 }
 
@@ -1931,7 +1933,7 @@ fn lost_insert_reply_reconciles_only_after_verified_rejoin() {
     let loads = h.fake.wait_for("QUEUE_LOAD", 2);
     let items = &loads[1].body["items"];
     assert_eq!(items[0]["autoplay"], false);
-    assert_eq!(items[0]["startTime"], 54.0);
+    assert_eq!(loads[1].body["currentTime"], 54.0);
     assert_eq!(items_of(&loads[1].body).len(), 2);
     assert_eq!(h.fake.got("QUEUE_INSERT").len(), 1);
 }
@@ -1992,4 +1994,61 @@ fn music_photos_and_video_share_one_receiver_app() {
         assert_eq!(message["media"]["streamType"], "NONE");
         assert!(message.get("currentTime").is_none());
     }
+}
+#[test]
+fn resume_is_only_for_the_first_play() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), None, 42000));
+    h.until(is_playing(1));
+    let q = &h.fake.got("QUEUE_LOAD")[0].body;
+    assert_eq!(
+        (&q["currentTime"], &q["items"][0]["startTime"]),
+        (&json!(42.0), &json!(0.0))
+    );
+}
+#[test]
+fn queue_repair_keeps_pending_seek() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "hold-seek"), None, 10000));
+    h.until(is_playing(1));
+    h.send(Request::Seek(90000));
+    h.fake.wait_for("SEEK", 1);
+    h.send(Request::Next {
+        epoch: 1,
+        next: Some(item(2, "reject-insert")),
+    });
+    let q = &h.fake.wait_for("QUEUE_LOAD", 2)[1].body;
+    let start = q["currentTime"]
+        .as_f64()
+        .or(q["items"][0]["startTime"].as_f64())
+        .unwrap();
+    assert!(start >= 89., "resumed at {start}");
+}
+#[test]
+fn skip_is_ignored_for_still_images() {
+    let h = Harness::start(Timing::default());
+    let mut p = item(1, "photo");
+    p.media.content_type = "image/jpeg".into();
+    p.media.duration_ms = 0;
+    h.send(load(p, None, 0));
+    h.until(is_playing(1));
+    h.send(Request::SkipSeconds(30));
+    h.send(Request::Pause);
+    h.fake.wait_for("PAUSE", 1);
+    assert!(h.fake.got("SEEK").is_empty());
+}
+#[test]
+fn pause_only_receiver_gets_no_rate_command() {
+    let h = Harness::start(Timing::default());
+    h.send(load(item(1, "book"), None, 0));
+    h.until(is_playing(1));
+    audit_status(
+        &h,
+        json!({"mediaSessionId":1,"playerState":"PLAYING","currentTime":33.0,"supportedMediaCommands":1}),
+    );
+    h.until(|e| matches!(e,Event::Status(s) if s.position_ms==33000));
+    h.send(Request::Rate(1.5));
+    h.send(Request::Pause);
+    h.fake.wait_for("PAUSE", 1);
+    assert!(h.fake.got("SET_PLAYBACK_RATE").is_empty());
 }

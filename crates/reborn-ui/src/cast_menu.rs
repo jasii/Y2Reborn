@@ -8,6 +8,7 @@ pub struct CastEndpoint {
     pub address: std::net::Ipv4Addr,
     pub peer: Option<String>,
     pub preferred: bool,
+    pub cc_photos: Option<&'static str>,
 }
 
 impl Ui {
@@ -126,6 +127,27 @@ impl Ui {
                 &format!("cast_set:{}", device.id),
                 label,
             ));
+        }
+        for e in std::iter::once(entry).chain(peer) {
+            if let Some(mode) = self.endpoint(&e.device.id).and_then(|ep| ep.cc_photos) {
+                rows.push(row("Chromecast Photos", "cc_photos", mode));
+                if self.cc_photo_choices {
+                    for (key, label) in [
+                        ("inherit", "Use Immich"),
+                        ("relay", "Relay"),
+                        ("jpeg", "JPEG Relay"),
+                        ("direct", "Direct • shares key"),
+                    ] {
+                        let selected =
+                            label == mode || (key == "inherit" && mode.starts_with("Auto"));
+                        rows.push(row(
+                            label,
+                            &format!("cc_photos:{key}:{}", e.device.id),
+                            if selected { "Selected" } else { "" },
+                        ));
+                    }
+                }
+            }
         }
         if !self.subject_active(m, entry) {
             return rows;

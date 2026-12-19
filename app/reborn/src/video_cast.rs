@@ -219,7 +219,7 @@ impl VideoCast {
     }
 
     pub(crate) fn release_chromecast(&self) {
-        let _ = self.requests.send(Request::Close { stop_app: false });
+        let _ = self.requests.send(Request::Release { epoch: self.epoch });
     }
 
     pub(crate) fn current_chromecast(&self) -> Option<&str> {
@@ -505,7 +505,17 @@ impl Runtime {
             return;
         };
         self.video_cast.active_target = Some(target_id.to_owned());
+        let label = match &video.source {
+            VideoSource::Plex { .. } => "Plex • HLS",
+            VideoSource::Jellyfin { .. } => "Jellyfin • HLS",
+            VideoSource::ImmichVideo if self.immich.has_photo_host() => "Immich • MP4 relay",
+            VideoSource::ImmichVideo => "Immich • MP4 direct",
+            VideoSource::Photo => "Sending photo",
+        };
+        self.video_cast.diagnostic_error = false;
+        self.video_cast.diagnostic = Some((raw_id.to_owned(), label.into()));
         self.video_cast_set_source(Some(video.source), video.start_ms);
+        self.ui.cast_video.receiver_tracks.clear();
         self.video_cast.content_type = video.content_type.clone();
         self.video_cast.position_ms = video.start_ms;
         self.video_cast.paused = false;
@@ -786,6 +796,16 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn video_cast_track(&self, audio: bool, id: Option<i64>) {
+        if self.video_cast.current_chromecast().is_some() {
+            let _ = self.video_cast.requests.send(Request::Track {
+                epoch: self.video_cast.epoch,
+                audio,
+                id,
+            });
+        }
+    }
+
     /// Chromecast playback speed (`percent` of normal), best effort: not every receiver app
     /// honours it.
     pub(crate) fn video_cast_rate(&mut self, percent: u16) {
@@ -796,7 +816,11 @@ impl Runtime {
             .is_some_and(|id| id.starts_with("cc:"))
         {
             let rate = f32::from(percent) / 100.0;
-            let _ = self.video_cast.requests.send(Request::Rate(rate));
+            if self.video_cast.pending_rate.is_some() {
+                self.video_cast.pending_rate = Some(rate);
+            } else {
+                let _ = self.video_cast.requests.send(Request::Rate(rate));
+            }
         }
     }
 
@@ -910,20 +934,53 @@ impl Runtime {
                 continue;
             }
             match reply.event {
+                Event::VerifiedPeer(ip) => {
+                    if matches!(
+                        self.video_cast.source,
+                        Some(VideoSource::Photo | VideoSource::ImmichVideo)
+                    ) {
+                        if let Some((old, new)) = self.immich.rejoin_relay(ip) {
+                            let _ = self.video_cast.requests.send(Request::Rebind {
+                                epoch: reply.epoch,
+                                entry: 1,
+                                old,
+                                new,
+                            });
+                        }
+                    }
+                }
                 Event::Reconnecting => {
                     self.cast_network_event("video_cast_reconnecting");
                     self.video_cast.recovering = Some(reply.epoch);
                     self.ui.flash("Reconnecting to Chromecast…");
                     changed = true;
                 }
+                Event::SpeedSupported(yes) => {
+                    self.ui.cast_video.supports_speed = yes;
+                    changed = true;
+                }
+                Event::ControlRefused(why) => {
+                    self.ui.flash(why);
+                    changed = true;
+                }
+                Event::Tracks(tracks) => {
+                    self.ui.cast_video.receiver_tracks = tracks;
+                    changed = true;
+                }
                 Event::Status(st) => {
+                    if matches!(st.state, PlayerState::Playing | PlayerState::Paused)
+                        && st.rate_milli > 0
+                        && self.video_cast.pending_rate.is_none()
+                    {
+                        self.ui.cast_video.speed = (st.rate_milli / 10) as u16;
+                    }
                     if self.video_cast.recovering.take().is_some() {
                         self.cast_network_event("video_cast_rejoined");
                     }
-                    if let Some(rate) = self.video_cast.pending_rate.take() {
-                        let _ = self.video_cast.requests.send(Request::Rate(rate));
-                    }
                     if matches!(st.state, PlayerState::Playing | PlayerState::Paused) {
+                        if let Some(rate) = self.video_cast.pending_rate.take() {
+                            let _ = self.video_cast.requests.send(Request::Rate(rate));
+                        }
                         self.immich_photo_shown(reply.epoch);
                     }
                     self.video_cast.position_ms = st.position_ms;
@@ -1004,8 +1061,25 @@ impl Runtime {
                             "content_type": self.video_cast.content_type,
                         }),
                     );
+                    if matches!(self.video_cast.source, Some(VideoSource::Photo))
+                        && self.retry_cast_slide(reply.epoch, &message)
+                    {
+                        changed = true;
+                        continue;
+                    }
+                    self.video_cast.diagnostic_error = true;
+                    if let Some((_, detail)) = &mut self.video_cast.diagnostic {
+                        detail.push_str(&format!(" • {message}"));
+                    }
                     self.clear_remote_ui();
-                    self.ui.flash(format!("Cast failed: {message}"));
+                    let hint = if matches!(kind, "plex" | "jellyfin")
+                        && message.starts_with("LOAD_FAILED")
+                    {
+                        "TV couldn't open HLS. Check Cast details".to_owned()
+                    } else {
+                        format!("Cast failed: {message}")
+                    };
+                    self.ui.flash(hint);
                     changed = true;
                 }
                 Event::Advanced { .. } | Event::SeekFailed { .. } => {}
@@ -1271,6 +1345,10 @@ impl Runtime {
     }
 
     fn clear_remote_ui(&mut self) {
+        // Release the controller only. The TV may already belong to another sender.
+        if self.video_cast.current_chromecast().is_some() {
+            self.video_cast.release_chromecast();
+        }
         if matches!(
             self.video_cast.source,
             Some(VideoSource::Photo | VideoSource::ImmichVideo)
