@@ -102,6 +102,7 @@ enum AirPlayJob {
         pairing: Option<Pairing>,
         jpeg: Vec<u8>,
     },
+    Preload(u64, Vec<u8>),
     Command(u64, TransportCommand),
     Poll(u64),
     WaitForAudio(Receiver<()>),
@@ -126,8 +127,9 @@ pub(crate) struct VideoPin {
 }
 
 enum AirPlayReply {
+    PhotoUnavailable(u64),
     PhotoShown(u64),
-    PhotoVideo(u64, bool),
+    PhotoFallback(u64, &'static str, String),
     Route(u64, bool),
     NeedsPin(VideoPin),
     Disconnected(u64, String),
@@ -614,6 +616,17 @@ impl Runtime {
         });
     }
 
+    pub(crate) fn preload_airplay_photo(&self, target: &str, jpeg: Vec<u8>) {
+        if self.video_cast.active_target.as_deref() == Some(target)
+            && matches!(self.video_cast.source, Some(VideoSource::Photo))
+        {
+            let _ = self
+                .video_cast
+                .ap_requests
+                .send(AirPlayJob::Preload(self.video_cast.epoch, jpeg));
+        }
+    }
+
     /// Display a JPEG photo on an AirPlay 1 or 2 receiver (`ap:<id>`).
     pub(crate) fn video_cast_photo_airplay(&mut self, target_id: &str, jpeg: Vec<u8>) {
         let raw_id = target_id.strip_prefix("ap:").unwrap_or(target_id);
@@ -622,6 +635,7 @@ impl Runtime {
             return;
         };
         let mut hints = dev.video_hints();
+        self.cast.routes.photo_hints(raw_id, &mut hints);
         hints.prefer_queue = self.cast.routes.video_preference(raw_id);
         let mode = if dev.paired_video() {
             AirPlayMode::AirPlay2
@@ -1095,15 +1109,22 @@ impl Runtime {
                         "Video • HTTP /play"
                     });
                 }
-                AirPlayReply::PhotoVideo(epoch, queue) if epoch == self.video_cast.epoch => {
-                    self.video_cast.record_status(if queue {
-                        "Photo • Play queue"
-                    } else {
-                        "Photo • HTTP video"
-                    });
+                AirPlayReply::PhotoFallback(epoch, route, codes)
+                    if epoch == self.video_cast.epoch =>
+                {
+                    let detail = format!("{route} • {codes}");
+                    self.video_cast.record_status(&detail);
                     self.immich_photo_shown(epoch);
                 }
+                AirPlayReply::PhotoUnavailable(epoch) if epoch == self.video_cast.epoch => {
+                    if let Some(id) = self.video_cast.airplay_id() {
+                        self.cast.routes.remember_native(id, false, &self.root);
+                    }
+                }
                 AirPlayReply::PhotoShown(epoch) if epoch == self.video_cast.epoch => {
+                    if let Some(id) = self.video_cast.airplay_id() {
+                        self.cast.routes.remember_native(id, true, &self.root);
+                    }
                     self.video_cast.record_status("Photo • JPEG");
                     self.immich_photo_shown(epoch);
                 }

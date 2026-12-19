@@ -382,6 +382,8 @@ impl Cast {
                     peer: peer.map(|p| p.id.clone()),
                     cc_photos: (d.kind == Kind::Chromecast && d.can_show_photo())
                         .then(|| self.routes.cc_label(&d.id)),
+                    photo_mode: (d.kind != Kind::Chromecast && d.can_show_photo())
+                        .then(|| self.routes.photo_label(&d.id)),
                     preferred,
                 }
             })

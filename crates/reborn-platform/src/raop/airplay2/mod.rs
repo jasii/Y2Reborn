@@ -126,7 +126,13 @@ impl Info {
                 .map_or(0, |n| n as u64)
         };
         Info {
-            features: number("features"),
+            features: match (number("features"), plist.get("fex")) {
+                (0, Some(value)) => value.as_data().map_or_else(
+                    || crate::cast_discovery::extended_features(&text("fex")),
+                    crate::cast_discovery::feature_bytes,
+                ),
+                (flags, _) => flags,
+            },
             status: number("statusFlags"),
             device_id: text("deviceID"),
             name: text("name"),

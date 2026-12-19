@@ -415,6 +415,9 @@ impl Ui {
             k if k.starts_with("cc_photos:") => {
                 Effect::ChromecastPhotos(k["cc_photos:".len()..].to_owned())
             }
+            k if k.starts_with("cast_photo:") => {
+                Effect::CastPhotoMode(k["cast_photo:".len()..].to_owned())
+            }
             "cast_audio_mode" => Effect::CastAudioMode,
             "cast_probe" => Effect::CastProbe(0),
             "cast_mp3" => Effect::CastProbe(1),

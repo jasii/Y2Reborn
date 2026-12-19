@@ -1,6 +1,7 @@
 //! Persist only receiver preferences and format tests. Sharing is session-only.
 use super::*;
 use reborn_platform::airplay_video::{AirPlayVideo, Mode};
+use reborn_platform::cast_discovery::PhotoMode;
 use reborn_platform::cast_http::Source;
 use reborn_ui::CastDetails;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,10 @@ struct Profile {
     cast_photos: CastPhotos,
     #[serde(default)]
     prefer_jpeg: bool,
+    #[serde(default)]
+    photos: PhotoMode,
+    #[serde(default)]
+    native_confirmed: bool,
     #[serde(default)]
     queue: Option<bool>,
     mode: AudioMode,
@@ -81,6 +86,35 @@ impl Routes {
             let _ = self.save(root);
         }
     }
+
+    pub(crate) fn photo_label(&self, id: &str) -> &'static str {
+        match self.profiles.get(id).copied().unwrap_or_default().photos {
+            PhotoMode::Automatic => "Automatic",
+            PhotoMode::Native => "Native Photos",
+            PhotoMode::Mirror => "Screen Mirroring",
+            PhotoMode::Video => "Video Compatibility",
+        }
+    }
+    pub(crate) fn photo_hints(
+        &self,
+        id: &str,
+        hints: &mut reborn_platform::cast_discovery::VideoHints,
+    ) {
+        if let Some(profile) = self.profiles.get(id) {
+            hints.photo_mode = profile.photos;
+            hints.native_confirmed = profile.native_confirmed;
+        }
+    }
+    pub(crate) fn remember_native(&mut self, id: &str, success: bool, root: &std::path::Path) {
+        if !id.is_empty() && self.profiles.get(id).is_some_and(|p| p.native_confirmed) != success {
+            self.profiles
+                .entry(id.to_owned())
+                .or_default()
+                .native_confirmed = success;
+            let _ = self.save(root);
+        }
+    }
+
     pub(crate) fn video_preference(&self, id: &str) -> Option<bool> {
         self.profiles.get(id)?.queue
     }
@@ -432,6 +466,27 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn cast_photo_mode(&mut self, id: String) {
+        let routes = &mut self.cast.routes;
+        let p = routes.profiles.entry(id.clone()).or_default();
+        p.photos = match p.photos {
+            PhotoMode::Automatic => PhotoMode::Native,
+            PhotoMode::Native => PhotoMode::Mirror,
+            PhotoMode::Mirror => PhotoMode::Video,
+            PhotoMode::Video => PhotoMode::Automatic,
+        };
+        self.ui.flash(if routes.save(&self.root).is_err() {
+            "Mode not saved"
+        } else {
+            "Applies to next photo"
+        });
+        for ep in &mut self.ui.cast_endpoints {
+            if ep.id == id {
+                ep.photo_mode = Some(routes.photo_label(&id));
+            }
+        }
+    }
+
     pub(crate) fn cast_audio_mode(&mut self) {
         let Some(id) = self.airplay.id() else { return };
         let routes = &mut self.cast.routes;
@@ -626,6 +681,7 @@ mod tests {
         p.mode = AudioMode::Automatic;
         p.tested[1] = Some(true);
         routes.air_links = true;
+        routes.profiles.entry("tv".into()).or_default().photos = PhotoMode::Mirror;
         routes.learn_jpeg("cc:tv", &dir);
         routes.save(&dir).unwrap();
         routes.remember_video("tv", true, &dir);
@@ -633,6 +689,8 @@ mod tests {
         let mut restored = Routes::load(&dir);
         assert_eq!(restored.cc_photos("cc:tv", true), (false, true));
         assert_eq!(restored.cc_photos("cc:other", false), (false, false));
+        assert_eq!(restored.photo_label("tv"), "Screen Mirroring");
+        assert_eq!(restored.photo_label("other"), "Automatic");
         assert_eq!(restored.video_preference("tv"), Some(true));
         assert_eq!(restored.video_preference("other"), Some(false));
         assert_eq!(restored.video_preference("new"), None);

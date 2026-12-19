@@ -44,6 +44,7 @@ enum Reply {
     Favorite(String, bool, Result<(), String>),
     Albums(Result<Vec<ImmichAlbum>, String>),
     Assets(String, Result<Vec<ImmichAsset>, String>),
+    Preload(String, u64, Vec<u8>),
     PhotoReady {
         target_id: String,
         asset_id: String,
@@ -623,6 +624,11 @@ impl Runtime {
             generation: self.immich.slide_gen,
             direct: self.immich.attempt.direct,
             jpeg: self.immich.attempt.jpeg,
+            preload: ss
+                .target_id
+                .strip_prefix("ap:")
+                .and_then(|id| self.cast.found_airplay(id))
+                .is_some_and(|d| d.video_hints().features & 0x2002 == 0x2002),
             next,
         };
         if self.immich.photos.send(Some(fetch)).is_err() {
@@ -857,6 +863,17 @@ impl Runtime {
                     }
                     Err(why) => self.ui.flash(why),
                 },
+                Reply::Preload(id, generation, jpeg) => {
+                    let ss = &self.ui.immich.slideshow;
+                    if generation == self.immich.slide_gen
+                        && ss.active
+                        && ss.auto_advance
+                        && ss.target_id == id
+                    {
+                        self.preload_airplay_photo(&id, jpeg);
+                    }
+                    continue;
+                }
                 Reply::PhotoReady {
                     target_id,
                     asset_id,

@@ -1,6 +1,7 @@
 //! The AirPlay 2 conversation: connect, ask what the receiver is, pair, agree the timing,
 //! set the stream up and start it.
 
+mod mirror;
 use super::bplist::{self, Value};
 use super::channel::{self, Keys};
 use super::crypto;
@@ -153,14 +154,14 @@ fn authenticate(
     client: &mut Client,
     info: &Info,
     pairing: Option<&Pairing>,
-) -> Result<Keys, Error> {
+) -> Result<Vec<u8>, Error> {
     let secret = match pairing {
         Some(kept) => pairing::verify(client, kept)?,
         None if info.transient() => pairing::setup_transient(client).map_err(needs_pin)?,
         None => return Err(Error::PinNeeded),
     };
     secure(client, &secret)?;
-    Keys::events(&secret).map_err(Error::Protocol)
+    Ok(secret)
 }
 
 /// Some receivers advertise the port just before they begin listening.
@@ -224,6 +225,7 @@ fn first_setup(
     uri: &str,
     timing: Timing,
     timing_port: u16,
+    mirror_id: Option<&str>,
 ) -> Result<Value, Error> {
     let mac = crypto::random_array::<6>().map_err(Error::Protocol)?;
     let device = mac
@@ -232,10 +234,14 @@ fn first_setup(
         .collect::<Vec<_>>()
         .join(":");
     let local = conn.local.to_string();
+    let session_id = match mirror_id {
+        Some(id) => id.to_owned(),
+        None => pairing::uuid()?,
+    };
     let mut entries = vec![
         ("deviceID", Value::text(&device)),
         ("macAddress", Value::text(&device)),
-        ("sessionUUID", Value::text(&pairing::uuid()?)),
+        ("sessionUUID", Value::text(&session_id)),
         ("name", Value::text("Reborn")),
         ("model", Value::text("Reborn")),
         ("osName", Value::text("Linux")),
@@ -244,6 +250,13 @@ fn first_setup(
         ("sourceVersion", Value::text("409.16")),
         ("senderSupportsRelay", Value::Bool(false)),
     ];
+    if mirror_id.is_some() {
+        entries.extend([
+            ("isScreenMirroringSession", Value::Bool(true)),
+            ("combinedGetInfoWithControlSetup", Value::Bool(true)),
+            ("updateSessionRequest", Value::Bool(false)),
+        ]);
+    }
     match timing {
         Timing::Ntp => {
             entries.push(("timingProtocol", Value::text("NTP")));
@@ -355,7 +368,8 @@ fn start_session(
     timing: Timing,
     keys: &Keys,
     uri: &str,
-) -> Result<Option<TimingOwner>, Error> {
+    mirror_id: Option<&str>,
+) -> Result<(Option<TimingOwner>, bool), Error> {
     let (ntp, port) = match timing {
         Timing::Ntp => {
             let socket = UdpSocket::bind((conn.local, 0))?;
@@ -365,7 +379,7 @@ fn start_session(
         Timing::Ptp => (None, 0),
     };
     // The sender answers clock probes. The receiver need not advertise a return port.
-    let answer = match first_setup(conn, uri, timing, port) {
+    let answer = match first_setup(conn, uri, timing, port, mirror_id) {
         Err(Error::Refused {
             status: 400 | 415 | 461 | 501 | 551,
             ..
@@ -385,7 +399,7 @@ fn start_session(
     if let Some(port) = port_of(&answer, "eventPort") {
         open_events(&mut conn.client, address, port, keys)?;
     }
-    Ok(ntp)
+    Ok((ntp, answer.get("skipRecord") == Some(&Value::Bool(true))))
 }
 
 fn record(
@@ -409,14 +423,16 @@ fn record(
 fn attempt(target: &Target, pairing: Option<&Pairing>, timing: Timing) -> Result<Stream, Error> {
     let mut conn = open(target).map_err(|e| stage("connect", e))?;
     let info = read_info(&mut conn.client)?;
-    let event_keys =
+    let secret =
         authenticate(&mut conn.client, &info, pairing).map_err(|e| stage("authentication", e))?;
 
+    let event_keys = Keys::events(&secret).map_err(Error::Protocol)?;
+    drop(secret);
     let local = conn.local;
     let control = UdpSocket::bind((local, 0))?;
     let control_port = control.local_addr()?.port();
     let uri = format!("rtsp://{local}/{}", random_u32()?);
-    let ntp = start_session(&mut conn, target.address, timing, &event_keys, &uri)?;
+    let (ntp, _) = start_session(&mut conn, target.address, timing, &event_keys, &uri, None)?;
     let clock = match timing {
         Timing::Ntp => Clock::Ntp,
         Timing::Ptp => Clock::Ptp(Master::start(local, target.address)?),
@@ -506,6 +522,7 @@ fn call_peers(
 /// Keep clock and event sockets alive for the lifetime of URL playback.
 /// Photos and status-only reconnections use the authenticated channel alone.
 pub(crate) struct VideoControl {
+    screen: Box<mirror::Screen>,
     conn: Conn,
     keys: Keys,
     address: Ipv4Addr,
@@ -539,7 +556,7 @@ impl VideoControl {
     fn begin_with(&mut self, timing: Timing) -> Result<(), Error> {
         let local = self.conn.local;
         let uri = format!("rtsp://{local}/{}", random_u32()?);
-        self.ntp = start_session(&mut self.conn, self.address, timing, &self.keys, &uri)?;
+        self.ntp = start_session(&mut self.conn, self.address, timing, &self.keys, &uri, None)?.0;
         if timing == Timing::Ptp {
             self.ptp = Some(Master::start(local, self.address)?);
         }
@@ -599,9 +616,12 @@ pub(crate) fn video_control(
     };
     let mut conn = open(&target).map_err(|e| stage("connect", e))?;
     let info = read_info(&mut conn.client)?;
-    let keys =
+    let secret =
         authenticate(&mut conn.client, &info, pairing).map_err(|e| stage("authentication", e))?;
+    let keys = Keys::events(&secret).map_err(Error::Protocol)?;
+    let screen = mirror::Screen::prepare(&secret).map_err(Error::Protocol)?;
     Ok(VideoControl {
+        screen: Box::new(screen),
         conn,
         keys,
         address,

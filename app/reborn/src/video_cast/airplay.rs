@@ -4,6 +4,7 @@ use super::{
     slides, two, AirPlayJob, AirPlayMode, AirPlayReply, AirPlayVideo, Duration, Ipv4Addr, Monitor,
     Pairing, PendingMedia, Receiver, Sender, Timeline, TransportCommand, VideoPin,
 };
+use slides::Display;
 use std::sync::mpsc::RecvTimeoutError;
 
 struct Movie {
@@ -15,8 +16,7 @@ struct Movie {
 
 enum Presentation {
     Movie(Box<Movie>),
-    Jpeg,
-    Still(slides::Slide),
+    Photo(Display),
 }
 
 struct Session {
@@ -35,7 +35,8 @@ impl Session {
 
     fn wake_after(&self) -> Option<Duration> {
         match &self.showing {
-            Presentation::Still(slide) => Some(slide.poll_interval()),
+            Presentation::Photo(Display::Still(slide)) => Some(slide.poll_interval()),
+            Presentation::Photo(Display::Mirror(_)) => Some(Duration::from_secs(1)),
             Presentation::Movie(_) if self.client.uses_queue() => Some(Duration::from_secs(8)),
             _ => None,
         }
@@ -128,6 +129,16 @@ pub(super) fn airplay_worker(jobs: Receiver<AirPlayJob>, replies: Sender<AirPlay
                     PendingMedia::Photo(jpeg, hints),
                 );
             }
+            AirPlayJob::Preload(epoch, jpeg) => {
+                if let Some(Session {
+                    client,
+                    showing: Presentation::Photo(Display::Jpeg(_, flags)),
+                    ..
+                }) = worker.active.as_mut().filter(|s| s.epoch == epoch)
+                {
+                    client.preload_photo(&jpeg, *flags);
+                }
+            }
             AirPlayJob::Command(epoch, cmd) => worker.control(epoch, cmd),
             AirPlayJob::Poll(epoch) => worker.poll(epoch),
             AirPlayJob::WaitForAudio(done) => {
@@ -175,7 +186,7 @@ impl Worker {
         };
         let id = *epoch;
         match showing {
-            Presentation::Still(slide) => {
+            Presentation::Photo(Display::Still(slide)) => {
                 if let Err(why) = slide.tick(id, client, &self.replies) {
                     self.fail(id, why);
                 }
@@ -187,7 +198,12 @@ impl Worker {
                     let _ = self.replies.send(AirPlayReply::PollMissed { epoch: id });
                 }
             }
-            Presentation::Jpeg => {}
+            Presentation::Photo(Display::Jpeg(..)) => {}
+            Presentation::Photo(Display::Mirror(m)) => match m.tick(client) {
+                Ok(Some(next)) => *showing = Presentation::Photo(next),
+                Ok(None) => {}
+                Err(why) => self.fail(id, why),
+            },
         }
     }
 
@@ -205,12 +221,22 @@ impl Worker {
                         previous = Some(old.client);
                     }
                 }
-                (Presentation::Jpeg, PendingMedia::Photo(..)) if same => {
-                    previous = Some(old.client)
-                }
-                (Presentation::Still(host), PendingMedia::Photo(..)) if same => {
-                    slide = Some(host);
-                    let _ = old.client.stop();
+                (Presentation::Photo(display), PendingMedia::Photo(_, hints))
+                    if same && hints.photo_mode == display.mode() =>
+                {
+                    match display {
+                        Display::Still(_) => {
+                            slide = Some(display);
+                            let _ = old.client.stop();
+                        }
+                        Display::Mirror(ref m) if m.pairing != target.pairing => {
+                            let _ = old.client.stop();
+                        }
+                        _ => {
+                            slide = Some(display);
+                            previous = Some(old.client);
+                        }
+                    }
                 }
                 _ => {
                     let _ = old.client.stop();
@@ -268,11 +294,36 @@ impl Worker {
                 }))
             }
             PendingMedia::Photo(jpeg, hints) => {
-                match slides::display(&mut client, target.address, &jpeg, &hints, slide) {
-                    Ok(Some(host)) => Presentation::Still(host),
-                    Ok(None) => {
-                        let _ = self.replies.send(AirPlayReply::PhotoShown(epoch));
-                        Presentation::Jpeg
+                let result = slides::display(
+                    &mut client,
+                    target.address,
+                    jpeg,
+                    &hints,
+                    slide,
+                    target.pairing.as_ref(),
+                );
+                // A size or format rejection is specific to this file, not the endpoint.
+                if hints.native_confirmed
+                    && matches!(client.photo_status(), Some((_, 404 | 405 | 501)))
+                {
+                    let _ = self.replies.send(AirPlayReply::PhotoUnavailable(epoch));
+                }
+                match result {
+                    Ok(display) => {
+                        match &display {
+                            Display::Jpeg(..) => {
+                                let _ = self.replies.send(AirPlayReply::PhotoShown(epoch));
+                            }
+                            Display::Mirror(m) => {
+                                let _ = self.replies.send(AirPlayReply::PhotoFallback(
+                                    epoch,
+                                    "Mirror",
+                                    m.detail.clone(),
+                                ));
+                            }
+                            Display::Still(_) => {}
+                        }
+                        Presentation::Photo(display)
                     }
                     Err(why) => {
                         self.fail(epoch, why);
