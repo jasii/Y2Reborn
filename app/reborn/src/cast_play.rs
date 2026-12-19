@@ -921,6 +921,10 @@ impl Runtime {
 
     fn cast_event(&mut self, event: CastEvent) {
         match event {
+            CastEvent::VerifiedPeer(_) | CastEvent::Tracks(_) | CastEvent::SpeedSupported(_) => {}
+            CastEvent::ControlRefused(why) => {
+                self.ui.flash(why);
+            }
             CastEvent::Status(status) => self.cast_status(status),
             CastEvent::Advanced { entry } => self.cast_advanced(entry),
             CastEvent::Ended { entry } => self.cast_ended(entry),

@@ -23,6 +23,10 @@ pub(crate) struct Routes {
 #[derive(Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Profile {
     #[serde(default)]
+    cast_photos: CastPhotos,
+    #[serde(default)]
+    prefer_jpeg: bool,
+    #[serde(default)]
     queue: Option<bool>,
     mode: AudioMode,
     tested: [Option<bool>; 6],
@@ -36,7 +40,47 @@ enum AudioMode {
     Direct,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum CastPhotos {
+    #[default]
+    Inherit,
+    Relay,
+    Jpeg,
+    Direct,
+}
+
 impl Routes {
+    pub(crate) fn cc_label(&self, id: &str) -> &'static str {
+        let p = self
+            .profiles
+            .get(&format!("cc:{id}"))
+            .copied()
+            .unwrap_or_default();
+        match p.cast_photos {
+            CastPhotos::Inherit if p.prefer_jpeg => "Auto • JPEG",
+            CastPhotos::Inherit => "Use Immich",
+            CastPhotos::Relay => "Relay",
+            CastPhotos::Jpeg => "JPEG Relay",
+            CastPhotos::Direct => "Direct • shares key",
+        }
+    }
+    pub(crate) fn cc_photos(&self, target: &str, direct: bool) -> (bool, bool) {
+        let p = self.profiles.get(target).copied().unwrap_or_default();
+        match p.cast_photos {
+            CastPhotos::Inherit if p.prefer_jpeg => (false, true),
+            CastPhotos::Inherit => (direct, false),
+            CastPhotos::Relay => (false, false),
+            CastPhotos::Jpeg => (false, true),
+            CastPhotos::Direct => (true, false),
+        }
+    }
+    pub(crate) fn learn_jpeg(&mut self, target: &str, root: &std::path::Path) {
+        let profile = self.profiles.entry(target.to_owned()).or_default();
+        if profile.cast_photos == CastPhotos::Inherit && !profile.prefer_jpeg {
+            profile.prefer_jpeg = true;
+            let _ = self.save(root);
+        }
+    }
     pub(crate) fn video_preference(&self, id: &str) -> Option<bool> {
         self.profiles.get(id)?.queue
     }
@@ -271,6 +315,19 @@ impl Runtime {
             }
         }
         details.video_status = self.video_cast.diagnostic.clone();
+        if self.model.book.is_some() && !self.ui.cast_video.active && !self.immich.casting() {
+            if let Some(r) = &self.remote {
+                if let Some((st, _)) = r
+                    .seen
+                    .filter(|(st, _)| Some(st.entry) == r.current && st.rate_milli > 0)
+                {
+                    details.video_status = Some((
+                        r.device.id.clone(),
+                        format!("{} • {:.2}×", details.route, st.rate_milli as f64 / 1000.0),
+                    ));
+                }
+            }
+        }
         if self.ui.cast_details != details {
             self.ui.cast_details = details;
             self.dirty.mark_render();
@@ -342,6 +399,36 @@ impl Runtime {
         }
         if r.loaded {
             self.reload_route();
+        }
+    }
+
+    pub(crate) fn cc_photo_mode(&mut self, choice: String) {
+        let Some((mode, id)) = choice.split_once(':') else {
+            return;
+        };
+        let mode = match mode {
+            "inherit" => CastPhotos::Inherit,
+            "relay" => CastPhotos::Relay,
+            "jpeg" => CastPhotos::Jpeg,
+            "direct" => CastPhotos::Direct,
+            _ => return,
+        };
+        let routes = &mut self.cast.routes;
+        let profile = routes.profiles.entry(format!("cc:{id}")).or_default();
+        profile.cast_photos = mode;
+        profile.prefer_jpeg = false;
+        let direct = profile.cast_photos == CastPhotos::Direct;
+        self.ui.flash(if routes.save(&self.root).is_err() {
+            "Mode not saved"
+        } else if direct {
+            "Direct shares the Immich key with TV"
+        } else {
+            "Applies to next photo"
+        });
+        for ep in &mut self.ui.cast_endpoints {
+            if ep.id == id {
+                ep.cc_photos = Some(routes.cc_label(id));
+            }
         }
     }
 
@@ -539,10 +626,13 @@ mod tests {
         p.mode = AudioMode::Automatic;
         p.tested[1] = Some(true);
         routes.air_links = true;
+        routes.learn_jpeg("cc:tv", &dir);
         routes.save(&dir).unwrap();
         routes.remember_video("tv", true, &dir);
         routes.remember_video("other", false, &dir);
         let mut restored = Routes::load(&dir);
+        assert_eq!(restored.cc_photos("cc:tv", true), (false, true));
+        assert_eq!(restored.cc_photos("cc:other", false), (false, false));
         assert_eq!(restored.video_preference("tv"), Some(true));
         assert_eq!(restored.video_preference("other"), Some(false));
         assert_eq!(restored.video_preference("new"), None);

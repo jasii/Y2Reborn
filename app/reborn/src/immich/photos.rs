@@ -16,6 +16,7 @@ pub(super) struct Fetch {
     pub asset: String,
     pub generation: u64,
     pub direct: bool,
+    pub jpeg: bool,
     pub next: Option<String>,
 }
 
@@ -62,7 +63,7 @@ impl Fetch {
                 .map_err(|e| super::redact(&e.to_string()))?,
         };
         let mime = format_of(&bytes).ok_or("Unsupported Immich preview")?;
-        if self.target.starts_with("ap:") && mime != "image/jpeg" {
+        if self.jpeg || (self.target.starts_with("ap:") && mime != "image/jpeg") {
             return to_jpeg(&bytes, mime).map(|data| Picture::Bytes(data, "image/jpeg"));
         }
         Ok(Picture::Bytes(bytes, mime))
@@ -127,11 +128,12 @@ pub(super) fn run(rx: Receiver<Option<Fetch>>, replies: Sender<Reply>) {
             continue;
         };
         let picture = match cached.take() {
-            Some((generation, asset, target, direct, data))
+            Some((generation, asset, target, direct, jpeg, data))
                 if generation == fetch.generation
                     && asset == fetch.asset
                     && target == fetch.target
-                    && direct == fetch.direct =>
+                    && direct == fetch.direct
+                    && jpeg == fetch.jpeg =>
             {
                 Ok(data)
             }
@@ -160,6 +162,7 @@ pub(super) fn run(rx: Receiver<Option<Fetch>>, replies: Sender<Reply>) {
                     next.clone(),
                     fetch.target,
                     fetch.direct,
+                    fetch.jpeg,
                     data,
                 ));
             }
@@ -280,4 +283,53 @@ mod tests {
         assert_eq!(format_of(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
         assert_eq!(format_of(b"<html>login"), None);
     }
+}
+
+/// Retry at most once. Never send a key to a receiver during recovery.
+#[derive(Default)]
+pub(super) struct CastAttempt {
+    pub epoch: Option<u64>,
+    pub direct: bool,
+    pub jpeg: bool,
+    pub failure: Option<String>,
+}
+
+impl CastAttempt {
+    pub fn retry(&mut self, epoch: u64, message: &str) -> bool {
+        if self.epoch != Some(epoch) || self.jpeg || self.failure.is_some() {
+            return false;
+        }
+        if !(message.starts_with("LOAD_FAILED")
+            || message.starts_with("ERROR")
+            || message == "The receiver couldn't play this")
+        {
+            return false;
+        }
+        self.failure = Some(message.to_owned());
+        self.jpeg = !self.direct || message.contains("DECODE");
+        self.direct = false;
+        self.epoch = None;
+        true
+    }
+}
+
+#[test]
+fn recovery_is_scoped_to_one_slide_and_never_escalates_to_direct() {
+    let mut attempt = CastAttempt {
+        epoch: Some(5),
+        direct: true,
+        ..Default::default()
+    };
+    assert!(!attempt.retry(4, "LOAD_FAILED"));
+    assert!(!attempt.retry(5, "LOAD_CANCELLED"));
+    assert!(attempt.retry(5, "LOAD_FAILED"));
+    assert!(!attempt.direct && !attempt.jpeg);
+    attempt.epoch = Some(6);
+    assert!(!attempt.retry(6, "LOAD_FAILED"));
+    let mut relay = CastAttempt {
+        epoch: Some(9),
+        ..Default::default()
+    };
+    assert!(relay.retry(9, "The receiver couldn't play this"));
+    assert!(relay.jpeg && !relay.direct);
 }

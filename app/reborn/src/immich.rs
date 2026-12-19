@@ -67,6 +67,7 @@ pub(crate) struct Immich {
     jobs: Sender<Job>,
     replies: Receiver<Reply>,
     clock: Clock,
+    attempt: photos::CastAttempt,
     photos: Sender<Option<photos::Fetch>>,
     output: Option<String>,
     charging_active: bool,
@@ -111,6 +112,7 @@ impl Immich {
             jobs: jobs_tx,
             replies,
             clock: Clock::Loading,
+            attempt: Default::default(),
             photos,
             output: None,
             charging_active: false,
@@ -239,6 +241,15 @@ impl Immich {
 
     pub(crate) fn owns_photo_texture(&self) -> bool {
         self.full_photo_id.is_some()
+    }
+
+    pub(crate) fn rejoin_relay(
+        &self,
+        peer: std::net::Ipv4Addr,
+    ) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+        self.photo_host
+            .as_ref()?
+            .rejoin(peer, reborn_platform::share::own_address()?)
     }
 
     pub(crate) fn has_photo_host(&self) -> bool {
@@ -471,6 +482,7 @@ impl Runtime {
         self.immich.clock = Clock::Loading;
         self.ui.immich.loading_photo = false;
         self.immich.photo_host = None;
+        self.immich.attempt = Default::default();
         self.ui.immich.video_target = None;
         let Some(id) = self.immich.output.take() else {
             return;
@@ -538,6 +550,44 @@ impl Runtime {
 
     fn cast_current_slide(&mut self) {
         self.immich.slide_gen = self.immich.slide_gen.wrapping_add(1);
+        let target = &self.ui.immich.slideshow.target_id;
+        let (direct, jpeg) = if target.starts_with("cc:") {
+            self.cast.routes.cc_photos(
+                target,
+                self.model.settings.immich_cast_mode == ImmichCastMode::Direct,
+            )
+        } else {
+            (false, false)
+        };
+        self.immich.attempt = photos::CastAttempt {
+            direct,
+            jpeg,
+            ..Default::default()
+        };
+        self.fetch_slide();
+    }
+
+    pub(crate) fn retry_cast_slide(&mut self, epoch: u64, message: &str) -> bool {
+        let ss = &self.ui.immich.slideshow;
+        if !ss.active
+            || !ss.target_id.starts_with("cc:")
+            || self.immich.output.as_ref() != Some(&ss.target_id)
+        {
+            return false;
+        }
+        // A delayed error during a swipe belongs to the outgoing picture.
+        if self.immich.attempt.epoch != Some(epoch) {
+            return true;
+        }
+        if !self.immich.attempt.retry(epoch, message) {
+            return false;
+        }
+        self.ui.flash("Retrying photo via Y2");
+        self.fetch_slide();
+        true
+    }
+
+    fn fetch_slide(&mut self) {
         self.immich.clock = Clock::Loading;
         self.ui.immich.loading_photo = true;
         let ss = &self.ui.immich.slideshow;
@@ -571,8 +621,8 @@ impl Runtime {
             asset: asset.id.clone(),
             target: ss.target_id.clone(),
             generation: self.immich.slide_gen,
-            direct: ss.target_id.starts_with("cc:")
-                && self.model.settings.immich_cast_mode == ImmichCastMode::Direct,
+            direct: self.immich.attempt.direct,
+            jpeg: self.immich.attempt.jpeg,
             next,
         };
         if self.immich.photos.send(Some(fetch)).is_err() {
@@ -585,6 +635,14 @@ impl Runtime {
     }
 
     pub(crate) fn immich_photo_shown(&mut self, epoch: u64) {
+        if self.immich.attempt.epoch == Some(epoch)
+            && self.immich.attempt.jpeg
+            && self.immich.attempt.failure.is_some()
+        {
+            self.cast
+                .routes
+                .learn_jpeg(&self.ui.immich.slideshow.target_id, &self.root);
+        }
         self.immich.clock.shown(epoch);
         if self.ui.immich.loading_photo && matches!(self.immich.clock, Clock::Visible(_)) {
             self.ui.immich.loading_photo = false;
@@ -630,6 +688,11 @@ impl Runtime {
                 self.video_cast_photo_airplay(id, bytes)
             }
             other => {
+                let direct = matches!(other, Picture::Direct(..));
+                self.immich.attempt.direct = direct;
+                if direct {
+                    self.immich.photo_host = None;
+                }
                 let (url, mime) = match other {
                     Picture::Local(..) => return Err("Expected a cast photo".into()),
                     Picture::Direct(url, mime) => (url, mime),
@@ -649,6 +712,22 @@ impl Runtime {
                     id,
                     immich_load(url, mime, title, crate::video_cast::VideoSource::Photo),
                 );
+                let attempt = &mut self.immich.attempt;
+                attempt.epoch = Some(self.video_cast.epoch);
+                let format = mime.strip_prefix("image/").unwrap_or(mime);
+                let route = if direct {
+                    "Direct"
+                } else if attempt.jpeg {
+                    "720p relay"
+                } else {
+                    "Relay"
+                };
+                let mut detail = format!("{route} • {format}");
+                if let Some(reason) = &attempt.failure {
+                    detail.push_str(&format!(" • {reason}"));
+                }
+                self.video_cast.diagnostic =
+                    Some((id.trim_start_matches("cc:").to_owned(), detail));
             }
         }
         if self.video_cast.epoch == previous || !self.video_cast_is_active(id) {
@@ -670,6 +749,7 @@ impl Runtime {
             .ok_or("Receiver unavailable")?
             .address;
         let url = if self.model.settings.immich_cast_mode == ImmichCastMode::Direct {
+            self.immich.photo_host = None;
             client.cast_video_url(asset)
         } else {
             self.relay()?

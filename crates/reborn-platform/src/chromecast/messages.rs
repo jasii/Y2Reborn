@@ -186,13 +186,14 @@ pub fn load(request: u64, session: &str, media: &Media, start_ms: u64, autoplay:
     message.to_string()
 }
 
-pub fn queue_load(request: u64, session: &str, items: Vec<Value>) -> String {
+pub fn queue_load(request: u64, session: &str, items: Vec<Value>, start_ms: u64) -> String {
     json!({
         "type": "QUEUE_LOAD",
         "requestId": request,
         "sessionId": session,
         "items": items,
         "startIndex": 0,
+        "currentTime":seconds(start_ms),
         "repeatMode": "REPEAT_OFF",
     })
     .to_string()
@@ -339,6 +340,7 @@ pub struct MediaStatus {
     pub player_state: String,
     pub extended_status: Option<ExtendedStatus>,
     pub playback_rate: Option<f64>,
+    pub active_track_ids: Option<Vec<i64>>,
     pub supported_media_commands: Option<u64>,
     #[serde(default)]
     pub idle_reason: Option<String>,
@@ -362,6 +364,7 @@ pub struct ExtendedStatus {
 pub struct MediaInfo {
     #[serde(default)]
     pub content_id: String,
+    pub tracks: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -413,10 +416,11 @@ mod tests {
             content_type: "application/x-mpegURL".into(),
             ..Media::default()
         };
-        let payload = queue_load(1, "s", vec![queue_item(&media, 90_000, true)]);
+        let payload = queue_load(1, "s", vec![queue_item(&media, 0, true)], 90_000);
         let message: Value = serde_json::from_str(&payload).expect("queue load");
         let item = &message["items"][0];
-        assert_eq!(item["startTime"], 90.0);
+        assert_eq!(item["startTime"], 0.0);
+        assert_eq!(message["currentTime"], 90.0);
         assert_eq!(item["media"]["hlsSegmentFormat"], "ts");
         assert_eq!(item["media"]["hlsVideoSegmentFormat"], "mpeg2_ts");
         media.url = "http://jf/master.m3u8?SegmentContainer=mp4".into();

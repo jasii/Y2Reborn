@@ -394,6 +394,7 @@ impl Ui {
         }
         if m.screen == Screen::Cast {
             self.cast_tests = false;
+            self.cc_photo_choices = false;
         }
         if self.open_install_id(m, &row.key, &row.secondary) {
             return;

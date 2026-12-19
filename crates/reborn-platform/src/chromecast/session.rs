@@ -3,6 +3,7 @@
 //!
 //! The session is a state machine with no thread of its own: [`Session::step`] reads one
 //! message (or times out), keeps the heartbeat, and returns what the player should hear.
+mod controls;
 mod recovery;
 mod seeking;
 use super::connection::Connection;
@@ -147,6 +148,7 @@ pub struct Session {
     want_seek: Option<u64>,
     pending_seek: Option<seeking::PendingSeek>,
     seek_reload: Option<u64>,
+    controls: controls::Controls,
     commands: Option<u64>,
     autoplay: bool,
     empty_count: u8,
@@ -198,6 +200,7 @@ impl Session {
             want_seek: None,
             pending_seek: None,
             seek_reload: None,
+            controls: Default::default(),
             commands: None,
             autoplay: true,
             empty_count: 0,
@@ -252,6 +255,7 @@ impl Session {
                 self.retired.pop_front();
             }
         }
+        self.controls = Default::default();
         self.commands = None;
         self.restore_rate = None;
         self.desired_rate = None;
@@ -336,9 +340,9 @@ impl Session {
             } else {
                 let (media, start_ms, base_ms) = self.start_of(&load.current, load.start_ms);
                 self.offset = (base_ms > 0).then_some((load.current.entry, base_ms));
-                let mut items = vec![msg::queue_item(&media, start_ms, load.autoplay)];
+                let mut items = vec![msg::queue_item(&media, 0, load.autoplay)];
                 items.extend(load.next.iter().map(|n| msg::queue_item(&n.media, 0, true)));
-                msg::queue_load(request, &app.session, items)
+                msg::queue_load(request, &app.session, items, start_ms)
             };
         self.load_request = request;
         self.load_in_flight = true;
@@ -438,7 +442,7 @@ impl Session {
         self.load(Load {
             current,
             next,
-            start_ms: self.position_ms(),
+            start_ms: self.replacement_position(),
             autoplay: playing,
         })?;
         self.restore_rate = rate;
@@ -563,6 +567,15 @@ impl Session {
 
     /// SET_PLAYBACK_RATE of the media session; nothing before one exists.
     pub fn set_rate(&mut self, rate: f64) -> Result<(), Loss> {
+        if self.commands.is_some_and(|m| m & controls::RATE == 0)
+            || self
+                .queue
+                .front()
+                .is_some_and(|i| i.media.content_type.starts_with("image/"))
+        {
+            self.controls.rate_denied = true;
+            return Ok(());
+        }
         self.desired_rate = Some(rate);
         if self.media_session.is_none() {
             self.restore_rate = Some(rate);
@@ -571,6 +584,7 @@ impl Session {
             return Ok(());
         };
         let request = self.next_request();
+        self.controls.rate_request = Some((request, rate));
         self.send_app(
             msg::NS_MEDIA,
             msg::set_playback_rate(request, media_session, rate),
@@ -579,6 +593,9 @@ impl Session {
 
     pub fn seek(&mut self, to_ms: u64) -> Result<(), Loss> {
         let front = self.queue.front();
+        if front.is_some_and(|i| i.media.content_type.starts_with("image/")) {
+            return Ok(());
+        }
         let mode = front
             .filter(|item| !is_live(item))
             .and_then(|item| self.seek_modes.get(&item.entry))
@@ -699,6 +716,9 @@ impl Session {
     }
 
     fn timers(&mut self, now: Instant, events: &mut Vec<Event>) -> Result<(), Loss> {
+        if std::mem::take(&mut self.controls.rate_denied) {
+            events.push(Event::ControlRefused("Speed unavailable on TV"));
+        }
         self.expire_pending_seek(now)?;
         if now.saturating_duration_since(self.last_ping) >= self.timing.ping_every {
             self.missed = if self.heard { 0 } else { self.missed + 1 };
@@ -915,6 +935,11 @@ impl Session {
             {
                 self.reconcile_edit()
             }
+            "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR"
+                if self.controls.reject(header.request_id, events) =>
+            {
+                Ok(())
+            }
             "ITEM_IDS" => self.item_ids_reply(header.request_id, text),
             "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" | "ERROR"
                 if header.request_id == self.load_request && self.load_in_flight =>
@@ -1057,11 +1082,13 @@ impl Session {
         };
         let changed = previous != Some(entry);
         if changed {
+            self.controls = Default::default();
             self.commands = None;
             self.pending_seek = None;
             self.want_seek = None;
             self.restore_rate = self.desired_rate;
         }
+        self.controls.observe(&status, request_id, events);
         if let Some(mask) = status.supported_media_commands {
             self.commands = Some(mask);
         }

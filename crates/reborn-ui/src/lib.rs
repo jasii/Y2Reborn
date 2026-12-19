@@ -755,6 +755,7 @@ pub struct Ui {
     pub cast: CastView,
     pub cast_endpoints: Vec<CastEndpoint>,
     cast_tests: bool,
+    cc_photo_choices: bool,
     pub cast_details: CastDetails,
     /// Receiver reserved for the next audio load while video owns the transport.
     pub video_output: Option<reborn_core::CastDevice>,

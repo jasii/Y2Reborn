@@ -492,6 +492,7 @@ impl HostState {
 /// Serve one asset to the selected receiver. A late request for an old URL
 /// cannot retrieve a different picture or video after a handoff.
 pub struct PhotoHost {
+    advertised: std::sync::Mutex<Option<std::net::Ipv4Addr>>,
     port: u16,
     current: std::sync::Arc<std::sync::Mutex<HostState>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -747,16 +748,32 @@ impl PhotoHost {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            advertised: Default::default(),
             port,
             current,
             stop,
         })
     }
 
+    /// Only after verifying the same Cast app, media session and asset URL.
+    /// The wildcard listener keeps its port and unpredictable asset path.
+    pub fn rejoin(
+        &self,
+        peer: std::net::Ipv4Addr,
+        ip: std::net::Ipv4Addr,
+    ) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+        let mut address = self.advertised.lock().ok()?;
+        let old = (*address)?;
+        self.current.lock().ok()?.current.as_mut()?.0 = peer;
+        *address = Some(ip);
+        (old != ip).then(|| ((old, self.port).into(), (ip, self.port).into()))
+    }
+
     fn replace(&self, receiver: std::net::Ipv4Addr, item: Published, ext: &str) -> Option<String> {
         let ip = crate::share::own_address()?;
         let path = format!("/{}.{}", crate::share::random_hex(16).ok()?, ext);
         let url = format!("http://{ip}:{}{path}", self.port);
+        *self.advertised.lock().ok()? = Some(ip);
         self.current.lock().ok()?.current = Some((receiver, path, item));
         Some(url)
     }
@@ -932,6 +949,30 @@ fn encode_component(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejoined_relay_keeps_the_path_and_restricts_the_new_peer() {
+        use std::net::Ipv4Addr;
+        let host = PhotoHost::start().unwrap();
+        let old = Ipv4Addr::new(192, 168, 1, 2);
+        let new = Ipv4Addr::new(192, 168, 2, 2);
+        let peer = Ipv4Addr::new(192, 168, 1, 4);
+        let next = Ipv4Addr::new(192, 168, 2, 4);
+        *host.advertised.lock().unwrap() = Some(old);
+        host.current.lock().unwrap().current = Some((
+            peer,
+            "/photo.jpg".into(),
+            Published::Photo(b"img".as_slice().into(), "image/jpeg"),
+        ));
+        assert_eq!(
+            host.rejoin(next, new),
+            Some(((old, host.port).into(), (new, host.port).into()))
+        );
+        let state = host.current.lock().unwrap();
+        assert!(state.resolve(peer.into(), "/photo.jpg").is_none());
+        assert!(state.resolve(next.into(), "/photo.jpg").is_some());
+        assert!(state.resolve(next.into(), "/previous.jpg").is_none());
+    }
 
     #[test]
     fn relay_only_serves_the_current_url_to_its_receiver() {

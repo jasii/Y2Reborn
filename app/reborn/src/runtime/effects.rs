@@ -410,6 +410,7 @@ impl Runtime {
             Effect::SetCastTarget(target) => self.set_cast_target(target),
             Effect::CastLinks => self.cast_links(),
             Effect::CastProbe(index) => self.cast_probe(index as usize),
+            Effect::ChromecastPhotos(id) => self.cc_photo_mode(id),
             Effect::CastAudioMode => self.cast_audio_mode(),
             Effect::CastDirectBook => self.cast_direct_book(),
             Effect::RefreshCast => self.refresh_cast(),

@@ -9,6 +9,16 @@ impl Ui {
         };
         let key = row.key.clone();
         if m.screen == Screen::Cast && m.navigation.modal == Some(Modal::ContextMenu) {
+            if key == "cc_photos" {
+                self.cc_photo_choices = !self.cc_photo_choices;
+                return Effect::None;
+            }
+            if key.starts_with("cc_photos:") {
+                self.cc_photo_choices = false;
+                if let Some(index) = rows.iter().position(|row| row.key == "cc_photos") {
+                    m.navigation.modal_focus = index;
+                }
+            }
             if key == "cast_tests" {
                 self.cast_tests = !self.cast_tests;
                 return Effect::None;

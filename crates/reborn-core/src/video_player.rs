@@ -134,6 +134,10 @@ pub enum VideoCommand {
     SeekMs(u64),
     /// The next episode (`true`) or the one before.
     Episode(bool),
+    ReceiverTrack {
+        audio: bool,
+        id: Option<i64>,
+    },
     Audio(String),
     Subtitle(Option<String>),
     Quality(Quality),
@@ -175,6 +179,7 @@ pub struct VideoPlayer {
     pub auto_next: bool,
     /// Speed is sent to Chromecast receivers only.
     pub supports_speed: bool,
+    pub receiver_tracks: Vec<ReceiverTrack>,
     pub details: Option<VideoDetails>,
     /// When this video last took Now Playing (see [`video_wins`]).
     pub seq: u64,
@@ -198,6 +203,7 @@ impl Default for VideoPlayer {
             options: CastOptions::default(),
             auto_next: true,
             supports_speed: false,
+            receiver_tracks: Vec::new(),
             details: None,
             seq: 0,
         }
@@ -210,6 +216,7 @@ impl VideoPlayer {
         let keep = self.active && self.target_id == start.target_id;
         self.active = true;
         self.service = start.service;
+        self.receiver_tracks.clear();
         self.supports_speed = start.target_id.starts_with("cc:");
         self.target_id = start.target_id;
         self.target_name = start.target_name;
@@ -350,4 +357,13 @@ mod tests {
         assert_eq!(p.duration_ms, 5);
         assert_eq!(p.chapter_at(), Some(0));
     }
+}
+
+/// Track IDs belong only to the current Cast media session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiverTrack {
+    pub id: i64,
+    pub audio: bool,
+    pub label: String,
+    pub selected: bool,
 }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 /// How long a connect, a handshake or a write may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_OUTBOUND: usize = 64 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 
 /// Why a connection or a message failed.
@@ -46,6 +47,50 @@ impl From<DecodeError> for Error {
 pub struct Connection {
     stream: SslStream<TcpStream>,
     buffer: Vec<u8>,
+}
+
+// Keep signed content IDs intact. Only optional display metadata can be dropped.
+pub(super) fn bounded_frame(message: &CastMessage) -> Result<Vec<u8>, Error> {
+    let frame = message.frame();
+    if frame.len() <= MAX_OUTBOUND {
+        return Ok(frame);
+    }
+    let too_large = Error::Protocol("Cast message too large");
+    let super::proto::Payload::Text(text) = &message.payload else {
+        return Err(too_large);
+    };
+    if message.namespace != super::messages::NS_MEDIA {
+        return Err(too_large);
+    }
+    let mut body: serde_json::Value = serde_json::from_str(text).map_err(|_| too_large.clone())?;
+    fn strip_metadata(body: &mut serde_json::Value) {
+        let Some(fields) = body.as_object_mut() else {
+            return;
+        };
+        for (key, value) in fields {
+            match (key.as_str(), value) {
+                ("media", serde_json::Value::Object(media)) => {
+                    media.remove("metadata");
+                }
+                ("items", serde_json::Value::Array(items)) => {
+                    items.iter_mut().for_each(strip_metadata)
+                }
+                _ => {}
+            }
+        }
+    }
+    strip_metadata(&mut body);
+    let frame = CastMessage::text(
+        &message.source,
+        &message.destination,
+        &message.namespace,
+        body.to_string(),
+    )
+    .frame();
+    if frame.len() > MAX_OUTBOUND {
+        return Err(too_large);
+    }
+    Ok(frame)
 }
 
 impl Connection {
@@ -99,7 +144,7 @@ impl Connection {
     }
 
     pub fn send(&mut self, message: &CastMessage) -> Result<(), Error> {
-        let frame = message.frame();
+        let frame = bounded_frame(message)?;
         self.stream
             .write_all(&frame)
             .and_then(|()| self.stream.flush())
@@ -174,5 +219,41 @@ impl Connection {
     /// Say goodbye to TLS and close the socket; the connection is not used afterwards.
     pub fn close(&mut self) {
         let _ = self.stream.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oversized_load_drops_only_metadata_and_preserves_urls() {
+        use crate::chromecast::messages;
+        let encode = |url: &str| {
+            let media = messages::Media {
+                url: url.into(),
+                title: "x".repeat(65536),
+                ..Default::default()
+            };
+            let text = messages::load(1, "s", &media, 0, true);
+            bounded_frame(&CastMessage::text(
+                "sender",
+                "receiver",
+                messages::NS_MEDIA,
+                text,
+            ))
+        };
+        let frame = encode("https://example.test/path?q=abc").unwrap();
+        assert!(frame.len() <= 65536);
+        let msg = CastMessage::decode(&frame[4..]).unwrap();
+        let crate::chromecast::proto::Payload::Text(text) = msg.payload else {
+            panic!()
+        };
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            data["media"]["contentId"],
+            "https://example.test/path?q=abc"
+        );
+        assert!(data["media"].get("metadata").is_none());
+        assert!(encode(&"x".repeat(65536)).is_err());
     }
 }

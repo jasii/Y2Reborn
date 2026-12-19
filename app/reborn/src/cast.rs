@@ -380,6 +380,8 @@ impl Cast {
                     id: d.id.clone(),
                     address: d.address,
                     peer: peer.map(|p| p.id.clone()),
+                    cc_photos: (d.kind == Kind::Chromecast && d.can_show_photo())
+                        .then(|| self.routes.cc_label(&d.id)),
                     preferred,
                 }
             })
