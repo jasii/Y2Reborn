@@ -155,6 +155,7 @@ pub struct Halves {
 
 #[derive(Default)]
 struct VideoEvents {
+    screen: std::sync::OnceLock<()>,
     item: std::sync::OnceLock<String>,
     terminal: std::sync::OnceLock<crate::airplay_video::Terminal>,
 }
@@ -203,7 +204,10 @@ fn answer_event(
         }
     }
     writer.write_all(reply.as_bytes())?;
-    Ok((line.starts_with("POST /command ") && !body.is_empty()).then_some(body))
+    Ok(((line.starts_with("POST /command ")
+        || (terminal.screen.get().is_some() && line.starts_with("POST /event ")))
+        && !body.is_empty())
+    .then_some(body))
 }
 
 impl Drop for Client {
@@ -355,6 +359,10 @@ impl Client {
 
     pub(crate) fn terminal(&self) -> Option<crate::airplay_video::Terminal> {
         self.terminal.terminal.get().copied()
+    }
+
+    pub(crate) fn watch_screen(&self) {
+        let _ = self.terminal.screen.set(());
     }
 
     pub(crate) fn notification(&self, wait: Duration) -> Option<Vec<u8>> {

@@ -432,6 +432,9 @@ struct Config {
     reject_flush: bool,
     decline_queue: bool,
     photo_status: u16,
+    cache_miss: bool,
+    feedback_status: u16,
+    screen_port: Option<u16>,
     volume_status: u16,
     info_status: u16,
     reject_image: bool,
@@ -453,6 +456,9 @@ impl Default for Config {
             reject_flush: false,
             decline_queue: false,
             photo_status: 200,
+            cache_miss: false,
+            feedback_status: 200,
+            screen_port: None,
             volume_status: 200,
             info_status: 200,
             reject_image: false,
@@ -796,6 +802,7 @@ fn serve(
     let events = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut secret_for_events = None;
     let mut socket = None;
+    let mut screen_feedback = None;
     let mut player = Player::default();
     while let Some(request) = read_request(&mut reader, conn) {
         let cseq = request.header("CSeq").unwrap_or("0").to_owned();
@@ -856,6 +863,56 @@ fn serve(
                     .and_then(|s| s.first())
                     .and_then(|s| s.get("type"))
                     .and_then(Value::as_int)
+                    == Some(110) =>
+            {
+                let body = request.plist();
+                let descriptor = &body.get("streams").unwrap().as_array().unwrap()[0];
+                let id = descriptor
+                    .get("streamConnectionID")
+                    .unwrap()
+                    .as_int()
+                    .unwrap();
+                let secret = secret_for_events.as_deref().unwrap();
+                *shk.lock().unwrap() = Some(
+                    crypto::derive_key(
+                        secret,
+                        &format!("DataStream-Salt{id}"),
+                        "DataStream-Output-Encryption-Key",
+                    )
+                    .unwrap(),
+                );
+                screen_feedback = Some(200);
+                match config.screen_port {
+                    Some(0) => (403, Vec::new()),
+                    None => (501, Vec::new()),
+                    Some(port) => {
+                        let event = Value::dict(vec![("type", Value::text("forceKeyFrame"))]);
+                        socket
+                            .as_mut()
+                            .unwrap()
+                            .send("event", &bplist::encode(&event));
+                        let stream = Value::dict(vec![
+                            ("type", Value::Int(110)),
+                            ("dataPort", Value::Int(i64::from(port))),
+                        ]);
+                        (
+                            200,
+                            bplist::encode(&Value::dict(vec![(
+                                "streams",
+                                Value::Array(vec![stream]),
+                            )])),
+                        )
+                    }
+                }
+            }
+            "SETUP"
+                if request
+                    .plist()
+                    .get("streams")
+                    .and_then(Value::as_array)
+                    .and_then(|s| s.first())
+                    .and_then(|s| s.get("type"))
+                    .and_then(Value::as_int)
                     == Some(130) =>
             {
                 let setup = request.plist();
@@ -895,9 +952,21 @@ fn serve(
                 };
                 setup_answer(&request, &config, ports, port)
             }
+            "PUT /photo"
+                if config.cache_miss
+                    && request.header("X-Apple-AssetAction") == Some("displayCached") =>
+            {
+                (412, Vec::new())
+            }
             "PUT /photo" => (config.photo_status, Vec::new()),
+            "POST /feedback" => {
+                // The first response acknowledges the frame. Fail only its idle heartbeat.
+                let status = screen_feedback
+                    .as_mut()
+                    .map_or(200, |code| std::mem::replace(code, config.feedback_status));
+                (status, Vec::new())
+            }
             "RECORD"
-            | "POST /feedback"
             | "POST /play"
             | "POST /stop"
             | "POST /rate?value=1.000000"
@@ -1576,6 +1645,14 @@ fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
         AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
     assert!(!slideshow.try_photo(&[255, 216, 255, 217]).unwrap());
     assert_eq!(legacy_photo.request("PUT /photo", 1).protocol, "RTSP/1.0");
+    assert_eq!(
+        legacy_photo
+            .request("PUT /photo", 0)
+            .header("X-Apple-AssetKey"),
+        legacy_photo
+            .request("PUT /photo", 1)
+            .header("X-Apple-AssetKey")
+    );
     slideshow
         .play_movie("https://media.example/file.mp4", 8000, 90000, &dual)
         .unwrap();
@@ -1592,6 +1669,30 @@ fn paired_video_sets_up_events_records_and_resumes_in_seconds() {
     assert_eq!(photo.header("Content-Type"), Some("image/jpeg"));
     assert!(photo.header("X-Apple-Session-ID").is_some());
     assert_eq!(photo.body, jpeg);
+    assert_eq!(photo.header("X-Apple-Transition"), Some("None"));
+    assert!(photo.header("X-Apple-AssetKey").is_some());
+    sender.preload_photo(&jpeg, 2);
+    sender.preload_photo(&jpeg, 0x2002);
+    sender.show_photo(&jpeg).unwrap();
+    let cached = photos.request("PUT /photo", 1);
+    let display = photos.request("PUT /photo", 2);
+    assert_eq!(cached.header("X-Apple-AssetAction"), Some("cacheOnly"));
+    assert_eq!(display.header("X-Apple-AssetAction"), Some("displayCached"));
+    assert_eq!(
+        display.header("X-Apple-AssetKey"),
+        cached.header("X-Apple-AssetKey")
+    );
+    assert!(display.body.is_empty());
+    let misses = Receiver::start(Config {
+        cache_miss: true,
+        ..paired.clone()
+    });
+    let target = misses.target();
+    let mut retry =
+        AirPlayVideo::connect(Mode::AirPlay2, target.address, target.port, Some(&pairing)).unwrap();
+    retry.preload_photo(&jpeg, 0x2002);
+    retry.show_photo(&jpeg).unwrap();
+    assert_eq!(misses.request("PUT /photo", 2).body, jpeg);
     for info_status in [403, 500, 401] {
         let tv = Receiver::start(Config {
             info_status,
@@ -1749,4 +1850,134 @@ fn review_ap_flush_refused() {
     let loss = stream.lost();
     stream.close();
     assert!(loss.is_some(), "rejected FLUSH left stream healthy");
+}
+
+#[test]
+fn apple_tv_photo_uses_one_authenticated_screen_for_multiple_images() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tv = Receiver::start(Config {
+        video_v2: true,
+        photo_status: 404,
+        screen_port: Some(data.local_addr().unwrap().port()),
+        ..Config::default()
+    });
+    let mut client =
+        AirPlayVideo::connect(Mode::AirPlay2, Ipv4Addr::LOCALHOST, tv.port, None).unwrap();
+    let mut hints = crate::cast_discovery::VideoHints {
+        features: 1 << 7,
+        ..Default::default()
+    };
+    assert!(!client.can_mirror_photo(&hints));
+    hints.photo_mode = crate::cast_discovery::PhotoMode::Mirror;
+    assert!(client.can_mirror_photo(&hints));
+    hints.photo_mode = crate::cast_discovery::PhotoMode::Automatic;
+    hints.apple_tv = true;
+    assert!(client.can_mirror_photo(&hints));
+    assert!(!client.try_photo(b"test").unwrap());
+    assert_eq!(client.photo_status(), Some((404, 404)));
+    let send = |client: &mut AirPlayVideo, bytes: &[u8]| {
+        client
+            .mirror_photo(b"avcc", (640, 480), bytes, None)
+            .unwrap()
+    };
+    assert!(send(&mut client, b"first"));
+    let (mut socket, _) = data.accept().unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let key = tv.shk.lock().unwrap().unwrap();
+    let read_packet = |socket: &mut TcpStream| {
+        let mut header = [0; 128];
+        socket.read_exact(&mut header).unwrap();
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        assert!(len < 1024);
+        let mut payload = vec![0; len];
+        socket.read_exact(&mut payload).unwrap();
+        (header, payload)
+    };
+    let read_frame = |socket: &mut TcpStream, n| {
+        let (format, config) = read_packet(socket);
+        assert_eq!(format[4], 1);
+        assert_eq!(config, b"avcc");
+        assert_eq!(&format[16..20], &640f32.to_le_bytes());
+        let (header, sealed) = read_packet(socket);
+        assert_eq!(&header[4..6], &[0, 16]);
+        assert_eq!(&format[8..16], &header[8..16]);
+        crypto::open(&key, &crypto::counter_nonce(n), &header, &sealed).unwrap()
+    };
+    assert_eq!(read_frame(&mut socket, 0), b"first");
+    assert!(client.screen_heartbeat(true).unwrap());
+    assert_eq!(read_packet(&mut socket).0[4], 2);
+    client
+        .refresh_photo(b"avcc", (640, 480), b"refresh")
+        .unwrap();
+    assert_eq!(read_frame(&mut socket, 1), b"refresh");
+    assert!(send(&mut client, b"second"));
+    assert_eq!(read_frame(&mut socket, 2), b"second");
+    client.stop().unwrap();
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    let names = tv.names(0);
+    assert_eq!(names.iter().filter(|n| *n == "SETUP").count(), 3);
+    assert!(!names.iter().any(|n| n == "POST /play"));
+    assert_eq!(
+        tv.request("SETUP", 0)
+            .plist()
+            .get("isScreenMirroringSession"),
+        Some(&Value::Bool(true))
+    );
+}
+
+#[test]
+fn unsupported_screen_reconnects_for_movie_but_denied_access_does_not() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    for port in [None, Some(0)] {
+        let tv = Receiver::start(Config {
+            screen_port: port,
+            photo_status: 405,
+            ..Default::default()
+        });
+        let mut client =
+            AirPlayVideo::connect(Mode::AirPlay2, Ipv4Addr::LOCALHOST, tv.port, None).unwrap();
+        assert!(!client.try_photo(b"image").unwrap());
+        let result = client.mirror_photo(b"config", (640, 480), b"image", None);
+        if port.is_some() {
+            assert!(result.is_err());
+            assert!(tv.names(1).is_empty());
+        } else {
+            assert_eq!(result, Ok(false));
+            client
+                .play("http://example.invalid/photo.mp4", 0, 300000)
+                .unwrap();
+            assert!(tv.names(1).iter().any(|n| n == "POST /play"));
+        }
+    }
+}
+
+#[test]
+fn initial_screen_feedback_recovers_only_compatible_failures() {
+    use crate::airplay_video::{AirPlayVideo, Mode};
+    for status in [500, 403] {
+        let data = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tv = Receiver::start(Config {
+            video_v2: true,
+            screen_port: Some(data.local_addr().unwrap().port()),
+            feedback_status: status,
+            ..Default::default()
+        });
+        let mut client =
+            AirPlayVideo::connect(Mode::AirPlay2, Ipv4Addr::LOCALHOST, tv.port, None).unwrap();
+        assert!(client
+            .mirror_photo(b"avcc", (640, 480), b"photo", None)
+            .unwrap());
+        let result = client.probe_screen(None);
+        if status == 403 {
+            assert!(result.is_err());
+            assert!(tv.names(1).is_empty());
+        } else {
+            assert_eq!(result, Ok(None));
+            assert_eq!(client.screen_reason(), Some("Screen 500"));
+            assert!(!client.mirroring());
+        }
+    }
 }

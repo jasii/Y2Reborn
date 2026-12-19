@@ -1,4 +1,4 @@
-//! A silent five-minute AVC still for TVs that refuse /photo.
+//! H.264 image for an AirPlay screen or a silent five-minute fallback clip.
 //! Baseline I_PCM needs no encoder library. One IDR carries the pixels and
 //! subsequent P slices skip every block, so the Y2 renders the image once.
 pub(super) const SECONDS: u32 = 300;
@@ -53,7 +53,7 @@ fn parameters(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
     (s.finish(), p.finish())
 }
 
-fn slice(data: Vec<u8>, frame: u32, blocks: u32) -> Bits {
+fn slice(data: Vec<u8>, frame: u32, blocks: u32, id: u32) -> Bits {
     let mut b = Bits { data, used: 0 };
     let idr = frame == 0;
     b.bits(if idr { 0x65 } else { 0x41 }, 8);
@@ -62,7 +62,7 @@ fn slice(data: Vec<u8>, frame: u32, blocks: u32) -> Bits {
     b.ue(0);
     b.bits(frame % 16, 4);
     if idr {
-        b.ue(0);
+        b.ue(id);
         b.bits(0, 2);
     } else {
         b.bits(0, 3);
@@ -75,17 +75,25 @@ fn slice(data: Vec<u8>, frame: u32, blocks: u32) -> Bits {
     b
 }
 
-fn pixels(out: Vec<u8>, w: u32, h: u32, width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut b = slice(out, 0, 0);
+fn pixels(out: Vec<u8>, w: u32, h: u32, width: u32, height: u32, rgba: &[u8], id: u32) -> Vec<u8> {
+    let mut b = slice(out, 0, 0, id);
     let mut block = [0u8; 384];
+    let left = (width - w) / 2;
+    let top = (height - h) / 2;
     for by in (0..height).step_by(16) {
         for bx in (0..width).step_by(16) {
             b.ue(25); // I_PCM, zero pad to byte boundary
             b.used = 0;
             for y in 0..16 {
                 for x in 0..16 {
-                    let i = (((by + y).min(h - 1) * w + (bx + x).min(w - 1)) * 4) as usize;
-                    let [r, g, blue] = [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from);
+                    let sx = (bx + x).wrapping_sub(left);
+                    let sy = (by + y).wrapping_sub(top);
+                    let [r, g, blue] = if sx < w && sy < h {
+                        let i = ((sy * w + sx) * 4) as usize;
+                        [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from)
+                    } else {
+                        [0; 3]
+                    };
                     // Limited-range BT.709. Neither pixels nor the aligned block
                     // prefix contain a start code, so no emulation bytes are needed.
                     block[(y * 16 + x) as usize] =
@@ -115,6 +123,14 @@ fn atom(out: &mut Vec<u8>, name: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
     out[at..at + 4].copy_from_slice(&size.to_be_bytes());
 }
 
+fn config(out: &mut Vec<u8>, w: u32, h: u32) {
+    let (s, p) = parameters(w, h);
+    out.extend([1, s[1], s[2], s[3], 255, 225, 0, s.len() as u8]);
+    out.extend(s);
+    out.extend([1, 0, p.len() as u8]);
+    out.extend(p);
+}
+
 fn description(out: &mut Vec<u8>, w: u32, h: u32) {
     words(out, &[0, 1]);
     atom(out, b"avc1", |o| {
@@ -122,13 +138,7 @@ fn description(out: &mut Vec<u8>, w: u32, h: u32) {
         o.extend([0, 1]);
         o.extend([0; 32]);
         o.extend([0, 24, 255, 255]);
-        let (s, p) = parameters(w, h);
-        atom(o, b"avcC", |o| {
-            o.extend([1, s[1], s[2], s[3], 255, 225, 0, s.len() as u8]);
-            o.extend(s);
-            o.extend([1, 0, p.len() as u8]);
-            o.extend(p);
-        });
+        atom(o, b"avcC", |o| config(o, w, h));
         atom(o, b"colr", |o| o.extend(b"nclx\0\x01\0\x01\0\x01\0"));
     });
 }
@@ -176,11 +186,47 @@ fn movie(out: &mut Vec<u8>, w: u32, h: u32, sizes: &[u32], offset: u32) {
     });
 }
 
-pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+fn dimensions(w: u32, h: u32, rgba: &[u8]) -> Result<(u32, u32), String> {
     if w == 0 || h == 0 || w > 1280 || h > 720 || rgba.len() != (w * h * 4) as usize {
         return Err("Invalid photo dimensions".into());
     }
-    let (width, height) = (w.next_multiple_of(16), h.next_multiple_of(16));
+    Ok((w.next_multiple_of(16), h.next_multiple_of(16)))
+}
+
+pub(super) struct Picture {
+    pub size: (u32, u32),
+    pub config: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+impl Picture {
+    pub fn new(w: u32, h: u32, rgba: &[u8]) -> Result<Self, String> {
+        dimensions(w, h, rgba)?;
+        // Keep one decoder configuration when rotating between slides.
+        let (width, height) = (1280, 720);
+        let mut avcc = Vec::new();
+        config(&mut avcc, width, height);
+        let mut bytes = Vec::with_capacity((width * height / 256 * 386) as usize + 16);
+        words(&mut bytes, &[0]);
+        let mut data = pixels(bytes, w, h, width, height, rgba, 1);
+        let len = (data.len() - 4) as u32;
+        data[..4].copy_from_slice(&len.to_be_bytes());
+        Ok(Self {
+            size: (width, height),
+            config: avcc,
+            data,
+        })
+    }
+
+    /// Consecutive IDRs need distinct ids. Exp-Golomb 1 and 2 differ by
+    /// one bit after the length, NAL header and nine slice-header bits.
+    pub fn next_id(&mut self) {
+        self.data[6] ^= 0x10;
+    }
+}
+
+pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let (width, height) = dimensions(w, h, rgba)?;
     // Each aligned I_PCM block needs 384 samples and two header bytes.
     // Write slices straight into the MP4 allocation, including the IDR.
     let blocks = width * height / 256;
@@ -196,9 +242,9 @@ pub(super) fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
             words(o, &[0]);
             let data = std::mem::take(o);
             *o = if frame == 0 {
-                pixels(data, w, h, width, height, rgba)
+                pixels(data, w, h, width, height, rgba, 0)
             } else {
-                slice(data, frame, blocks).finish()
+                slice(data, frame, blocks, 0).finish()
             };
             let size = (o.len() - at) as u32;
             sizes.push(size);

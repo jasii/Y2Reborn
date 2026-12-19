@@ -11296,6 +11296,7 @@ fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
                 peer: Some(peer.into()),
                 preferred: preferred == id,
                 cc_photos: (id == "cc").then_some("Use Immich"),
+                photo_mode: (id == "ap").then_some("Automatic"),
                 address: [192, 168, 1, 2].into(),
             })
             .to_vec()
@@ -11333,17 +11334,23 @@ fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
     ui.model_action(&mut m, Action::ContextMenu);
     assert_eq!(ui.cast_heading(&m).1, "192.168.1.2 • AirPlay ready");
     m.navigation.modal_focus = 2;
+    assert_eq!(ui.modal_rows(&m, &[])[2].secondary, "Automatic");
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::CastPhotoMode("ap".into())
+    );
+    m.navigation.modal_focus = 3;
     assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
-    assert_eq!(ui.modal_rows(&m, &[])[6].key, "cc_photos:direct:cc");
-    m.navigation.modal_focus = 4;
+    assert_eq!(ui.modal_rows(&m, &[])[7].key, "cc_photos:direct:cc");
+    m.navigation.modal_focus = 5;
     assert_eq!(
         ui.model_action(&mut m, Action::Select),
         Effect::ChromecastPhotos("relay:cc".into())
     );
-    assert_eq!(m.navigation.modal_focus, 2);
-    m.navigation.modal_focus = 4;
+    assert_eq!(m.navigation.modal_focus, 3);
+    m.navigation.modal_focus = 5;
     ui.model_action(&mut m, Action::Select);
-    m.navigation.modal_focus = 6;
+    m.navigation.modal_focus = 7;
     assert_eq!(
         ui.model_action(&mut m, Action::Select),
         Effect::CastProbe(1)

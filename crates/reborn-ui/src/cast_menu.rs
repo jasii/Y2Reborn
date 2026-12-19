@@ -9,6 +9,7 @@ pub struct CastEndpoint {
     pub peer: Option<String>,
     pub preferred: bool,
     pub cc_photos: Option<&'static str>,
+    pub photo_mode: Option<&'static str>,
 }
 
 impl Ui {
@@ -127,6 +128,19 @@ impl Ui {
                 &format!("cast_set:{}", device.id),
                 label,
             ));
+        }
+        for e in std::iter::once(entry).chain(peer) {
+            if let Some(mode) = self.endpoint(&e.device.id).and_then(|ep| ep.photo_mode) {
+                rows.push(row(
+                    if peer.is_some() {
+                        "AirPlay Photos"
+                    } else {
+                        "Photo Casting"
+                    },
+                    &format!("cast_photo:{}", e.device.id),
+                    mode,
+                ));
+            }
         }
         for e in std::iter::once(entry).chain(peer) {
             if let Some(mode) = self.endpoint(&e.device.id).and_then(|ep| ep.cc_photos) {

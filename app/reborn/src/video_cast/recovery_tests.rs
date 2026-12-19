@@ -512,3 +512,20 @@ fn still_is_bounded_and_has_one_pixel_frame() {
     assert!(mp4.windows(4).any(|v| v == b"avcC"));
     assert!(mp4.len() < 110000);
 }
+
+#[test]
+fn mirrored_photo_is_a_length_prefixed_idr_with_alternating_ids() {
+    use super::still::Picture;
+    assert!(Picture::new(1281, 720, &[]).is_err());
+    let mut p = Picture::new(191, 319, &vec![255; 191 * 319 * 4]).unwrap();
+    assert_eq!(p.size, (1280, 720));
+    assert_eq!(p.config[0], 1);
+    assert_eq!(
+        u32::from_be_bytes(p.data[..4].try_into().unwrap()) as usize,
+        p.data.len() - 4
+    );
+    assert_eq!(p.data[4], 0x65);
+    assert_eq!((p.data[6] >> 4) & 7, 2);
+    p.next_id();
+    assert_eq!((p.data[6] >> 4) & 7, 3);
+}

@@ -82,8 +82,19 @@ pub struct CastDevice {
 }
 
 /// Video capabilities are independent of the RAOP audio protocol.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PhotoMode {
+    #[default]
+    Automatic,
+    Native,
+    Mirror,
+    Video,
+}
+
 #[derive(Clone, Default)]
 pub struct VideoHints {
+    pub photo_mode: PhotoMode,
+    pub native_confirmed: bool,
     pub apple_tv: bool,
     /// Last confirmed movie route, never applied to audio.
     pub prefer_queue: Option<bool>,
@@ -91,13 +102,34 @@ pub struct VideoHints {
     pub device_id: Option<String>,
 }
 
+// Extended flags are a little-endian bitmap, not two hexadecimal words.
+pub(crate) fn extended_features(text: &str) -> u64 {
+    if text.len() > 256 || text.len() % 4 == 1 {
+        return 0;
+    }
+    let mut padded = text.to_owned();
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    openssl::base64::decode_block(&padded).map_or(0, |bytes| feature_bytes(&bytes))
+}
+
+pub(crate) fn feature_bytes(bytes: &[u8]) -> u64 {
+    bytes.first_chunk().copied().map_or(0, u64::from_le_bytes)
+}
+
 impl CastDevice {
     fn video_flags(&self) -> u64 {
-        ["features", "ft"]
+        let flags = ["features", "ft"]
             .iter()
             .filter_map(|k| txt_value(&self.txt, k))
             .map(features)
-            .fold(0, |a, b| a | b)
+            .fold(0, |a, b| a | b);
+        if flags == 0 {
+            txt_value(&self.txt, "fex").map_or(0, extended_features)
+        } else {
+            flags
+        }
     }
 
     pub fn video_endpoint(&self) -> (Ipv4Addr, u16) {
@@ -124,6 +156,8 @@ impl CastDevice {
             });
         VideoHints {
             apple_tv: self.apple_tv(),
+            photo_mode: PhotoMode::Automatic,
+            native_confirmed: false,
             prefer_queue: None,
             features,
             device_id,
@@ -604,7 +638,10 @@ impl Directory {
                     mac,
                     address,
                     port: *port,
-                    features: words.map_or(0, features),
+                    features: words.map_or_else(
+                        || txt_value(&txt, "fex").map_or(0, extended_features),
+                        features,
+                    ),
                     txt,
                 })
             })
@@ -1157,6 +1194,8 @@ mod tests {
     fn airplay_2_is_read_from_bits_38_and_48_of_the_features() {
         assert_eq!(features("0x4A7FCA00,0xBC354BD0"), 0xBC35_4BD0_4A7F_CA00);
         assert!(airplay2(features("0x4A7FCA00,0xBC354BD0")));
+        assert_eq!(extended_features("1d9/St5/Fzw4oY58"), 0x3C177FDE4A7FDFD5);
+        assert_eq!(extended_features("AQI="), 0);
         // Bose and Mac features, as scanned: bit 38 alone, and 48 with 38.
         assert!(airplay2(features("0x445F8A00,0x1C340")));
         assert!(airplay2(features("0x4A7FCFD5,0x38174FDE")));

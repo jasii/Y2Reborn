@@ -17,6 +17,7 @@ pub(super) struct Fetch {
     pub generation: u64,
     pub direct: bool,
     pub jpeg: bool,
+    pub preload: bool,
     pub next: Option<String>,
 }
 
@@ -157,6 +158,15 @@ pub(super) fn run(rx: Receiver<Option<Fetch>>, replies: Sender<Reply>) {
         }
         if let Some(next) = fetch.next.as_ref().filter(|_| success) {
             if let Ok(data) = fetch.load(next) {
+                if fetch.preload {
+                    if let Picture::Bytes(bytes, "image/jpeg") = &data {
+                        let _ = replies.send(Reply::Preload(
+                            fetch.target.clone(),
+                            fetch.generation,
+                            bytes.clone(),
+                        ));
+                    }
+                }
                 cached = Some((
                     fetch.generation.wrapping_add(1),
                     next.clone(),

@@ -52,6 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hints.apple_tv,
                 hints.prefer_queue
             );
+            println!(
+                "Photo defaults {:?}, JPEG confirmed {}",
+                hints.photo_mode, hints.native_confirmed
+            );
         }
         let raop = device
             .raop_port

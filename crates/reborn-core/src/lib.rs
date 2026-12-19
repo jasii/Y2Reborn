@@ -2503,6 +2503,7 @@ pub enum Effect {
     CastLinks,
     CastProbe(u8),
     CastAudioMode,
+    CastPhotoMode(String),
     ChromecastPhotos(String),
     CastDirectBook,
     SetShuffle(ShuffleMode),

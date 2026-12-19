@@ -47,6 +47,10 @@ pub struct AirPlayVideo {
     session_id: String,
     started: bool,
     remote: Option<remote::Remote>,
+    cached_photo: Option<([u8; 32], String)>,
+    cache_disabled: bool,
+    screen_reason: Option<String>,
+    photo_status: Option<(u16, u16)>,
 }
 
 // tvOS can accept /play without fetching the URL (pyatv #2846).
@@ -120,6 +124,10 @@ impl AirPlayVideo {
             session_id,
             started: false,
             remote: None,
+            cached_photo: None,
+            cache_disabled: false,
+            screen_reason: None,
+            photo_status: None,
             mode,
             address,
             port,
@@ -270,13 +278,118 @@ impl AirPlayVideo {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
-        if self.remote.take().is_some() {
+        if self.remote.take().is_some() || self.mirroring() {
             self.hap = None;
             self.started = false;
             return Ok(());
         }
         self.send("POST", "/stop", None)?;
         Ok(())
+    }
+
+    pub fn photo_status(&self) -> Option<(u16, u16)> {
+        self.photo_status
+    }
+
+    pub fn mirroring(&self) -> bool {
+        self.hap.as_ref().is_some_and(VideoControl::mirroring)
+    }
+
+    pub fn photo_flags(&self, hints: &crate::cast_discovery::VideoHints) -> u64 {
+        hints.features | self.hap.as_ref().map_or(0, |c| c.info.features)
+    }
+    pub fn screen_reason(&self) -> Option<&str> {
+        self.screen_reason.as_deref()
+    }
+    /// A legacy photo refusal alone never opts a speaker or a third-party TV into screen mode.
+    pub fn can_mirror_photo(&self, hints: &crate::cast_discovery::VideoHints) -> bool {
+        self.hap.as_ref().is_some_and(|control| {
+            (hints.apple_tv
+                || self.is_apple_tv()
+                || hints.photo_mode == crate::cast_discovery::PhotoMode::Mirror)
+                && (control.info.has(7) || hints.features & (1 << 7) != 0)
+        })
+    }
+
+    /// False means a fresh control connection is ready for the movie fallback.
+    /// Do not replay an authentication or access failure as a movie.
+    pub fn mirror_photo(
+        &mut self,
+        config: &[u8],
+        size: (u32, u32),
+        idr: &[u8],
+        pairing: Option<&Pairing>,
+    ) -> Result<bool, String> {
+        let control = self.hap.as_mut().ok_or("No paired screen session")?;
+        let result = control.send_screen(config, size, idr);
+        self.screen_result(result, pairing, "Screen setup failed")
+    }
+
+    pub fn probe_screen(&mut self, pairing: Option<&Pairing>) -> Result<Option<bool>, String> {
+        let result = self
+            .hap
+            .as_mut()
+            .ok_or("No screen session")?
+            .screen_heartbeat(true);
+        match result {
+            Ok(refresh) => Ok(Some(refresh)),
+            Err(e) => self
+                .screen_result(Err(e), pairing, "Screen dropped")
+                .map(|_| None),
+        }
+    }
+
+    fn screen_result(
+        &mut self,
+        result: Result<(), airplay2::Error>,
+        pairing: Option<&Pairing>,
+        stage: &str,
+    ) -> Result<bool, String> {
+        use airplay2::Error;
+        let reason = match result {
+            Ok(()) => return Ok(true),
+            Err(
+                e @ (Error::Busy
+                | Error::Unpaired
+                | Error::PinNeeded
+                | Error::WrongPin
+                | Error::PairingRefused
+                | Error::Refused {
+                    status: 401 | 403 | 470,
+                    ..
+                }),
+            ) => return Err(e.text()),
+            Err(Error::Refused { status, .. }) => format!("Screen {status}"),
+            Err(_) => stage.into(),
+        };
+        // SETUP may have committed the old session to screen mode.
+        self.hap = None;
+        let status = self.photo_status;
+        *self = Self::connect(self.mode, self.address, self.port, pairing)?;
+        self.photo_status = status;
+        self.screen_reason = Some(reason);
+        Ok(false)
+    }
+
+    pub fn refresh_photo(
+        &mut self,
+        config: &[u8],
+        size: (u32, u32),
+        idr: &[u8],
+    ) -> Result<(), String> {
+        self.hap
+            .as_mut()
+            .ok_or("No screen session")?
+            .send_screen(config, size, idr)
+            .map_err(|e| e.text())
+    }
+
+    pub fn screen_heartbeat(&mut self, feedback: bool) -> Result<bool, String> {
+        self.hap
+            .as_mut()
+            .ok_or("No screen session")?
+            .screen_heartbeat(feedback)
+            .map_err(|e| e.text())
     }
 
     /// Display a JPEG photo on an AirPlay 1 or 2 receiver (`PUT /photo`).
@@ -290,22 +403,77 @@ impl AirPlayVideo {
 
     /// False means the endpoint or image format was explicitly refused.
     pub fn try_photo(&mut self, jpeg: &[u8]) -> Result<bool, String> {
-        let body = Some(("image/jpeg", jpeg));
-        if self.mode == Mode::AirPlay2 {
-            let mut reply = self.hap_exchange("PUT", "/photo", body, true)?;
-            // Preserve the RTSP path for TVs that explicitly decline HTTP.
-            // A timeout is ambiguous and must not cause a second upload.
-            if matches!(reply.status, 404 | 405 | 501) {
-                reply = self.hap_exchange("PUT", "/photo", body, false)?;
+        if let Some((_, key)) = self
+            .cached_photo
+            .take()
+            .filter(|(digest, _)| *digest == openssl::sha::sha256(jpeg))
+        {
+            let code = self.photo_request(&[], &key, Some("displayCached"), true)?;
+            if (200..300).contains(&code) {
+                return Ok(true);
             }
-            if matches!(reply.status, 404 | 405 | 413 | 415 | 501) {
-                return Ok(false);
+            if !matches!(code, 404 | 405 | 412 | 501) {
+                return Err(format!("Photo cache refused ({code})"));
             }
-            check_status("/photo", reply)?;
-        } else {
-            self.http_plain("PUT", "/photo", body)?;
+            self.cache_disabled = true;
         }
-        Ok(true)
+        let key = airplay2::pairing::uuid().map_err(|e| e.text())?;
+        let http = self.photo_request(jpeg, &key, None, true)?;
+        let code = if self.mode == Mode::AirPlay2 && matches!(http, 404 | 405 | 501) {
+            self.photo_request(jpeg, &key, None, false)?
+        } else {
+            http
+        };
+        self.photo_status = Some((http, code));
+        match code {
+            200..=299 => Ok(true),
+            404 | 405 | 413 | 415 | 501 => Ok(false),
+            _ => Err(format!("AirPlay /photo refused ({code})")),
+        }
+    }
+
+    /// One pending asset per session. A failed optimization must not end the current slide.
+    pub fn preload_photo(&mut self, jpeg: &[u8], flags: u64) {
+        const CACHE: u64 = (1 << 1) | (1 << 13);
+        if self.cache_disabled || flags & CACHE != CACHE || jpeg.is_empty() {
+            return;
+        }
+        let Ok(key) = airplay2::pairing::uuid() else {
+            return;
+        };
+        if matches!(
+            self.photo_request(jpeg, &key, Some("cacheOnly"), true),
+            Ok(200..=299)
+        ) {
+            self.cached_photo = Some((openssl::sha::sha256(jpeg), key));
+        } else {
+            self.cached_photo = None;
+            self.cache_disabled = true;
+        }
+    }
+
+    fn photo_request(
+        &mut self,
+        jpeg: &[u8],
+        key: &str,
+        action: Option<&'static str>,
+        http: bool,
+    ) -> Result<u16, String> {
+        let mut headers = vec![("X-Apple-AssetKey", key.to_owned())];
+        if action != Some("cacheOnly") {
+            headers.push(("X-Apple-Transition", "None".into()));
+        }
+        if let Some(value) = action {
+            headers.push(("X-Apple-AssetAction", value.into()));
+        }
+        let body = (!jpeg.is_empty()).then_some(("image/jpeg", jpeg));
+        if self.mode == Mode::AirPlay2 {
+            self.hap_request("PUT", "/photo", body, http, headers)
+                .map(|response| response.status)
+        } else {
+            let addr = SocketAddr::from((self.address, self.port));
+            plain_request(addr, &self.session_id, "PUT", "/photo", body, headers).map(|r| r.0)
+        }
     }
 
     /// Reopen control after a missed poll. Never repeat /play or a transport command.
@@ -402,11 +570,18 @@ impl AirPlayVideo {
         body: Option<(&str, &[u8])>,
         http: bool,
     ) -> Result<crate::raop::rtsp::Response, String> {
-        let client = self
-            .hap
-            .as_mut()
-            .ok_or_else(|| "AirPlay 2 session closed".to_owned())?;
-        let mut headers = vec![("X-Apple-Session-ID", client.id.clone())];
+        self.hap_request(method, path, body, http, Vec::new())
+    }
+    fn hap_request(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &[u8])>,
+        http: bool,
+        mut headers: Vec<(&'static str, String)>,
+    ) -> Result<crate::raop::rtsp::Response, String> {
+        let client = self.hap.as_mut().ok_or("AirPlay 2 session closed")?;
+        headers.push(("X-Apple-Session-ID", client.id.clone()));
         if http {
             headers.push(("Host", format!("{}:{}", self.address, self.port)));
             headers.push(("X-Apple-ProtocolVersion", "1".into()));
@@ -451,7 +626,7 @@ fn check_status(path: &str, reply: crate::raop::rtsp::Response) -> Result<Vec<u8
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 /// One AirPlay 1 HTTP request on its own connection (`Connection: close`). The status line is
-/// checked (400 and up is an error, as on the AirPlay 2 path) and the body is read by
+/// checked (only 2xx succeeds, as on the AirPlay 2 path) and the body is read by
 /// `Content-Length`, or to the end of the connection when the reply has none.
 fn plain_exchange(
     addr: SocketAddr,
@@ -460,6 +635,20 @@ fn plain_exchange(
     path: &str,
     body: Option<(&str, &[u8])>,
 ) -> Result<Vec<u8>, String> {
+    let (status, bytes) = plain_request(addr, session_id, method, path, body, Vec::new())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("AirPlay HTTP {status}"));
+    }
+    Ok(bytes)
+}
+fn plain_request(
+    addr: SocketAddr,
+    session_id: &str,
+    method: &str,
+    path: &str,
+    body: Option<(&str, &[u8])>,
+    headers: Vec<(&'static str, String)>,
+) -> Result<(u16, Vec<u8>), String> {
     let mut stream =
         TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -469,6 +658,9 @@ fn plain_exchange(
          X-Apple-Session-ID: {session_id}\r\nConnection: close\r\n",
         addr
     );
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
     let payload = body.map_or(&[][..], |(_, bytes)| bytes);
     if let Some((ctype, _)) = body {
         req.push_str(&format!("Content-Type: {ctype}\r\n"));
@@ -501,8 +693,8 @@ fn plain_exchange(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| "AirPlay reply has no status line".to_owned())?;
-    if status >= 400 {
-        return Err(format!("AirPlay HTTP {status}"));
+    if !(200..300).contains(&status) {
+        return Ok((status, Vec::new()));
     }
     let length = head.lines().skip(1).find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -527,7 +719,7 @@ fn plain_exchange(
         return Err("AirPlay reply body cut short".into());
     }
     body.truncate(want);
-    Ok(body)
+    Ok((status, body))
 }
 
 /// AirPlay receivers return either XML or a binary property list.
@@ -749,6 +941,16 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1200));
         let request = handle.join().expect("server");
         assert!(request.contains("Connection: close\r\n"), "{request}");
+    }
+
+    #[test]
+    fn redirect_is_not_a_photo_acknowledgement() {
+        let (addr, handle) = serve_once(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            plain_exchange(addr, "session", "PUT", "/photo", None),
+            Err("AirPlay HTTP 302".into())
+        );
+        handle.join().unwrap();
     }
 
     #[test]
