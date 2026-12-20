@@ -360,7 +360,8 @@ pub(crate) fn cover_list(
             color::MUTED,
         );
     }
-    for item in items.iter().skip(first + ROWS).take(2) {
+    for i in components::art_ahead(ui, m, from, shown, items.len()) {
+        let Some(item) = items.get(i) else { continue };
         let (key, address) = ui.scoped_poster(thumb(
             &item.id,
             item.kind == Some(reborn_core::video_cast::MediaKind::Episode),

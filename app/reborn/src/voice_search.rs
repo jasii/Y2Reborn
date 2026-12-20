@@ -194,6 +194,10 @@ impl Search {
                 return;
             }
         }
+        let reserve = self.engine.is_some() || (target.is_some() && !unavailable);
+        if let Some(worker) = &mut rt.thumbs {
+            worker.voice(reserve);
+        }
         if self.engine.is_some() || target.is_some() {
             self.check_memory();
         }

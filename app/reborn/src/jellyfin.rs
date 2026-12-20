@@ -256,6 +256,7 @@ impl Runtime {
     pub(crate) fn jellyfin_reload_net(&mut self) {
         // Swap the reply queue together with the account. Replies still
         // travelling from the previous server must never fill the new list.
+        self.invalidate_artwork();
         self.jellyfin = Jellyfin::load(&self.root);
         self.ui.jf = Default::default();
         self.ui
@@ -268,6 +269,7 @@ impl Runtime {
     pub(crate) fn jellyfin_request(&mut self, req: JellyfinRequest) -> Result<(), String> {
         match req {
             JellyfinRequest::Forget => {
+                self.invalidate_artwork();
                 self.cancel_service_import(reborn_core::NetService::Jellyfin);
                 jellyfin::delete_credentials(&self.root);
                 self.jellyfin = Jellyfin::start(None);

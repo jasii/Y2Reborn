@@ -406,6 +406,7 @@ impl Runtime {
             // Close out the old profile's timeline before changing the report destination.
             self.video_request(reborn_core::video_player::VideoCommand::Stop);
         }
+        self.invalidate_artwork();
         // A late list or opened server from the old profile must not repopulate the new one.
         (self.plex.jobs, self.plex.replies) = Plex::worker();
         self.plex.watching = Default::default();

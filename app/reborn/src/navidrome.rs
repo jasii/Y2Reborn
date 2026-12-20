@@ -1687,6 +1687,7 @@ impl Runtime {
 
     /// The account changed: what was read and fetched for the old one is gone.
     fn navidrome_forget(&mut self) {
+        self.invalidate_artwork();
         self.navidrome.continuation = None;
         let n = &mut self.navidrome;
         n.pending.forget();
@@ -1828,6 +1829,7 @@ impl Runtime {
     }
 
     fn navidrome_clear_cache(&mut self) -> Result<(), String> {
+        self.invalidate_artwork();
         self.navidrome.reset_catalog(true);
         self.ui.nd.clear_catalog();
         let dir = self

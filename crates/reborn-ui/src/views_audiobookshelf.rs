@@ -232,6 +232,19 @@ fn list<'a>(
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
         }
     }
+    for i in components::art_ahead(ui, m, from, shown, count) {
+        if let Some((row, _, book)) = get(i) {
+            if let Some(what) = book
+                .map(|id| format!("item:{id}"))
+                .or_else(|| cover_of_key(&row.key))
+            {
+                let (key, address) = cover_address(&what);
+                if !ui.thumb_resident(key) {
+                    ui.want_logo(key, &address);
+                }
+            }
+        }
+    }
     c.mark_moving(Moving::List {
         start: rows_start,
         end: c.draw.len(),

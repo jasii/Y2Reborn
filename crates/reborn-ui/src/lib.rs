@@ -862,6 +862,7 @@ pub struct Ui {
     wanted: RefCell<Vec<(u64, usize)>>,
     /// Station logos the last frame wanted: thumbnail key and logo address.
     wanted_logos: RefCell<Vec<(u64, String)>>,
+    art_window: std::cell::Cell<Option<(Screen, usize, bool)>>,
     counts: RefCell<CountsCache>,
     /// Whether the library holds a book and a film, looked for once per library: Home asks on
     /// every frame while the playing wave moves, and finding out reads every song of a library

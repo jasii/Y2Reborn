@@ -11361,3 +11361,15 @@ fn cast_pairs_keep_focus_and_hold_select_exposes_protocols_and_audio_tests() {
     m.cast_target = CastTarget::ThisPlayer;
     assert_eq!(cast_page_rows(&ui, &m)[2].key, "cast_set:ap");
 }
+
+#[test]
+fn artwork_lookahead_follows_direction_and_stays_in_bounds() {
+    let ui = Ui::default();
+    let m = app(Screen::NavidromeArtists);
+    let ahead = |from| components::art_ahead(&ui, &m, from, 6, 20).collect::<Vec<_>>();
+    assert_eq!(ahead(0), [6, 7]);
+    assert_eq!(ahead(13), [19]);
+    assert_eq!(ahead(9), [8, 7]);
+    assert_eq!(ahead(9), [8, 7]);
+    assert!(ahead(0).is_empty());
+}

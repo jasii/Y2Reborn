@@ -294,6 +294,7 @@ dependencies = [
 name = "reborn"
 version = "1.0.0-jasii.37"
 dependencies = [
+ "hashlink",
  "jpeg-encoder",
  "reborn-audio",
  "reborn-control",

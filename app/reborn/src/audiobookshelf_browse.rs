@@ -1605,6 +1605,7 @@ impl Runtime {
 
     /// The covers go with the account.
     pub(crate) fn audiobookshelf_forget_covers(&mut self) {
+        self.invalidate_artwork();
         self.audiobookshelf.browser.forget();
         self.audiobookshelf.browser.settled.clear();
         self.audiobookshelf.browser.retries.clear();

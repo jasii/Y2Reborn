@@ -1168,6 +1168,28 @@ pub(crate) fn scroll_rows(ui: &Ui, scroll: usize, visible: usize, total: usize) 
     (from, to - from)
 }
 
+/// Extra requests come after visible and animated rows and follow the wheel.
+pub(crate) fn art_ahead(
+    ui: &Ui,
+    m: &AppModel,
+    from: usize,
+    shown: usize,
+    total: usize,
+) -> impl Iterator<Item = usize> {
+    let backward = ui.art_window.get().is_some_and(|(screen, old, back)| {
+        screen == m.screen && (from < old || (from == old && back))
+    });
+    ui.art_window.set(Some((m.screen, from, backward)));
+    (0..2).filter_map(move |offset| {
+        if backward {
+            from.checked_sub(1 + offset)
+        } else {
+            let row = from + shown + offset;
+            (row < total).then_some(row)
+        }
+    })
+}
+
 /// The first row shown so the focused one is in view among `visible`.
 pub fn list_window(m: &AppModel, focus: usize, visible: usize) -> usize {
     m.navigation

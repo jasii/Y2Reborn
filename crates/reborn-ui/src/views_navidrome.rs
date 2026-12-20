@@ -239,7 +239,11 @@ fn list(
             c.icon(Icon::Chevron, WIDTH - 36., y + ROW_H / 2., 16., color::DIM);
         }
     }
-    for i in [first + ROWS, first + ROWS + 1, first.saturating_sub(1)] {
+    for i in components::art_ahead(ui, m, from, shown, rows.len()) {
+        if m.screen == Screen::NavidromeArtists {
+            artist_art(ui, m, "", i);
+            continue;
+        }
         if let Some(id) = album_at(ui, m, i).and_then(|a| a.cover.as_deref()) {
             let (key, address) = nd::cover_address(id);
             if !ui.thumb_resident(key) {

@@ -146,36 +146,42 @@ pub fn level_block(rgba: &[u8], n: usize) -> Option<Vec<u8>> {
     }
     let (w, h) = level_cell(n);
     let mut block = vec![0u8; w * h * 4];
-    let mut level = rgba.to_vec();
+    let mut level = std::borrow::Cow::Borrowed(rgba);
     for i in 0..3 {
         let [x0, y0, e] = level_at(n, i);
         if i > 0 {
-            let src = level;
-            let half = e * 2;
-            level = vec![0u8; e * e * 4];
-            for y in 0..e {
-                for x in 0..e {
-                    for c in 0..4 {
-                        let at = |dx: usize, dy: usize| {
-                            u32::from(src[((2 * y + dy) * half + 2 * x + dx) * 4 + c])
-                        };
-                        let sum = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
-                        level[(y * e + x) * 4 + c] = ((sum + 2) / 4) as u8;
-                    }
-                }
-            }
+            level = std::borrow::Cow::Owned(half_level(&level, e));
         }
+        // One contiguous copy per scanline, including the duplicated top and bottom rows.
         for y in 0..e + 2 {
-            for x in 0..e + 2 {
-                let sx = x.saturating_sub(1).min(e - 1);
-                let sy = y.saturating_sub(1).min(e - 1);
-                let from = (sy * e + sx) * 4;
-                let to = ((y0 - 1 + y) * w + x0 - 1 + x) * 4;
-                block[to..to + 4].copy_from_slice(&level[from..from + 4]);
-            }
+            let from = y.saturating_sub(1).min(e - 1) * e * 4;
+            let to = ((y0 - 1 + y) * w + x0 - 1) * 4;
+            let row = &level[from..from + e * 4];
+            let dst = &mut block[to..to + (e + 2) * 4];
+            dst[..4].copy_from_slice(&row[..4]);
+            dst[4..4 + row.len()].copy_from_slice(row);
+            dst[4 + row.len()..].copy_from_slice(&row[row.len() - 4..]);
         }
     }
     Some(block)
+}
+/// Box filter each pair of adjacent scanlines into one half-size scanline.
+fn half_level(src: &[u8], edge: usize) -> Vec<u8> {
+    let pitch = edge * 2 * 4;
+    let mut half = Vec::with_capacity(edge * edge * 4);
+    for pair in src.chunks_exact(2 * pitch) {
+        let (upper, lower) = pair.split_at(pitch);
+        let (upper, _) = upper.as_chunks::<8>();
+        let (lower, _) = lower.as_chunks::<8>();
+        for (a, b) in upper.iter().zip(lower) {
+            for c in 0..4 {
+                let sum =
+                    u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+                half.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    half
 }
 /// How large a quad draws its texture: its longest edge on screen.
 /// A cover or thumbnail quad whose `src` is not zero shows only that part of the picture, in

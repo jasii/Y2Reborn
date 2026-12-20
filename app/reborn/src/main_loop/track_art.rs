@@ -17,6 +17,24 @@ pub(super) fn job(model: &AppModel, track: &Track, thumb: u64, cache: PathBuf) -
     }
 }
 
+/// Pick the same representative tracks as the library, without queuing an entire library.
+pub(super) fn prepare_scanned(rt: &mut Runtime) {
+    let Some(worker) = &mut rt.thumbs else { return };
+    let model = &rt.model;
+    let cache = rt.root.join("cache");
+    let mut seen = HashSet::new();
+    let jobs = model
+        .library
+        .tracks
+        .iter()
+        .filter(|t| t.is_music() || t.book)
+        .filter_map(|t| {
+            let key = reborn_ui::art_key(t);
+            seen.insert(key).then(|| job(model, t, key, cache.clone()))
+        });
+    worker.prepare(jobs);
+}
+
 /// Tells the restored song's request from Cover Flow's, which is filed under the album's key
 /// (`art_key`) too: a reply is told apart by its key alone.
 const RESTORED: u64 = 1 << 62;
@@ -299,3 +317,18 @@ pub(super) fn restored_picture(
 #[cfg(test)]
 #[path = "../main_tests/track_art_tests.rs"]
 mod tests;
+
+impl Runtime {
+    /// Reset both decoded pixels and the renderer's residency on an account change.
+    pub(crate) fn invalidate_artwork(&mut self) {
+        if let Some(worker) = &mut self.thumbs {
+            worker.invalidate();
+        }
+        if let Some(renderer) = &mut self.graphics {
+            renderer.forget_thumbs();
+        }
+        self.ui.forget_missing_covers();
+        self.resume_art = None;
+        self.radio_art = None;
+    }
+}

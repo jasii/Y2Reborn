@@ -496,6 +496,16 @@ fn albums_grid(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interact
             c.rrect(x, y, size, size, 8., 0x00000046);
         }
     }
+    if let Some(line) = components::art_ahead(ui, m, first_row, 2, count.div_ceil(4)).next() {
+        for row in ui.visible_rows(m, tracks, line * 4, 4).iter() {
+            if let Some((index, track)) = row.art.and_then(|i| tracks.get(i).map(|t| (i, t))) {
+                let key = components::art_key(track);
+                if !ui.thumb_resident(key) {
+                    ui.want_thumb(key, index);
+                }
+            }
+        }
+    }
     if let Some(row) = ui.row_at(m, tracks, focus) {
         c.text_center(
             240.,

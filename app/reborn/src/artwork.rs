@@ -1,10 +1,13 @@
 //! Library thumbnails: bounded background decoding with an on-disk cache.
 //! Native decoding never runs on the UI thread.
+#[path = "artwork/ram.rs"]
+mod ram;
 use reborn_core::Track;
 use reborn_graphics::{ART_SIZE, THUMB_SIZE};
 use reborn_media::{external_artwork, folder_artwork_candidates, Cancel, MediaFile};
 use reborn_observability::isolated;
 use reborn_platform::storage::{pin_track, PinnedTrack};
+use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -14,7 +17,7 @@ use std::{
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub source: String,
     pub id: i64,
@@ -110,6 +113,7 @@ pub enum Art {
     /// A restored service track has a server ID or API path, never a local path.
     Stream(Box<Track>),
     Logo(PathBuf),
+    Photo(PathBuf),
     /// A picture cropped from its centre to `aspect` (width, height) and filling the whole
     /// square texture, so drawn into a box of that aspect it is undistorted (posters).
     Fill(PathBuf, (u16, u16)),
@@ -125,7 +129,7 @@ impl Art {
         match self {
             Self::Track(key) => key.load_cover(side, cancel),
             Self::Stream(track) => stream_art(track, side, cancel),
-            Self::Logo(path) => {
+            Self::Logo(path) | Self::Photo(path) => {
                 let _cpu_hint = reborn_platform::workload::CpuWorkloadLease::acquire_workload_hint(
                     reborn_platform::workload::Class::ArtworkDecode,
                 );
@@ -146,34 +150,7 @@ impl Art {
     fn folder_revision(&self) -> u64 {
         match self {
             Self::Track(key) => key.folder_revision(),
-            Self::Stream(_) | Self::Logo(_) | Self::Fill(..) => 0,
-        }
-    }
-    /// Size and modification time of the source, part of a cache file's name.
-    fn revision(&self) -> (u64, i64) {
-        match self {
-            Self::Track(key) => key.revision(),
-            Self::Stream(_) => (0, 0),
-            // The aspect is part of a filled picture's revision, so a tile cut to another
-            // shape (or an old logo tile of the same file) is never reused.
-            Self::Fill(path, (aw, ah)) => {
-                let (len, modified) = Self::Logo(path.clone()).revision();
-                (
-                    len ^ (u64::from(*aw) << 48 | u64::from(*ah) << 32),
-                    modified,
-                )
-            }
-            Self::Logo(path) => std::fs::metadata(path)
-                .map(|m| {
-                    (
-                        m.len(),
-                        m.modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map_or(0, |d| d.as_secs() as i64),
-                    )
-                })
-                .unwrap_or((0, 0)),
+            Self::Stream(_) | Self::Photo(_) | Self::Logo(_) | Self::Fill(..) => 0,
         }
     }
 }
@@ -233,6 +210,7 @@ pub struct Job {
     pub cache: PathBuf,
 }
 pub struct Reply {
+    epoch: u64,
     pub thumb: u64,
     /// A full-resolution (`ART_SIZE`) cover for Cover Flow's centre, not a thumbnail.
     pub full: bool,
@@ -243,12 +221,19 @@ pub struct Reply {
 }
 #[derive(Default)]
 struct Shared {
+    covers: ram::Covers,
+    epoch: u64,
+    warm: VecDeque<Job>,
+    warming: bool,
+    next_warm: Option<Instant>,
     queue: VecDeque<Job>,
     /// Cover Flow's centre cover at full resolution; the latest request wins.
     cover: Option<Job>,
     /// Cover Flow can replace its own request without losing the single boot request.
     restored: Option<Job>,
     current: Option<u64>,
+    /// Only a visible thumbnail will produce a matching upload.
+    current_visible: bool,
     stop: bool,
     /// Replies sent and not yet taken by the player, by cover and whether it
     /// is a full-resolution one. Such a cover is not decoded again: while the
@@ -268,6 +253,8 @@ const CACHE_EVICT: usize = CACHE_LIMIT / 10;
 const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 pub struct Worker {
+    sampled: Option<(Instant, bool)>,
+    voice: bool,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     replies: Receiver<Reply>,
     failed: HashSet<u64>,
@@ -284,7 +271,73 @@ impl Worker {
             shared,
             replies,
             failed: HashSet::new(),
+            sampled: None,
+            voice: false,
         })
+    }
+    /// Prepare only local files. Never perform a service request to populate RAM.
+    pub fn prepare(&mut self, jobs: impl Iterator<Item = Job>) {
+        let warm = jobs.take(ram::LIMIT).collect();
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.warm = warm;
+            wake.notify_one();
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.failed.clear();
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.current_visible = false;
+            s.covers = ram::Covers::default();
+            s.queue.clear();
+            s.restored = None;
+            s.cover = None;
+            s.warm.clear();
+            s.unread.clear();
+            while self.replies.try_recv().is_ok() {}
+            wake.notify_one();
+        }
+        self.sampled = None;
+    }
+
+    /// Called before the recognizer checks MemAvailable.
+    pub fn voice(&mut self, active: bool) {
+        if active == self.voice {
+            return;
+        }
+        self.voice = active;
+        self.sampled = None;
+        if active {
+            if let Ok(mut s) = self.shared.0.lock() {
+                s.warming = false;
+                s.covers = ram::Covers::default();
+            }
+        }
+    }
+
+    pub fn budget(&mut self, video: bool, idle: bool) {
+        if self.voice {
+            return;
+        }
+        let sample = self
+            .sampled
+            .is_none_or(|(at, v)| v != video || at.elapsed() >= Duration::from_secs(1));
+        let available = sample.then(reborn_platform::microphone::available_kib);
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            let was = s.warming;
+            s.warming = idle && !video;
+            if let Some(kib) = available {
+                self.sampled = Some((Instant::now(), video));
+                s.covers.resize(kib, video);
+            }
+            if s.warming && (!was || sample) && !s.warm.is_empty() {
+                wake.notify_one();
+            }
+        }
     }
     /// Replace the queue with the thumbnails the screen shows now, most
     /// important first. Work that already failed is not retried until
@@ -294,7 +347,7 @@ impl Worker {
         let Ok(mut shared) = lock.lock() else {
             return;
         };
-        let current = shared.current;
+        let current = shared.current.filter(|_| shared.current_visible);
         let queue = jobs
             .into_iter()
             .filter(|job| {
@@ -341,8 +394,10 @@ impl Worker {
         Some(reply)
     }
     fn taken(&self, reply: &Reply) {
-        let (lock, _) = &*self.shared;
+        let (lock, wake) = &*self.shared;
         if let Ok(mut shared) = lock.lock() {
+            debug_assert_eq!(reply.epoch, shared.epoch);
+            wake.notify_one();
             let key = (reply.thumb, reply.full);
             if let Some(n) = shared.unread.get_mut(&key) {
                 *n -= 1;
@@ -364,6 +419,7 @@ impl Worker {
     pub fn quiesce(&mut self) -> bool {
         let (lock, _) = &*self.shared;
         lock.lock().is_ok_and(|mut shared| {
+            shared.warming = false;
             shared.queue.clear();
             shared.cover = None;
             shared.restored = None;
@@ -390,9 +446,13 @@ impl Drop for Worker {
 const THUMB_PREFIX: &str = "thumb4-";
 const LEGACY_THUMB_PREFIXES: [&str; 3] = ["thumb-", "thumb2-", "thumb3-"];
 const CACHED_BYTES: usize = THUMB_SIZE * THUMB_SIZE * 3 / 2;
-fn cache_path(job: &Job) -> PathBuf {
-    let (size, mtime) = job.art.revision();
-    let folder = job.art.folder_revision();
+fn cache_path(job: &Job, folder: u64) -> PathBuf {
+    // Downloaded files already include their metadata and crop in the revision.
+    let (size, mtime) = match &job.art {
+        Art::Track(key) => key.revision(),
+        _ => (0, 0),
+    };
+
     job.cache.join(format!(
         "{THUMB_PREFIX}{:016x}-{mtime:x}-{size:x}-{folder:x}.t128",
         job.thumb
@@ -504,110 +564,117 @@ fn run(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Reply>) {
     let mut cached = 0usize;
     let mut counted = false;
     loop {
-        let (job, full) = {
-            let Ok(mut guard) = lock.lock() else {
-                return;
-            };
-            loop {
-                if guard.stop {
-                    return;
-                }
-                if let Some(job) = guard.restored.take().or_else(|| guard.cover.take()) {
-                    guard.current = Some(job.thumb);
-                    break (job, true);
-                }
-                if let Some(job) = guard.queue.pop_front() {
-                    guard.current = Some(job.thumb);
-                    break (job, false);
-                }
-                guard = match wake.wait(guard) {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-            }
+        let Some((job, full, warm, epoch)) = next_job(lock, wake) else {
+            return;
         };
-        if !counted {
-            counted = true;
-            cached = std::fs::read_dir(&job.cache)
-                .map(|d| {
-                    d.flatten()
-                        .filter(|e| {
-                            let name = e.file_name();
-                            let name = name.to_string_lossy();
-                            if LEGACY_THUMB_PREFIXES.iter().any(|p| name.starts_with(p)) {
-                                let _ = std::fs::remove_file(e.path());
-                                return false;
-                            }
-                            name.starts_with(THUMB_PREFIX)
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-        }
-        let started = std::time::Instant::now();
-        if full {
-            let rgba = Cancel::new()
+        let started = Instant::now();
+        let folder = job.art.folder_revision();
+        let id = ram::Id::new(&job, full, folder);
+        let hit = if let Some(id) = id {
+            let Ok(mut s) = lock.lock() else { return };
+            if s.epoch != epoch || (warm && (!s.warming || s.covers.contains(id))) {
+                s.current = None;
+                s.current_visible = false;
+                continue;
+            }
+            s.covers.get(id)
+        } else {
+            None
+        };
+        let ram_hit = hit.is_some();
+        let (rgba, cache_hit) = if let Some(pixels) = hit {
+            (Some(pixels), true)
+        } else if full {
+            let pixels = Cancel::new()
                 .ok()
                 .and_then(|cancel| isolated(|| job.art.load(ART_SIZE, &cancel)).ok().flatten());
-            if let Ok(mut guard) = lock.lock() {
-                guard.current = None;
-                *guard.unread.entry((job.thumb, true)).or_insert(0) += 1;
+            (pixels, false)
+        } else {
+            if !counted {
+                counted = true;
+                cached = std::fs::read_dir(&job.cache)
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|e| {
+                                let name = e.file_name();
+                                let name = name.to_string_lossy();
+                                if LEGACY_THUMB_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                                    let _ = std::fs::remove_file(e.path());
+                                    return false;
+                                }
+                                name.starts_with(THUMB_PREFIX)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
             }
-            let reply = Reply {
-                thumb: job.thumb,
-                full: true,
-                rgba,
-                decode_ms: started.elapsed().as_secs_f64() * 1000.,
-                cache_hit: false,
+            // Separate server files and crops even if their display keys coincide.
+            let revision = if matches!(job.art, Art::Track(_)) {
+                folder
+            } else {
+                id.map_or(0, |id| id.revision)
             };
-            if tx.send(reply).is_err() {
-                return;
-            }
-            continue;
-        }
-        let path = cache_path(&job);
-        let hit = std::fs::read(&path)
-            .ok()
-            .filter(|bytes| bytes.len() == CACHED_BYTES);
-        let (rgba, cache_hit) = match hit {
-            Some(bytes) => {
-                touch(&path);
-                (reborn_ui::art::thumbnail(&decode_420(&bytes)), true)
-            }
-            None => {
-                let cancel = Cancel::new().ok();
-                // A bug on one odd picture costs its cover, not the player.
-                let cover = cancel.and_then(|cancel| {
-                    isolated(|| job.art.load(THUMB_SIZE, &cancel))
-                        .ok()
-                        .flatten()
-                });
-                let rgba = cover.as_deref().and_then(reborn_ui::art::thumbnail);
-                if let (Some(cover), Some(_)) = (&cover, &rgba) {
-                    if cached >= CACHE_LIMIT {
-                        cached -= evict(&job.cache, CACHE_EVICT).min(cached);
+            let path = cache_path(&job, revision);
+            let hit = std::fs::read(&path)
+                .ok()
+                .filter(|bytes| bytes.len() == CACHED_BYTES);
+            match hit {
+                Some(bytes) => {
+                    if !warm {
+                        touch(&path);
                     }
-                    if cached < CACHE_LIMIT {
-                        let temp = path.with_extension("tmp");
-                        if std::fs::write(&temp, encode_420(cover)).is_ok()
-                            && std::fs::rename(&temp, &path).is_ok()
-                        {
-                            cached += 1;
-                        } else {
-                            let _ = std::fs::remove_file(&temp);
+                    (reborn_ui::art::thumbnail(&decode_420(&bytes)), true)
+                }
+                None => {
+                    let cancel = Cancel::new().ok();
+                    // A bug on one odd picture costs its cover, not the player.
+                    let cover = cancel.and_then(|cancel| {
+                        isolated(|| job.art.load(THUMB_SIZE, &cancel))
+                            .ok()
+                            .flatten()
+                    });
+                    let rgba = cover.as_deref().and_then(reborn_ui::art::thumbnail);
+                    if let (Some(cover), Some(_), false) = (&cover, &rgba, warm) {
+                        if cached >= CACHE_LIMIT {
+                            cached -= evict(&job.cache, CACHE_EVICT).min(cached);
+                        }
+                        if cached < CACHE_LIMIT {
+                            let temp = path.with_extension("tmp");
+                            if std::fs::write(&temp, encode_420(cover)).is_ok()
+                                && std::fs::rename(&temp, &path).is_ok()
+                            {
+                                cached += 1;
+                            } else {
+                                let _ = std::fs::remove_file(&temp);
+                            }
                         }
                     }
+                    (rgba, false)
                 }
-                (rgba, false)
             }
         };
-        if let Ok(mut guard) = lock.lock() {
-            guard.current = None;
-            *guard.unread.entry((job.thumb, false)).or_insert(0) += 1;
+        // Send under the same lock as invalidation. The channel is unbounded,
+        // but next_job applies backpressure before starting another decode.
+        let Ok(mut guard) = lock.lock() else { return };
+        guard.current = None;
+        guard.current_visible = false;
+        if guard.epoch != epoch {
+            continue;
         }
+        if let (Some(id), Some(pixels)) = (id, &rgba) {
+            if !ram_hit && (!warm || (guard.warming && guard.covers.room())) {
+                guard.covers.insert(id, pixels);
+            }
+        }
+        if warm {
+            guard.next_warm = Some(Instant::now() + Duration::from_millis(100));
+            continue;
+        }
+        *guard.unread.entry((job.thumb, full)).or_insert(0) += 1;
         let reply = Reply {
+            epoch,
             thumb: job.thumb,
-            full: false,
+            full,
             rgba,
             decode_ms: started.elapsed().as_secs_f64() * 1000.,
             cache_hit,
@@ -615,6 +682,39 @@ fn run(shared: &(Mutex<Shared>, Condvar), tx: &Sender<Reply>) {
         if tx.send(reply).is_err() {
             return;
         }
+    }
+}
+
+fn next_job(lock: &Mutex<Shared>, wake: &Condvar) -> Option<(Job, bool, bool, u64)> {
+    let mut s = lock.lock().ok()?;
+    loop {
+        if s.stop {
+            return None;
+        }
+        if s.unread.values().sum::<u32>() < 6 {
+            if let Some(job) = s.restored.take().or_else(|| s.cover.take()) {
+                s.current = Some(job.thumb);
+                return Some((job, true, false, s.epoch));
+            }
+            if let Some(job) = s.queue.pop_front() {
+                s.current_visible = true;
+                s.current = Some(job.thumb);
+                return Some((job, false, false, s.epoch));
+            }
+            if s.warming && !s.warm.is_empty() && s.covers.room() && s.unread.is_empty() {
+                if let Some(delay) = s
+                    .next_warm
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+                {
+                    s = wake.wait_timeout(s, delay).ok()?.0;
+                    continue;
+                }
+                let job = s.warm.pop_front()?;
+                s.current = Some(job.thumb);
+                return Some((job, false, true, s.epoch));
+            }
+        }
+        s = wake.wait(s).ok()?;
     }
 }
 
@@ -740,6 +840,82 @@ mod tests {
     fn unread(worker: &Worker) -> u32 {
         let (lock, _) = &*worker.shared;
         lock.lock().unwrap().unread.values().sum()
+    }
+    #[test]
+    fn service_identity_includes_file_revision_source_crop_and_output_size() {
+        let root = std::env::temp_dir().join(format!("reborn-logos-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("server-a");
+        let other = root.join("server-b");
+        std::fs::write(&path, b"first").unwrap();
+        std::fs::write(&other, b"first").unwrap();
+        let id = |art, full| {
+            ram::Id::new(
+                &Job {
+                    thumb: 7,
+                    art,
+                    cache: root.clone(),
+                },
+                full,
+                0,
+            )
+            .unwrap()
+        };
+        let original = id(Art::Logo(path.clone()), false);
+        assert!(original != id(Art::Logo(other), false));
+        assert!(original != id(Art::Logo(path.clone()), true));
+        assert!(
+            id(Art::Fill(path.clone(), (16, 9)), false)
+                != id(Art::Fill(path.clone(), (2, 3)), false)
+        );
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(original != id(Art::Logo(path), false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_pixels_survive_disk_eviction_but_not_voice_or_account_changes() {
+        let root = std::env::temp_dir().join(format!("reborn-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fixtures");
+        std::fs::copy(fixtures.join("artwork.flac"), root.join("song.flac")).unwrap();
+        let track = fixture_track(&root, "song.flac", 1, true);
+        let mut worker = Worker::spawn().unwrap();
+        let enable = |w: &Worker| {
+            let mut s = w.shared.0.lock().unwrap();
+            s.covers.resize(Some(300 * 1024), false);
+            s.warming = true;
+        };
+        enable(&worker);
+        worker.prepare(std::iter::once(job(&root, &track, 7)));
+        let start = Instant::now();
+        loop {
+            let s = worker.shared.0.lock().unwrap();
+            if s.warm.is_empty() && s.current.is_none() {
+                break;
+            }
+            drop(s);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.try_reply().is_none());
+        assert_eq!(std::fs::read_dir(root.join("cache")).unwrap().count(), 0);
+        let mut first = reply(&mut worker, job(&root, &track, 7));
+        assert!(first.cache_hit);
+        first.rgba.as_mut().unwrap().fill(0);
+        let raw = reply(&mut worker, job(&root, &track, 7));
+        assert_ne!(first.rgba, raw.rgba);
+        worker.voice(true);
+        assert!(!reply(&mut worker, job(&root, &track, 7)).cache_hit);
+        worker.voice(false);
+        enable(&worker);
+        assert!(reply(&mut worker, job(&root, &track, 7)).cache_hit);
+        std::fs::remove_dir_all(root.join("cache")).unwrap();
+        assert!(reply(&mut worker, job(&root, &track, 7)).cache_hit);
+        worker.invalidate();
+        assert!(!reply(&mut worker, job(&root, &track, 7)).cache_hit);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn a_cover_waiting_to_be_taken_is_not_decoded_again() {

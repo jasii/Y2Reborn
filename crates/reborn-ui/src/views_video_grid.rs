@@ -175,7 +175,8 @@ pub(crate) fn grid(
         }
     }
     // One row ahead is asked for (not drawn) so scrolling finds it ready.
-    let ahead = (first + g.rows) * g.cols;
+    let line = components::art_ahead(ui, m, first, g.rows, g.lines(items.len())).next();
+    let ahead = line.map_or(items.len(), |line| line * g.cols);
     for item in items.iter().skip(ahead).take(g.cols) {
         let (key, address) = ui.scoped_poster(thumb(&item.id, false));
         if !ui.thumb_resident(key) {

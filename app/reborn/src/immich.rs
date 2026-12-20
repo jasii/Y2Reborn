@@ -329,6 +329,7 @@ impl Runtime {
                 // Disconnect the old account's reply channel before displaying the new library.
                 self.immich = Immich::load(&self.root);
                 self.ui.clear_search_history();
+                self.invalidate_artwork();
                 self.ui.immich = Default::default();
                 self.immich.client = Client::from_credentials(&creds).ok();
                 self.immich.creds = Some(creds);
@@ -354,6 +355,7 @@ impl Runtime {
                 self.immich.creds = None;
                 self.immich.client = None;
                 self.ui.clear_search_history();
+                self.invalidate_artwork();
                 self.ui.immich = Default::default();
                 self.dirty.mark_both();
             }
