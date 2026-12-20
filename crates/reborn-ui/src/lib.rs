@@ -66,6 +66,7 @@ mod actions;
 mod app_menus;
 mod cast_menu;
 mod context_menus;
+mod spotify_menu;
 pub use cast_menu::CastEndpoint;
 mod drawing;
 pub mod media_info;
@@ -508,6 +509,8 @@ pub const RADIO_INTERNET: &str = "Internet Radio";
 /// Spotify as the player knows it (sign-in, lists received, the song).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpotifyView {
+    pub(crate) letters: std::collections::HashMap<String, pages::window::Letters>,
+    pub library_edits: std::collections::HashMap<String, bool>,
     /// spotifyd and the library helper are installed.
     pub available: bool,
     /// A sign-in is stored.
@@ -519,6 +522,7 @@ pub struct SpotifyView {
     pub code: Option<qr::Code>,
     /// A sign-in request is running.
     pub busy: bool,
+    pub waiting_for_clock: bool,
     /// spotifyd isn't running, and why (shown on the Spotify page).
     pub problem: Option<String>,
     /// Lists by key (`SpotifyList::key`), kept so Back shows them at once.
@@ -530,6 +534,7 @@ pub struct SpotifyView {
 /// One Spotify list: a playlist, an album, Liked Songs, an artist's songs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpotifyList {
+    pub stale: bool,
     pub title: String,
     pub rows: Vec<SpotifyRow>,
     /// Cursor of the next page, when there is one.
@@ -542,6 +547,10 @@ pub struct SpotifyList {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpotifyRow {
+    pub image: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub artist_id: Option<String>,
+    pub owned: Option<bool>,
     pub title: String,
     /// The artist (songs, albums) or owner (playlists).
     pub detail: String,
@@ -561,6 +570,7 @@ impl SpotifyRow {
             detail: detail.into(),
             uri: uri.into(),
             id: id.into(),
+            ..Default::default()
         }
     }
 }
@@ -1712,7 +1722,10 @@ impl Ui {
         let list = self.spotify.lists.entry(key.clone()).or_default();
         list.title = title.into();
         Self::go(m, Screen::SpotifyList, format!("{key}\u{1f}{title}"));
-        if kind == "artist" || (!list.rows.is_empty() && list.error.is_none()) {
+        if list.loading
+            || kind == "artist"
+            || (!list.stale && !list.rows.is_empty() && list.error.is_none())
+        {
             return Effect::None;
         }
         list.loading = true;
@@ -1729,10 +1742,34 @@ impl Ui {
             }
             "spotify_connect" => return Effect::Spotify(R::Connect),
             "spotify_cancel" => return Effect::Spotify(R::Cancel),
-            "spotify_disconnect" => return Effect::Spotify(R::Disconnect),
+            "spotify_account" => {
+                Self::go(m, Screen::SpotifyList, "account\u{1f}Spotify Account");
+                return Effect::None;
+            }
+            "spotify_disconnect" => {
+                Self::go(m, Screen::SpotifyList, "disconnect\u{1f}Disconnect Spotify");
+                return Effect::None;
+            }
+            "spotify_keep" => {
+                Self::back(m);
+                return Effect::None;
+            }
+            "spotify_confirm_disconnect" => {
+                Self::back(m);
+                Self::back(m);
+                return Effect::Spotify(R::Disconnect);
+            }
             "spotify_wifi" => {
                 Self::go(m, Screen::Wifi, "");
                 return Effect::None;
+            }
+            "spotify_follow" => {
+                let id = spotify_list_kind(spotify_filter(&m.navigation.filter).0).1;
+                let uri = format!("spotify:artist:{id}");
+                return Effect::Spotify(R::Edit(reborn_core::SpotifyEdit::Library {
+                    save: !self.spotify_saved(&uri, "followed-artists"),
+                    uri,
+                }));
             }
             "spotify_now" => {
                 Self::go(m, Screen::NowPlaying, "");
@@ -1741,7 +1778,11 @@ impl Ui {
             "spotify_more" => {
                 let list = spotify_filter(&m.navigation.filter).0.to_owned();
                 if let Some(l) = self.spotify.lists.get_mut(&list) {
+                    if l.loading {
+                        return Effect::None;
+                    }
                     l.loading = true;
+                    l.error = None;
                 }
                 return Effect::Spotify(R::More(list));
             }
@@ -1783,37 +1824,10 @@ impl Ui {
             };
             return self.spotify_open(m, format!("{what}:{id}"), &title);
         }
-        let (list, index) = if let Some(hit) = key.strip_prefix("spotify_hit:") {
-            let Some((list, id)) = hit.split_once('\u{1f}') else {
-                return Effect::None;
-            };
-            let Some(index) = self.spotify.lists.get(list).and_then(|l| {
-                l.rows
-                    .iter()
-                    .position(|r| r.uri == id || (r.uri.is_empty() && r.id == id))
-            }) else {
-                return Effect::None;
-            };
-            (list.to_owned(), index)
-        } else {
-            let Some(index) = key
-                .strip_prefix("spotify_row:")
-                .and_then(|i| i.parse::<usize>().ok())
-            else {
-                return Effect::None;
-            };
-            (spotify_filter(&m.navigation.filter).0.to_owned(), index)
-        };
-        let Some(row) = self
-            .spotify
-            .lists
-            .get(&list)
-            .and_then(|l| l.rows.get(index))
-            .cloned()
-        else {
+        let Some((list, index, row)) = self.spotify_target(m, key) else {
             return Effect::None;
         };
-        match spotify_list_kind(&list).0 {
+        match row.kind(&list) {
             "playlists" => self.spotify_open(m, format!("playlist-tracks:{}", row.id), &row.title),
             "saved-albums" | "artist-albums" => {
                 self.spotify_open(m, format!("album-tracks:{}", row.id), &row.title)

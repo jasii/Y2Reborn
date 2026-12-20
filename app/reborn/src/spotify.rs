@@ -30,6 +30,8 @@ const RESTART_AFTER: [u64; 4] = [5, 15, 60, 300];
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub enum Reply {
+    Saved(String, Option<bool>),
+    Edited(reborn_core::SpotifyEdit, Result<(), String>),
     Code(Result<DeviceCode, sp::Error>),
     Tested(Result<(), String>),
     Polled(Result<Poll, sp::Error>, Duration),
@@ -49,6 +51,13 @@ pub struct Spotify {
     web_error: Option<String>,
     web_pairing: bool,
     test: Option<bool>,
+    editing: bool,
+    checking: Option<String>,
+    checked: std::collections::HashMap<String, Instant>,
+    online: bool,
+    last_list: String,
+    refreshed: std::collections::HashMap<String, Instant>,
+    refreshing: std::collections::HashMap<String, Vec<SpotifyRow>>,
     paths: Paths,
     available: bool,
     signed_in: bool,
@@ -57,6 +66,7 @@ pub struct Spotify {
     next_poll: Instant,
     polling: bool,
     busy: bool,
+    clock_deadline: Option<Instant>,
     daemon: Option<Daemon>,
     /// Credentials are being prepared before spotifyd starts.
     preparing: bool,
@@ -86,6 +96,7 @@ impl Spotify {
             available: self.available,
             signed_in: self.signed_in,
             busy: self.busy,
+            waiting_for_clock: self.clock_deadline.is_some(),
             user_code: self
                 .code
                 .as_ref()
@@ -103,6 +114,13 @@ impl Spotify {
             web_error: None,
             web_pairing: false,
             test: None,
+            editing: false,
+            checking: None,
+            checked: Default::default(),
+            online: false,
+            last_list: String::new(),
+            refreshed: Default::default(),
+            refreshing: Default::default(),
             signed_in: sp::load_account(&paths).is_some(),
             available: sp::installed(),
             paths,
@@ -110,6 +128,7 @@ impl Spotify {
             next_poll: Instant::now(),
             polling: false,
             busy: false,
+            clock_deadline: None,
             daemon: None,
             preparing: false,
             next_start: Instant::now(),
@@ -148,6 +167,21 @@ impl Spotify {
     }
 }
 
+fn playing_uri(id: &str) -> String {
+    let Some(id) = id
+        .strip_prefix("/spotify/track/")
+        .or_else(|| id.strip_prefix("/org/spotify/track/"))
+        .or_else(|| id.strip_prefix("spotify:track:"))
+    else {
+        return "spotify:".into();
+    };
+    if id.len() == 22 && id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        format!("spotify:track:{id}")
+    } else {
+        "spotify:".into()
+    }
+}
+
 /// The Spotify context a song plays in: its playlist or album, Liked Songs,
 /// else its own album (top songs, an artist's songs).
 pub fn context_for(key: &str, list: &SpotifyList, row: &SpotifyRow) -> Option<String> {
@@ -166,7 +200,7 @@ fn command_of(key: &str) -> Option<(&str, &str)> {
     let (kind, id) = reborn_ui::spotify_list_kind(key);
     let command = match kind {
         "playlist-tracks" | "album-tracks" | "artist-albums" | "artist-top-tracks"
-        | "artist-all-tracks" => kind,
+        | "artist-all-tracks" | "search" => kind,
         "playlists" | "liked-songs" | "saved-albums" | "followed-artists" if id.is_empty() => kind,
         _ => return None,
     };
@@ -258,6 +292,7 @@ impl Runtime {
         view.approval = approval;
         view.code = code;
         view.busy = s.busy;
+        view.waiting_for_clock = s.clock_deadline.is_some();
         view.problem = match s.daemon.as_ref().map(Daemon::status) {
             Some(status) => match status.phase {
                 Phase::Failed(reason) => Some(reason),
@@ -298,7 +333,9 @@ impl Runtime {
             SpotifyRequest::Connect if self.spotify.busy => Ok(()),
             // Certificate checks need the right date.
             SpotifyRequest::Connect if self.trusted_unix().is_none() => {
-                Err("The clock isn't set yet; try again in a moment".into())
+                self.spotify.busy = true;
+                self.spotify.clock_deadline = Some(Instant::now() + Duration::from_secs(90));
+                Ok(())
             }
             SpotifyRequest::Connect => {
                 self.spotify.web_error = None;
@@ -323,6 +360,7 @@ impl Runtime {
                 self.ui.flash("Disconnected from Spotify");
                 Ok(())
             }
+            SpotifyRequest::Edit(edit) => self.spotify_edit(edit),
             SpotifyRequest::Load(key) => self.spotify_load(key, None),
             SpotifyRequest::More(key) => {
                 let cursor = self.ui.spotify.lists.get(&key).and_then(|l| l.next.clone());
@@ -384,7 +422,38 @@ impl Runtime {
         }
     }
 
+    fn spotify_edit(&mut self, edit: reborn_core::SpotifyEdit) -> Result<(), String> {
+        if self.spotify.editing {
+            return Err("Another Spotify edit is in progress".into());
+        }
+        let now = self
+            .trusted_unix()
+            .ok_or("Waiting for network time. Try again shortly.")?;
+        let paths = self.spotify.paths.clone();
+        self.spotify.editing = self.spotify_spawn("spotify-edit", move || {
+            let result = sp::edit(&paths, &edit, now as u64);
+            Reply::Edited(edit, result)
+        });
+        if !self.spotify.editing {
+            return Err("Could not start Spotify edit".into());
+        }
+        self.ui.flash("Updating Spotify...");
+        Ok(())
+    }
+
     fn spotify_load(&mut self, key: String, cursor: Option<String>) -> Result<(), String> {
+        if key.starts_with("search:") {
+            self.spotify
+                .requests
+                .retain(|k, _| !k.starts_with("search:") || k == &key);
+            self.spotify
+                .refreshed
+                .retain(|k, _| !k.starts_with("search:") || k == &key);
+            self.ui
+                .spotify
+                .lists
+                .retain(|k, _| !k.starts_with("search:") || k == &key);
+        }
         let (command, arg) = command_of(&key).ok_or("unknown Spotify list")?;
         let (command, arg) = (command.to_owned(), arg.to_owned());
         self.spotify.sequence += 1;
@@ -393,6 +462,10 @@ impl Runtime {
             .insert(key.clone(), self.spotify.sequence);
         let paths = self.spotify.paths.clone();
         let more = cursor.is_some();
+        if !more {
+            self.spotify.refreshing.remove(&key);
+        }
+
         let now = self.trusted_unix().unwrap_or(0).max(0) as u64;
         let started = self.spotify_spawn("spotify-list", move || Reply::Listing {
             result: sp::browse(&paths, &command, &arg, cursor.as_deref().unwrap_or(""), now),
@@ -594,9 +667,16 @@ impl Runtime {
         self.spotify.web_error = None;
         self.spotify.test = None;
         self.spotify.polling = false;
+        self.spotify.clock_deadline = None;
+        self.spotify.editing = false;
+        self.spotify.checking = None;
         self.spotify.busy = false;
         self.spotify.preparing = false;
         self.spotify.requests.clear();
+        self.spotify.checked.clear();
+        self.spotify.refreshed.clear();
+        self.spotify.refreshing.clear();
+        self.spotify.last_list.clear();
     }
 
     fn spotify_forget(&mut self) {
@@ -630,6 +710,7 @@ impl Runtime {
         }
         self.spotify.signed_in = sp::load_account(&self.spotify.paths).is_some();
         self.ui.spotify.lists.clear();
+        self.ui.spotify.library_edits.clear();
         self.ui.spotify.song = None;
         self.log.emit(
             Level::Info,
@@ -641,8 +722,126 @@ impl Runtime {
         );
     }
 
-    /// Replies, the approval poll, spotifyd's state and the Spotify entry.
+    fn spotify_wait_for_clock(&mut self) {
+        let Some(deadline) = self.spotify.clock_deadline else {
+            return;
+        };
+        let ready = self.trusted_unix().is_some();
+        if !ready && Instant::now() < deadline {
+            return;
+        }
+        self.spotify.clock_deadline = None;
+        self.spotify.busy = false;
+        let result = if ready {
+            self.spotify_request_inner(SpotifyRequest::Connect)
+        } else {
+            Err("Clock sync timed out. Check Wi-Fi and try again.".into())
+        };
+        if let Err(message) = result {
+            self.spotify.web_pairing = false;
+            self.spotify.web_error = Some(message.clone());
+            self.ui.flash(message);
+        }
+        self.spotify_view();
+    }
+
+    /// Revalidate on return and prefetch before the wheel reaches the last song.
+    fn spotify_browse_tick(&mut self) {
+        if !self.spotify.signed_in {
+            return;
+        }
+        let online = self.online();
+        let connected = online && !self.spotify.online;
+        if connected {
+            for list in self.ui.spotify.lists.values_mut() {
+                if list.error.is_some() {
+                    list.stale = true;
+                }
+            }
+        }
+        self.spotify.online = online;
+        if self.model.screen != reborn_core::Screen::SpotifyList {
+            self.spotify.last_list.clear();
+            return;
+        }
+        let key = reborn_ui::spotify_filter(&self.model.navigation.filter).0;
+        if !online || self.model.navigation.modal.is_some() || command_of(key).is_none() {
+            return;
+        }
+        let entered = self.spotify.last_list != key;
+        if entered {
+            self.spotify.last_list = key.into();
+        }
+        let Some(list) = self.ui.spotify.lists.get_mut(key) else {
+            return;
+        };
+        if list.loading {
+            return;
+        }
+        let expired = self
+            .spotify
+            .refreshed
+            .get(key)
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(60));
+        let refresh = connected || (entered && (expired || list.stale || list.error.is_some()));
+        let prefetch = list.next.is_some()
+            && list.error.is_none()
+            && (matches!(key, "followed-artists" | "saved-albums")
+                || self.model.navigation.focus.saturating_add(10) >= list.rows.len());
+        if refresh || prefetch {
+            list.loading = true;
+            let request = if refresh {
+                SpotifyRequest::Load(key.into())
+            } else {
+                SpotifyRequest::More(key.into())
+            };
+            let _ = self.spotify_request(request);
+        }
+    }
+    fn spotify_saved_tick(&mut self) {
+        if !self.spotify.signed_in || self.spotify.editing || self.spotify.checking.is_some() {
+            return;
+        }
+        let uri = match self.model.navigation.context_key.as_deref() {
+            Some(k) if k.starts_with("sp_now:") => k.trim_start_matches("sp_now:").to_owned(),
+            Some(k) if k.starts_with("spotify_hit:") => reborn_ui::spotify_filter(k).1.to_owned(),
+            _ if self.model.screen == reborn_core::Screen::SpotifyList
+                && self.model.navigation.filter.starts_with("artist:") =>
+            {
+                format!(
+                    "spotify:{}",
+                    reborn_ui::spotify_filter(&self.model.navigation.filter).0
+                )
+            }
+            _ => return,
+        };
+        if self
+            .spotify
+            .checked
+            .get(&uri)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
+            || uri.starts_with("spotify:playlist:")
+            || !self.online()
+        {
+            return;
+        }
+        let Some(now) = self.trusted_unix() else {
+            return;
+        };
+        let paths = self.spotify.paths.clone();
+        self.spotify.checked.insert(uri.clone(), Instant::now());
+        self.spotify.checking = Some(uri.clone());
+        if !self.spotify_spawn("spotify-saved", move || {
+            let value = sp::saved(&paths, &uri, now as u64);
+            Reply::Saved(uri, value)
+        }) {
+            self.spotify.checking = None;
+        }
+    }
     pub(crate) fn spotify_tick(&mut self) {
+        self.spotify_wait_for_clock();
+        self.spotify_browse_tick();
+        self.spotify_saved_tick();
         let replies: Vec<Tagged> = self.spotify.replies.1.try_iter().collect();
         for (sequence, reply) in replies {
             self.spotify_reply(sequence, reply);
@@ -784,6 +983,8 @@ impl Runtime {
                     self.seek_until = None;
                     self.spotify.song_id = song.id.clone();
                     if let Some(track) = self.model.queue.get_mut(position) {
+                        // Spotifyd can advance independently of the original selection.
+                        track.path = playing_uri(&song.id).into();
                         track.title = song.title.clone();
                         track.artist = song.artist.clone();
                         track.album = song.album.clone();
@@ -866,11 +1067,76 @@ impl Runtime {
             (!url.is_empty()).then(|| (reborn_core::logo_key(url), url.to_owned()));
     }
 
+    fn spotify_edited(&mut self, edit: reborn_core::SpotifyEdit) {
+        use reborn_core::SpotifyEdit;
+        let (key, message) = match edit {
+            SpotifyEdit::Queue(_) => {
+                self.ui.flash("Added to Spotify queue");
+                return;
+            }
+            SpotifyEdit::ToggleShuffle => {
+                self.ui.flash("Spotify shuffle changed");
+                return;
+            }
+            SpotifyEdit::Add { playlist, .. } => {
+                (format!("playlist-tracks:{playlist}"), "Added to playlist")
+            }
+            SpotifyEdit::Library { uri, save } => {
+                let (key, added, removed) = if uri.starts_with("spotify:album:") {
+                    ("saved-albums", "Album saved", "Album removed")
+                } else if uri.starts_with("spotify:artist:") {
+                    ("followed-artists", "Following artist", "Unfollowed artist")
+                } else {
+                    (
+                        "liked-songs",
+                        "Added to Liked Songs",
+                        "Removed from Liked Songs",
+                    )
+                };
+                if self.spotify.checking.as_ref() == Some(&uri) {
+                    self.spotify.checking = None;
+                }
+                self.spotify.checked.insert(uri.clone(), Instant::now());
+                self.ui.spotify.library_edits.insert(uri, save);
+                (key.to_owned(), if save { added } else { removed })
+            }
+        };
+        self.ui.flash(message);
+        // Drop replies requested before the write. Refresh an open list immediately.
+        self.spotify.requests.remove(&key);
+        if let Some(list) = self.ui.spotify.lists.get_mut(&key) {
+            list.stale = true;
+            list.loading = false;
+            if self.model.screen == reborn_core::Screen::SpotifyList
+                && reborn_ui::spotify_filter(&self.model.navigation.filter).0 == key
+            {
+                list.loading = true;
+                let _ = self.spotify_request(SpotifyRequest::Load(key));
+            }
+        }
+    }
+
     fn spotify_reply(&mut self, sequence: u64, reply: Reply) {
         if sequence < self.spotify.session_start {
             return;
         }
         match reply {
+            Reply::Saved(uri, value) => {
+                if let Some(value) = value.filter(|_| self.spotify.checking.as_ref() == Some(&uri))
+                {
+                    self.ui.spotify.library_edits.insert(uri.clone(), value);
+                }
+                if self.spotify.checking.as_ref() == Some(&uri) {
+                    self.spotify.checking = None;
+                }
+            }
+            Reply::Edited(edit, result) => {
+                self.spotify.editing = false;
+                match result {
+                    Err(error) => self.ui.flash(error),
+                    Ok(()) => self.spotify_edited(edit),
+                }
+            }
             Reply::Tested(result) => {
                 self.spotify.test = result.is_ok().then_some(true);
                 self.spotify.web_error = result.err();
@@ -917,6 +1183,7 @@ impl Runtime {
                         self.spotify.failures = 0;
                         self.spotify.next_start = Instant::now();
                         self.ui.spotify.lists.clear();
+                        self.ui.spotify.library_edits.clear();
                         self.ui.flash("Spotify connected");
                         self.log.emit(
                             Level::Info,
@@ -989,39 +1256,115 @@ impl Runtime {
                 }
             }
             Reply::Listing { key, more, result } => {
-                if self.spotify.requests.get(&key) != Some(&sequence) {
-                    return;
-                }
-                let list = self.ui.spotify.lists.entry(key).or_default();
-                list.loading = false;
-                match result {
-                    Ok(listing) => {
-                        let rows = listing.items.iter().map(|r| {
-                            SpotifyRow::from_label(
-                                &r.label,
-                                r.uri.as_deref().unwrap_or(""),
-                                r.id.as_deref().unwrap_or(""),
-                            )
-                        });
-                        if more {
-                            list.rows.extend(rows);
-                        } else {
-                            list.rows = rows.collect();
-                        }
-                        list.next = listing.next;
-                        if listing.context.is_some() {
-                            list.context = listing.context;
-                        }
-                        list.error = None;
-                    }
-                    Err(e) => list.error = Some(e),
-                }
+                self.spotify_listing(sequence, key, more, result)
             }
         }
         self.spotify_view();
     }
 
-    /// How phones list the player in Spotify Connect.
+    /// Keep focus on the same URI while appending or refreshing pages.
+    fn spotify_listing(
+        &mut self,
+        sequence: u64,
+        key: String,
+        more: bool,
+        result: Result<sp::Listing, String>,
+    ) {
+        if self.spotify.requests.get(&key) != Some(&sequence) {
+            return;
+        }
+        let list = self.ui.spotify.lists.entry(key.clone()).or_default();
+        list.loading = false;
+        match result {
+            Ok(listing) => {
+                list.stale = false;
+                let rows = listing.items.iter().map(|r| {
+                    let mut row = SpotifyRow::from_label(
+                        &r.label,
+                        r.uri.as_deref().unwrap_or(""),
+                        r.id.as_deref().unwrap_or(""),
+                    );
+                    if matches!(row.kind(&key), "playlists" | "followed-artists") {
+                        row.title = r.label.clone();
+                        row.detail.clear();
+                    }
+                    row.image = r.image.clone();
+                    row.duration_ms = r.duration_ms;
+                    row.artist_id = r.artist_id.clone();
+                    row.owned = r.owned;
+                    row
+                });
+                let active = self.model.screen == reborn_core::Screen::SpotifyList
+                    && reborn_ui::spotify_filter(&self.model.navigation.filter).0 == key;
+                let focus = self.model.navigation.focus;
+                let offset = usize::from(matches!(
+                    reborn_ui::spotify_list_kind(&key).0,
+                    "liked-songs" | "playlist-tracks" | "album-tracks" | "search"
+                ));
+                let old = focus
+                    .checked_sub(offset)
+                    .and_then(|i| list.rows.get(i))
+                    .map(|r| r.uri.clone());
+                if more && !self.spotify.refreshing.contains_key(&key) {
+                    list.rows.extend(rows);
+                } else {
+                    // Keep the old page visible until a refresh reaches the selected row.
+                    let mut replacement = self.spotify.refreshing.remove(&key).unwrap_or_default();
+                    replacement.extend(rows);
+                    if active
+                        && old.is_some()
+                        && (replacement.len() <= focus.saturating_sub(offset)
+                            || (matches!(key.as_str(), "saved-albums" | "followed-artists")
+                                && replacement.len() < list.rows.len()))
+                        && !replacement.is_empty()
+                    {
+                        if let Some(cursor) = listing.next.clone() {
+                            self.spotify.refreshing.insert(key.clone(), replacement);
+                            list.loading = true;
+                            if let Err(e) = self.spotify_load(key.clone(), Some(cursor)) {
+                                self.spotify.refreshing.remove(&key);
+                                if let Some(l) = self.ui.spotify.lists.get_mut(&key) {
+                                    l.loading = false;
+                                    l.error = Some(e);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    list.rows = replacement;
+                }
+                self.spotify.refreshed.insert(key.clone(), Instant::now());
+                list.next = listing.next;
+                if listing.context.is_some() {
+                    list.context = listing.context;
+                }
+                list.error = None;
+                self.ui.spotify.sort_spotify_library(&key);
+                if active {
+                    let rows = &self.ui.spotify.lists[&key].rows;
+                    if let Some(uri) = old {
+                        let i = focus.saturating_sub(offset);
+                        if rows.get(i).is_none_or(|r| r.uri != uri) {
+                            self.model.navigation.focus =
+                                rows.iter().position(|r| r.uri == uri).map_or_else(
+                                    || {
+                                        focus.min(
+                                            rows.len().saturating_add(offset).saturating_sub(1),
+                                        )
+                                    },
+                                    |i| i + offset,
+                                );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.spotify.refreshing.remove(&key);
+                list.error = Some(e);
+            }
+        }
+    }
+
     fn spotify_device_name(&self) -> String {
         "Y2Reborn".to_owned()
     }
@@ -1030,6 +1373,18 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotifyd_track_paths_resolve_without_reusing_an_old_uri() {
+        assert_eq!(
+            playing_uri("/spotify/track/7a3LWj5xSFhFRYmztS8wgK"),
+            "spotify:track:7a3LWj5xSFhFRYmztS8wgK"
+        );
+        assert_eq!(
+            playing_uri("/org/mpris/MediaPlayer2/TrackList/NoTrack"),
+            "spotify:"
+        );
+    }
 
     #[test]
     fn web_setup_shares_the_public_code_only() {
@@ -1051,6 +1406,7 @@ mod tests {
             detail: "Artist".into(),
             uri: "spotify:track:t".into(),
             id: id.into(),
+            ..Default::default()
         }
     }
 

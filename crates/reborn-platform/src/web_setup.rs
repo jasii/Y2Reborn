@@ -57,6 +57,7 @@ pub struct SpotifyStatus {
     pub available: bool,
     pub signed_in: bool,
     pub busy: bool,
+    pub waiting_for_clock: bool,
     pub user_code: String,
     pub testing: bool,
     pub tested: bool,

@@ -30,6 +30,13 @@ use housecat_metadata::{Album, Artist, Catalog, Metadata, Page, Paging, Saved, T
 
 #[derive(serde::Serialize)]
 struct Row {
+    image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owned: Option<bool>,
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     uri: Option<String>,
@@ -56,16 +63,21 @@ struct Output {
     context: Option<String>,
 }
 
-/// Rows carry at most 300 items regardless of what Spotify would hand back
-/// for one artist's full discography (artist-all-tracks) or one playlist --
-/// a browse-and-pick screen doesn't need an artist's entire back catalog
-/// resident, and a pathological playlist/discography can't produce an
-/// unbounded response.
-const MAX_ITEMS: usize = 300;
-/// How many of an artist's own albums+singles this expands into full
-/// tracklists for "every track by this artist" -- bounds the number of
-/// album fetches a single artist-all-tracks call can make.
-const MAX_ALBUMS_FOR_ALL_TRACKS: usize = 60;
+const PAGE: usize = 100;
+
+fn chunk<T>(items: impl Iterator<Item=T>, cursor: &str) -> (Vec<T>, Option<String>) {
+    let start = cursor.parse::<usize>().unwrap_or(0);
+    let mut rows: Vec<_> = items.skip(start).take(PAGE + 1).collect();
+    let next = (rows.len() > PAGE).then(|| {
+        rows.pop();
+        (start + PAGE).to_string()
+    });
+    (rows, next)
+}
+
+fn art(images: &[housecat_metadata::Image]) -> Option<String> {
+    images.iter().min_by_key(|i| i.width.unwrap_or(300).abs_diff(96)).map(|i| i.url())
+}
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("[reborn-spotify-metadata] {msg}");
@@ -92,17 +104,17 @@ fn parse_paging(cursor: &str, limit: u32) -> Paging {
 fn track_row(t: Track) -> Row {
     let artist = t.artists.first().map(|a| a.name.as_str()).unwrap_or("");
     let label = if artist.is_empty() { t.name } else { format!("{} - {}", t.name, artist) };
-    Row { label, uri: Some(t.id.to_uri()), id: Some(t.album.id.to_base62()) }
+    Row { image: art(&t.album.images), duration_ms: Some(t.duration.as_millis() as u64), artist_id: t.artists.first().map(|a| a.id.to_base62()), owned: None, label, uri: Some(t.id.to_uri()), id: Some(t.album.id.to_base62()) }
 }
 
 fn album_row(a: Album) -> Row {
     let artist = a.artists.first().map(|x| x.name.as_str()).unwrap_or("");
     let label = if artist.is_empty() { a.name.clone() } else { format!("{} - {}", a.name, artist) };
-    Row { label, uri: Some(a.id.to_uri()), id: Some(a.id.to_base62()) }
+    Row { image: art(&a.images), duration_ms: None, artist_id: a.artists.first().map(|x| x.id.to_base62()), owned: None, label, uri: Some(a.id.to_uri()), id: Some(a.id.to_base62()) }
 }
 
 fn artist_row(a: Artist) -> Row {
-    Row { label: a.name, uri: Some(a.id.to_uri()), id: Some(a.id.to_base62()) }
+    Row { image: art(&a.images), duration_ms: None, artist_id: None, owned: None, label: a.name, uri: Some(a.id.to_uri()), id: Some(a.id.to_base62()) }
 }
 
 fn saved_page<T>(page: Page<Saved<T>>, row: impl Fn(T) -> Row) -> Output {
@@ -117,30 +129,42 @@ async fn run(metadata: &Metadata, catalog: &Catalog, me: &str, command: &str, ar
         // Unlike the public Web API, this covers playlists the account
         // *follows* but didn't create just as fully as its own -- there is
         // no ownership restriction on this internal channel.
+        "search" => {
+            use housecat_metadata::SearchKinds as K;
+            let next = None;
+            let found = catalog.search(arg, K::TRACKS | K::ARTISTS | K::ALBUMS | K::PLAYLISTS, 12).await?;
+            let items = found.tracks.into_iter().map(track_row)
+                .chain(found.artists.into_iter().map(artist_row))
+                .chain(found.albums.into_iter().map(album_row))
+                .chain(found.playlists.into_iter().map(|p| Row {
+                    image: p.image.map(|i| i.url()), duration_ms: None, artist_id: None,
+                    owned: Some(p.owner == me), label: p.name, uri: Some(p.id.to_uri()), id: Some(p.id.to_base62())
+                })).collect();
+            Ok(Output { items, next, context: None })
+        }
         "playlists" => {
             let entries = metadata.rootlist().await?;
-            let items = entries
-                .into_iter()
-                .take(MAX_ITEMS)
+            let (entries, next) = chunk(entries.into_iter(), cursor);
+            let items = entries.into_iter()
                 .map(|e| {
+                    let owned = e.owner.as_ref().filter(|o| !o.is_empty()).map(|o| o == me);
                     let label = match e.owner.filter(|o| !o.is_empty() && o != me) {
                         Some(owner) => format!("{} ({})", e.playlist.name, owner),
                         None => e.playlist.name,
                     };
-                    Row { label, uri: Some(e.playlist.id.to_uri()), id: Some(e.playlist.id.to_base62()) }
+                    Row { image: e.image.map(|i| i.url()), duration_ms: None, artist_id: None, owned, label, uri: Some(e.playlist.id.to_uri()), id: Some(e.playlist.id.to_base62()) }
                 })
                 .collect();
-            Ok(Output { items, next: None, context: None })
+            Ok(Output { items, next, context: None })
         }
 
         "playlist-tracks" => {
             let id = parse_id(IdKind::Playlist, arg)?;
             let playlist = metadata.playlist(id).await?;
-            let ids: Vec<SpotifyId> =
-                playlist.items.iter().map(|i| i.id).filter(|id| id.kind == IdKind::Track).take(MAX_ITEMS).collect();
+            let (ids, next) = chunk(playlist.items.iter().map(|i| i.id).filter(|id| id.kind == IdKind::Track), cursor);
             let tracks = metadata.tracks(&ids).await?;
             let items = tracks.into_iter().flatten().map(track_row).collect();
-            Ok(Output { items, next: None, context: None })
+            Ok(Output { items, next, context: None })
         }
 
         "liked-songs" => {
@@ -160,10 +184,10 @@ async fn run(metadata: &Metadata, catalog: &Catalog, me: &str, command: &str, ar
         "album-tracks" => {
             let id = parse_id(IdKind::Album, arg)?;
             let album = metadata.album(id).await?;
-            let ids: Vec<SpotifyId> = album.discs.into_iter().flatten().map(|t| t.id).take(MAX_ITEMS).collect();
+            let (ids, next) = chunk(album.discs.into_iter().flatten().map(|t| t.id), cursor);
             let tracks = metadata.tracks(&ids).await?;
             let items = tracks.into_iter().flatten().map(track_row).collect();
-            Ok(Output { items, next: None, context: None })
+            Ok(Output { items, next, context: None })
         }
 
         // artist.albums/singles are thin references embedded in the
@@ -177,17 +201,16 @@ async fn run(metadata: &Metadata, catalog: &Catalog, me: &str, command: &str, ar
         "artist-albums" => {
             let id = parse_id(IdKind::Artist, arg)?;
             let artist = metadata.artist(id).await?;
-            let ids: Vec<SpotifyId> = artist
+            let (ids, next) = chunk(artist
                 .albums
                 .into_iter()
                 .flatten()
                 .chain(artist.singles.into_iter().flatten())
                 .map(|a| a.id)
-                .take(MAX_ITEMS)
-                .collect();
+                , cursor);
             let albums = metadata.albums(&ids).await?;
             let items = albums.into_iter().flatten().map(album_row).collect();
-            Ok(Output { items, next: None, context: None })
+            Ok(Output { items, next, context: None })
         }
 
         // Same thin-reference issue as artist-albums above: artist.top_tracks
@@ -196,68 +219,45 @@ async fn run(metadata: &Metadata, catalog: &Catalog, me: &str, command: &str, ar
         "artist-top-tracks" => {
             let id = parse_id(IdKind::Artist, arg)?;
             let artist = metadata.artist(id).await?;
-            let ids: Vec<SpotifyId> = artist.top_tracks.into_iter().flatten().map(|t| t.id).take(MAX_ITEMS).collect();
+            let (ids, next) = chunk(artist.top_tracks.into_iter().flatten().map(|t| t.id), cursor);
             let tracks = metadata.tracks(&ids).await?;
             let items = tracks.into_iter().flatten().map(track_row).collect();
-            Ok(Output { items, next: None, context: None })
+            Ok(Output { items, next, context: None })
         }
 
-        // Spotify has no "every track by this artist" endpoint on this
-        // channel either (matching the old Web API implementation's own
-        // comment) -- aggregate by pulling the artist's albums+singles,
-        // then that album's tracks, one call each, entirely inside this one
-        // process, and return everything in a single response.
+        // Resume within a large album without refetching earlier albums.
         "artist-all-tracks" => {
-            let id = parse_id(IdKind::Artist, arg)?;
-            let artist = metadata.artist(id).await?;
-            let album_ids: Vec<SpotifyId> = artist
-                .albums
-                .into_iter()
-                .flatten()
-                .chain(artist.singles.into_iter().flatten())
-                .map(|a| a.id)
-                .take(MAX_ALBUMS_FOR_ALL_TRACKS)
-                .collect();
-
-            // Collect every track id across all albums first, then hydrate
-            // them all in one batch at the end -- same "ids first, then
-            // metadata.tracks()" shape as artist-top-tracks/artist-albums
-            // above, rather than trusting each album fetch's own TrackRefs
-            // individually. Also gives "Title - Artist" labels (track_row())
-            // consistent with every other track list, instead of title-only.
-            let mut track_ids = Vec::new();
-            for album_id in album_ids {
-                if track_ids.len() >= MAX_ITEMS {
+            let artist = metadata.artist(parse_id(IdKind::Artist, arg)?).await?;
+            let albums: Vec<_> = artist.albums.into_iter().flatten().chain(artist.singles.into_iter().flatten()).collect();
+            let (mut index, mut skip) = cursor.split_once(':').and_then(|(i,n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))).unwrap_or_default();
+            let mut ids = Vec::new();
+            let end = albums.len().min(index.saturating_add(10));
+            while index < end && ids.len() < PAGE {
+                let album = metadata.album(albums[index].id).await?;
+                let mut tracks = album.discs.into_iter().flatten().skip(skip).peekable();
+                let before = ids.len();
+                ids.extend(tracks.by_ref().take(PAGE - before).map(|t| t.id));
+                if tracks.peek().is_some() {
+                    skip += ids.len() - before;
                     break;
                 }
-                let album = match metadata.album(album_id).await {
-                    Ok(album) => album,
-                    Err(error) => {
-                        tracing_light_skip(&error, album_id);
-                        continue;
-                    }
-                };
-                for t in album.discs.into_iter().flatten() {
-                    if track_ids.len() >= MAX_ITEMS {
-                        break;
-                    }
-                    track_ids.push(t.id);
-                }
+                index += 1;
+                skip = 0;
             }
-            let tracks = metadata.tracks(&track_ids).await?;
-            let items = tracks.into_iter().flatten().map(track_row).collect();
-            Ok(Output { items, next: None, context: None })
+            let next = (index < albums.len()).then(|| format!("{index}:{skip}"));
+            let items = metadata.tracks(&ids).await?.into_iter().flatten().map(track_row).collect();
+            Ok(Output { items, next, context: None })
         }
 
         other => Err(Error::protocol("command", format!("unknown command '{other}'"))),
     }
 }
 
-/// One album in a large discography failing (removed, region-locked) isn't
-/// worth aborting the whole artist-all-tracks aggregation over -- log to
-/// stderr (visible for debugging, only its last line is read) and move on.
-fn tracing_light_skip(error: &Error, album_id: SpotifyId) {
-    eprintln!("[reborn-spotify-metadata] skipping {album_id}: {error}");
+#[test]
+fn pagination_reaches_the_last_item_and_stops() {
+    assert_eq!(chunk(0..301, "200").1.as_deref(), Some("300"));
+    assert_eq!(chunk(0..301, "300"), (vec![300], None));
+    assert_eq!(chunk(0..300, "200").1, None);
 }
 
 #[tokio::main]
@@ -268,7 +268,7 @@ async fn main() -> ExitCode {
     };
     let arg = args.get(2).map(String::as_str).unwrap_or("");
     let cursor = args.get(3).map(String::as_str).unwrap_or("");
-    eprintln!("[reborn-spotify-metadata] {command} arg={arg:?} cursor={cursor:?}");
+    eprintln!("[reborn-spotify-metadata] {command} page requested");
 
     let cache_dir = match env::var("REBORN_SPOTIFY_CACHE_DIR") {
         Ok(v) if !v.is_empty() => PathBuf::from(v),

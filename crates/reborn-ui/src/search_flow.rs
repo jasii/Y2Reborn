@@ -13,6 +13,7 @@ impl Ui {
     pub(crate) fn start_library_search(&mut self, m: &mut AppModel, tracks: &[Track]) -> Effect {
         use keyboard::Purpose;
         let purpose = match m.screen {
+            Screen::Spotify | Screen::SpotifyList => Purpose::SpotifySearch,
             s if navidrome_browse::is_navidrome_screen(s) => Purpose::NavidromeSearch,
             s if audiobookshelf_select::is_abs_screen(s) => Purpose::AudiobookshelfSearch,
             Screen::Radio | Screen::RadioStations | Screen::RadioInfo | Screen::RadioCategories => {
@@ -31,6 +32,11 @@ impl Ui {
             }
         };
         let text = match m.screen {
+            Screen::SpotifyList => spotify_filter(&m.navigation.filter)
+                .0
+                .strip_prefix("search:")
+                .unwrap_or_default()
+                .into(),
             Screen::NavidromeSearch | Screen::AudiobookshelfSearch => m.navigation.filter.clone(),
             _ if purpose == Purpose::RadioSearch => self.radio_query.clone(),
             _ => String::new(),

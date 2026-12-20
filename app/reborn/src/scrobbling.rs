@@ -148,11 +148,11 @@ impl Runtime {
         }
     }
     /// The wall clock now, when Y2Linux says it can be trusted (checked at
-    /// most every 30 s).
+    /// most once per second until trusted, then every 30 s).
     pub(crate) fn trusted_unix(&mut self) -> Option<i64> {
-        let fresh = self
-            .clock_trusted
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(30));
+        let fresh = self.clock_trusted.filter(|(at, trusted)| {
+            at.elapsed() < Duration::from_secs(if *trusted { 30 } else { 1 })
+        });
         let trusted = match fresh {
             Some((_, t)) => t,
             None => {

@@ -133,7 +133,24 @@ impl Metadata {
         let bytes = self.spclient().get(&format!("/playlist/v2/playlist/{}", id.to_base62())).await?;
         let content = pl::SelectedListContent::decode(bytes)
             .map_err(|e| Error::protocol("playlist", format!("bad protobuf: {e}")))?;
-        Ok(playlist::from_proto(id, &content))
+        let mut result = playlist::from_proto(id, &content);
+        let mut page = content.contents;
+        let mut offset = 0;
+        while let Some(part) = page.filter(|p| p.truncated) {
+            if part.items.is_empty() {
+                return Err(Error::protocol("playlist", "empty truncated page"));
+            }
+            offset += part.items.len();
+            let bytes = self.spclient().get(&format!("/playlist/v2/playlist/{}?from={offset}&length=500", id.to_base62())).await?;
+            let next = pl::SelectedListContent::decode(bytes)
+                .map_err(|e| Error::protocol("playlist", format!("bad protobuf: {e}")))?;
+            if next.contents.as_ref().is_none_or(|p| p.pos as usize != offset) {
+                return Err(Error::protocol("playlist", "unexpected page position"));
+            }
+            result.items.extend(playlist::from_proto(id, &next).items);
+            page = next.contents;
+        }
+        Ok(result)
     }
 
     /// The user's playlists and folders, flattened, in the order the Spotify app shows them.

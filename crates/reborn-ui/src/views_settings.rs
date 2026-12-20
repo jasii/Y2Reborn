@@ -12,6 +12,17 @@ use crate::{
 use reborn_core::{platform::UpdatePhase, AppModel, Screen, Track};
 
 pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+    if m.screen == Screen::SpotifyList {
+        if let Some(rows) = ui.window(m) {
+            let focus = m.navigation.focus.min(rows.len() - 1);
+            components::status_bar(c, ui, m, &screen_title(m), true);
+            group_window_rows(c, ui, m, &rows, focus, interactive);
+            if Ui::lettered(m) {
+                crate::views_library::letter_bubble(c, ui, m, tracks, focus);
+            }
+            return;
+        }
+    }
     let page = pages::page(ui, m, tracks);
     components::status_bar(c, ui, m, &screen_title(m), true);
     let focus = m.navigation.focus.min(page.rows.len().saturating_sub(1));
@@ -356,6 +367,32 @@ fn group(
         let face = if selected { Face::S15 } else { Face::R15 };
         let tint = if row.enabled { color::TEXT } else { color::DIM };
         let cy = y + h / 2.;
+        if row.key.starts_with("spotify_row:") || row.key == "spotify_now" {
+            let mut x = 28.;
+            if row.kind == RowKind::Chevron {
+                if row.key.starts_with("spotify_row:artist:") {
+                    components::portrait_row(c, None, &row.label, 24., cy - 19., selected);
+                } else {
+                    components::initials_tile(c, &row.label, 24., cy - 19., 38.);
+                }
+                x = 74.;
+                components::chevron(c, WIDTH - 32., cy);
+            }
+            if row.secondary.is_empty() {
+                c.text_mid(x, cy, WIDTH - x - 52., &row.label, face, tint);
+            } else {
+                c.text_mid(x, cy - 8., WIDTH - x - 52., &row.label, face, tint);
+                c.text_mid(
+                    x,
+                    cy + 10.,
+                    WIDTH - x - 52.,
+                    &row.secondary,
+                    Face::R11,
+                    color::MUTED,
+                );
+            }
+            continue;
+        }
         match row.kind {
             RowKind::Toggle(on) => {
                 // A short note left of the switch ("Moving", "No books yet": Y2Reborn #195).
@@ -494,6 +531,37 @@ pub(crate) fn group_window_rows(
         |c, start, end| {
             let shown: Vec<_> = rows.range(start, end - start).map(|(_, r)| r).collect();
             group(c, ui, &shown, start, focus, interactive, y);
+            if m.screen == Screen::SpotifyList {
+                for (i, r) in shown
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.kind == RowKind::Chevron)
+                {
+                    let Some((key, _)) = ui
+                        .spotify_image(m, &r.key)
+                        .filter(|(key, _)| ui.thumb_resident(*key))
+                    else {
+                        continue;
+                    };
+                    let top = y + i as f32 * 50. + 8.;
+                    if r.key.starts_with("spotify_row:artist:") {
+                        components::portrait_row(
+                            c,
+                            Some(key),
+                            &r.label,
+                            24.,
+                            top,
+                            interactive && start + i == focus,
+                        );
+                    } else {
+                        c.draw.push(reborn_graphics::Quad {
+                            tex: reborn_graphics::Tex::Thumb(key),
+                            ..reborn_graphics::Quad::rect(24., top, 38., 38., color::TEXT)
+                        });
+                    }
+                }
+                return;
+            }
             use crate::navidrome_browse::Load;
             let entries = match m.screen {
                 Screen::PlexList => &ui.plex.entries,
@@ -572,7 +640,9 @@ pub(crate) fn hero_mark(m: &AppModel) -> components::Mark {
         | Screen::RadioInfo
         | Screen::SubWave
         | Screen::SubWaveStations => Mark::Icon(Icon::Broadcast),
-        Screen::NavidromeRoot
+        Screen::Spotify
+        | Screen::SpotifyList
+        | Screen::NavidromeRoot
         | Screen::NavidromeArtists
         | Screen::NavidromeArtist
         | Screen::NavidromeAlbums

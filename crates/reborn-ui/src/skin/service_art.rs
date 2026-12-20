@@ -39,6 +39,15 @@ impl Art {
             };
             return crate::views_queue::service_cover(m.queue.get(pos)?).map(square);
         }
+        if key.starts_with("spotify_row:") || key.starts_with("spotify_hit:") {
+            let image = ui.spotify_image(m, key);
+            if key.starts_with("spotify_row:artist:") {
+                return Some(Self::Portrait(
+                    image.map(|(k, _)| k).filter(|k| ui.thumb_resident(*k)),
+                ));
+            }
+            return image.map(square);
+        }
         if crate::search_art::is_search(m) {
             return crate::search_art::resolve(ui, m, row);
         }

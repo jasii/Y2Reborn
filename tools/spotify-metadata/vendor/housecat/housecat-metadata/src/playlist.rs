@@ -73,6 +73,8 @@ pub(crate) fn flatten_rootlist(items: &[pl::Item], metas: &[pl::MetaItem]) -> Ve
                 let Some(id) = playlist_id(&item.uri) else { continue };
                 let meta = metas.map(|m| &m[index]);
                 entries.push(RootlistEntry {
+                    image: meta.and_then(|m| m.attributes.as_ref()).and_then(|a| a.picture.as_deref())
+                        .and_then(|p| FileId::from_slice(p).ok()).map(|id| Image { id, width: None, height: None }),
                     playlist: PlaylistRef {
                         id,
                         name: meta.and_then(|m| m.attributes.as_ref()).and_then(|a| a.name.clone()).unwrap_or_default(),

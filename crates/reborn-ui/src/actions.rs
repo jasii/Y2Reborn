@@ -377,7 +377,11 @@ impl Ui {
             return;
         }
         if m.screen == Screen::NowPlaying {
-            if m.current().is_some() {
+            if let Some(current) = m.current() {
+                if current.is_spotify() {
+                    m.navigation.context_key =
+                        Some(format!("sp_now:{}", current.path.to_string_lossy()));
+                }
                 Self::open_modal(m, Modal::ContextMenu);
                 m.navigation.context_target = Some(0);
             }
@@ -404,7 +408,14 @@ impl Ui {
             return;
         }
         m.navigation.context_target = Some(m.navigation.focus);
-        m.navigation.context_key = Some(row.key);
+        m.navigation.context_key = Some(if row.key.starts_with("spotify_row:") {
+            self.spotify_target(m, &row.key)
+                .filter(|(_, _, r)| !r.uri.is_empty())
+                .map(|(key, _, r)| format!("spotify_hit:{key}\u{1f}{}", r.uri))
+                .unwrap_or(row.key)
+        } else {
+            row.key
+        });
         let rows = self.context_rows(m, tracks);
         if rows.is_empty() {
             m.navigation.context_target = None;
@@ -456,6 +467,7 @@ impl Ui {
         let accelerate = m.navigation.modal.is_none()
             && (Self::is_catalog(m.screen)
                 || crate::immich::timeline(m)
+                || Self::spotify_lettered(m)
                 || Self::nd_lettered(m)
                 || Self::video_library(m)
                 || matches!(
@@ -547,6 +559,9 @@ impl Ui {
         if m.screen == Screen::AudiobookshelfList {
             return self.abs_letter_step(m, forward);
         }
+        if Self::spotify_lettered(m) {
+            return self.spotify_letters(m)?.step(m.navigation.focus, forward);
+        }
         if Self::nd_lettered(m) {
             return self.nd_letter_step(m, forward);
         }
@@ -565,6 +580,7 @@ impl Ui {
     pub(crate) fn lettered(m: &AppModel) -> bool {
         m.navigation.modal.is_none()
             && match m.screen {
+                Screen::SpotifyList => Self::spotify_lettered(m),
                 Screen::Albums => !Self::albums_by_row(m),
                 Screen::Artists | Screen::Folders => true,
                 Screen::Tracks => m.navigation.filter.is_empty(),
@@ -593,6 +609,9 @@ impl Ui {
         }
         if Self::nd_lettered(m) {
             return self.nd_letter(m, index);
+        }
+        if Self::spotify_lettered(m) {
+            return self.spotify_letters(m)?.letter(index);
         }
         if Self::video_library(m) {
             return self.video_letters(m)?.letter(index);
@@ -768,6 +787,7 @@ impl Ui {
         if matches!(
             key,
             "svc_search"
+                | "spotify_search"
                 | "nd_search"
                 | "nd_search_again"
                 | "abs_search"
@@ -1137,6 +1157,14 @@ impl Ui {
                 let (query, _) = catalog::search_parts(&m.navigation.filter);
                 let query = query.to_owned();
                 return self.search_remote(&query, 1);
+            }
+            Screen::Search if key.starts_with("spotify_online:") => {
+                let query = &key["spotify_online:".len()..];
+                return self.spotify_open(
+                    m,
+                    format!("search:{query}"),
+                    &format!("Spotify: {query}"),
+                );
             }
             Screen::Search if key.starts_with("spotify_hit:") => {
                 return self.spotify_select(m, key)

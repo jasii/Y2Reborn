@@ -137,7 +137,8 @@ impl Keyboard {
     pub fn search_input(&self) -> bool {
         matches!(
             self.purpose,
-            Purpose::RadioSearch
+            Purpose::SpotifySearch
+                | Purpose::RadioSearch
                 | Purpose::LibrarySearch
                 | Purpose::NavidromeSearch
                 | Purpose::AudiobookshelfSearch

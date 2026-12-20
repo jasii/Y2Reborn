@@ -367,7 +367,8 @@ function buildCard(s){
     c.test=h('button',{type:'button',class:'btn sec',hidden:true,onclick:()=>spotifyAction('test')},'Test Connection');
     c.link=h('a',{target:'_blank',rel:'noopener noreferrer'},'Open Spotify');
     c.code=h('strong',{});
-    c.pair=h('div',{hidden:true},h('p',{},'Approve this player at ',c.link,'. If asked, enter ',c.code,'.'),
+    c.prompt=h('p',{},'Approve this player at ',c.link,'. If asked, enter ',c.code,'.');
+    c.pair=h('div',{hidden:true},c.prompt,
       h('button',{type:'button',class:'txt',onclick:()=>spotifyAction('cancel')},'Cancel sign-in'));
     inner=[h('p',{class:'status-line'},'Spotify Premium and Wi-Fi are required. Streaming only.'),
       c.dis,c.start,c.pair,c.test,c.msg];
@@ -535,16 +536,18 @@ function spotifyStatus(st){
   c.badge.textContent=on?'Signed in':!st.available?'Unavailable':pairing||st.busy?'Signing in…':'Not set';
   c.badge.className='badge'+(on?' on':'');
   c.dis.hidden=!on;
-  c.start.hidden=on||pairing||!st.available;
+  c.start.hidden=on||pairing||st.busy||!st.available;
   c.start.disabled=st.busy;
   c.test.hidden=!on||!st.available;
   c.test.disabled=st.testing;
-  c.pair.hidden=!pairing;
+  c.pair.hidden=!pairing&&!st.busy;
+  c.prompt.hidden=!pairing;
   c.code.textContent=st.user_code||'';
   if(pairing)c.link.href='https://www.spotify.com/pair?code='+encodeURIComponent(st.user_code);
   else c.link.removeAttribute('href');
   if(st.error)say(c.msg,st.error,'err');
   else if(!st.available)say(c.msg,'This firmware is missing the Spotify tools.','err');
+  else if(st.waiting_for_clock)say(c.msg,'Waiting for the Y2 to sync its clock. Sign-in will continue automatically.','info');
   else if(st.testing)say(c.msg,'Checking your Spotify library…','info');
   else if(st.tested)say(c.msg,'Connected. The Y2 can read your Spotify library.','ok');
   else if(on)say(c.msg,'Signed in. Your session is saved on the Y2.','ok');

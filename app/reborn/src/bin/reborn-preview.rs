@@ -2144,7 +2144,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             title: (*t).into(),
                             detail: (*a).into(),
                             uri: "spotify:track:x".into(),
+                            duration_ms: Some(324000),
                             id: "a".into(),
+                            ..Default::default()
                         })
                         .collect(),
                     next: Some("50".into()),

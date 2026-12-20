@@ -291,6 +291,9 @@ impl Ui {
             .clone()
             .or_else(|| self.row_at(m, tracks, target).map(|r| r.key))
             .unwrap_or_default();
+        if let Some(action) = menu_key.strip_prefix("spm:") {
+            return self.spotify_menu_action(m, &source_key, action);
+        }
         if source_key.starts_with("im_photo:") && menu_key.starts_with("im_") {
             Self::close_modal(m);
             return match menu_key {
@@ -1122,6 +1125,23 @@ impl Ui {
                         Effect::Navidrome(reborn_core::NavidromeRequest::Edit(
                             reborn_core::NavidromeEdit::Create { song, name },
                         ))
+                    }
+                    Purpose::SpotifySearch => {
+                        self.keyboard = None;
+                        let query = text.trim();
+                        if m.screen == Screen::SpotifyList
+                            && m.navigation.filter.starts_with("search:")
+                        {
+                            Self::back(m);
+                        }
+                        if query.is_empty() {
+                            return Effect::None;
+                        }
+                        self.spotify_open(
+                            m,
+                            format!("search:{query}"),
+                            &format!("Spotify: {query}"),
+                        )
                     }
                     Purpose::NavidromeSearch => self.navidrome_search(m, text),
                     purpose @ (Purpose::AudiobookshelfBookmark { .. }

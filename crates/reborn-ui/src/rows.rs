@@ -8,11 +8,13 @@ impl Ui {
         };
         // Spotify keeps its own queue, shuffle and library.
         if current.is_spotify() {
-            return vec![
+            let mut rows = self.spotify_song_menu(m, current);
+            rows.extend([
                 Item::new("Spotify", "spotify_page"),
                 Item::new("Sleep Timer", "sleep_timer").with_secondary(sleep_label(m, false)),
                 Item::new("Stop Spotify", "radio_stop"),
-            ];
+            ]);
+            return rows;
         }
         if current.is_radio() {
             let key = if current.filename.is_empty() {
@@ -411,6 +413,13 @@ impl Ui {
     }
 
     pub(crate) fn context_rows(&self, m: &AppModel, tracks: &[Track]) -> Vec<Item> {
+        if m.navigation
+            .context_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("sp_pick:"))
+        {
+            return self.spotify_playlist_choices();
+        }
         if m.screen == Screen::Cast {
             return self.cast_options(m);
         }
@@ -452,6 +461,9 @@ impl Ui {
                 .and_then(|target| self.row_at(m, tracks, target).map(|item| item.key))
         });
         let key = selected_key.as_deref();
+        if let Some(key) = key.filter(|k| k.starts_with("spotify_")) {
+            return self.spotify_browse_menu(m, key);
+        }
         if let Some(rows) = key.and_then(|k| self.media_actions(k).or_else(|| self.sort_menu(m, k)))
         {
             return rows;
@@ -760,6 +772,14 @@ impl Ui {
     pub(crate) fn modal_copy(&self, m: &AppModel) -> (String, String) {
         if m.navigation.modal == Some(Modal::ContextMenu) {
             match m.navigation.context_key.as_deref() {
+                Some(k) if k.starts_with("spotify_") => {
+                    if let Some((_, _, r)) = self.spotify_target(m, k) {
+                        return (r.title, r.detail);
+                    }
+                }
+                Some(k) if k.starts_with("sp_pick:") => {
+                    return ("Add to Playlist".into(), String::new())
+                }
                 Some("nd_albums") => return ("Sort Albums".into(), String::new()),
                 Some("abs_sorts") => return ("Sort Books".into(), String::new()),
                 Some("nd_synced") => {

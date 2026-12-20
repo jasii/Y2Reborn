@@ -18,7 +18,7 @@ impl<'a> Window<'a> {
         })
     }
 
-    pub(super) fn with_tail(mut self, tail: Option<Item>) -> Self {
+    pub(crate) fn with_tail(mut self, tail: Option<Item>) -> Self {
         self.tail = tail;
         self
     }
@@ -46,6 +46,7 @@ impl<'a> Window<'a> {
 impl Ui {
     pub(crate) fn window<'a>(&'a self, m: &'a AppModel) -> Option<Window<'a>> {
         let (entries, paging, more) = match m.screen {
+            Screen::SpotifyList => return self.spotify_window(m),
             Screen::ImmichList => return immich::window(self, m),
             Screen::PlexList => (&self.plex.entries, &self.plex.pages, "px_more"),
             Screen::JellyfinList => (&self.jf.entries, &self.jf.pages, "jf_more"),

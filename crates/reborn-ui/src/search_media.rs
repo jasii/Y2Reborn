@@ -234,9 +234,11 @@ impl Ui {
                     }
                 }
             }
-            if !hits.is_empty() {
-                sections.push(("Spotify", hits));
-            }
+            hits.push(
+                Item::new("Search Spotify Online", format!("spotify_online:{query}"))
+                    .with_kind(crate::RowKind::Chevron),
+            );
+            sections.push(("Spotify", hits));
         }
         if matches!(self.search_filter, All | Immich) && self.online() && self.immich.signed_in {
             if let Load::Ready(albums) = &self.immich.albums {
@@ -331,7 +333,8 @@ mod tests {
         let row = crate::SpotifyRow::from_label("Song - Band", "spotify:track:123", "album");
         ui.spotify.lists.entry(key.into()).or_default().rows = vec![row.clone(), row];
         let sections = ui.named_search_sections("band");
-        assert_eq!(sections[0].1.len(), 1);
+        assert_eq!(sections[0].1.len(), 2);
+        assert_eq!(sections[0].1[1].key, "spotify_online:band");
         let hit = &sections[0].1[0].key;
         ui.spotify
             .lists

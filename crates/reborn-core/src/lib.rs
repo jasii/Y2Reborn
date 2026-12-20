@@ -1181,9 +1181,19 @@ impl std::fmt::Debug for NavidromeRequest {
     }
 }
 
+/// Explicit changes to the signed-in Spotify account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpotifyEdit {
+    Queue(String),
+    ToggleShuffle,
+    Library { uri: String, save: bool },
+    Add { track: String, playlist: String },
+}
+
 /// What the Spotify screens ask the player for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotifyRequest {
+    Edit(SpotifyEdit),
     /// Start a sign-in: the player shows a QR code to approve on a phone.
     Connect,
     Cancel,

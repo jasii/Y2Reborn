@@ -11375,6 +11375,193 @@ fn artwork_lookahead_follows_direction_and_stays_in_bounds() {
 }
 
 #[test]
+fn spotify_hold_keeps_the_original_song_while_picking_a_playlist() {
+    use reborn_core::{SpotifyEdit, SpotifyRequest};
+    let mut ui = Ui::default();
+    ui.spotify.signed_in = true;
+    ui.spotify.available = true;
+    let mut m = app(Screen::NowPlaying);
+    let uri = "spotify:track:original";
+    m.replace_queue(vec![Track::spotify(uri, "Original")], 0)
+        .unwrap();
+    ui.model_action(&mut m, Action::ContextMenu);
+    let rows = ui.modal_rows(&m, &[]);
+    assert_eq!(rows[0].label, "Like Song");
+    m.navigation.modal_focus = rows
+        .iter()
+        .position(|r| r.label == "Add to Playlist")
+        .unwrap();
+    assert!(
+        matches!(ui.model_action(&mut m,Action::Select),Effect::Spotify(SpotifyRequest::Load(key)) if key=="playlists")
+    );
+    m.queue[0].path = "spotify:track:next".into();
+    let list = ui.spotify.lists.get_mut("playlists").unwrap();
+    list.loading = false;
+    list.rows = vec![
+        SpotifyRow {
+            owned: Some(false),
+            title: "Followed".into(),
+            ..Default::default()
+        },
+        SpotifyRow {
+            owned: Some(true),
+            id: "mine".into(),
+            title: "Personal".into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(ui.modal_rows(&m, &[])[0].label, "Personal");
+    assert!(
+        matches!(ui.model_action(&mut m,Action::Select),Effect::Spotify(SpotifyRequest::Edit(SpotifyEdit::Add{track,playlist})) if track==uri && playlist=="mine")
+    );
+    assert!(m.navigation.modal.is_none());
+}
+
+#[test]
+fn spotify_search_is_scoped_and_handles_mixed_catalog_rows() {
+    let mut ui = Ui::default();
+    ui.spotify.signed_in = true;
+    let mut m = app(Screen::Spotify);
+    ui.start_library_search(&mut m, &[]);
+    let keyboard = ui.keyboard.as_ref().unwrap();
+    assert!(keyboard.search_input());
+    assert!(matches!(keyboard.purpose, keyboard::Purpose::SpotifySearch));
+    ui.keyboard = None;
+    let key = "search:my band";
+    ui.spotify_open(&mut m, key.into(), "Spotify");
+    let list = ui.spotify.lists.get_mut(key).unwrap();
+    list.loading = false;
+    list.rows = vec![
+        SpotifyRow::from_label("Artist", "spotify:artist:abc", "abc"),
+        SpotifyRow::from_label("Song - Artist", "spotify:track:xyz", "album"),
+    ];
+    assert_eq!(ui.row_count(&m, &[]), 3);
+    assert_eq!(ui.row_at(&m, &[], 2).unwrap().secondary, "Song · Artist");
+    m.navigation.focus = 1;
+    ui.model_action(&mut m, Action::Select);
+    assert_eq!(spotify_filter(&m.navigation.filter).0, "artist:abc");
+    assert!(ui
+        .row_at(&m, &[], 3)
+        .unwrap()
+        .label
+        .contains("Follow Artist"));
+}
+
+#[test]
+fn spotify_album_window_has_full_extent_letters_and_art() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::SpotifyList);
+    m.navigation.filter = "saved-albums".into();
+    let list = ui
+        .spotify
+        .lists
+        .entry(m.navigation.filter.clone())
+        .or_default();
+    for i in (0..350).rev() {
+        list.rows.push(SpotifyRow {
+            title: format!("{} {i}", if i < 300 { "Alpha" } else { "Bravo" }),
+            uri: format!("spotify:album:{i}"),
+            image: Some("https://i.scdn.co/image/abc".into()),
+            ..Default::default()
+        });
+    }
+    ui.spotify.sort_spotify_library("saved-albums");
+    let rows = ui.window(&m).unwrap();
+    assert_eq!(rows.len(), 350);
+    assert_eq!(rows.range(343, 6).count(), 6);
+    assert_eq!(ui.spotify_letters(&m).unwrap().step(0, true), Some(300));
+    assert!(ui.spotify_image(&m, &rows.get(300).unwrap().key).is_some());
+}
+
+#[test]
+fn spotify_browse_actions_target_the_focused_row_and_keep_tap_to_play() {
+    use reborn_core::{SpotifyEdit, SpotifyRequest};
+    let mut ui = Ui::default();
+    ui.spotify.signed_in = true;
+    let mut m = app(Screen::SpotifyList);
+    m.navigation.filter = "liked-songs\u{1f}Liked Songs".into();
+    let mut song = SpotifyRow::from_label("Song - Band", "spotify:track:abc", "album");
+    song.artist_id = Some("artist".into());
+    ui.spotify
+        .lists
+        .entry("liked-songs".into())
+        .or_default()
+        .rows = vec![song];
+    m.navigation.focus = 1;
+    ui.model_action(&mut m, Action::ContextMenu);
+    let rows = ui.modal_rows(&m, &[]);
+    for label in ["Play", "Add to Playlist", "Go to Album", "Go to Artist"] {
+        assert!(rows.iter().any(|r| r.label == label));
+    }
+    m.navigation.modal_focus = rows
+        .iter()
+        .position(|r| r.label == "Remove from Liked Songs")
+        .unwrap();
+    assert!(
+        matches!(ui.model_action(&mut m,Action::Select),Effect::Spotify(SpotifyRequest::Edit(SpotifyEdit::Library{uri,save:false})) if uri=="spotify:track:abc")
+    );
+    assert!(matches!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Spotify(SpotifyRequest::Play { index: 0, .. })
+    ));
+    assert_eq!(m.screen, Screen::NowPlaying);
+}
+
+#[test]
+fn spotify_album_hold_plays_without_opening_the_track_list() {
+    let mut ui = Ui::default();
+    ui.spotify.signed_in = true;
+    let mut m = app(Screen::SpotifyList);
+    m.navigation.filter = "artist-albums:a\u{1f}Band".into();
+    ui.spotify
+        .lists
+        .entry("artist-albums:a".into())
+        .or_default()
+        .rows = vec![SpotifyRow::from_label(
+        "Album - Band",
+        "spotify:album:x",
+        "x",
+    )];
+    ui.model_action(&mut m, Action::ContextMenu);
+    assert!(ui
+        .modal_rows(&m, &[])
+        .iter()
+        .any(|r| r.label == "Save Album"));
+    assert!(
+        matches!(ui.model_action(&mut m,Action::Select),Effect::Spotify(reborn_core::SpotifyRequest::PlayAll(key)) if key=="album-tracks:x")
+    );
+    assert_eq!(m.screen, Screen::NowPlaying);
+}
+
+#[test]
+fn spotify_clock_wait_can_be_cancelled_from_the_player() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::Spotify);
+    ui.spotify.available = true;
+    ui.spotify.busy = true;
+    ui.spotify.waiting_for_clock = true;
+    assert!(matches!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::Spotify(reborn_core::SpotifyRequest::Cancel)
+    ));
+}
+
+#[test]
+fn spotify_disconnect_defaults_to_cancel() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::Spotify);
+    ui.spotify.available = true;
+    ui.spotify.signed_in = true;
+    ui.spotify_select(&mut m, "spotify_account");
+    ui.spotify_select(&mut m, "spotify_disconnect");
+    assert!(matches!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::None
+    ));
+    assert_eq!(spotify_filter(&m.navigation.filter).0, "account");
+}
+
+#[test]
 fn spotify_can_open_web_setup() {
     let mut ui = Ui::default();
     let mut m = app(Screen::Spotify);

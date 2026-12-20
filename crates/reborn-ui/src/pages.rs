@@ -1197,6 +1197,18 @@ fn navidrome_summary(ui: &Ui) -> String {
 /// Spotify: sign-in (a QR code while it runs), then the library.
 fn spotify(ui: &Ui) -> Page {
     let s = &ui.spotify;
+    if s.busy {
+        let message = if s.waiting_for_clock {
+            "Waiting for network time. Sign-in will continue automatically."
+        } else {
+            "Requesting a code from Spotify..."
+        };
+        return Page::hero("Connect Spotify", message).with_rows(vec![row(
+            "Cancel",
+            "spotify_cancel",
+            "",
+        )]);
+    }
     if s.approval.is_some() {
         return Page::hero(
             "Scan to Connect Spotify",
@@ -1231,12 +1243,8 @@ fn spotify(ui: &Ui) -> Page {
             rows.push(wifi());
         }
         rows.push(
-            row(
-                "Connect with Your Phone",
-                "spotify_connect",
-                if s.busy { "Starting…" } else { "Scan a code" },
-            )
-            .with_kind(RowKind::Chevron),
+            row("Connect with Your Phone", "spotify_connect", "Scan a code")
+                .with_kind(RowKind::Chevron),
         );
         rows.push(row("Set Up in Web Setup", "web_setup", "").with_kind(RowKind::Chevron));
         page.rows = rows;
@@ -1254,8 +1262,8 @@ fn spotify(ui: &Ui) -> Page {
         row("Liked Songs", "spotify_open:liked-songs", "").with_kind(RowKind::Chevron),
         row("Albums", "spotify_open:saved-albums", "").with_kind(RowKind::Chevron),
         row("Artists", "spotify_open:followed-artists", "").with_kind(RowKind::Chevron),
-        row("Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
-        row("Disconnect", "spotify_disconnect", ""),
+        row("Search", "spotify_search", "").with_kind(RowKind::Chevron),
+        row("Account", "spotify_account", "").with_kind(RowKind::Chevron),
     ]);
     let mut page = Page::rows(rows);
     page.status = s.problem.clone();
@@ -1267,7 +1275,24 @@ fn spotify(ui: &Ui) -> Page {
 fn spotify_list(ui: &Ui, m: &AppModel) -> Page {
     let key = crate::spotify_filter(&m.navigation.filter).0;
     let (kind, id) = crate::spotify_list_kind(key);
+    if kind == "account" {
+        return Page::rows(vec![
+            row("Web Setup", "web_setup", "").with_kind(RowKind::Chevron),
+            row("Disconnect", "spotify_disconnect", "").with_kind(RowKind::Chevron),
+        ]);
+    }
+    if kind == "disconnect" {
+        return Page::hero(
+            "Disconnect Spotify?",
+            "This signs you out on this player and stops Spotify playback.",
+        )
+        .with_rows(vec![
+            row("Cancel", "spotify_keep", ""),
+            row("Disconnect", "spotify_confirm_disconnect", ""),
+        ]);
+    }
     if kind == "artist" {
+        let saved = ui.spotify_saved(&format!("spotify:artist:{id}"), "followed-artists");
         return Page::rows(vec![
             row(
                 "Top Songs",
@@ -1283,6 +1308,15 @@ fn spotify_list(ui: &Ui, m: &AppModel) -> Page {
                 "",
             )
             .with_kind(RowKind::Chevron),
+            row(
+                if saved {
+                    "Unfollow Artist"
+                } else {
+                    "Follow Artist"
+                },
+                "spotify_follow",
+                "",
+            ),
         ]);
     }
     let Some(list) = ui.spotify.lists.get(key) else {
@@ -1301,6 +1335,13 @@ fn spotify_list(ui: &Ui, m: &AppModel) -> Page {
         }
     }
     if list.rows.is_empty() {
+        if list.next.is_some() {
+            return Page::rows(vec![row("More", "spotify_more", "")]);
+        }
+        if kind == "search" {
+            return Page::hero("No Spotify Results", "Try another song, album or artist.")
+                .with_rows(vec![row("Search Again", "spotify_search", "")]);
+        }
         let body = match kind {
             "playlists" => "Playlists you make or follow in Spotify appear here.",
             "liked-songs" => "Songs you like in Spotify appear here.",
@@ -1310,31 +1351,13 @@ fn spotify_list(ui: &Ui, m: &AppModel) -> Page {
         };
         return Page::hero("Nothing Here Yet", body);
     }
-    let opens = matches!(
-        kind,
-        "playlists" | "saved-albums" | "artist-albums" | "followed-artists"
-    );
-    let mut rows = vec![];
-    // A playlist or an album plays from its start; any song plays from it on.
-    if matches!(kind, "playlist-tracks" | "album-tracks" | "liked-songs") {
-        rows.push(row("Play All", "spotify_play_all", ""));
-    }
-    rows.extend(list.rows.iter().enumerate().map(|(i, r)| {
-        let item = row(&r.title, &format!("spotify_row:{i}"), r.detail.clone());
-        if opens {
-            item.with_kind(RowKind::Chevron)
-        } else {
-            item
-        }
-    }));
-    if list.next.is_some() {
-        rows.push(row(
-            if list.loading { "Loading…" } else { "More" },
-            "spotify_more",
-            "",
-        ));
-    }
-    Page::rows(rows)
+    let rows = ui
+        .window(m)
+        .map(|rows| rows.range(0, rows.len()).map(|(_, r)| r).collect())
+        .unwrap_or_default();
+    let mut page = Page::rows(rows);
+    page.status = list.error.clone();
+    page
 }
 
 /// Names of the equalizer presets and their gains (dB) per band

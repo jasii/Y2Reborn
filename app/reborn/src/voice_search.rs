@@ -95,7 +95,7 @@ impl Target {
             Purpose::NavidromeSearch => Some(SearchFilter::Navidrome),
             Purpose::AudiobookshelfSearch => Some(SearchFilter::Audiobookshelf),
             // Radio uses raw speech only.
-            Purpose::RadioSearch => None,
+            Purpose::RadioSearch | Purpose::SpotifySearch => None,
             _ => return None,
         };
         Some(Self {

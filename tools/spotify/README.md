@@ -38,9 +38,40 @@ an older system leaves Spotify hidden. No credentials belong in an image.
    library access without starting playback. Play a song to check audio output.
 
 You can also sign in directly from **Home → Spotify**. Both methods use the same
-saved account. To switch accounts, choose **Disconnect**, confirm, then sign in
+saved account. If the Y2 is still synchronizing its clock, leave sign-in open.
+It continues automatically when the clock is ready, for up to 90 seconds.
+You can cancel the wait. To switch accounts on the player, choose
+**Spotify → Account → Disconnect**, confirm, then sign in
 again. Spotify requires Premium, Wi-Fi and the Spotify helpers in Y2Linux.
 Playback is streaming-only.
+
+## Using the center button
+
+Tap Select to play a song or open a collection. Hold Select for actions on
+the highlighted item. You can keep listening while editing a different song.
+
+- **Song or Now Playing** — Like Song, Add to Playlist, and links to the
+  album and artist when the Y2 has their IDs. If the Y2 knows the song is
+  liked, it offers Remove from Liked Songs.
+- **Album** — Play All, Open Album, save or remove the album, and go to
+  the artist when available.
+- **Playlist** — Play All or Open Playlist.
+- **Artist** — open the artist page to follow or unfollow them.
+- **Playback** — hold Select on another song for Add to Queue. Hold Select
+  in Now Playing for Toggle Shuffle. Start Spotify on the Y2 first.
+
+Choose **Spotify → Search** to type a query or use the microphone. From
+global search, choose **Search Spotify Online** to go beyond loaded lists.
+The Albums and Artists lists support fast letter jumps. Large lists load
+more as you scroll. If Wi-Fi drops, the player keeps the current page
+visible and refreshes when the connection returns.
+
+Edits go to your Spotify account. If an addition times out, check the
+playlist before trying again. The Y2 does not automatically repeat an
+addition because that could add the song twice.
+
+See the [Spotify UX review](../../docs/review/SPOTIFY-UX.md) for remaining
+limitations and device checks.
 
 ## On the player
 

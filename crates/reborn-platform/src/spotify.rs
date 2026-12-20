@@ -79,6 +79,9 @@ fn daemon_path() -> String {
 fn metadata_path() -> String {
     tool("REBORN_SPOTIFY_METADATA", METADATA)
 }
+mod edits;
+pub use edits::{edit, saved};
+
 fn curl() -> String {
     tool("REBORN_CURL", CURL)
 }
@@ -445,6 +448,15 @@ pub fn prepare(paths: &Paths, now_unix: u64) -> Result<(), Error> {
 /// A fresh access token from the refresh token, kept and written where
 /// spotifyd and the helper start from.
 fn refresh(paths: &Paths, account: &mut Account, now_unix: u64) -> Result<(), Error> {
+    refresh_token(paths, account, now_unix, true)
+}
+
+fn refresh_token(
+    paths: &Paths,
+    account: &mut Account,
+    now_unix: u64,
+    playback: bool,
+) -> Result<(), Error> {
     let _serial = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     let original = account.refresh_token.clone();
     let current = || load_account(paths).is_some_and(|saved| saved.refresh_token == original);
@@ -471,7 +483,11 @@ fn refresh(paths: &Paths, account: &mut Account, now_unix: u64) -> Result<(), Er
         account.refresh_token = refresh;
     }
     save_account(paths, account).map_err(|e| Error::Offline(e.to_string()))?;
-    write_credentials(paths, &account.access_token).map_err(|e| Error::Offline(e.to_string()))
+    if playback {
+        write_credentials(paths, &account.access_token)
+            .map_err(|e| Error::Offline(e.to_string()))?;
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------- library
@@ -479,6 +495,14 @@ fn refresh(paths: &Paths, account: &mut Account, now_unix: u64) -> Result<(), Er
 /// One row of a Spotify list as the helper prints it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
+    pub owned: Option<bool>,
     pub label: String,
     #[serde(default)]
     pub uri: Option<String>,
@@ -506,9 +530,9 @@ pub fn parse_listing(bytes: &[u8]) -> Result<Listing, String> {
     Ok(listing)
 }
 
-/// Commands the helper knows; the argument (an id, a cursor) only ever comes
-/// from a previous listing, but is still checked to be a plain token.
-pub const COMMANDS: [&str; 9] = [
+/// Commands accepted by the metadata helper.
+pub const COMMANDS: [&str; 10] = [
+    "search",
     "playlists",
     "playlist-tracks",
     "liked-songs",
@@ -524,6 +548,20 @@ fn plain(value: &str) -> bool {
     value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+fn valid_listing(command: &str, arg: &str, cursor: &str) -> bool {
+    if command == "search" {
+        return cursor.is_empty()
+            && !arg.trim().is_empty()
+            && arg.len() <= 256
+            && !arg.chars().any(char::is_control);
+    }
+    let disc = command == "artist-all-tracks"
+        && cursor.len() <= 40
+        && cursor
+            .split_once(':')
+            .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok());
+    COMMANDS.contains(&command) && plain(arg) && (plain(cursor) || disc)
+}
 /// Run the helper for one list. The helper keeps reusable credentials once
 /// it connected; until then it starts from the access token, which lasts an
 /// hour: when that has run out, it gets a fresh one and tries once more.
@@ -534,7 +572,7 @@ pub fn browse(
     cursor: &str,
     now_unix: u64,
 ) -> Result<Listing, String> {
-    if !COMMANDS.contains(&command) || !plain(arg) || !plain(cursor) {
+    if !valid_listing(command, arg, cursor) {
         return Err("unknown list".into());
     }
     match run_helper(paths, command, arg, cursor) {
@@ -1445,6 +1483,10 @@ mod tests {
 
     #[test]
     fn listings_parse_and_arguments_are_checked() {
+        assert!(valid_listing("search", "The bird & the bee", ""));
+        assert!(!valid_listing("search", "bad\nquery", ""));
+        assert!(valid_listing("artist-all-tracks", "a", "60:7"));
+        assert!(!valid_listing("liked-songs", "", "60:7"));
         let json = br#"{"items":[{"label":"Song - Artist","uri":"spotify:track:abc","id":"alb"},
             {"label":"  "}],"next":"50","context":"spotify:user:me:collection"}"#;
         let l = parse_listing(json).unwrap();

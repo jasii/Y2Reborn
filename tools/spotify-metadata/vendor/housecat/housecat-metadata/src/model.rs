@@ -189,6 +189,7 @@ pub struct Playlist {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RootlistEntry {
+    pub image: Option<Image>,
     pub playlist: PlaylistRef,
     /// Folder names from the root down; empty for a playlist at the top level.
     pub folder_path: Vec<String>,

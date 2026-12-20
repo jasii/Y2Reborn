@@ -35,6 +35,7 @@ pub enum Purpose {
     },
     /// Other Network: the name of a network that is not broadcast (Y2Reborn #61).
     WifiName,
+    SpotifySearch,
     RadioSearch,
     LibrarySearch,
     /// Searching the Navidrome server.
@@ -154,7 +155,8 @@ impl Purpose {
             Self::WifiPassword { .. } => 63,
             // An SSID: up to 32 bytes.
             Self::WifiName => 32,
-            Self::RadioSearch
+            Self::SpotifySearch
+            | Self::RadioSearch
             | Self::LibrarySearch
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => 40,
@@ -219,7 +221,8 @@ impl Purpose {
         match self {
             Self::WifiPassword { .. } => "Join",
             Self::WifiName => "Next",
-            Self::RadioSearch
+            Self::SpotifySearch
+            | Self::RadioSearch
             | Self::LibrarySearch
             | Self::NavidromeSearch
             | Self::AudiobookshelfSearch => "Search",
@@ -267,6 +270,7 @@ impl Purpose {
             // The prompt names the network; the title says what this is.
             Self::WifiPassword { .. } => "Wi-Fi Password".into(),
             Self::WifiName => "Other Network".into(),
+            Self::SpotifySearch => "Spotify Search".into(),
             Self::RadioSearch => "Radio Search".into(),
             Self::LibrarySearch => "Search".into(),
             Self::NavidromeSearch => "Navidrome Search".into(),
@@ -318,7 +322,9 @@ impl Purpose {
             }
             Self::WifiName => "Network name".into(),
             Self::RadioSearch => "Station name".into(),
-            Self::LibrarySearch | Self::NavidromeSearch => "Artist, album or song".into(),
+            Self::SpotifySearch | Self::LibrarySearch | Self::NavidromeSearch => {
+                "Artist, album or song".into()
+            }
             Self::AudiobookshelfSearch => "Title, author or series".into(),
             Self::NavidromeCreate(_)
             | Self::PlaylistNew
@@ -1144,6 +1150,7 @@ impl RecentQueries {
     ) -> Option<crate::catalog::SearchFilter> {
         use crate::catalog::SearchFilter;
         match k.purpose {
+            Purpose::SpotifySearch => Some(SearchFilter::All),
             Purpose::RadioSearch => None,
             Purpose::NavidromeSearch => Some(SearchFilter::Navidrome),
             Purpose::AudiobookshelfSearch => Some(SearchFilter::Audiobookshelf),
