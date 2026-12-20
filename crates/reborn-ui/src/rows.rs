@@ -6,6 +6,14 @@ impl Ui {
         let Some(current) = m.current() else {
             return vec![];
         };
+        // Spotify keeps its own queue, shuffle and library.
+        if current.is_spotify() {
+            return vec![
+                Item::new("Spotify", "spotify_page"),
+                Item::new("Sleep Timer", "sleep_timer").with_secondary(sleep_label(m, false)),
+                Item::new("Stop Spotify", "radio_stop"),
+            ];
+        }
         if current.is_radio() {
             let key = if current.filename.is_empty() {
                 current.path.to_string_lossy().into_owned()

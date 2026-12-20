@@ -347,17 +347,17 @@ impl Ui {
             related.extend(Self::nd_edit_rows(
                 track.navidrome_links.as_ref().is_some_and(|l| l.starred),
             ));
-        } else if !track.is_streamed() && !track.is_radio() {
+        } else if !track.is_streamed() && !track.is_live() {
             related.push(Item::new("Add to Playlist…", "add_playlist"));
         }
-        if !track.is_audiobookshelf() && !track.is_radio() {
+        if !track.is_audiobookshelf() && !track.is_live() {
             related.push(Item::new("Go to Album", "go_album"));
             related.push(Item::new("Go to Artist", "go_artist"));
         }
         // The song playing holds what acts on the whole list.
         if index == m.queue_position {
             let mut rows = related;
-            if m.queue.iter().any(|t| !t.is_streamed() && !t.is_radio()) {
+            if m.queue.iter().any(|t| !t.is_streamed() && !t.is_live()) {
                 rows.push(Item::new("Save Up Next as Playlist…", "save_queue"));
             }
             if m.queued_count() > 0 {

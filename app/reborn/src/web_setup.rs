@@ -76,6 +76,7 @@ impl Runtime {
             subwave: !self.ui.radio.subwave_stations.is_empty(),
             jellyfin: self.ui.jf.signed_in,
             plex: self.ui.plex.signed_in,
+            spotify: self.spotify.web_status(),
             immich: self.ui.immich.signed_in,
             lastfm: self.ui.lastfm.user.is_some(),
             ssh_key: self.web_setup.ssh_key,
@@ -112,6 +113,7 @@ impl Runtime {
         if let Some(server) = self.web_setup.server.take() {
             server.stop();
         }
+        self.spotify_web_closed();
         self.ui.web_setup.address.clear();
         self.ui.web_setup.code.clear();
         self.dirty.mark_both();
@@ -195,6 +197,7 @@ impl Runtime {
                     password,
                     hidden,
                 } => self.web_setup_wifi_join(ssid, password, hidden),
+                WebSetupEvent::Spotify(action) => self.spotify_web_action(action),
                 WebSetupEvent::PlexSignedIn => {
                     self.ui.web_setup.saved += 1;
                     self.plex_signed_in_from_web();

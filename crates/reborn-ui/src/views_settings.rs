@@ -74,28 +74,66 @@ fn sign_in_code(c: &mut Canvas, ui: &Ui, page: &Page, focus: usize, interactive:
     let Some(url) = &ui.lastfm.approval else {
         return;
     };
-    let code = ui
-        .lastfm
-        .code
-        .clone()
-        .or_else(|| crate::qr::encode(url.as_bytes()));
-    let lines = [
-        "1  Point your phone's",
-        "   camera at the code.",
-        "2  Allow Y2Reborn.",
-        "3  This page continues",
-        "   by itself.",
-    ];
-    let text = lines.map(|line| (line, Face::R13, color::MUTED));
-    code_page(
+    qr_page(
         c,
-        code,
-        236.,
+        url,
+        ui.lastfm.code.as_ref(),
         "Sign in to Last.fm",
-        &text,
+        &[
+            "1  Point your phone's",
+            "   camera at the code.",
+            "2  Allow Y2Reborn.",
+            "3  This page continues",
+            "   by itself.",
+        ],
         page,
         interactive && focus == 0,
     );
+}
+
+/// The Spotify sign-in: as Last.fm's, with the code to type at
+/// spotify.com/pair for a phone that cannot scan.
+pub fn spotify_sign_in(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
+    let page = pages::page(ui, m, tracks);
+    components::status_bar(c, ui, m, &screen_title(m), true);
+    let Some(url) = &ui.spotify.approval else {
+        return;
+    };
+    let typed = format!("   {}", ui.spotify.user_code);
+    qr_page(
+        c,
+        url,
+        ui.spotify.code.as_ref(),
+        "Connect Spotify",
+        &[
+            "1  Point your phone's",
+            "   camera at the code,",
+            "   or at spotify.com/pair",
+            "   type:",
+            &typed,
+            "2  Allow, and this page",
+            "   continues by itself.",
+        ],
+        &page,
+        interactive && m.navigation.focus == 0,
+    );
+}
+
+fn qr_page(
+    c: &mut Canvas,
+    url: &str,
+    code: Option<&crate::qr::Code>,
+    heading: &str,
+    steps: &[&str],
+    page: &Page,
+    cancel_focused: bool,
+) {
+    let code = code.cloned().or_else(|| crate::qr::encode(url.as_bytes()));
+    let text: Vec<_> = steps
+        .iter()
+        .map(|&line| (line, Face::R13, color::MUTED))
+        .collect();
+    code_page(c, code, 236., heading, &text, page, cancel_focused);
 }
 
 /// Wi-Fi Share: the address as a QR code, the address and the code in letters beside it, Stop

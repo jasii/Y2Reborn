@@ -33,6 +33,7 @@ impl Runtime {
         if let Some(result) = self.book_step(delta > 0) {
             result?;
         // A station has no next track: the next station of its list.
+        } else if self.spotify_step(delta) {
         } else if self.model.current().is_some_and(Track::is_radio) {
             self.zap(delta)?;
         // Previous more than 3 s into a song starts it again; a
@@ -67,8 +68,7 @@ impl Runtime {
         // What plays now follows at once: its songs to come shuffle,
         // as songs or albums, or go back to their own order (your
         // queue stays as it is).
-        let music =
-            self.model.book.is_none() && self.model.current().is_some_and(|t| !t.is_radio());
+        let music = self.model.book.is_none() && self.model.current().is_some_and(|t| !t.is_live());
         if music && mode != was {
             let mut changed = was != ShuffleMode::Off && self.model.unshuffle_source();
             changed |= match mode {

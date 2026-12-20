@@ -19,7 +19,7 @@ pub fn unify_album_artists(tracks: &mut [Track]) {
     let mut albums: HashMap<(&str, Option<&Path>, &str), Vec<usize>> = HashMap::new();
     let mut untitled = vec![];
     for (i, t) in tracks.iter().enumerate() {
-        if t.is_radio() {
+        if t.is_live() {
             continue;
         }
         if t.album.trim().is_empty() {

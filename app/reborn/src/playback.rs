@@ -129,6 +129,17 @@ impl BoundDecoder {
         if track.is_audiobookshelf() {
             return Self::open_audiobookshelf(track, position, spec, dsp, cancel, None);
         }
+        if track.is_spotify() {
+            let audio = reborn_platform::spotify::Audio::attach()
+                .map_err(|e| format!("Spotify could not start: {e}"))?;
+            let decoder = Decoder::open_stream(audio.reader(), spec, dsp, cancel)
+                .map_err(|e| format!("Spotify could not be played: {e}"))?;
+            return Ok(Self {
+                decoder,
+                _source: Source::Radio(Box::new(audio)),
+                base_ms: 0,
+            });
+        }
         if track.is_radio() && reborn_platform::fm::is_fm(&track.path.to_string_lossy()) {
             // The tuner's sound as a WAV stream through the same decoder.
             let url = track.path.to_string_lossy();

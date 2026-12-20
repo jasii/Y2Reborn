@@ -38,9 +38,10 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
+        self.spotify_yield();
         let offline_local = !self.ui.online()
             && self.model.current().is_some_and(|track| {
-                !track.is_radio() && (!track.is_streamed() || crate::playback::stream_cached(track))
+                !track.is_live() && (!track.is_streamed() || crate::playback::stream_cached(track))
             });
         if offline_local {
             self.release_offline_cast(true);
@@ -72,7 +73,7 @@ impl Runtime {
             ));
         self.reconfiguration_attempted = true;
         let track = self.model.current().cloned().ok_or("queue is empty")?;
-        let radio = track.is_radio();
+        let radio = track.is_live();
         // A song of a server (Navidrome, Audiobookshelf) is an address there: it plays from the
         // cache or the stream, and needs Wi-Fi unless it is cached.
         let streamed = track.is_streamed();
@@ -232,6 +233,12 @@ impl Runtime {
         let Some(length) = self.model.current().map(|t| t.duration_ms) else {
             return;
         };
+        if self.model.current().is_some_and(Track::is_spotify) {
+            self.model.position_ms = target.min(length.saturating_sub(1));
+            self.seek_until = Some(Instant::now() + SEEK_SETTLE);
+            self.dirty.mark_render();
+            return;
+        }
         let casting = self.casting();
         if self.model.current().is_some_and(Track::is_radio) {
             return;
@@ -264,6 +271,9 @@ impl Runtime {
             return;
         }
         self.seek_until = None;
+        if self.model.current().is_some_and(Track::is_spotify) {
+            return self.spotify_seek();
+        }
         if self.casting() {
             return self.cast_seek();
         }
@@ -376,6 +386,7 @@ impl Runtime {
         true
     }
     pub(crate) fn pause(&mut self) {
+        self.spotify_pause();
         self.model.sleep_grace = None;
         if self.casting() {
             return self.cast_pause();
@@ -391,7 +402,7 @@ impl Runtime {
         if self.model.playback == PlaybackState::Playing
             && self.pending_reconfiguration.is_none()
             && self.seek_until.is_none()
-            && self.model.current().is_some_and(|t| !t.is_radio())
+            && self.model.current().is_some_and(|t| !t.is_live())
         {
             self.playback.hold(true);
             self.held_since = Some(Instant::now());
@@ -446,6 +457,9 @@ impl Runtime {
         self.checkpoint();
     }
     pub(crate) fn toggle(&mut self) -> Result<(), String> {
+        if let Some(result) = self.spotify_toggle() {
+            return result;
+        }
         self.release_offline_cast(false);
         self.model.sleep_grace = None;
         if matches!(

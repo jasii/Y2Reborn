@@ -401,6 +401,7 @@ dependencies = [
  "openssl",
  "reborn-core",
  "reborn-observability",
+ "rustix",
  "serde",
  "serde_json",
  "y2p-contract",

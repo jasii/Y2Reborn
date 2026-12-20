@@ -100,6 +100,10 @@ pub enum Screen {
     Playlists,
     /// Settings > Last.fm: sign-in, scrobbling and the scrobbler log.
     LastFm,
+    /// Spotify: sign-in, then the account's library.
+    Spotify,
+    /// One Spotify list; the navigation filter holds its key.
+    SpotifyList,
     /// Settings > Navidrome: account, connection test, quality and cache.
     Navidrome,
     /// Settings > Audiobookshelf: account, connection test, libraries, cache and downloads.

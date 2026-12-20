@@ -38,7 +38,7 @@ pub fn counts(track: &Track) -> bool {
     // A song on the server has no library row to show a count on: Last.fm hears of it, the
     // local lists (Most Played, Recently Played) do not.
     track.is_music()
-        && !track.is_radio()
+        && !track.is_live()
         && !track.is_navidrome()
         && track.duration_ms >= MIN_TRACK_MS
 }

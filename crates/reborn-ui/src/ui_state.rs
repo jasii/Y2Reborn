@@ -664,6 +664,7 @@ impl Ui {
     /// The online accounts that open a place on Home.
     pub(crate) fn accounts(&self) -> reborn_core::Accounts {
         reborn_core::Accounts {
+            spotify: self.spotify.available,
             navidrome: self.navidrome.signed_in,
             audiobookshelf: self.audiobookshelf.signed_in,
             subwave: !self.radio.subwave_stations.is_empty(),

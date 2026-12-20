@@ -49,6 +49,7 @@ pub const SUBSYSTEMS: &[&str] = &[
     "audiobookshelf",
     "cast",
     "scrobble",
+    "spotify",
     "books",
     "video",
 ];

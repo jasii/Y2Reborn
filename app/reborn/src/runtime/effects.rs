@@ -65,7 +65,7 @@ impl Runtime {
                         -1
                     };
                     let target = self.model.queue_position as i64 + delta;
-                    let file = !self.model.current().is_some_and(Track::is_radio);
+                    let file = !self.model.current().is_some_and(Track::is_live);
                     if file && (0..self.model.queue.len() as i64).contains(&target) {
                         self.model.step(delta as i32);
                         self.playback.hold(true);
@@ -137,6 +137,7 @@ impl Runtime {
             Effect::CancelDownload => client::abort_download(),
             Effect::Radio(request) => self.radio(request)?,
             Effect::LastFm(request) => self.lastfm_request(request)?,
+            Effect::Spotify(request) => self.spotify_request(request)?,
             Effect::Navidrome(request) => self.navidrome_request(request)?,
             Effect::Audiobookshelf(request) => self.audiobookshelf_request(request)?,
             Effect::Jellyfin(request) => self.jellyfin_request(request)?,

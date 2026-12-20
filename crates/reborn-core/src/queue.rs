@@ -414,7 +414,7 @@ impl AppModel {
             self.settings.repeat
         };
         let start = self.queue_position.saturating_add(1);
-        let play = repeat != RepeatMode::Track && self.current().is_some_and(|t| !t.is_radio());
+        let play = repeat != RepeatMode::Track && self.current().is_some_and(|t| !t.is_live());
         let wrap = if play && repeat == RepeatMode::All {
             start.min(self.queue.len())
         } else {
@@ -529,7 +529,7 @@ impl AppModel {
     /// `track` played: newest last, at most `MAX_HISTORY`; stations and
     /// audiobook parts have their own places.
     pub fn note_played(&mut self, track: &Track) {
-        if track.is_radio() || track.book || track.path.as_os_str().is_empty() {
+        if track.is_live() || track.book || track.path.as_os_str().is_empty() {
             return;
         }
         let entry = HistoryEntry {
@@ -599,7 +599,7 @@ impl AppModel {
 /// A queue entry restored from a reference, not yet matched to the library.
 fn is_stub(track: &Track) -> bool {
     track.size == 0
-        && !track.is_radio()
+        && !track.is_live()
         && !track.is_streamed()
         && !track.path.as_os_str().is_empty()
 }
@@ -629,7 +629,7 @@ pub(crate) mod stored {
 
     /// A station whose address carries a password (`?auth=`, `user:pass@`) is stored without it.
     fn unsecret(track: &Track) -> Option<Track> {
-        if !track.is_radio() {
+        if !track.is_live() {
             return None;
         }
         let shown = track.path.to_string_lossy();
@@ -643,7 +643,7 @@ pub(crate) mod stored {
     pub fn serialize<S: Serializer>(queue: &[Track], s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(Some(queue.len()))?;
         for track in queue {
-            if track.id > 0 && !track.is_radio() {
+            if track.id > 0 && !track.is_live() {
                 seq.serialize_element(&RefOut {
                     r#ref: (&track.source_id, &track.path, track.id),
                 })?;

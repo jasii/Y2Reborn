@@ -59,7 +59,7 @@ pub(super) fn restored_job(
     asked: &mut Option<u64>,
     cache: &Path,
 ) -> Option<artwork::Job> {
-    let track = model.current().filter(|t| !t.is_radio())?;
+    let track = model.current().filter(|t| !t.is_live())?;
     if art
         || asked.is_some()
         || model.generation != 0

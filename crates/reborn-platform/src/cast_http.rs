@@ -85,6 +85,8 @@ pub enum Source {
         client: Box<Client>,
         url: String,
     },
+    /// Live, account-bound PCM. Only the selected receiver may attach.
+    Spotify(std::net::IpAddr, crate::spotify::Relay),
     /// A live station whose credentials must stay on this player.
     Station(Box<crate::subwave::Saved>),
     /// An Audiobookshelf stream path, fetched here with the server's bearer token.
@@ -102,9 +104,10 @@ impl std::fmt::Debug for Source {
             Source::File(path) | Source::Cached { path, .. } => {
                 f.debug_tuple("File").field(path).finish()
             }
-            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_) => {
-                f.write_str("Stream(<redacted>)")
-            }
+            Source::Stream { .. }
+            | Source::AbsStream { .. }
+            | Source::Station(_)
+            | Source::Spotify(..) => f.write_str("Stream(<redacted>)"),
         }
     }
 }
@@ -189,7 +192,10 @@ impl Served {
     pub fn is_stream(&self) -> bool {
         matches!(
             self.source,
-            Source::Stream { .. } | Source::AbsStream { .. } | Source::Station(_)
+            Source::Stream { .. }
+                | Source::AbsStream { .. }
+                | Source::Station(_)
+                | Source::Spotify(..)
         )
     }
 
@@ -202,7 +208,8 @@ impl Served {
             | Source::Cover(_)
             | Source::Generated { .. }
             | Source::AbsStream { .. }
-            | Source::Station(_) => false,
+            | Source::Station(_)
+            | Source::Spotify(..) => false,
             Source::Stream { url, .. } => transcoded(url),
         }
     }
@@ -215,7 +222,7 @@ impl Served {
             | Source::Cover(_)
             | Source::Generated { .. }
             | Source::AbsStream { .. } => true,
-            Source::Station(_) => false,
+            Source::Station(_) | Source::Spotify(..) => false,
             Source::Stream { url, .. } => !transcoded(url),
         }
     }
@@ -253,6 +260,7 @@ pub struct Server {
     address: SocketAddr,
     token: String,
     files: Files,
+    live: Arc<std::sync::atomic::AtomicBool>,
     stop: UnixStream,
     accept: Option<JoinHandle<()>>,
 }
@@ -278,7 +286,9 @@ impl Server {
         let address = listener.local_addr()?;
         let (stop, wake) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let shared = Shared {
+            live: live.clone(),
             token: token.clone(),
             files: Arc::clone(&files),
             active: Arc::new(AtomicUsize::new(0)),
@@ -288,6 +298,7 @@ impl Server {
             .name("cast-http".into())
             .spawn(move || accept_loop(&listener, &shared, &wake))?;
         Ok(Server {
+            live,
             address,
             token,
             files,
@@ -394,6 +405,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
         let _ = self.stop.shutdown(std::net::Shutdown::Write);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
@@ -403,6 +415,7 @@ impl Drop for Server {
 
 #[derive(Clone)]
 struct Shared {
+    live: Arc<std::sync::atomic::AtomicBool>,
     token: String,
     files: Files,
     active: Arc<AtomicUsize>,
@@ -729,6 +742,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 song.playable.content_type,
             )
         }
+        Source::Spotify(peer, relay) => {
+            serve_spotify(stream, &request, shared, &resource, *peer, relay)
+        }
         Source::Station(station) => serve_stream(
             stream,
             &request,
@@ -994,18 +1010,82 @@ impl Drop for Fetch {
     }
 }
 
-/// A Navidrome address, passed on: 200 with the whole body and no length, whatever the range.
-/// The address already holds any time offset.
+/// Never send a Spotify URI or credentials to the receiver.
+fn serve_spotify(
+    mut stream: TcpStream,
+    request: &Request,
+    shared: &Shared,
+    resource: &Arc<Resource>,
+    peer: std::net::IpAddr,
+    relay: &crate::spotify::Relay,
+) -> io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    if stream.peer_addr()?.ip() != peer {
+        return not_found(&mut stream);
+    }
+    let head = live_head("audio/wav");
+    if request.head_only {
+        return stream.write_all(head.as_bytes());
+    }
+    // Check and attach under the same lock so a retired entry can't take
+    // sound away from the next receiver. Never hold it during network I/O.
+    let current = |files: &HashMap<u64, Arc<Resource>>| {
+        shared.live.load(Ordering::Acquire)
+            && files
+                .get(&request.entry)
+                .is_some_and(|r| Arc::ptr_eq(r, resource))
+    };
+    let mut audio = {
+        let files = shared.files.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if !current(&files) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        relay.open()?
+    };
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(head.as_bytes())?;
+    // The receiver can request audio much faster than real time. Keep
+    // at most half a second of lead and reset the clock after a pause.
+    let mut due = Instant::now();
+    let mut buf = [0u8; 8192];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 250_000_000,
+    };
+    loop {
+        if !shared.files.lock().is_ok_and(|files| current(&files)) {
+            return Ok(());
+        }
+        if poll(&mut [PollFd::new(&audio, PollFlags::IN)], Some(&timeout))? == 0 {
+            continue;
+        }
+        let n = audio.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        stream.write_all(&buf[..n])?;
+        let now = Instant::now();
+        due = due.max(now) + Duration::from_secs_f64(n as f64 / (crate::spotify::RATE * 4) as f64);
+        if let Some(wait) = due.checked_duration_since(now + Duration::from_millis(500)) {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+fn live_head(content_type: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: none\r\n\
+         Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    )
+}
+
 fn serve_stream(
     mut stream: TcpStream,
     request: &Request,
     open: impl FnOnce() -> Option<std::process::Child>,
     content_type: &str,
 ) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: none\r\n\
-         Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
-    );
+    let head = live_head(content_type);
     if request.head_only {
         return stream.write_all(head.as_bytes());
     }

@@ -43,6 +43,33 @@ pub enum Service {
     SshKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotifyAction {
+    Connect,
+    Cancel,
+    Test,
+    Disconnect,
+}
+
+/// Only the short user-facing pairing code may leave the player.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SpotifyStatus {
+    pub available: bool,
+    pub signed_in: bool,
+    pub busy: bool,
+    pub user_code: String,
+    pub testing: bool,
+    pub tested: bool,
+    pub error: Option<String>,
+}
+impl std::fmt::Debug for SpotifyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyStatus")
+            .field("signed_in", &self.signed_in)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServiceStatus {
     pub navidrome: bool,
@@ -51,6 +78,7 @@ pub struct ServiceStatus {
     pub subwave: bool,
     pub jellyfin: bool,
     pub plex: bool,
+    pub spotify: SpotifyStatus,
     pub immich: bool,
     pub lastfm: bool,
     pub ssh_key: bool,
@@ -90,6 +118,7 @@ pub enum WebSetupEvent {
     WifiScan,
     /// A Plex sign-in or user switch was saved to `state/plex.json`.
     PlexSignedIn,
+    Spotify(SpotifyAction),
     /// The addresses or headers of a connected service were saved to its state file.
     NetSaved(Service),
     WifiJoin {
@@ -106,6 +135,7 @@ impl std::fmt::Debug for WebSetupEvent {
             Self::Saved(svc, _) => f.debug_tuple("Saved").field(svc).finish(),
             Self::Forget(svc) => f.debug_tuple("Forget").field(svc).finish(),
             Self::WifiScan => f.write_str("WifiScan"),
+            Self::Spotify(action) => f.debug_tuple("Spotify").field(action).finish(),
             Self::PlexSignedIn => f.write_str("PlexSignedIn"),
             Self::NetSaved(svc) => f.debug_tuple("NetSaved").field(svc).finish(),
             Self::WifiJoin { ssid, hidden, .. } => f
@@ -355,6 +385,11 @@ fn handle_client(
         return;
     }
 
+    if path.starts_with("/spotify/") {
+        let (code, json) = spotify_route(&req, authed, tx);
+        write_json(stream, code, &json, None);
+        return;
+    }
     if path.starts_with("/plex/") {
         let (code, json) = plex_flow::route(&req, authed, shared, tx, Instant::now());
         write_json(stream, code, &json, None);
@@ -380,6 +415,7 @@ fn handle_client(
             "subwave": st.subwave,
             "jellyfin": st.jellyfin,
             "plex": st.plex,
+            "spotify":st.spotify,
             "immich": st.immich,
             "lastfm": st.lastfm,
             "ssh_key": st.ssh_key,
@@ -419,6 +455,32 @@ fn handle_client(
     }
 
     write_json(stream, 404, r#"{"error":"Not found"}"#, None);
+}
+
+fn spotify_route(req: &Request, authed: bool, tx: &Sender<WebSetupEvent>) -> (u16, String) {
+    if !authed {
+        return json_error(401, "Unauthorized");
+    }
+    if req.method != "POST"
+        || !req.content_type.as_deref().is_some_and(|s| {
+            s.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return json_error(400, "Expected a JSON POST");
+    }
+    let action = match req.path.as_str() {
+        "/spotify/connect" => SpotifyAction::Connect,
+        "/spotify/cancel" => SpotifyAction::Cancel,
+        "/spotify/test" => SpotifyAction::Test,
+        "/spotify/disconnect" => SpotifyAction::Disconnect,
+        _ => return json_error(404, "Unknown Spotify action"),
+    };
+    if tx.send(WebSetupEvent::Spotify(action)).is_err() {
+        return json_error(503, "Player unavailable");
+    }
+    (202, "{}".into())
 }
 
 fn json_error(code: u16, msg: &str) -> (u16, String) {
@@ -622,7 +684,7 @@ fn write_json(
 ) {
     let cookie_line = set_cookie.map_or(String::new(), |c| format!("Set-Cookie: {c}\r\n"));
     let resp = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{cookie_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{cookie_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -857,6 +919,34 @@ mod tests {
     }
 
     #[test]
+    fn spotify_actions_require_an_authenticated_json_post() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut r = req("POST", "/spotify/connect", Some("application/json"), "{}");
+        assert_eq!(spotify_route(&r, false, &tx).0, 401);
+        r.method = "GET".into();
+        assert_eq!(spotify_route(&r, true, &tx).0, 400);
+        r.method = "POST".into();
+        r.content_type = Some("text/plain".into());
+        assert_eq!(spotify_route(&r, true, &tx).0, 400);
+        assert!(rx.try_recv().is_err());
+        r.content_type = Some("application/json; charset=utf-8".into());
+        for (name, action) in [
+            ("connect", SpotifyAction::Connect),
+            ("cancel", SpotifyAction::Cancel),
+            ("test", SpotifyAction::Test),
+            ("disconnect", SpotifyAction::Disconnect),
+        ] {
+            r.path = format!("/spotify/{name}");
+            assert_eq!(spotify_route(&r, true, &tx).0, 202);
+            assert_eq!(rx.try_recv().unwrap(), WebSetupEvent::Spotify(action));
+        }
+        let status = SpotifyStatus {
+            user_code: "ABC123".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{status:?}").contains("ABC123"));
+    }
+    #[test]
     fn pages_keep_contract_and_never_log_secrets() {
         for page in [LOGIN_HTML, SETUP_HTML] {
             assert!(page.starts_with("<!doctype html>"));
@@ -872,6 +962,7 @@ mod tests {
             "/test/",
             "/check/",
             "/wifi/join",
+            "/spotify/",
             "/plex/pin",
             "/plex/user",
         ] {

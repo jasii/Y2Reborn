@@ -150,7 +150,7 @@ impl Runtime {
         };
         let track = self.model.current()?;
         let duration = track.duration_ms;
-        if track.is_radio() || duration == 0 {
+        if track.is_live() || duration == 0 {
             return None;
         }
         let position = self.model.position_ms;

@@ -86,7 +86,7 @@ pub fn play_of(track: &Track) -> Option<Play> {
     let artist = lead_artist(&track.artist);
     let title = track.title.trim();
     // Audiobooks and films are not scrobbled: they are not music listening.
-    if track.is_radio()
+    if track.is_live()
         || track.book
         || track.is_video()
         || artist.is_empty()

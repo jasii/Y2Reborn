@@ -11373,3 +11373,15 @@ fn artwork_lookahead_follows_direction_and_stays_in_bounds() {
     assert_eq!(ahead(9), [8, 7]);
     assert!(ahead(0).is_empty());
 }
+
+#[test]
+fn spotify_can_open_web_setup() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::Spotify);
+    ui.spotify.available = true;
+    assert!(matches!(
+        ui.spotify_select(&mut m, "web_setup"),
+        Effect::None
+    ));
+    assert_eq!(m.screen, Screen::WebSetup);
+}

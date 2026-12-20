@@ -13,7 +13,7 @@ pub fn available(track: &Track, sources: &[Source]) -> bool {
     if track.is_navidrome() {
         return true;
     }
-    !track.is_radio()
+    !track.is_live()
         && track.online
         && (sources.is_empty() || sources.iter().any(|s| s.id == track.source_id && s.online))
 }

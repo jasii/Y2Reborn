@@ -793,6 +793,7 @@ impl Runtime {
             self.fail("cast", error);
         }
         if on_receiver {
+            self.spotify_pause();
             self.model.playback = PlaybackState::Paused;
         }
         if let (PIN_NEEDED, Some((device, target))) = (error, pairing.clone()) {

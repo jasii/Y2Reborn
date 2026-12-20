@@ -77,6 +77,32 @@ pub fn now_playing(
         components::placeholder_of(c, 26., 46., 176., 15., 0, Some(t));
     }
 
+    // Spotify says so above the title, with what it plays from, so it is
+    // never taken for the music on the player.
+    let spotify = t.is_spotify();
+    if spotify {
+        let w = components::source_pill(
+            c,
+            222.,
+            61.,
+            "SPOTIFY",
+            components::SPOTIFY_GREEN,
+            0x0B0D10FF,
+        );
+        let from = m
+            .queue_source
+            .strip_prefix("Spotify")
+            .map(|s| s.trim_start_matches([':', ' ']))
+            .unwrap_or("");
+        c.text_tracked(
+            222. + w + 8.,
+            61. + Face::S10.mid_offset(),
+            &text::fit(Face::S10, &from.to_uppercase(), 228. - w),
+            Face::S10,
+            accent,
+            1.4,
+        );
+    }
     if radio {
         let w = components::live_pill(c, 222., 61., "LIVE");
         c.text_tracked(
@@ -97,8 +123,8 @@ pub fn now_playing(
     };
     let lines = text::wrap(Face::S25, &title, 236., 2);
     // A song needs no label saying it plays: its title takes the label's place.
-    // A station keeps the LIVE line above its title.
-    let mut baseline = if radio { 107. } else { 84. };
+    // A station keeps the LIVE line above its title, Spotify its own.
+    let mut baseline = if radio || spotify { 107. } else { 84. };
     for line in &lines {
         c.text(222., baseline, line, Face::S25, color::TEXT);
         baseline += 28.;
@@ -120,7 +146,7 @@ pub fn now_playing(
         color::MUTED,
     );
     let info_cy = artist_baseline + 45.;
-    let source_offline = !radio
+    let source_offline = !t.is_live()
         && !t.is_streamed()
         && !m.sources.is_empty()
         && !m.sources.iter().any(|s| s.id == t.source_id && s.online);
@@ -368,6 +394,13 @@ pub(crate) fn starting(m: &AppModel) -> bool {
 
 /// `FLAC · 96 KHZ`: what the file is, in a sentence the listener understands.
 pub(crate) fn quality_label(t: &Track) -> Option<String> {
+    // Streamed, not a file: say from where (skins show this too).
+    if t.is_spotify() {
+        return Some(match t.bitrate {
+            0 => "SPOTIFY".into(),
+            b => format!("SPOTIFY · {} KBPS", b / 1000),
+        });
+    }
     if t.codec.is_empty() {
         return None;
     }

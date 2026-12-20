@@ -1138,6 +1138,9 @@ impl Ui {
                 let query = query.to_owned();
                 return self.search_remote(&query, 1);
             }
+            Screen::Search if key.starts_with("spotify_hit:") => {
+                return self.spotify_select(m, key)
+            }
             Screen::Search if key.starts_with("im_album:") => return self.immich_select(m, key),
             Screen::Search if key.starts_with("subwave_play:") || key.starts_with("station:") => {
                 return self.radio_select(m, key)
@@ -1188,6 +1191,7 @@ impl Ui {
                     return Effect::PlayQueue(index);
                 }
             }
+            Screen::Spotify | Screen::SpotifyList => return self.spotify_select(m, key),
             Screen::Bluetooth => return self.bluetooth_select(m, key),
             Screen::Wifi => return self.wifi_select(m, key),
             Screen::Radio

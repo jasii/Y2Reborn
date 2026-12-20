@@ -367,6 +367,8 @@ pub(crate) fn run() -> Result<(), String> {
         scrobble_queue: reborn_platform::scrobble::Queue::new(root.join("state/scrobbles.jsonl")),
         clock_trusted: None,
         lastfm: scrobbling::LastFm::load(&root),
+        spotify: spotify::Spotify::load(&root),
+        spotify_cover: None,
         radio_logos: if headless {
             None
         } else {
@@ -416,6 +418,7 @@ pub(crate) fn run() -> Result<(), String> {
         .map(|s| s.key().to_owned())
         .collect();
     rt.lastfm_view();
+    rt.spotify_view();
     rt.navidrome_view();
     rt.navidrome_import();
     rt.audiobookshelf_view();
@@ -974,7 +977,12 @@ impl MainLoop {
                     }
                     if let Some(rgba) = reply.rgba.filter(|_| rt.graphics.is_some()) {
                         rt.ui.accent = reborn_ui::art::accent_from_rgba(&rgba);
-                        logo = Some((rgba, None));
+                        let owner = if rt.model.current().is_some_and(|t| t.is_spotify()) {
+                            crate::runtime::art_owner_of(&rt.model)
+                        } else {
+                            None
+                        };
+                        logo = Some((rgba, owner));
                     }
                     continue;
                 }
@@ -1148,6 +1156,11 @@ impl MainLoop {
                         .now
                         .as_ref()
                         .and_then(|s| Some((s.logo_key()?, s.favicon.clone())))
+                        .or_else(|| {
+                            rt.spotify_cover
+                                .clone()
+                                .filter(|_| rt.model.current().is_some_and(|t| t.is_spotify()))
+                        })
                     {
                         let file = reborn_platform::radio::logo_file(&cache, key);
                         if file.exists() {
@@ -1804,6 +1817,7 @@ impl MainLoop {
         rt.cast_play_tick();
         rt.airplay_tick();
         rt.radio_tick();
+        rt.spotify_tick();
         rt.whats_new_tick();
         rt.lost_peer_tick();
         rt.scrobble_tick();

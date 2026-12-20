@@ -591,6 +591,9 @@ pub const MAX_BALANCE: i8 = 10;
 
 /// `Track::source_id` of an internet radio station in the queue.
 pub const RADIO_SOURCE: &str = "radio";
+/// `Track::source_id` of Spotify in the queue: one entry stands for whatever
+/// spotifyd plays (its own queue follows the playlist or album chosen).
+pub const SPOTIFY_SOURCE: &str = "spotify";
 /// `Track::source_id` of a song on the Navidrome server.
 pub const NAVIDROME_SOURCE: &str = "navidrome";
 impl Track {
@@ -635,6 +638,16 @@ impl Track {
     pub fn is_radio(&self) -> bool {
         self.source_id == RADIO_SOURCE
     }
+    /// Spotify: `path` holds the URI chosen, the tags follow the song
+    /// spotifyd plays.
+    pub fn is_spotify(&self) -> bool {
+        self.source_id == SPOTIFY_SOURCE
+    }
+    /// Played from a stream, not a file: never in the library, the history,
+    /// gapless pre-opening or scrobbling (Spotify scrobbles itself).
+    pub fn is_live(&self) -> bool {
+        self.is_radio() || self.is_spotify()
+    }
     /// Shown in the music lists, counts and search: available, not part of
     /// an audiobook and not a film (books and videos have their own places).
     pub fn is_music(&self) -> bool {
@@ -669,6 +682,22 @@ impl Track {
     /// The genres one by one, as the Genres list files the track.
     pub fn genres(&self) -> Vec<&str> {
         split_genres(&self.genre)
+    }
+    /// The Spotify queue entry for `uri`, titled until spotifyd says more.
+    pub fn spotify(uri: &str, title: &str) -> Self {
+        Self {
+            id: -2,
+            source_id: SPOTIFY_SOURCE.into(),
+            path: PathBuf::from(uri),
+            title: title.into(),
+            artist: "Spotify".into(),
+            codec: "Vorbis".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            bitrate: 320_000,
+            online: true,
+            ..Default::default()
+        }
     }
     pub fn radio(station: &RadioStation) -> Self {
         Self {
@@ -1150,6 +1179,26 @@ impl std::fmt::Debug for NavidromeRequest {
             Self::CancelSync => f.write_str("CancelSync"),
         }
     }
+}
+
+/// What the Spotify screens ask the player for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpotifyRequest {
+    /// Start a sign-in: the player shows a QR code to approve on a phone.
+    Connect,
+    Cancel,
+    Disconnect,
+    /// Load a list (`SpotifyList::key`) for the screen showing it.
+    Load(String),
+    /// The next page of a list.
+    More(String),
+    /// Play row `index` of list `list`.
+    Play {
+        list: String,
+        index: usize,
+    },
+    /// Play a whole list (a playlist, an album, Liked Songs) from its start.
+    PlayAll(String),
 }
 
 /* A queue occurrence is a playback identity, not a library identity. Two
@@ -2360,6 +2409,7 @@ pub enum Effect {
     Radio(RadioRequest),
     Playlist(Box<PlaylistRequest>),
     LastFm(LastFmRequest),
+    Spotify(SpotifyRequest),
     Navidrome(NavidromeRequest),
     Audiobookshelf(AudiobookshelfRequest),
     Jellyfin(video_cast::JellyfinRequest),
@@ -2779,7 +2829,12 @@ impl AppModel {
                     _ => {}
                 }
             }
-            Event::Position { generation, ms } if generation == self.generation => {
+            // Spotify's live pipe counts all frames since attach. Only
+            // spotifyd knows the current song's position across skips.
+            Event::Position { generation, ms }
+                if generation == self.generation
+                    && !self.current().is_some_and(Track::is_spotify) =>
+            {
                 self.position_ms = ms
             }
             Event::PlaybackError {
@@ -2792,7 +2847,7 @@ impl AppModel {
             Event::SourceChanged(sources) => {
                 self.sources = sources;
                 if self.current().is_some_and(|t| {
-                    !t.is_radio()
+                    !t.is_live()
                         && !t.is_streamed()
                         && !self.sources.iter().any(|s| s.online && s.id == t.source_id)
                 }) {
@@ -3477,6 +3532,21 @@ mod tests {
         let station = RadioStation::default();
         m.replace_queue(vec![Track::radio(&station)], 0).unwrap();
         assert!(!m.current_on_sd_card(), "radio station");
+    }
+
+    #[test]
+    fn spotify_position_comes_from_the_song_instead_of_the_live_pipe() {
+        let mut model = AppModel::default();
+        let mut track = Track::spotify("spotify:track:a", "a");
+        track.duration_ms = 180_000;
+        assert!(!play_stats::counts(&track));
+        model.replace_queue(vec![track], 0).unwrap();
+        model.position_ms = 30_000;
+        model.apply(Event::Position {
+            generation: model.generation,
+            ms: 1_000,
+        });
+        assert_eq!(model.position_ms, 30_000);
     }
 
     #[test]

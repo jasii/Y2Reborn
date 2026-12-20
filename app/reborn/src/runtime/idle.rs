@@ -48,7 +48,7 @@ impl Runtime {
         // A station started while dark (a headphone button, the queue) needs the radio back.
         // So does a Navidrome song that is not in the cache yet, and a download in flight.
         let streaming = (playing
-            && (self.model.current().is_some_and(|t| t.is_radio())
+            && (self.model.current().is_some_and(|t| t.is_live())
                 || self.navidrome_needs_wifi()
                 || self.abs_needs_wifi()))
             || self.navidrome_syncing()
@@ -447,6 +447,16 @@ impl Runtime {
                 self.pause();
                 Ok(())
             }
+            PlaybackAction::Resume if self.model.current().is_some_and(Track::is_spotify) => {
+                if matches!(
+                    self.model.playback,
+                    PlaybackState::Playing | PlaybackState::Buffering
+                ) {
+                    Ok(())
+                } else {
+                    self.toggle()
+                }
+            }
             PlaybackAction::Resume => {
                 self.release_offline_cast(false);
                 if self.casting() {
@@ -458,6 +468,7 @@ impl Runtime {
                 }
             }
             PlaybackAction::Stop => {
+                self.spotify_pause();
                 self.stop_direct();
                 if self.casting() {
                     self.cast_stop();
@@ -480,6 +491,10 @@ impl Runtime {
             }
             PlaybackAction::Next => self.effect(Effect::NextTrack),
             PlaybackAction::Previous => self.effect(Effect::PreviousTrack),
+            PlaybackAction::Seek(ms) if self.model.current().is_some_and(Track::is_spotify) => {
+                self.seek_to(ms);
+                Ok(())
+            }
             PlaybackAction::Seek(_) if self.model.current().is_none_or(Track::is_radio) => Ok(()),
             PlaybackAction::Seek(_)
                 if !self.casting()

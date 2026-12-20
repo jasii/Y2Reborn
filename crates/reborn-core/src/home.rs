@@ -12,11 +12,12 @@ pub const HOME_PINNABLE: [(&str, &str); 5] = [
 ];
 /// Home's own places that can be taken off Home, in Home's order: (key,
 /// label). Music stands first, the others after the pinned lists.
-pub const HOME_HIDEABLE: [(&str, &str); 12] = [
+pub const HOME_HIDEABLE: [(&str, &str); 13] = [
     ("music", "Music"),
     ("videos", "Videos"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
+    ("spotify", "Spotify"),
     (NAVIDROME_PLACE, "Navidrome"),
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     (SUBWAVE_PLACE, "SUB/WAVE"),
@@ -28,7 +29,7 @@ pub const HOME_HIDEABLE: [(&str, &str); 12] = [
 ];
 
 /// Every place Home can show between Now Playing and Settings, in the standard order: (key, label).
-pub const HOME_PLACES: [(&str, &str); 18] = [
+pub const HOME_PLACES: [(&str, &str); 19] = [
     ("music", "Music"),
     ("audiobooks", "Audiobooks"),
     ("videos", "Videos"),
@@ -39,6 +40,7 @@ pub const HOME_PLACES: [(&str, &str); 18] = [
     ("folders", "Folders"),
     ("playlists", "Playlists"),
     ("radio", "Radio"),
+    ("spotify", "Spotify"),
     (NAVIDROME_PLACE, "Navidrome"),
     (AUDIOBOOKSHELF_PLACE, "Audiobookshelf"),
     (SUBWAVE_PLACE, "SUB/WAVE"),
@@ -72,6 +74,7 @@ pub const IMMICH_PLACE: &str = "immich_library";
 /// The online accounts on the player; each opens a place on Home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Accounts {
+    pub spotify: bool,
     pub navidrome: bool,
     pub audiobookshelf: bool,
     pub subwave: bool,
@@ -84,6 +87,7 @@ pub struct Accounts {
 impl From<bool> for Accounts {
     fn from(navidrome: bool) -> Accounts {
         Accounts {
+            spotify: false,
             navidrome,
             audiobookshelf: false,
             subwave: false,
@@ -147,7 +151,9 @@ impl Settings {
         accounts: impl Into<Accounts>,
     ) -> bool {
         let accounts = accounts.into();
-        if key == NAVIDROME_PLACE {
+        if key == "spotify" {
+            accounts.spotify && self.home_shows(key)
+        } else if key == NAVIDROME_PLACE {
             accounts.navidrome && self.home_shows(key)
         } else if key == AUDIOBOOKSHELF_PLACE {
             accounts.audiobookshelf && self.home_shows(key)
@@ -199,6 +205,7 @@ mod tests {
                 "genres",
                 "folders",
                 "playlists",
+                "spotify",
                 NAVIDROME_PLACE,
                 AUDIOBOOKSHELF_PLACE,
                 SUBWAVE_PLACE,

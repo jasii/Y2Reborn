@@ -539,6 +539,11 @@ impl Ui {
                 }
                 return Effect::None;
             }
+            "spotify_page" => {
+                Self::close_modal(m);
+                Self::go(m, Screen::Spotify, "");
+                return Effect::None;
+            }
             "radio_stop" => {
                 Self::close_modal(m);
                 return Effect::StopPlayback;
@@ -1219,7 +1224,7 @@ impl Ui {
     /// skin's `favorite`, the rows of its menu) and finding it can read the whole library, so
     /// the answer is kept until the song or the library changes.
     pub(crate) fn current_index(&self, m: &AppModel, tracks: &[Track]) -> Option<usize> {
-        let current = m.current().filter(|t| !t.is_streamed() && !t.is_radio())?;
+        let current = m.current().filter(|t| !t.is_streamed() && !t.is_live())?;
         let stamp = crate::library_stamp(tracks);
         let mut cache = self.playing_index.borrow_mut();
         if let Some((seen, id, source, index)) = &*cache {

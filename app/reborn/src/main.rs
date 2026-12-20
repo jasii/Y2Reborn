@@ -45,6 +45,7 @@ mod service_storage;
 mod share;
 mod skins;
 mod sleep_timer;
+mod spotify;
 mod subwave;
 mod subwave_like;
 mod subwave_lyrics;
@@ -434,6 +435,10 @@ struct Runtime {
     clock_trusted: Option<(Instant, bool)>,
     /// Last.fm: the app's key, the listener's session, sign-in and sending.
     lastfm: scrobbling::LastFm,
+    /// Spotify: sign-in, spotifyd and its lists.
+    spotify: spotify::Spotify,
+    /// The cover of the Spotify song playing: (logo key, address).
+    spotify_cover: Option<(u64, String)>,
     /// Station logos: downloads (once per logo) and the logo shown as Now
     /// Playing's picture.
     radio_logos: Option<LogoFetcher>,

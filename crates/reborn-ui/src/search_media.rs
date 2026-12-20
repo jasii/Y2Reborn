@@ -206,6 +206,38 @@ impl Ui {
             return sections;
         }
         let matches = |name: &str| crate::search::words_match(&q, &fold(name));
+        if self.search_filter == All && self.online() && self.spotify.signed_in {
+            // Only search browsed pages. Never wake the daemon for a search.
+            let mut lists: Vec<_> = self.spotify.lists.iter().collect();
+            lists.sort_unstable_by_key(|(key, _)| *key);
+            let mut seen = std::collections::HashSet::new();
+            let mut hits = Vec::new();
+            'pages: for (key, list) in lists {
+                for row in &list.rows {
+                    let id = if row.uri.is_empty() {
+                        &row.id
+                    } else {
+                        &row.uri
+                    };
+                    if id.is_empty()
+                        || !matches(&format!("{} {}", row.title, row.detail))
+                        || !seen.insert(id)
+                    {
+                        continue;
+                    }
+                    hits.push(
+                        Item::new(&row.title, format!("spotify_hit:{key}\u{1f}{id}"))
+                            .with_secondary(row.detail.clone()),
+                    );
+                    if hits.len() == 50 {
+                        break 'pages;
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                sections.push(("Spotify", hits));
+            }
+        }
         if matches!(self.search_filter, All | Immich) && self.online() && self.immich.signed_in {
             if let Load::Ready(albums) = &self.immich.albums {
                 let rows: Vec<_> = albums
@@ -289,6 +321,32 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::catalog::SearchFilter;
+
+    #[test]
+    fn spotify_search_uses_current_row_after_refresh() {
+        let mut ui = Ui::default();
+        ui.wifi.status = crate::WifiStatus::Connected("home".into());
+        ui.spotify.signed_in = true;
+        let key = "playlist-tracks:abc";
+        let row = crate::SpotifyRow::from_label("Song - Band", "spotify:track:123", "album");
+        ui.spotify.lists.entry(key.into()).or_default().rows = vec![row.clone(), row];
+        let sections = ui.named_search_sections("band");
+        assert_eq!(sections[0].1.len(), 1);
+        let hit = &sections[0].1[0].key;
+        ui.spotify
+            .lists
+            .get_mut(key)
+            .unwrap()
+            .rows
+            .insert(0, Default::default());
+        let mut m = reborn_core::AppModel::default();
+        assert!(matches!(
+            ui.spotify_select(&mut m, hit),
+            Effect::Spotify(reborn_core::SpotifyRequest::Play { index: 1, .. })
+        ));
+        ui.spotify.signed_in = false;
+        assert!(ui.named_search_sections("band").is_empty());
+    }
 
     #[test]
     fn menu_and_button_share_the_current_app_and_home_resets_it() {

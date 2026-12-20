@@ -287,7 +287,11 @@ impl Runtime {
         if let Some(server) = &remote.server {
             server.clear_links();
         }
-        let position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
+        let position_ms = if self.model.current().is_some_and(Track::is_spotify) {
+            self.model.position_ms
+        } else {
+            remote.position_ms().unwrap_or(self.model.position_ms)
+        };
         let playing = matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -368,6 +372,7 @@ impl Runtime {
             None,
             json!({"name":name, "network":self.cast_network_snapshot()}),
         );
+        self.spotify_pause();
         let position = self.cast_stop().map(|resume| resume.position_ms);
         self.model.cast_target = CastTarget::ThisPlayer;
         if let Some(position) = position {
@@ -405,7 +410,28 @@ impl Runtime {
             duration_ms: track.duration_ms,
             ..Media::default()
         };
-        if track.is_radio() {
+        if track.is_spotify() {
+            let remote = self.remote.as_ref().ok_or("Choose a Chromecast")?;
+            let server = remote
+                .server
+                .as_ref()
+                .ok_or("Connect to Wi-Fi to cast Spotify")?;
+            let playable = cast_formats::playable_of("audio/wav");
+            let source = reborn_platform::cast_http::Source::Spotify(
+                remote.address.ip(),
+                self.spotify.relay()?,
+            );
+            server.add(entry, Served { source, playable });
+            media.url = server.url(entry, &playable);
+            media.content_type = playable.content_type.into();
+            media.live = true;
+            media.duration_ms = 0;
+            if let Some((_, url)) = &self.spotify_cover {
+                if url.starts_with("https://i.scdn.co/") {
+                    media.images.push(url.clone());
+                }
+            }
+        } else if track.is_radio() {
             self.cast_station(track, entry, &mut media)?;
         } else if let Some(song) = Song::of(track) {
             self.cast_navidrome(track, &song, entry, &mut media)?;
@@ -437,7 +463,7 @@ impl Runtime {
                     .clone();
             }
         }
-        if !track.is_radio() && media.images.is_empty() {
+        if !track.is_live() && media.images.is_empty() {
             if let Some(server) = self.remote.as_ref().and_then(|r| r.server.as_ref()) {
                 let cover = self.cast_cover(track);
                 media
@@ -644,6 +670,9 @@ impl Runtime {
 
     /// The song after the current one, when the receiver can have it ready.
     fn cast_next_item(&self) -> Option<Prepared> {
+        if self.model.current().is_some_and(Track::is_spotify) {
+            return None;
+        }
         let (track, id) = self.model.next_entry()?;
         self.cast_item(track, id.0).ok()
     }
@@ -659,6 +688,13 @@ impl Runtime {
                 Ok(item) => break (item, tries != self.model.queue.len()),
                 Err(message) => {
                     self.ui.flash(message);
+                    if track.is_spotify() {
+                        self.pause();
+                        if let Some(r) = self.remote.as_mut() {
+                            r.loaded = false;
+                        }
+                        return Ok(());
+                    }
                     if self.model.book.is_some() {
                         self.pause_failed_book();
                         return Ok(());
@@ -679,13 +715,13 @@ impl Runtime {
                 }
             }
         };
-        let radio = self.model.current().is_some_and(Track::is_radio);
+        let live = self.model.current().is_some_and(Track::is_live);
         let next = self.cast_next_item();
         let direct_next = next.as_ref().is_some_and(|x| x.direct_book);
         let direct_current = current.direct_book;
         let load = Load {
             next: next.map(|x| x.item),
-            start_ms: if radio { 0 } else { self.model.position_ms },
+            start_ms: if live { 0 } else { self.model.position_ms },
             autoplay,
             current: current.item,
         };
@@ -930,10 +966,14 @@ impl Runtime {
             CastEvent::Ended { entry } => self.cast_ended(entry),
             CastEvent::Stopped { entry } => {
                 if let Some(remote) = self.remote.as_mut().filter(|r| r.current == Some(entry)) {
-                    self.model.position_ms = remote.position_ms().unwrap_or(self.model.position_ms);
+                    if !self.model.current().is_some_and(Track::is_spotify) {
+                        self.model.position_ms =
+                            remote.position_ms().unwrap_or(self.model.position_ms);
+                    }
                     remote.seen = None;
                     remote.loaded = false;
                     remote.next = None;
+                    self.spotify_pause();
                     self.model.playback = PlaybackState::Paused;
                     self.seek_until = None;
                     self.paused_at = Some(Instant::now());
@@ -1005,10 +1045,17 @@ impl Runtime {
             }
             self.cast_network_event("chromecast_rejoined");
         }
-        if self.seek_until.is_none() {
+        if self.seek_until.is_none() && !self.model.current().is_some_and(Track::is_spotify) {
             self.model.position_ms = status.position_ms;
         }
         if self.model.playback != state {
+            if state == PlaybackState::Paused {
+                self.spotify_receiver_state(false);
+            } else if self.model.playback == PlaybackState::Paused
+                && state == PlaybackState::Playing
+            {
+                self.spotify_receiver_state(true);
+            }
             self.model.playback = state;
             self.model.reopening = false;
             self.dirty.mark_both();
@@ -1051,6 +1098,12 @@ impl Runtime {
             return;
         }
         remote.loaded = false;
+        if self.model.current().is_some_and(Track::is_spotify) {
+            self.spotify_pause();
+            self.model.playback = PlaybackState::Paused;
+            self.dirty.mark_both();
+            return;
+        }
         let generation = self.model.generation;
         self.model
             .apply(reborn_core::Event::TrackEnded { generation });
@@ -1131,6 +1184,16 @@ impl Runtime {
             self.pause_failed_book();
             return;
         }
+        if self.model.current().is_some_and(Track::is_spotify) {
+            if let Some(remote) = self.remote.as_mut() {
+                remote.loaded = false;
+            }
+            self.spotify_pause();
+            self.model.playback = PlaybackState::Paused;
+            self.dirty.mark_both();
+            self.ui.flash("Spotify cast failed. Press Play to retry");
+            return;
+        }
         self.ui.flash("The receiver can't play this song");
         let more = self.model.step(1);
         self.model.position_ms = 0;
@@ -1185,6 +1248,9 @@ impl Runtime {
 
     /// Between the receiver's reports the position moves on by itself.
     fn cast_interpolate(&mut self) {
+        if self.model.current().is_some_and(Track::is_spotify) {
+            return;
+        }
         if self.model.playback != PlaybackState::Playing || self.seek_until.is_some() {
             return;
         }

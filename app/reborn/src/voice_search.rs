@@ -143,7 +143,15 @@ impl Search {
             && rt.model.platform.shutting_down.is_none()
             && !rt.casting()
         {
-            rt.resume_in_place();
+            if rt.model.current().is_some_and(|track| track.is_spotify())
+                && rt.model.playback == PlaybackState::Paused
+            {
+                if let Err(error) = rt.toggle() {
+                    rt.ui.flash(error);
+                }
+            } else {
+                rt.resume_in_place();
+            }
         }
     }
 

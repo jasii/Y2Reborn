@@ -70,9 +70,17 @@ impl Ui {
         self.playlist_order_input(m, action)
     }
 
+    fn available_places(&self, m: &AppModel) -> Vec<(&'static str, &'static str)> {
+        m.settings
+            .home_places()
+            .into_iter()
+            .filter(|(key, _)| *key != "spotify" || self.spotify.available)
+            .collect()
+    }
+
     /// Home's places in the order the Home Menu shows them, with a carried place at its new spot.
     pub(crate) fn home_menu_places(&self, m: &AppModel) -> Vec<(&'static str, &'static str)> {
-        let places = m.settings.home_places();
+        let places = self.available_places(m);
         match self.home_moving {
             Some(c) => moved(&places, c.from, c.to),
             None => places,
@@ -81,7 +89,7 @@ impl Ui {
 
     /// Hold Select on the Home Menu: carry the focused place.
     pub(crate) fn start_home_move(&mut self, m: &AppModel) {
-        let count = m.settings.home_places().len();
+        let count = self.available_places(m).len();
         if m.navigation.focus < count {
             self.home_moving = Some(Carry::at(m.navigation.focus));
         }
@@ -93,7 +101,7 @@ impl Ui {
             self.home_moving = None;
             return None;
         }
-        let places = m.settings.home_places();
+        let places = self.available_places(m);
         Some(match carry_input(carry, action, places.len()) {
             CarryInput::Moved(c) => {
                 self.home_moving = Some(c);

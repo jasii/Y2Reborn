@@ -43,7 +43,7 @@ impl DecodeWorker {
             // restored place in the original arrives whole first, stalls end after 30 s).
             let heartbeat_s = if job.track.is_streamed() {
                 180
-            } else if job.track.is_radio() {
+            } else if job.track.is_live() {
                 60
             } else {
                 20
@@ -148,7 +148,7 @@ impl DecodeWorker {
         );
         // A live station has no position to return to.
         // A transcoded stream restarted at the seek already starts there.
-        if job.position > 0 && !tracks[0].is_radio() && decoder.seekable() {
+        if job.position > 0 && !tracks[0].is_live() && decoder.seekable() {
             if let Some(state) = &job.opening {
                 state.stage(3);
             }
@@ -168,7 +168,7 @@ impl DecodeWorker {
         let open_next = |tracks: &[Track], start: usize| -> Option<(usize, BoundDecoder)> {
             for (candidate, track) in tracks.iter().enumerate().skip(start) {
                 // Never skip over an uncached entry. The transport opens it at the boundary.
-                if track.is_radio() || (track.is_streamed() && !stream_cached(track)) {
+                if track.is_live() || (track.is_streamed() && !stream_cached(track)) {
                     return None;
                 }
                 match BoundDecoder::open(
@@ -209,7 +209,7 @@ impl DecodeWorker {
          -> Result<Option<(usize, BoundDecoder)>, String> {
             // Empty for a song without a picture: the last song's cover, held on screen for it,
             // goes at once (Y2Linux #181).
-            if let Some(bytes) = (!tracks[index].is_radio())
+            if let Some(bytes) = (!tracks[index].is_live())
                 .then(|| publish_artwork(cache, &tracks[index], decoder).unwrap_or_default())
             {
                 let (entry_id, track_id) = (entry_ids[index], tracks[index].id);

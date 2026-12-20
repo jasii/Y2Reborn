@@ -161,6 +161,7 @@ const URLF=(ph,l)=>({k:'url',label:l||'Server URL',req:true,url:true,ph});
 const USER={k:'user',label:'Username',req:true,ph:'Your username'};
 const PASS=(l)=>({k:'password',label:l||'Password',req:true,secret:true,ac:'new-password',what:'password'});
 const SVCS=[
+  {id:'spotify',name:'Spotify',fields:[]},
   {id:'plex',name:'Plex',net:true,netAfter:true,ph:'http://192.168.1.10:32400',fields:[URLF('http://192.168.1.10:32400'),
     {k:'token',label:'X-Plex-Token',req:true,secret:true,ac:'off',what:'token',
       help:'In Plex Web, open any item, then Get Info > View XML. The token is at the end of the address.'}]},
@@ -360,7 +361,17 @@ function buildCard(s){
   c.no=h('button',{type:'button',class:'txt',hidden:true,onclick:()=>cancelForget(s.id)},'Keep');
   c.dis=h('div',{class:'dis',hidden:true},c.ask,c.disBtn,c.yes,c.no);
   let inner;
-  if(s.net&&s.netAfter){
+  if(s.id==='spotify'){
+    c.validate=()=>{};
+    c.start=h('button',{type:'button',class:'btn',onclick:()=>spotifyAction('connect')},'Sign in with Spotify');
+    c.test=h('button',{type:'button',class:'btn sec',hidden:true,onclick:()=>spotifyAction('test')},'Test Connection');
+    c.link=h('a',{target:'_blank',rel:'noopener noreferrer'},'Open Spotify');
+    c.code=h('strong',{});
+    c.pair=h('div',{hidden:true},h('p',{},'Approve this player at ',c.link,'. If asked, enter ',c.code,'.'),
+      h('button',{type:'button',class:'txt',onclick:()=>spotifyAction('cancel')},'Cancel sign-in'));
+    inner=[h('p',{class:'status-line'},'Spotify Premium and Wi-Fi are required. Streaming only.'),
+      c.dis,c.start,c.pair,c.test,c.msg];
+  }else if(s.net&&s.netAfter){
     const ui=buildNetUI(s,c,[]);
     c.netWrap=h('div',{hidden:true},...ui.conn,...ui.local);
     const form=[...fields,...actions];
@@ -491,6 +502,7 @@ function cancelForget(id){
   c.disBtn.hidden=false;c.ask.hidden=true;c.yes.hidden=true;c.no.hidden=true;
 }
 async function forget(s){
+  if(s.id==='spotify'){cancelForget(s.id);return spotifyAction('disconnect');}
   const c=C[s.id];
   await busy(c.yes,'Disconnecting…',async()=>{
     const r=await api('/forget/'+s.id,'POST');
@@ -499,6 +511,45 @@ async function forget(s){
       for(const ms of [800,2500,6000])setTimeout(refresh,ms);}
     else say(c.msg,errText(r,'Could not disconnect. Try again.'),'err');
   });
+}
+
+/* Spotify uses the same device authorization and saved session as the player. */
+async function spotifyAction(action){
+  const c=C.spotify;
+  if(c.sending)return;
+  c.sending=true;
+  c.start.disabled=c.test.disabled=true;
+  say(c.msg,action==='test'?'Testing Spotify…':'Please wait…','info');
+  const r=await api('/spotify/'+action,'POST',{});
+  c.sending=false;
+  if(!r.ok){
+    c.start.disabled=c.test.disabled=false;
+    say(c.msg,errText(r,'Could not reach Spotify setup.'),'err');return;
+  }
+  setTimeout(refresh,400);
+}
+function spotifyStatus(st){
+  const c=C.spotify;
+  if(c.sending)return;
+  const pairing=!!st.user_code,on=st.signed_in;
+  c.badge.textContent=on?'Signed in':!st.available?'Unavailable':pairing||st.busy?'Signing in…':'Not set';
+  c.badge.className='badge'+(on?' on':'');
+  c.dis.hidden=!on;
+  c.start.hidden=on||pairing||!st.available;
+  c.start.disabled=st.busy;
+  c.test.hidden=!on||!st.available;
+  c.test.disabled=st.testing;
+  c.pair.hidden=!pairing;
+  c.code.textContent=st.user_code||'';
+  if(pairing)c.link.href='https://www.spotify.com/pair?code='+encodeURIComponent(st.user_code);
+  else c.link.removeAttribute('href');
+  if(st.error)say(c.msg,st.error,'err');
+  else if(!st.available)say(c.msg,'This firmware is missing the Spotify tools.','err');
+  else if(st.testing)say(c.msg,'Checking your Spotify library…','info');
+  else if(st.tested)say(c.msg,'Connected. The Y2 can read your Spotify library.','ok');
+  else if(on)say(c.msg,'Signed in. Your session is saved on the Y2.','ok');
+  else if(pairing)say(c.msg,'Waiting for approval. Keep Web Setup open on the Y2.','info');
+  else say(c.msg,st.busy?'Requesting a code…':'','info');
 }
 
 /* ---- status (updates badges in place, never rebuilds inputs) ---- */
@@ -511,6 +562,11 @@ async function refresh(){
   }
   const st=r.d,netAll=st.net||{};let n=0;
   for(const s of SVCS){
+    if(s.id==='spotify'){
+      const sp=st.spotify||{};
+      if(sp.signed_in)n++;
+      spotifyStatus(sp);continue;
+    }
     const c=C[s.id],on=!!st[s.id];if(on)n++;
     c.connected=on;
     c.badge.textContent=on?(s.id==='plex'?'Signed in':'Connected'):'Not set';c.badge.className='badge'+(on?' on':'');

@@ -27,7 +27,7 @@ impl Runtime {
                 let entries = tracks
                     .iter()
                     .filter_map(|&i| self.model.library.tracks.get(i))
-                    .filter(|t| !t.is_radio())
+                    .filter(|t| !t.is_live())
                     .map(|t| reborn_core::playlist::PlaylistEntry {
                         location: reborn_ui::playlist_index::location_for(&t.path, &path, &roots),
                         info: Some(reborn_ui::playlist_index::info_for(t)),

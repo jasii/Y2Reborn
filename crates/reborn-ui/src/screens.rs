@@ -177,6 +177,9 @@ fn native_screen(
         Screen::WebSetup if !ui.web_setup.address.is_empty() => {
             views_settings::screen(c, ui, m, tracks, interactive)
         }
+        Screen::Spotify if ui.spotify.approval.is_some() => {
+            views_settings::spotify_sign_in(c, ui, m, tracks, interactive)
+        }
         _ => views_system::page(c, ui, m, tracks, interactive),
     }
 }
@@ -228,6 +231,8 @@ fn layout_keys(m: &AppModel, page: Option<&Page>, empty: bool) -> &'static [&'st
         Screen::Bluetooth => keys!("bluetooth"),
         Screen::PcTransfer => keys!("computer"),
         Screen::SettingsAudio => keys!("sound"),
+        Screen::Spotify => keys!("spotify"),
+        Screen::SpotifyList => keys!("spotify_list"),
         Screen::LastFm => keys!("lastfm"),
         Screen::Navidrome => keys!("navidrome"),
         Screen::Audiobookshelf => keys!("audiobookshelf"),
@@ -368,6 +373,9 @@ pub(crate) fn skin_layout<'s>(
         || (m.screen == Screen::ImmichViewer && ui.immich.slideshow.target_id.is_empty())
         || m.screen == Screen::MediaInfo
     {
+        return None;
+    }
+    if m.screen == Screen::Spotify && ui.spotify.approval.is_some() {
         return None;
     }
     let page = skin_page(ui, m, tracks);
@@ -971,6 +979,8 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::Bluetooth => "Bluetooth".into(),
         Screen::PcTransfer => "Computer".into(),
         Screen::SettingsAudio => "Sound".into(),
+        Screen::Spotify => "Spotify".into(),
+        Screen::SpotifyList => crate::spotify_filter(&m.navigation.filter).1.into(),
         Screen::LastFm => "Last.fm".into(),
         Screen::Navidrome | Screen::NavidromeRoot => "Navidrome".into(),
         Screen::Audiobookshelf if filter == crate::ABS_LIBRARIES => "Libraries".into(),
