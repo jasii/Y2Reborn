@@ -771,6 +771,12 @@ fn said_ok(info: &ServerInfo) -> String {
 }
 
 impl Runtime {
+    pub(crate) fn defer_navidrome_retries(&self, defer: bool) {
+        if let Some(worker) = &self.navidrome.sync {
+            worker.defer_retries(defer);
+        }
+    }
+
     /// What Settings > Navidrome shows.
     pub(crate) fn navidrome_view(&mut self) {
         let owner = identity(&self.navidrome.state);

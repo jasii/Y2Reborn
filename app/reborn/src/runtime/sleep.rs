@@ -99,7 +99,10 @@ impl Runtime {
         }
         self.sleep_prepared = true;
         self.sleep_prepared_since = Some(Instant::now());
-        Ok(json!({"sleep_ready":true,"screen_off":self.model.screen_off}))
+        Ok(
+            json!({"sleep_ready":true,"screen_off":self.model.screen_off,
+            "standby_hours":self.model.settings.standby.shutdown_hours}),
+        )
     }
 
     pub(crate) fn restore_sleep(&mut self, dark: bool) -> Result<Value, String> {

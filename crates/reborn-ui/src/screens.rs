@@ -1085,6 +1085,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
         Screen::Videos => "Videos".into(),
         Screen::Book => "Audiobook".into(),
         Screen::SettingsSystem => "Service".into(),
+        Screen::Battery if filter == "standby" => "Battery & Sleep".into(),
         Screen::Battery => "Battery".into(),
         Screen::Sleep => "Sleep".into(),
         Screen::Storage if m.navigation.filter == crate::pages::STORAGE_USAGE => {

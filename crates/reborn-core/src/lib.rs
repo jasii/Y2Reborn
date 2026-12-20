@@ -1491,6 +1491,8 @@ pub struct Settings {
     pub codec_preference: CodecPreference,
     #[serde(default)]
     pub sleep_fade: SleepFade,
+    #[serde(default)]
+    pub standby: platform::Standby,
     pub screen_timeout_seconds: u32,
     pub music_directory: PathBuf,
     #[serde(default)]
@@ -1960,6 +1962,7 @@ impl Default for Settings {
             bluetooth_absolute_volume: false,
             codec_preference: CodecPreference::Auto,
             sleep_fade: SleepFade::default(),
+            standby: platform::Standby::default(),
             screen_timeout_seconds: 60,
             battery_saver: BatterySaver::Automatic,
             immich_cast_mode: video_cast::ImmichCastMode::Relay,

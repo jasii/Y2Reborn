@@ -477,6 +477,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
             page
         }
         Screen::SettingsSystem => system(ui, m),
+        Screen::Battery if m.navigation.filter == "standby" => standby_page(ui, m),
         Screen::Battery => battery(m),
         Screen::Sleep => sleep(m),
         // A skin that draws the usage charts on their own page (`storage_usage`): Storage keeps
@@ -2214,7 +2215,8 @@ fn battery(m: &AppModel) -> Page {
         },
     )
     .with_rows(vec![
-        row("Battery Saver", "battery_saver", saver).with_kind(RowKind::Chevron)
+        row("Battery Saver", "battery_saver", saver).with_kind(RowKind::Chevron),
+        row("Battery & Sleep", "standby", "").with_kind(RowKind::Chevron),
     ])
 }
 
@@ -2538,6 +2540,7 @@ pub(crate) const BT_CODECS: &str = "codecs";
 /// it reads in older versions): Customize's pages and pickers, System's Software Update.
 pub(crate) fn sub_page(key: &str) -> Option<(Screen, String)> {
     match key {
+        "standby" => Some((Screen::Battery, "standby".into())),
         "software_update" => Some((Screen::Update, SOFTWARE_UPDATE.into())),
         "bt_codecs" => Some((Screen::Bluetooth, BT_CODECS.into())),
         _ => crate::customize::opens(key).map(|filter| (Screen::Customize, filter)),
@@ -2592,6 +2595,107 @@ fn system_menu(ui: &Ui, m: &AppModel) -> Page {
     rows.push(
         row("About", "about", short_version(reborn_core::VERSION)).with_kind(RowKind::Chevron),
     );
+    Page::rows(rows)
+}
+
+fn standby_page(ui: &Ui, m: &AppModel) -> Page {
+    use reborn_core::platform::{SleepPhase, WakeReason};
+    let minutes = |n| {
+        if n == 0 {
+            "Never".to_owned()
+        } else {
+            format!("{n} min")
+        }
+    };
+    let time = |s: u64| {
+        if s < 60 {
+            format!("{s}s")
+        } else {
+            format!("{}h {}m", s / 3600, s / 60 % 60)
+        }
+    };
+    let policy = m.settings.standby;
+    let sleep = &m.platform.snapshot.sleep;
+    let status = match sleep.phase {
+        SleepPhase::SleepRefused => "Refused",
+        SleepPhase::RestoreFailed => "Wake failed",
+        SleepPhase::Restored => "Restored",
+        SleepPhase::SleepPreparing | SleepPhase::SleepRequested => "Preparing",
+        SleepPhase::Sleeping => "Asleep",
+        SleepPhase::Waking => "Waking",
+        SleepPhase::Awake => "Awake",
+    };
+    let mut rows = vec![
+        row(
+            "Battery",
+            "charge_level",
+            m.platform
+                .battery
+                .percent
+                .map_or_else(|| "—".into(), |p| format!("{p}%")),
+        ),
+        row(
+            "Auto Shutdown",
+            "standby_off",
+            if policy.shutdown_hours == 0 {
+                "Never".to_owned()
+            } else {
+                format!("{}h asleep", policy.shutdown_hours)
+            },
+        ),
+        row(
+            "End Idle Cast",
+            "standby_cast",
+            minutes(policy.cast_minutes),
+        ),
+        row(
+            "Headset Hold",
+            "standby_headset",
+            if policy.headset_minutes == 0 {
+                "Off".to_owned()
+            } else {
+                minutes(policy.headset_minutes)
+            },
+        ),
+        row("Sleep status", "sleep_status", status),
+        row(
+            "Keeps awake",
+            "sleep_hold",
+            ui.standby_blocker.unwrap_or("None"),
+        ),
+        row(
+            "Last wake",
+            "sleep_wake",
+            match sleep.wake {
+                WakeReason::Power => "Power",
+                WakeReason::Rtc => "Alarm",
+                WakeReason::Unknown => "—",
+            },
+        ),
+    ];
+    if let Some(s) = &ui.sleep_stats {
+        if let Some((asleep, awake)) = s.last {
+            rows.push(row("Last sleep", "last_sleep", time(asleep)));
+            rows.push(row("Awake during", "sleep_awake", time(awake)));
+            rows.push(row(
+                "Est. drain",
+                "sleep_drain",
+                s.drain_tenths.map_or_else(
+                    || "Need 3h".into(),
+                    |n| format!("{}.{:01} mA", n / 10, n % 10),
+                ),
+            ));
+        }
+        rows.push(row("Asleep this boot", "sleep_total", time(s.asleep)));
+        rows.push(row("Dark idle", "dark_idle", time(s.idle)));
+        rows.push(row(
+            "Top awake reason",
+            "sleep_cause",
+            s.main_hold.unwrap_or("—"),
+        ));
+    } else {
+        rows.push(row("Sleep history", "sleep_history", "Pending"));
+    }
     Page::rows(rows)
 }
 

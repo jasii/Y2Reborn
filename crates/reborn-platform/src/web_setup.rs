@@ -155,6 +155,7 @@ struct Shared {
     status: Mutex<ServiceStatus>,
     wifi: Mutex<WifiSnapshot>,
     last_join: Mutex<Option<Instant>>,
+    interaction: Mutex<Option<Instant>>,
     /// When the last connection test ran.
     last_test: Mutex<Option<Instant>>,
     /// The "Sign in with Plex" flow in progress.
@@ -232,6 +233,7 @@ impl Server {
         let address = format!("https://{ip}:{actual_port}");
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
+            interaction: Mutex::new(Some(Instant::now())),
             status: Mutex::new(initial_status),
             state_root,
             ..Shared::default()
@@ -276,6 +278,16 @@ impl Server {
         if let Ok(mut guard) = self.shared.wifi.lock() {
             *guard = next;
         }
+    }
+
+    /// Status polling in an abandoned tab must not extend a setup session.
+    pub fn idle_for(&self) -> Duration {
+        self.shared
+            .interaction
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     pub fn stop(&self) {
@@ -362,6 +374,9 @@ fn handle_client(
             return;
         };
         if constant_time_eq(parsed.pin.trim().as_bytes(), pin.as_bytes()) {
+            if let Ok(mut last) = shared.interaction.lock() {
+                *last = Some(Instant::now());
+            }
             let cookie_hdr =
                 format!("y2_setup={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict");
             write_json(stream, 200, r#"{"ok":true}"#, Some(&cookie_hdr));
@@ -371,6 +386,11 @@ fn handle_client(
         return;
     }
 
+    if authed && (method != "GET" || path == "/") {
+        if let Ok(mut last) = shared.interaction.lock() {
+            *last = Some(Instant::now());
+        }
+    }
     if method == "GET" && path == "/" {
         if authed {
             write_html(stream, 200, SETUP_HTML);

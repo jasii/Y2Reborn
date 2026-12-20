@@ -481,6 +481,8 @@ struct Runtime {
     dark_since: Option<Instant>,
     /// Last request or active work; bounds retries and the pause-to-sleep delay.
     sleep_attempt: Option<Instant>,
+    cast_idle_since: Option<Instant>,
+    sleep_stats_read: Option<Instant>,
     /// Sleeps refused in a row after preparation; spaces automatic tries.
     sleep_refusals: u32,
     /// The platform refused the last sleep because a charger or computer is

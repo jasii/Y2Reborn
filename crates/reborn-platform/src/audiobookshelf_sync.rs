@@ -240,6 +240,7 @@ pub struct Handle {
     pub events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    idle: Arc<crate::download_idle::DownloadIdle>,
 }
 
 // The playback index is global. Revoke the previous writer synchronously,
@@ -257,6 +258,7 @@ fn claim_index() -> u64 {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.abort();
+        self.idle.set(false);
     }
 }
 impl Handle {
@@ -265,12 +267,14 @@ impl Handle {
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(crate::download_idle::DownloadIdle::default());
         let active = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             epoch,
             inbox,
             outbox,
             cancel: Arc::clone(&cancel),
+            idle: Arc::clone(&idle),
             active: Arc::clone(&active),
             engine: None,
         };
@@ -282,11 +286,17 @@ impl Handle {
             commands,
             events,
             cancel,
+            idle,
             active,
         })
     }
 
+    pub fn defer_retries(&self, defer: bool) {
+        self.idle.set(defer);
+    }
+
     pub fn send(&self, command: Command) -> bool {
+        self.idle.set(false);
         self.commands.send(command).is_ok()
     }
 
@@ -308,6 +318,7 @@ struct Worker {
     outbox: Sender<Event>,
     cancel: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    idle: Arc<crate::download_idle::DownloadIdle>,
     engine: Option<Engine>,
 }
 
@@ -333,6 +344,9 @@ impl Worker {
                 _ => Step::Idle,
             };
             self.update_active();
+            if matches!(step, Step::Waiting) {
+                self.idle.waiting(&self.active);
+            }
             match step {
                 Step::Worked => {}
                 Step::Waiting => match self.inbox.recv_timeout(WAIT) {

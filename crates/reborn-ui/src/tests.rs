@@ -2508,7 +2508,7 @@ fn settings_has_eight_places_and_each_setting_has_one_home() {
     // Battery: the charge and Battery Saver.
     let mut m = app(Screen::Settings);
     select_key(&mut ui, &mut m, "battery");
-    assert_eq!(keys(&ui, &m), ["battery_saver"]);
+    assert_eq!(keys(&ui, &m), ["battery_saver", "standby"]);
     select_key(&mut ui, &mut m, "battery_saver");
     assert_eq!(crate::screens::screen_title(&m), "Battery › Battery Saver");
 
@@ -10982,7 +10982,7 @@ fn battery_saver_is_a_picker_of_battery() {
         let rows = ui.rows(m, &m.library.tracks);
         rows.into_iter().map(|r| r.key).collect()
     };
-    assert_eq!(keys(&ui, &m), ["battery_saver"]);
+    assert_eq!(keys(&ui, &m), ["battery_saver", "standby"]);
     assert_eq!(select_key(&mut ui, &mut m, "battery_saver"), Effect::None);
     assert_eq!(
         (m.screen, m.navigation.filter.as_str()),
@@ -11571,4 +11571,24 @@ fn spotify_can_open_web_setup() {
         Effect::None
     ));
     assert_eq!(m.screen, Screen::WebSetup);
+}
+
+#[test]
+fn standby_defaults_to_no_shutdown_and_cycles_choices() {
+    let mut m = app(Screen::Battery);
+    let mut ui = Ui::default();
+    ui.select_row(&mut m, &[], "standby");
+    assert_eq!(m.navigation.filter, "standby");
+    assert_eq!(m.settings.standby.shutdown_hours, 0);
+    for h in [2, 4, 8, 24, 0] {
+        assert_eq!(
+            ui.select_row(&mut m, &[], "standby_off"),
+            Effect::Checkpoint
+        );
+        assert_eq!(m.settings.standby.shutdown_hours, h);
+    }
+    ui.select_row(&mut m, &[], "standby_headset");
+    assert_eq!(m.settings.standby.headset_minutes, 30);
+    ui.select_row(&mut m, &[], "standby_cast");
+    assert_eq!(m.settings.standby.cast_minutes, 30);
 }

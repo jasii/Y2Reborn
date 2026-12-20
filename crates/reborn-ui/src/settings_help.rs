@@ -200,6 +200,22 @@ const HELP: &[Help] = &[
          lists jump a row at a time, which some people find calmer and faster.",
     ),
     // ------------------------------------------------------------------ Battery
+    help("standby", "Set idle timeouts and check sleep history.",
+        "Press Select to change a timeout. Sleep history is saved about every ten minutes."),
+    help("standby_off", "Power off after uninterrupted sleep on battery.",
+        "Off by default. The next battery \
+         check after this time requests a full shutdown. Waking cancels the timer."),
+    help("standby_cast", "Release paused receivers while the screen is off.",
+        "While on battery, return to This Player after an \
+         idle pause. Your last receiver stays in Cast. Playing media is left alone."),
+    help("standby_headset", "Keep Bluetooth ready to resume after a pause.",
+        "The headset Play button works during the hold. Off allows normal sleep after a minute."),
+    help("sleep_drain", "Estimated from battery voltage over at least three hours.",
+        "This is an estimate for the \
+         last sleep run. Compare several nights with the player unplugged."),
+    help("dark_idle", "Time awake with the display off and no playback.",
+        "Includes pauses and background work since the \
+         last restart. Time in deep sleep is counted separately."),
     help(
         "battery_saver",
         "Dims the screen, turns it off sooner and stops animations. Music isn't affected.",

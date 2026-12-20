@@ -890,6 +890,8 @@ pub struct Ui {
     pub immich: immich::ImmichState,
     pub web_setup: WebSetupView,
     pub wifi_ssh: WifiSshView,
+    pub sleep_stats: Option<reborn_core::platform::SleepStats>,
+    pub standby_blocker: Option<&'static str>,
     pub net_views: [ServiceNetView; 5],
     catalog: std::cell::RefCell<catalog::Catalog>,
     /// Accent colour taken from the current cover (0 = the default accent).

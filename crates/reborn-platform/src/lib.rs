@@ -20,6 +20,7 @@ pub mod codecs;
 mod connection_retry;
 pub mod contract;
 mod curl_exchange;
+mod download_idle;
 pub mod endpoints;
 pub mod fm;
 pub mod geo;

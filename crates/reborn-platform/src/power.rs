@@ -516,3 +516,69 @@ mod busy_output_tests {
         assert!(holders.get("activity_lease").is_some());
     }
 }
+
+/// Read only when Battery & Sleep is open. The daemon checkpoints every ten
+/// minutes, so this is a historical summary, never a shutdown signal.
+pub fn sleep_stats() -> Option<reborn_core::platform::SleepStats> {
+    let bytes = std::fs::read("/data/system/platform/energy.json").ok()?;
+    energy_stats(&bytes)
+}
+
+fn energy_stats(bytes: &[u8]) -> Option<reborn_core::platform::SleepStats> {
+    let record: y2p_contract::sleep::EnergySummary = serde_json::from_slice(bytes).ok()?;
+    let last = record.sleep_runs.last().filter(|s| s.asleep_seconds >= 1.0);
+    let main_hold = record
+        .awake_seconds
+        .iter()
+        .filter(|(_, s)| **s >= 1.0)
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(key, _)| match key.as_str() {
+            "playing" => "Playback",
+            "headset_pause" => "Headphones",
+            "busy" => "Busy",
+            "charger_hold" => "USB power",
+            "recent_activity" => "Recent use",
+            "retry_wait" => "Sleep retry",
+            "requested" => "Preparing",
+            _ => "Unknown",
+        });
+    Some(reborn_core::platform::SleepStats {
+        asleep: record.seconds.get("asleep").copied().unwrap_or_default() as u64,
+        idle: record.seconds.get("dark_idle").copied().unwrap_or_default() as u64,
+        main_hold,
+        last: last.map(|s| (s.asleep_seconds as u64, s.awake_seconds as u64)),
+        drain_tenths: last
+            .filter(|s| s.measured_seconds >= 10800.0 && s.ma >= 0.0)
+            .map(|s| (s.ma * 10.0).round() as u64),
+    })
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::energy_stats;
+    #[test]
+    fn distinguishes_sleep_from_dark_idle_and_skips_short_estimates() {
+        let stats = energy_stats(
+            br#"{
+            "seconds":{"asleep":12345,"dark_idle":10},
+            "awake_seconds":{"busy":10,"playing":2},
+            "sleep_runs":[{
+                "asleep_seconds":12345,"awake_seconds":9,"ma":27.3,
+                "measured_seconds":11000}]} "#,
+        )
+        .unwrap();
+        assert_eq!(
+            (stats.asleep, stats.idle, stats.main_hold),
+            (12345, 10, Some("Busy"))
+        );
+        assert_eq!(stats.last, Some((12345, 9)));
+        assert_eq!(stats.drain_tenths, Some(273));
+        assert_eq!(
+            energy_stats(br#"{"sleep_runs":[{"asleep_seconds":120,"ma":90}]}"#)
+                .unwrap()
+                .drain_tenths,
+            None
+        );
+        assert!(energy_stats(b"bad").is_none());
+    }
+}

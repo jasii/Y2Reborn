@@ -11,7 +11,7 @@
 //! screen: the platform's shutdown intent and the USB state. The timers a
 //! pass owes (the automatic sleep, Wi-Fi's idle power-down, a held pause, the
 //! sleep timer, a due checkpoint) end the wait when they are due.
-use reborn_core::platform::{sleep_retry_seconds, HEADSET_PAUSE_AWAKE_SECS};
+use reborn_core::platform::sleep_retry_seconds;
 use std::time::{Duration, Instant};
 
 /// The longest wait between two full passes while dark and quiet (1 s before).
@@ -55,6 +55,7 @@ pub fn automatic_sleep_at(
     attempt: Option<Instant>,
     refusals: u32,
     headset_paused: Option<Instant>,
+    headset_hold: Duration,
 ) -> Instant {
     let minute = Duration::from_secs(60);
     let mut at = (dark_since + minute).max(last_activity + minute);
@@ -62,7 +63,7 @@ pub fn automatic_sleep_at(
         at = at.max(attempt + Duration::from_secs(sleep_retry_seconds(refusals).max(60)));
     }
     if let Some(paused) = headset_paused {
-        at = at.max(paused + Duration::from_secs(HEADSET_PAUSE_AWAKE_SECS));
+        at = at.max(paused + headset_hold);
     }
     at
 }
@@ -112,7 +113,14 @@ mod tests {
         ] {
             let (dark, activity) = (at(dark), at(activity));
             let (attempt, headset) = (attempt.map(at), headset.map(at));
-            let due = automatic_sleep_at(dark, activity, attempt, refusals, headset);
+            let due = automatic_sleep_at(
+                dark,
+                activity,
+                attempt,
+                refusals,
+                headset,
+                reborn_core::platform::Standby::default().headset_hold(),
+            );
             let seconds = due.duration_since(base).as_secs();
             assert_eq!(due, at(seconds), "whole seconds");
             let verdict = |s| due_after(base, s, dark, activity, attempt, refusals, headset);

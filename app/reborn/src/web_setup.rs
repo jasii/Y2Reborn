@@ -174,6 +174,18 @@ impl Runtime {
             }
         }
         if events.is_empty() {
+            let limit = std::time::Duration::from_secs(15 * 60);
+            if self.last_activity.elapsed() >= limit
+                && self
+                    .web_setup
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.idle_for() >= limit)
+            {
+                self.stop_web_setup();
+                self.ui.web_setup.error = Some("Setup expired. Reopen to connect.".into());
+                return;
+            }
             // Imports finish on workers, often long after the original save event.
             if let Some(server) = &self.web_setup.server {
                 server.update_status(self.web_setup_status());

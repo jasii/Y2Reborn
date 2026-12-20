@@ -401,6 +401,8 @@ pub(crate) fn run() -> Result<(), String> {
         sleep_prepared_since: None,
         dark_since: None,
         sleep_attempt: None,
+        cast_idle_since: None,
+        sleep_stats_read: None,
         sleep_refusals: 0,
         sleep_refused_for_charger: false,
         sleep_requested_at: None,
@@ -2410,7 +2412,6 @@ impl MainLoop {
                     )
                 )
                 && !rt.web_setup.is_running()
-                && rt.model.screen != Screen::WebSetup
                 && rt.model.effective_screen_timeout() != 0
                 && rt.last_activity.elapsed().as_secs()
                     >= rt.model.effective_screen_timeout() as u64

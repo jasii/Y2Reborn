@@ -968,6 +968,39 @@ impl Ui {
                 .get(index)
                 .map_or(Effect::None, |f| Effect::ImportEqProfile(f.path.clone()));
         }
+        if m.screen == Screen::Battery && m.navigation.filter == "standby" {
+            let p = &mut m.settings.standby;
+            match key {
+                "standby_off" => {
+                    p.shutdown_hours = match p.shutdown_hours {
+                        0 => 2,
+                        2 => 4,
+                        4 => 8,
+                        8 => 24,
+                        _ => 0,
+                    }
+                }
+                "standby_cast" => {
+                    p.cast_minutes = match p.cast_minutes {
+                        0 => 5,
+                        5 => 15,
+                        15 => 30,
+                        30 => 60,
+                        _ => 0,
+                    }
+                }
+                "standby_headset" => {
+                    p.headset_minutes = match p.headset_minutes {
+                        0 => 5,
+                        5 => 15,
+                        15 => 30,
+                        _ => 0,
+                    }
+                }
+                _ => return Effect::None,
+            }
+            return Effect::Checkpoint;
+        }
         if key == "date_time" {
             // From the clock as it reads now.
             date_time::begin(self, m);

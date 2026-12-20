@@ -11,6 +11,7 @@ mod queue;
 mod radio;
 mod saver;
 mod sleep;
+mod standby;
 mod themes;
 mod transport;
 mod whats_new;

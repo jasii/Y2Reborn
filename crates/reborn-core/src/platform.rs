@@ -882,3 +882,37 @@ impl ReportDestination {
             .find(|d| d.argument() == value)
     }
 }
+
+/// User policy. Zero disables the corresponding timeout or Bluetooth hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Standby {
+    pub cast_minutes: u16,
+    pub headset_minutes: u16,
+    pub shutdown_hours: u8,
+}
+
+impl Default for Standby {
+    fn default() -> Self {
+        Self {
+            cast_minutes: 15,
+            headset_minutes: 15,
+            shutdown_hours: 0,
+        }
+    }
+}
+
+impl Standby {
+    pub fn headset_hold(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.headset_minutes) * 60)
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct SleepStats {
+    pub asleep: u64,
+    pub idle: u64,
+    pub last: Option<(u64, u64)>,
+    pub drain_tenths: Option<u64>,
+    pub main_hold: Option<&'static str>,
+}

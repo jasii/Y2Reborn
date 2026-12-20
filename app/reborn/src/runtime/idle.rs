@@ -211,6 +211,7 @@ impl Runtime {
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
         );
+        self.standby_tick(playing);
         let busy = self.model.sleep_grace.is_some()
             || self.model.platform.busy.is_some()
             || self.playback.has_pending_start()
@@ -249,9 +250,10 @@ impl Runtime {
                 AwakeReason::Busy
             });
         }
-        if reborn_core::platform::headset_pause_awake(
-            self.headset_paused.map(|since| since.elapsed().as_secs()),
-        ) {
+        if self
+            .headset_paused
+            .is_some_and(|since| since.elapsed() < self.model.settings.standby.headset_hold())
+        {
             return self.publish_awake(AwakeReason::HeadsetPause);
         }
         if reborn_core::platform::charger_holds_sleep(
@@ -372,6 +374,7 @@ impl Runtime {
                 self.sleep_attempt,
                 self.sleep_refusals,
                 self.headset_paused,
+                self.model.settings.standby.headset_hold(),
             )
         });
         let wifi = self

@@ -85,6 +85,12 @@ pub(crate) fn local_cover(what: &str) -> Option<PathBuf> {
 }
 
 impl Runtime {
+    pub(crate) fn defer_abs_retries(&self, defer: bool) {
+        if let Some(worker) = &self.audiobookshelf.downloads.handle {
+            worker.defer_retries(defer);
+        }
+    }
+
     // ------------------------------------------------------------ the worker
 
     /// A download runs or waits: Wi-Fi and the player stay awake for it.

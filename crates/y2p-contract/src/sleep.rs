@@ -135,3 +135,21 @@ pub struct Awake {
     #[serde(deserialize_with = "lenient::text")]
     pub output: Option<String>,
 }
+
+/// Read-only subset of the power daemon's energy.json. Other counters remain private.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct EnergySummary {
+    pub seconds: std::collections::BTreeMap<String, f64>,
+    pub awake_seconds: std::collections::BTreeMap<String, f64>,
+    pub sleep_runs: Vec<SleepRunSummary>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SleepRunSummary {
+    pub asleep_seconds: f64,
+    pub awake_seconds: f64,
+    pub measured_seconds: f64,
+    pub ma: f64,
+}
