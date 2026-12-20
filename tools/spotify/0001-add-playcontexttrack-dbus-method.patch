@@ -1,0 +1,125 @@
+diff --git a/src/dbus_mpris.rs b/src/dbus_mpris.rs
+index e0f5619..15c4230 100644
+--- a/src/dbus_mpris.rs
++++ b/src/dbus_mpris.rs
+@@ -20 +20 @@ use librespot_playback::player::PlayerEvent;
+-use log::{debug, error, warn};
++use log::{debug, warn};
+@@ -569 +569,5 @@ async fn create_dbus_server(
+-                        register_controls_interface(&mut cr, new_spirc.clone());
++                        register_controls_interface(
++                            &mut cr,
++                            new_spirc.clone(),
++                            current_state.clone(),
++                        );
+@@ -748 +752,13 @@ fn register_player_interface(
+-            let (playing_track_index, context_uri) = Handle::current()
++            // PiPod OS patch: pick the track within its context by URI, not
++            // by numeric position. Upstream always resolved a bare track
++            // URI to "this track's album, at its track-number index" --
++            // fragile against a different regional/reissue edition, a
++            // hidden/bonus track, or disc grouping, since none of those
++            // guarantee the same track lands at the same index every
++            // time. PlayingTrack::Uri (librespot_connect::model) already
++            // exists and is exactly what Spotify's own Connect protocol
++            // uses server-side (a SkipTo.track_uri command) to land on an
++            // exact track within a context -- this just uses it here too.
++            // Every other branch (a bare album/playlist/artist/episode/
++            // show URI, with no specific track requested) is unchanged.
++            let (playing_track, context_uri) = Handle::current()
+@@ -754 +770,4 @@ fn register_player_interface(
+-                            (track.number as u32, track.album.id.to_uri()?)
++                            (
++                                librespot_connect::PlayingTrack::Uri(uri.to_uri()?),
++                                track.album.id.to_uri()?,
++                            )
+@@ -760 +779,3 @@ fn register_player_interface(
+-                        | SpotifyUri::Show { .. } => (0, uri.to_uri()?),
++                        | SpotifyUri::Show { .. } => {
++                            (librespot_connect::PlayingTrack::Index(0), uri.to_uri()?)
++                        }
+@@ -770,3 +791 @@ fn register_player_interface(
+-            warn!(
+-                "loading context_uri {context_uri} with playing_track_index {playing_track_index}"
+-            );
++            warn!("loading context_uri {context_uri} with playing_track {playing_track:?}");
+@@ -786,3 +805 @@ fn register_player_interface(
+-                        playing_track: Some(librespot_connect::PlayingTrack::Index(
+-                            playing_track_index,
+-                        )),
++                        playing_track: Some(playing_track),
+@@ -897 +914,8 @@ fn register_player_interface(
+-fn register_controls_interface(cr: &mut Crossroads, spirc: Arc<Spirc>) {
++fn register_controls_interface(
++    cr: &mut Crossroads,
++    spirc: Arc<Spirc>,
++    // PiPod OS patch: needed by the new PlayContextTrack method below,
++    // to read the session's current shuffle/repeat state the same way
++    // register_player_interface()'s own OpenUri already does.
++    current_state: Arc<CurrentState>,
++) {
+@@ -911,0 +936,64 @@ fn register_controls_interface(cr: &mut Crossroads, spirc: Arc<Spirc>) {
++
++        // PiPod OS patch: loads `context_uri` (a playlist/album URI) as
++        // the Spirc context and lands on `track_uri` within it in one
++        // call, via PlayingTrack::Uri -- the exact-track equivalent of
++        // OpenUri's own Track-URI handling above, for a caller that
++        // already knows which container a track belongs to and doesn't
++        // want OpenUri's own "resolve to this track's album" behavior
++        // (irrelevant here: the caller is naming the container itself,
++        // which might be a playlist OpenUri could never infer from a
++        // bare track URI in the first place).
++        let local_spirc = spirc.clone();
++        let local_state = current_state.clone();
++        b.method(
++            "PlayContextTrack",
++            ("context_uri", "track_uri"),
++            (),
++            move |_, _, (context_uri, track_uri): (String, String)| {
++                let CurrentStateInner {
++                    shuffle, repeat, ..
++                } = *local_state.read()?;
++
++                // PiPod OS patch: unlike OpenUri (registered on the MPRIS
++                // Player interface, which only exists post-activation,
++                // giving a caller a clear "Unknown object path" signal to
++                // retry after TransferPlayback), this method's own
++                // rs.spotifyd.Controls interface is registered as soon as
++                // a session logs in (ControlMessage::SetSession, this
++                // file's own main loop) -- long before anything has ever
++                // transferred Spotify Connect playback to this device. A
++                // caller has no equivalent signal here, and spirc.rs's
++                // own SpircCommand::Load handling silently *drops* a load
++                // request outright while `!connect_state.is_active()`
++                // (confirmed directly from spirc.rs's handle_command()) --
++                // exactly the "PlayContextTrack succeeds at the D-Bus
++                // level but nothing plays" failure mode this fixes.
++                // Activating first is always correct to do here, not just
++                // on a first call: SpircCommand::Activate is itself a
++                // synchronous, in-process no-op when already active
++                // (spirc.rs's handle_activate() sets connect_state active
++                // immediately, before this even returns -- no network
++                // round trip or delay needed the way TransferPlayback's
++                // own async SessionConnected propagation does), so this
++                // never disrupts an already-active session.
++                local_spirc.activate().map_err(|e| MethodErr::failed(&e))?;
++
++                local_spirc
++                    .load(LoadRequest::from_context_uri(
++                        context_uri,
++                        LoadRequestOptions {
++                            start_playing: true,
++                            seek_to: 0,
++                            context_options: Some(LoadContextOptions::Options(
++                                librespot_connect::Options {
++                                    shuffle,
++                                    repeat: repeat.repeat_context(),
++                                    repeat_track: repeat.repeat_track(),
++                                },
++                            )),
++                            playing_track: Some(librespot_connect::PlayingTrack::Uri(track_uri)),
++                        },
++                    ))
++                    .map_err(|e| MethodErr::failed(&e))
++            },
++        );

@@ -4,3 +4,4 @@
 *.tmp
 __pycache__/
 /target-previews/
+/tools/spotify-metadata/target/
