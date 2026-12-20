@@ -112,7 +112,8 @@
       { "type": "text", "if": "!live", "x": 318, "y": 252, "w": 144, "h": 22, "text": "{genre}", "font": "R13", "color": "dim", "align": "right" },
       { "type": "bar", "x": 18, "y": 290, "w": 444, "h": 4, "value": "progress", "track": "track", "fill": "accent", "radius": 2, "knob": "text", "knob_radius": 6 },
       { "type": "text", "x": 18, "y": 300, "w": 80, "h": 18, "text": "{elapsed}", "font": "R11", "color": "muted" },
-      { "type": "text", "if": "!live", "x": 180, "y": 300, "w": 120, "h": 18, "text": "{queue_index} / {queue_length}", "font": "R11", "color": "dim", "align": "center" },
+      { "type": "text", "if": "!live & !spotify", "x": 180, "y": 300, "w": 120, "h": 18, "text": "{queue_index} / {queue_length}", "font": "R11", "color": "dim", "align": "center" },
+      { "type": "text", "if": "spotify", "x": 180, "y": 300, "w": 120, "h": 18, "text": "SPOTIFY", "font": "R11", "color": "dim", "align": "center" },
       { "type": "text", "x": 382, "y": 300, "w": 80, "h": 18, "text": "{duration}", "font": "R11", "color": "muted", "align": "right" },
       { "type": "group", "x": 18, "y": 326, "elements": [
         { "type": "rect", "x": 0, "y": 0, "w": 150, "h": 22, "radius": 11, "stroke": 1, "color": "text/40" },

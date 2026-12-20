@@ -513,6 +513,7 @@ The screen names `screens` can use. Each falls back as described in
 | `music`, `artists`, `albums`, `genres`, `songs`, `folders`, `album`, `artist`, `queue` | Music and its library screens; `queue` is Up Next |
 | `audiobooks`, `book` | Audiobooks and one book |
 | `playlists`, `playlist`, `search` | Playlists, one playlist, Search |
+| `spotify`, `spotify_list` | Spotify and its library lists |
 | `radio`, `radio_stations`, `radio_categories`, `radio_info` | Radio, a station list, countries or genres, Station Info |
 | `cover_flow` | Albums in Cover Flow (only this name): see [step 5](#step-5-cover-flow-and-square-covers) |
 | `equalizer` | the equalizer (only this name) |
@@ -591,7 +592,7 @@ Write these in curly braces inside `text`, for example `"{artist} · {album}"`.
 
 | Where | Names |
 | --- | --- |
-| Playback | `playing` `paused` `has_track` `has_art` `live` (a radio station plays) `favorite` (the song is in Favorites) `shuffle` `shuffle_albums` `repeat` `repeat_one` `eq` `gapless` `crossfade` `normalise` `sleep` |
+| Playback | `playing` `paused` `has_track` `has_art` `live` (a radio station plays) `spotify` (a Spotify song plays) `favorite` (the song is in Favorites) `shuffle` `shuffle_albums` `repeat` `repeat_one` `eq` `gapless` `crossfade` `normalise` `sleep` |
 | Player | `charging` `battery_low` `bluetooth` `bluetooth_connected` `wifi` `wifi_connected` `has_clock` `usb` (a computer is attached and sees the files) `usb_copying` (it is copying) |
 | Output | `output_headphones` `output_speaker` `output_bluetooth`: where the sound goes, as `{output}` names it |
 | Screen | `back` (not Home) `empty` (an empty list) `has_status` `has_title` `has_body` `has_action` `has_facts` `interactive` `error` (an error toast) `danger` (a question that deletes or resets) |

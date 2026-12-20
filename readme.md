@@ -5,7 +5,8 @@
 
 ## Fork Features
 
-- **HTTPS Web Setup (`Settings → Web Setup`)**: QR code + 6-digit PIN pairing over HTTPS to configure Navidrome, Audiobookshelf, SubWave, Jellyfin, Plex, Immich, and SSH public keys from your phone or laptop browser.
+- **[Spotify](tools/spotify/README.md)** — Sign in from Home → Spotify or Settings → Web Setup, then browse playlists, Liked Songs, albums and artists. Play on the Y2 or cast to AirPlay and Chromecast. Requires Wi-Fi, Premium and a Y2Linux image with the Spotify helpers.
+- **HTTPS Web Setup (`Settings → Web Setup`)**: QR code + 6-digit PIN pairing over HTTPS to configure Spotify, Navidrome, Audiobookshelf, SubWave, Jellyfin, Plex, Immich, and SSH public keys from your phone or laptop browser.
 - **Standalone SubWave App**: Dedicated Home screen app separate from Radio with multiple stations, auto-connect default station, Likes, Lyrics, and Song Requests.
 - **Immich Photo Casting**: Browse Recent Photos, Favorites, and Albums with live thumbnails, start slideshows, enable a charging screensaver, and cast photos to Chromecast or AirPlay 1 & 2.
 - **Jellyfin, Plex & Plezy Video Casting**: Browse libraries and cast to native Jellyfin/Plex/Plezy apps, Chromecast, or AirPlay 1 & 2 with click-wheel remote controls and quick Stop Casting / Disconnect actions.
