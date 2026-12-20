@@ -16,7 +16,8 @@ The original integration draws on [PiPod-OS](https://github.com/daavid-codes/PiP
 
 Use matching Y2Linux and Y2Reborn checkouts. Y2Linux's production build runs
 `tools/production/spotify.py` after Buildroot prepares the Reborn SDK. It checks
-the pinned spotifyd archive, applies the context playback and SDK OpenSSL patches,
+the pinned spotifyd archive, applies both patches from Y2Linux's
+`tools/production/spotifyd` directory (also home to the D-Bus policy),
 fetches both locked Cargo dependency sets and cross-compiles offline. A first
 build needs network access to GitHub and crates.io. Reborn's own Cargo workspace
 continues to use its vendored dependencies.
@@ -65,7 +66,7 @@ Playback is streaming-only.
 
 ## Licences
 
-`0001-add-playcontexttrack-dbus-method.patch` changes spotifyd's source and is
+Y2Linux's `0001-add-playcontexttrack-dbus-method.patch` changes spotifyd's source and is
 under spotifyd's licence (GPL-3.0); spotifyd runs as its own program, not linked
 into Reborn. housecat (`tools/spotify-metadata/vendor/housecat`) is MIT.
 

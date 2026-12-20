@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 /// Identifies Spotify in the play queue (`Track::source_id`).
 pub const SOURCE_ID: &str = reborn_core::SPOTIFY_SOURCE;
-/// spotifyd, built with the `dbus_mpris` feature and `tools/spotify`'s patch.
+/// spotifyd, built with the `dbus_mpris` feature and Y2Linux's PlayContextTrack patch.
 pub const DAEMON: &str = "/usr/bin/spotifyd";
 /// The library helper built from `tools/spotify-metadata`.
 pub const METADATA: &str = "/usr/bin/reborn-spotify-metadata";

@@ -86,8 +86,7 @@ fn parse_paging(cursor: &str, limit: u32) -> Paging {
 /// own -- Reborn uses it as the Spirc context for views with no better-known
 /// container of their own (artist-top-tracks, artist-all-tracks), pairing it
 /// with the track's own URI (not a numeric position) via the
-/// PlayContextTrack D-Bus method tools/spotify/ adds to spotifyd (see its
-/// README.md for why a numeric position made picking a track unreliable).
+/// PlayContextTrack D-Bus method that Y2Linux adds to spotifyd.
 /// Unused for playlist-tracks/album-tracks rows, which already have their
 /// own real container id (the caller's `arg`).
 fn track_row(t: Track) -> Row {
