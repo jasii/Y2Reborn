@@ -153,6 +153,29 @@ impl Metadata {
         Ok(result)
     }
 
+    /// One screenful of track references. The cursor counts raw playlist slots,
+    /// including local files and episodes which the player skips.
+    pub async fn playlist_tracks_page(&self, id: SpotifyId, offset: u32, limit: u32) -> Result<(Vec<SpotifyId>, Option<u32>)> {
+        expect_kind(&[id], IdKind::Playlist)?;
+        let path = format!("/playlist/v2/playlist/{}?from={offset}&length={limit}", id.to_base62());
+        let bytes = self.spclient().get(&path).await?;
+        let content = pl::SelectedListContent::decode(bytes)
+            .map_err(|e| Error::protocol("playlist", format!("bad protobuf: {e}")))?;
+        let Some(page) = content.contents else { return Ok((Vec::new(), None)) };
+        if u32::try_from(page.pos).ok() != Some(offset) || (page.truncated && page.items.is_empty()) {
+            return Err(Error::protocol("playlist", "unexpected playlist page"));
+        }
+        let count = page.items.len().min(limit as usize);
+        let end = offset + count as u32;
+        let more = count < page.items.len() || (page.truncated &&
+            content.length.is_none_or(|n| n <= 0 || end < n as u32));
+        let ids = page.items.iter().take(count)
+            .filter_map(|item| SpotifyId::from_uri(&item.uri).ok())
+            .filter(|id| id.kind == IdKind::Track)
+            .collect();
+        Ok((ids, more.then_some(end)))
+    }
+
     /// The user's playlists and folders, flattened, in the order the Spotify app shows them.
     pub async fn rootlist(&self) -> Result<Vec<RootlistEntry>> {
         self.rootlist_paged(ROOTLIST_PAGE).await
@@ -426,6 +449,25 @@ pub(crate) mod tests {
             ..Default::default()
         }
         .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn playlist_page_counts_skipped_slots_without_reading_ahead() {
+        use wiremock::matchers::query_param;
+        let server = server_with_auth().await;
+        let uri = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let id = SpotifyId::from_uri("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/playlist/v2/playlist/37i9dQZF1DXcBWIGoYBM5M"))
+            .and(query_param("from", "0"))
+            .and(query_param("length", "3"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(rootlist_page(
+                &[uri, "spotify:local:unavailable", uri], true)))
+            .expect(1)
+            .mount(&server).await;
+        let (ids, next) = metadata(&server).playlist_tracks_page(id, 0, 3).await.unwrap();
+        assert_eq!(ids, vec![SpotifyId::from_uri(uri).unwrap(); 2]);
+        assert_eq!(next, Some(3));
     }
 
     #[tokio::test]

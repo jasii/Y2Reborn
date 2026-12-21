@@ -5,9 +5,8 @@
 //! `REBORN_SPOTIFY_CACHE_DIR` for the credentials housecat-core needs to
 //! connect (the *same* directory Reborn writes for spotifyd at sign-in, so
 //! one device-grant login covers playback and browsing), prints one JSON
-//! object to stdout, and exits. `crates/reborn-platform/src/spotify.rs`
-//! (`browse`) is the only caller and treats a non-zero exit as a failure;
-//! its last stderr line says why.
+//! object to stdout, and exits. The player instead passes --session for
+//! a series of private line-framed queries over the same connection.
 //!
 //! Why not the Web API: Spotify's Development Mode Web API cannot read a
 //! playlist the account only follows, and Extended Quota Mode is closed to
@@ -160,8 +159,11 @@ async fn run(metadata: &Metadata, catalog: &Catalog, me: &str, command: &str, ar
 
         "playlist-tracks" => {
             let id = parse_id(IdKind::Playlist, arg)?;
-            let playlist = metadata.playlist(id).await?;
-            let (ids, next) = chunk(playlist.items.iter().map(|i| i.id).filter(|id| id.kind == IdKind::Track), cursor);
+            // Keep first paint small, then amortize subsequent session setup.
+            let offset = cursor.parse::<u32>().unwrap_or(0);
+            let limit = if offset == 0 { 40 } else { PAGE as u32 };
+            let (ids, next) = metadata.playlist_tracks_page(id, offset, limit).await?;
+            let next = next.map(|pos| pos.to_string());
             let tracks = metadata.tracks(&ids).await?;
             let items = tracks.into_iter().flatten().map(track_row).collect();
             Ok(Output { items, next, context: None })
@@ -260,7 +262,59 @@ fn pagination_reaches_the_last_item_and_stops() {
     assert_eq!(chunk(0..300, "200").1, None);
 }
 
-#[tokio::main]
+fn failure(error: &Error) -> &'static str {
+    match error {
+        Error::AuthRequired(_) => "auth",
+        Error::Disconnected | Error::Timeout(_) | Error::Transport { .. } => "offline",
+        _ => "failed",
+    }
+}
+
+// The parent owns the idle timer, the absolute request deadline and the
+// child's lifetime. Only the main thread blocks on stdin. Tokio workers
+// keep servicing the AP connection between requests.
+async fn serve(cache_dir: PathBuf) -> ExitCode {
+    use std::io::{self, BufRead, Write};
+    use housecat_core::SessionState;
+
+    let mut input = io::stdin().lock().lines();
+    let Some(Ok(mut line)) = input.next() else { return ExitCode::SUCCESS };
+    let Ok(credentials) = CacheDir::new(&cache_dir).load_credentials() else {
+        println!("auth");
+        return ExitCode::FAILURE;
+    };
+    let session = match Session::builder().cache_dir(cache_dir).device_name("Y2Reborn").connect(credentials).await {
+        Ok(s) => s,
+        Err(e) => {
+            println!("{}", failure(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+    let metadata = Metadata::new(&session);
+    let catalog = Catalog::new(&session);
+    loop {
+        let Ok([command, arg, cursor]) = serde_json::from_str::<[String; 3]>(&line) else { break };
+        let reply = match session.current_state() {
+            SessionState::Connected => match run(&metadata, &catalog, session.username(), &command, &arg, &cursor).await {
+                Ok(output) => serde_json::to_string(&output).unwrap_or_else(|_| "failed".into()),
+                Err(e) => failure(&e).to_owned(),
+            },
+            SessionState::AuthRequired => "auth".into(),
+            _ => "offline".into(),
+        };
+        if writeln!(io::stdout(), "{reply}").and_then(|_| io::stdout().flush()).is_err()
+            || matches!(reply.as_str(), "auth" | "offline")
+        {
+            break;
+        }
+        let Some(Ok(next)) = input.next() else { break };
+        line = next;
+    }
+    session.close();
+    ExitCode::SUCCESS
+}
+
+#[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let Some(command) = args.get(1) else {
@@ -274,6 +328,10 @@ async fn main() -> ExitCode {
         Ok(v) if !v.is_empty() => PathBuf::from(v),
         _ => return fail("REBORN_SPOTIFY_CACHE_DIR is not set"),
     };
+
+    if command == "--session" {
+        return serve(cache_dir).await;
+    }
 
     let credentials = match CacheDir::new(&cache_dir).load_credentials() {
         Ok(credentials) => credentials,

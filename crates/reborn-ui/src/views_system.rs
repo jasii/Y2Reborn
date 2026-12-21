@@ -35,7 +35,10 @@ pub fn installing(c: &mut Canvas) {
 
 pub fn page(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interactive: bool) {
     components::status_bar(c, ui, m, &screen_title(m), true);
-    if matches!(m.screen, Screen::PlexList | Screen::JellyfinList) {
+    if matches!(
+        m.screen,
+        Screen::SpotifyList | Screen::PlexList | Screen::JellyfinList
+    ) {
         if let Some(rows) = ui.window(m) {
             let focus = m.navigation.focus.min(rows.len().saturating_sub(1));
             crate::views_settings::group_window_rows(c, ui, m, &rows, focus, interactive);

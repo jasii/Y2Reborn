@@ -250,6 +250,7 @@ impl Ui {
                     | Screen::NavidromeAlbum
                     | Screen::NavidromeSearch
                     | Screen::NavidromeSynced
+                    | Screen::SpotifyList
                     | Screen::PlexList
                     | Screen::JellyfinList
                     | Screen::AudiobookshelfList

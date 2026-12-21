@@ -3,7 +3,7 @@ name = "reborn-spotify-metadata"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Y2Reborn: Spotify library browsing for crates/reborn-platform/src/spotify.rs, over the vendored housecat-core/housecat-metadata crates. Reuses the session spotifyd already holds (ported from PiPod-OS)."
+description = "Y2Reborn: Spotify library browsing for crates/reborn-platform/src/spotify.rs, over the vendored housecat-core/housecat-metadata crates. Reuses a browsing session separate from spotifyd (ported from PiPod-OS)."
 
 [dependencies]
 housecat-core = { workspace = true }

@@ -179,6 +179,7 @@ const TOP_STATIONS: usize = 10;
 /// asking every frame kept the player redrawing without end (Beta 5.1–6).
 struct LogoFetcher {
     requests: std::sync::mpsc::Sender<(u64, String)>,
+    priority: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// (key, a logo file is on disk now).
     done: std::sync::mpsc::Receiver<(u64, bool)>,
     pending: std::collections::HashSet<u64>,
@@ -187,11 +188,14 @@ struct LogoFetcher {
 impl LogoFetcher {
     fn spawn(cache: PathBuf) -> Option<Self> {
         let (requests, queue) = std::sync::mpsc::channel::<(u64, String)>();
+        let priority = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let playing = priority.clone();
         let (finished, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("radio-logos".into())
             .spawn(move || {
-                while let Ok((key, url)) = queue.recv() {
+                let mut waiting = std::collections::VecDeque::new();
+                while let Some((key, url)) = Self::next_logo(&queue, &mut waiting, &playing) {
                     if !reborn_platform::radio::logo_settled(&cache, key) {
                         let _ = reborn_platform::radio::fetch_logo(&url, &cache, key);
                     }
@@ -204,13 +208,40 @@ impl LogoFetcher {
             .ok()?;
         Some(Self {
             requests,
+            priority,
             done,
             pending: Default::default(),
             settled: Default::default(),
         })
     }
+    // Finish the current transfer, then put Now Playing ahead of queued
+    // list thumbnails, including when the same URL is already queued.
+    fn next_logo(
+        queue: &std::sync::mpsc::Receiver<(u64, String)>,
+        waiting: &mut std::collections::VecDeque<(u64, String)>,
+        playing: &std::sync::atomic::AtomicU64,
+    ) -> Option<(u64, String)> {
+        if waiting.is_empty() {
+            waiting.push_back(queue.recv().ok()?);
+        }
+        waiting.extend(queue.try_iter());
+        let target = playing.load(std::sync::atomic::Ordering::Relaxed);
+        let index = waiting
+            .iter()
+            .position(|(key, _)| *key == target)
+            .unwrap_or(0);
+        waiting.remove(index)
+    }
+    fn want_playing(&mut self, key: u64, url: &str) {
+        self.priority
+            .store(key, std::sync::atomic::Ordering::Relaxed);
+        self.enqueue_logo(key, url, 65);
+    }
     fn want(&mut self, key: u64, url: &str) {
-        if !self.settled.contains(&key) && self.pending.len() < 64 && self.pending.insert(key) {
+        self.enqueue_logo(key, url, 64);
+    }
+    fn enqueue_logo(&mut self, key: u64, url: &str, limit: usize) {
+        if !self.settled.contains(&key) && self.pending.len() < limit && self.pending.insert(key) {
             let _ = self.requests.send((key, url.to_owned()));
         }
     }

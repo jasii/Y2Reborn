@@ -16,7 +16,7 @@
 //!   rather than PiPod-OS's `busctl`.
 //! - **Library** browsing (playlists, Liked Songs, albums, artists) runs the
 //!   `reborn-spotify-metadata` helper (`tools/spotify-metadata`), which reads
-//!   Spotify's own client protocol with the same session: the public Web API
+//!   Spotify's own client protocol over a reusable browsing session: the public Web API
 //!   cannot read followed playlists for an app like this one.
 //!
 //! Nothing secret is ever logged; the account file and spotifyd's cache are
@@ -80,6 +80,7 @@ fn metadata_path() -> String {
     tool("REBORN_SPOTIFY_METADATA", METADATA)
 }
 mod edits;
+mod metadata;
 pub use edits::{edit, saved};
 
 fn curl() -> String {
@@ -101,11 +102,13 @@ pub fn installed() -> bool {
 #[derive(Clone, Debug)]
 pub struct Paths {
     dir: PathBuf,
+    metadata: Arc<metadata::Pool>,
 }
 impl Paths {
     pub fn new(root: &Path) -> Self {
         Self {
             dir: root.join("state/spotify"),
+            metadata: Arc::default(),
         }
     }
     /// The sign-in (refresh token, display name): 0600.
@@ -218,6 +221,7 @@ pub fn forget(paths: &Paths) -> io::Result<()> {
 static ACCOUNT_WRITE: Mutex<()> = Mutex::new(());
 static REFRESH: Mutex<()> = Mutex::new(());
 fn forget_files(paths: &Paths) -> io::Result<()> {
+    paths.metadata.close();
     for file in [paths.account(), paths.config()] {
         match fs::remove_file(file) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -562,7 +566,7 @@ fn valid_listing(command: &str, arg: &str, cursor: &str) -> bool {
             .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok());
     COMMANDS.contains(&command) && plain(arg) && (plain(cursor) || disc)
 }
-/// Run the helper for one list. The helper keeps reusable credentials once
+/// Query the shared metadata helper for one list. The helper keeps reusable credentials once
 /// it connected; until then it starts from the access token, which lasts an
 /// hour: when that has run out, it gets a fresh one and tries once more.
 pub fn browse(
@@ -575,20 +579,15 @@ pub fn browse(
     if !valid_listing(command, arg, cursor) {
         return Err("unknown list".into());
     }
-    match run_helper(paths, command, arg, cursor) {
-        Err(Helper::Session) => {
-            let mut account = load_account(paths).ok_or(Helper::Session.message())?;
-            refresh(paths, &mut account, now_unix).map_err(|e| e.message())?;
-            run_helper(paths, command, arg, cursor).map_err(|e| e.message())
-        }
-        result => result.map_err(|e| e.message()),
-    }
+    paths.metadata.browse(paths, command, arg, cursor, now_unix)
 }
 
+#[derive(Debug)]
 enum Helper {
     Missing(String),
     /// The session did not connect (an expired token, or no network).
     Session,
+    Disconnected,
     Slow,
     Failed,
     Unreadable,
@@ -597,72 +596,12 @@ impl Helper {
     fn message(&self) -> String {
         match self {
             Self::Missing(e) => format!("The Spotify library tool is missing ({e})."),
-            Self::Session => "Spotify can't be reached. Check Wi-Fi.".into(),
+            Self::Session | Self::Disconnected => "Spotify can't be reached. Check Wi-Fi.".into(),
             Self::Slow => "Spotify took too long to answer.".into(),
             Self::Failed => "Spotify didn't send this list.".into(),
             Self::Unreadable => "Spotify sent something unreadable.".into(),
         }
     }
-}
-
-fn run_helper(paths: &Paths, command: &str, arg: &str, cursor: &str) -> Result<Listing, Helper> {
-    let child = Process::new(metadata_path())
-        .args([command, arg, cursor])
-        .env("REBORN_SPOTIFY_CACHE_DIR", paths.oauth())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Helper::Missing(e.to_string()))?;
-    let output = wait_with_deadline(child, Duration::from_secs(60)).map_err(|_| Helper::Slow)?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let last = detail.lines().last().unwrap_or("").trim();
-        return Err(
-            if last.contains("no stored session") || last.contains("connect failed") {
-                Helper::Session
-            } else {
-                Helper::Failed
-            },
-        );
-    }
-    parse_listing(&output.stdout).map_err(|_| Helper::Unreadable)
-}
-
-fn wait_with_deadline(mut child: Child, limit: Duration) -> Result<std::process::Output, String> {
-    let deadline = Instant::now() + limit;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = vec![];
-        if let Some(e) = stderr.as_mut() {
-            let _ = e.by_ref().take(64 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = vec![];
-        if let Some(o) = stdout.as_mut() {
-            let _ = o.by_ref().take(4 << 20).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Spotify took too long to answer.".into());
-            }
-        }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
-    })
 }
 
 // ------------------------------------------------------------------ player

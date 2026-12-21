@@ -369,13 +369,15 @@ fn group(
         let cy = y + h / 2.;
         if row.key.starts_with("spotify_row:") || row.key == "spotify_now" {
             let mut x = 28.;
-            if row.kind == RowKind::Chevron {
+            if row.key.starts_with("spotify_row:") {
                 if row.key.starts_with("spotify_row:artist:") {
                     components::portrait_row(c, None, &row.label, 24., cy - 19., selected);
                 } else {
                     components::initials_tile(c, &row.label, 24., cy - 19., 38.);
                 }
                 x = 74.;
+            }
+            if row.kind == RowKind::Chevron {
                 components::chevron(c, WIDTH - 32., cy);
             }
             if row.secondary.is_empty() {
@@ -535,7 +537,7 @@ pub(crate) fn group_window_rows(
                 for (i, r) in shown
                     .iter()
                     .enumerate()
-                    .filter(|(_, r)| r.kind == RowKind::Chevron)
+                    .filter(|(_, r)| r.key.starts_with("spotify_row:"))
                 {
                     let Some((key, _)) = ui
                         .spotify_image(m, &r.key)

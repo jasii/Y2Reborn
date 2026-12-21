@@ -11448,6 +11448,64 @@ fn spotify_search_is_scoped_and_handles_mixed_catalog_rows() {
 }
 
 #[test]
+fn spotify_open_adopts_prefetch_and_retries_failed_previews() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::SpotifyList);
+    let key = "playlist-tracks:p";
+    ui.spotify.lists.entry(key.into()).or_default().loading = true;
+    assert!(matches!(
+        ui.spotify_open(&mut m, key.into(), "Mix"),
+        Effect::None
+    ));
+    assert_eq!(ui.spotify.lists[key].title, "Mix");
+    let list = ui.spotify.lists.get_mut(key).unwrap();
+    list.loading = false;
+    list.rows.push(SpotifyRow::default());
+    assert!(matches!(
+        ui.spotify_open(&mut m, key.into(), "Mix"),
+        Effect::None
+    ));
+    ui.spotify.lists.get_mut(key).unwrap().error = Some("Network error".into());
+    assert!(matches!(ui.spotify_open(&mut m, key.into(), "Mix"),
+        Effect::Spotify(reborn_core::SpotifyRequest::Load(k)) if k == key));
+}
+
+#[test]
+fn spotify_songs_request_visible_art_and_reuse_resident_thumbnails() {
+    let mut ui = Ui::default();
+    let mut m = app(Screen::SpotifyList);
+    m.navigation.filter = "playlist-tracks:p".into();
+    let list = ui
+        .spotify
+        .lists
+        .entry(m.navigation.filter.clone())
+        .or_default();
+    for n in 0..100 {
+        list.rows.push(SpotifyRow {
+            title: format!("Song {n}"),
+            uri: format!("spotify:track:{n}"),
+            image: Some(format!("https://i.scdn.co/image/{}", n / 2)),
+            ..Default::default()
+        });
+    }
+    ui.draw(&m, &[], false);
+    let wanted = ui.take_wanted_logos();
+    assert!((1..=5).contains(&wanted.len()));
+    let key = reborn_core::logo_key("https://i.scdn.co/image/0");
+    assert_eq!(wanted.iter().filter(|w| w.0 == key).count(), 1);
+    ui.set_resident_thumbs(wanted.iter().map(|w| w.0));
+    let quads = ui.draw(&m, &[], false);
+    assert_eq!(
+        quads
+            .iter()
+            .filter(|q| q.tex == reborn_graphics::Tex::Thumb(key))
+            .count(),
+        2
+    );
+    assert!(ui.take_wanted_logos().is_empty());
+}
+
+#[test]
 fn spotify_album_window_has_full_extent_letters_and_art() {
     let mut ui = Ui::default();
     let mut m = app(Screen::SpotifyList);

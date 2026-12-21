@@ -56,6 +56,7 @@ pub struct Spotify {
     checked: std::collections::HashMap<String, Instant>,
     online: bool,
     last_list: String,
+    preview: Option<String>,
     refreshed: std::collections::HashMap<String, Instant>,
     refreshing: std::collections::HashMap<String, Vec<SpotifyRow>>,
     paths: Paths,
@@ -119,6 +120,7 @@ impl Spotify {
             checked: Default::default(),
             online: false,
             last_list: String::new(),
+            preview: None,
             refreshed: Default::default(),
             refreshing: Default::default(),
             signed_in: sp::load_account(&paths).is_some(),
@@ -389,7 +391,7 @@ impl Runtime {
                 };
                 let mut track = Track::spotify(&row.uri, &row.title);
                 track.artist = row.detail.clone();
-                self.spotify_play(command, track, &l.title.clone())
+                self.spotify_play(command, track, &l.title.clone(), row.image.clone())
             }
             SpotifyRequest::PlayAll(list) => {
                 let l = self
@@ -410,14 +412,14 @@ impl Runtime {
                                 track: first.uri.clone(),
                             };
                             let track = Track::spotify(&first.uri, &first.title);
-                            return self.spotify_play(command, track, &title);
+                            return self.spotify_play(command, track, &title, first.image.clone());
                         }
                         _ => return Err("Spotify can't play this list".into()),
                     },
                 };
                 let title = l.title.clone();
                 let track = Track::spotify(&uri, &title);
-                self.spotify_play(Command::OpenUri(uri), track, &title)
+                self.spotify_play(Command::OpenUri(uri), track, &title, None)
             }
         }
     }
@@ -481,7 +483,13 @@ impl Runtime {
     }
 
     /// Start playing on spotifyd; the queue becomes the Spotify entry.
-    fn spotify_play(&mut self, command: Command, track: Track, source: &str) -> Result<(), String> {
+    fn spotify_play(
+        &mut self,
+        command: Command,
+        track: Track,
+        source: &str,
+        image: Option<String>,
+    ) -> Result<(), String> {
         self.save_book();
         if matches!(
             self.model.playback,
@@ -491,6 +499,14 @@ impl Runtime {
             self.model.invalidate();
             self.playback.stop(self.model.generation);
         }
+        let same_song = self.model.current().is_some_and(|t| {
+            t.is_spotify()
+                && t.path == track.path
+                && track
+                    .path
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("spotify:track:"))
+        });
         self.model.replace_queue(vec![track.clone()], 0)?;
         let label = if source.starts_with("Spotify") {
             source.to_owned()
@@ -502,9 +518,15 @@ impl Runtime {
         self.model.position_ms = 0;
         // Until spotifyd answers and the sound arrives.
         self.model.playback = PlaybackState::Buffering;
-        self.art = false;
         self.spotify.song_id.clear();
-        self.spotify_art("");
+        // The list already knows the album while spotifyd is opening the stream.
+        if same_song && self.spotify_cover.is_some() {
+            if self.art {
+                self.art_owner = crate::runtime::art_owner_of(&self.model);
+            }
+        } else {
+            self.spotify_art(image.as_deref().unwrap_or(""), false);
+        }
         self.ui.spotify.song = Some((track.title.clone(), track.artist.clone()));
         self.spotify.pending = Some((command, Instant::now()));
         self.log.emit(
@@ -634,7 +656,7 @@ impl Runtime {
             return Some(Err("Connect Spotify first".into()));
         }
         let source = self.model.queue_source.clone();
-        Some(self.spotify_play(Command::OpenUri(uri), track, &source))
+        Some(self.spotify_play(Command::OpenUri(uri), track, &source, None))
     }
 
     /// Previous/Next on the Spotify entry move through spotifyd's own queue.
@@ -660,6 +682,11 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn spotify_suspend_metadata(&mut self) {
+        self.spotify.paths.maintain_metadata(false);
+        self.spotify.online = false;
+    }
+
     fn spotify_reset_requests(&mut self) {
         self.spotify.sequence += 1;
         self.spotify.session_start = self.spotify.sequence;
@@ -673,6 +700,7 @@ impl Runtime {
         self.spotify.busy = false;
         self.spotify.preparing = false;
         self.spotify.requests.clear();
+        self.spotify.preview = None;
         self.spotify.checked.clear();
         self.spotify.refreshed.clear();
         self.spotify.refreshing.clear();
@@ -745,12 +773,69 @@ impl Runtime {
         self.spotify_view();
     }
 
+    /// Warm the playlist index on entry and one unopened playlist after
+    /// the wheel settles. Opening it adopts the in-flight request and rows.
+    fn spotify_preview(&mut self) {
+        use reborn_core::Screen;
+        let m = &self.model;
+        if m.screen_off
+            || m.navigation.modal.is_some()
+            || m.battery_saver_active()
+            || !self.spotify.available
+            || self.spotify.busy
+            || self.spotify.editing
+            || self.spotify.pending.is_some()
+            || m.playback == PlaybackState::Buffering
+            || !matches!(m.screen, Screen::Spotify | Screen::SpotifyList)
+        {
+            return;
+        }
+        let lists = &mut self.ui.spotify.lists;
+        let target = if m.screen == Screen::Spotify {
+            if lists.contains_key("playlists") {
+                return;
+            }
+            "playlists".to_owned()
+        } else {
+            let key = reborn_ui::spotify_filter(&m.navigation.filter).0;
+            if self.spotify.preview.as_deref() == Some(key) {
+                self.spotify.preview = None;
+            }
+            if key != "playlists" || self.last_activity.elapsed() < Duration::from_millis(550) {
+                return;
+            }
+            let Some(row) = lists.get(key).and_then(|l| l.rows.get(m.navigation.focus)) else {
+                return;
+            };
+            if row.id.is_empty() {
+                return;
+            }
+            format!("playlist-tracks:{}", row.id)
+        };
+        if lists.contains_key(&target) || lists.values().any(|l| l.loading) {
+            return;
+        }
+        if let Some(old) = self.spotify.preview.replace(target.clone()) {
+            // spotify_open gives an explicitly visited list its title.
+            if lists.get(&old).is_some_and(|l| l.title.is_empty()) {
+                lists.remove(&old);
+                self.spotify.refreshed.remove(&old);
+                self.spotify.requests.remove(&old);
+            }
+        }
+        lists.entry(target.clone()).or_default().loading = true;
+        let _ = self.spotify_request(SpotifyRequest::Load(target));
+    }
+
     /// Revalidate on return and prefetch before the wheel reaches the last song.
     fn spotify_browse_tick(&mut self) {
         if !self.spotify.signed_in {
             return;
         }
         let online = self.online();
+        if online || self.spotify.online {
+            self.spotify.paths.maintain_metadata(online);
+        }
         let connected = online && !self.spotify.online;
         if connected {
             for list in self.ui.spotify.lists.values_mut() {
@@ -760,6 +845,9 @@ impl Runtime {
             }
         }
         self.spotify.online = online;
+        if online {
+            self.spotify_preview();
+        }
         if self.model.screen != reborn_core::Screen::SpotifyList {
             self.spotify.last_list.clear();
             return;
@@ -787,7 +875,7 @@ impl Runtime {
         let prefetch = list.next.is_some()
             && list.error.is_none()
             && (matches!(key, "followed-artists" | "saved-albums")
-                || self.model.navigation.focus.saturating_add(10) >= list.rows.len());
+                || self.model.navigation.focus.saturating_add(20) >= list.rows.len());
         if refresh || prefetch {
             list.loading = true;
             let request = if refresh {
@@ -982,9 +1070,15 @@ impl Runtime {
                 if self.spotify.song_id != song.id {
                     self.seek_until = None;
                     self.spotify.song_id = song.id.clone();
+                    let uri = playing_uri(&song.id);
+                    let same_song = uri != "spotify:"
+                        && self
+                            .model
+                            .current()
+                            .is_some_and(|track| track.path.to_str() == Some(uri.as_str()));
                     if let Some(track) = self.model.queue.get_mut(position) {
                         // Spotifyd can advance independently of the original selection.
-                        track.path = playing_uri(&song.id).into();
+                        track.path = uri.into();
                         track.title = song.title.clone();
                         track.artist = song.artist.clone();
                         track.album = song.album.clone();
@@ -992,9 +1086,17 @@ impl Runtime {
                         track.duration_ms = song.length_ms;
                     }
                     self.ui.spotify.song = Some((song.title.clone(), song.artist.clone()));
-                    self.spotify_art(&song.art_url);
+                    self.spotify_art(&song.art_url, same_song);
                     self.airplay_progress = None;
                     self.dirty.mark_render();
+                } else if !song.art_url.is_empty()
+                    && self
+                        .spotify_cover
+                        .as_ref()
+                        .is_none_or(|(_, u)| u != &song.art_url)
+                {
+                    // MPRIS sometimes publishes the artwork after the track id.
+                    self.spotify_art(&song.art_url, true);
                 }
                 if self.seek_until.is_some() {
                     return;
@@ -1057,10 +1159,21 @@ impl Runtime {
         }
     }
 
-    /// The cover spotifyd names, fetched into the cache like a station logo
-    /// (the artwork pass picks it up while `art` is unset).
-    fn spotify_art(&mut self, url: &str) {
-        self.art = false;
+    /// Use the row art before playback starts and upgrade it when spotifyd
+    /// supplies a larger image. A missing URL cannot erase a matching cover.
+    fn spotify_art(&mut self, url: &str, same_song: bool) {
+        if let Some((key, old)) = &self.spotify_cover {
+            if old == url || (same_song && url.is_empty()) {
+                if self.art && self.radio_art == Some(*key) {
+                    self.art_owner = crate::runtime::art_owner_of(&self.model);
+                }
+                return;
+            }
+        }
+        // Upgrade a list thumbnail without blanking it during the fetch.
+        if !same_song || self.spotify_cover.is_none() {
+            self.art = false;
+        }
         self.radio_art = None;
         self.radio_art_pending = None;
         self.spotify_cover =
@@ -1177,7 +1290,8 @@ impl Runtime {
                         if from_web {
                             self.ui.web_setup.saved += 1;
                         }
-                        self.spotify.web_error = None;
+                        // Discard late answers from the previous sign-in.
+                        self.spotify_reset_requests();
                         self.spotify.signed_in = true;
                         self.spotify.daemon = None;
                         self.spotify.failures = 0;

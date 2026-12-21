@@ -1150,20 +1150,21 @@ impl MainLoop {
                 if !jobs.is_empty() {
                     worker.want(jobs);
                 }
-                // The playing station's logo becomes Now Playing's picture.
-                if !rt.art {
-                    if let Some((key, url)) = rt
-                        .ui
-                        .radio
-                        .now
-                        .as_ref()
-                        .and_then(|s| Some((s.logo_key()?, s.favicon.clone())))
-                        .or_else(|| {
-                            rt.spotify_cover
-                                .clone()
-                                .filter(|_| rt.model.current().is_some_and(|t| t.is_spotify()))
-                        })
-                    {
+                // A Spotify thumbnail stays visible while its larger cover loads.
+                let upgrade = rt.spotify_cover.as_ref().is_some_and(|(key, _)| {
+                    rt.radio_art != Some(*key) && rt.model.current().is_some_and(|t| t.is_spotify())
+                });
+                if !rt.art || upgrade {
+                    let picture = if rt.model.current().is_some_and(|t| t.is_spotify()) {
+                        rt.spotify_cover.clone()
+                    } else {
+                        rt.ui
+                            .radio
+                            .now
+                            .as_ref()
+                            .and_then(|s| Some((s.logo_key()?, s.favicon.clone())))
+                    };
+                    if let Some((key, url)) = picture {
                         let file = reborn_platform::radio::logo_file(&cache, key);
                         if file.exists() {
                             if rt.radio_art_pending != Some(key) {
@@ -1177,7 +1178,7 @@ impl MainLoop {
                             }
                         } else if rt.ui.radio.online {
                             if let Some(fetcher) = &mut rt.radio_logos {
-                                fetcher.want(key, &url);
+                                fetcher.want_playing(key, &url);
                             }
                         }
                     }

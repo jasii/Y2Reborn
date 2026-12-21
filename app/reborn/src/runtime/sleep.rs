@@ -97,6 +97,7 @@ impl Runtime {
             );
             return Err(error);
         }
+        self.spotify_suspend_metadata();
         self.sleep_prepared = true;
         self.sleep_prepared_since = Some(Instant::now());
         Ok(

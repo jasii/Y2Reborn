@@ -16,3 +16,5 @@ so a build doesn't depend on GitHub being reachable. Update by re-copying
 from a fresh checkout of the upstream repo (dropping each crate's
 `tests/`/`examples/` directories, which this build never runs) and
 diffing before committing.
+
+Local change: retain the bounded playlist_tracks_page method and its paging test when updating housecat-metadata.

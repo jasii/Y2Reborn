@@ -14,6 +14,18 @@ REBORN_SPOTIFY_CACHE_DIR=/data/reborn/state/spotify/cache/oauth \
     reborn-spotify-metadata playlists
 ```
 
+## Browsing sessions
+
+The player runs the helper with `--session` on a private socket pair. Each
+line is a JSON array of three strings (command, argument and cursor). The
+response is one listing JSON line or an error line (`auth`, `offline` or
+`failed`). A single connection handles successive pages, searches and
+library views. Playback uses a separate spotifyd connection.
+
+Reborn expires the helper after 45 idle seconds and closes it on suspend,
+Wi-Fi loss or an account change. Install matching versions of the helper
+and player together. The one-shot commands above remain available.
+
 ## Tests
 
 From the parent of Y2Reborn, run
