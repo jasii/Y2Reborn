@@ -73,10 +73,14 @@ pub struct Spotify {
     preparing: bool,
     next_start: Instant,
     failures: usize,
-    /// What to play once spotifyd answers: the command and the entry.
-    pending: Option<(Command, Instant)>,
+    /// What to play once spotifyd answers.
+    pending: Option<Command>,
     /// When Reborn last told spotifyd what to do.
     commanded: Option<Instant>,
+    awaiting_pause: bool,
+    pause_retries: u8,
+    last_sample: Option<Instant>,
+    buffering_since: Option<Instant>,
     /// spotifyd's play state has differed from the player's since then:
     /// (Spotify is the entry, the player plays, spotifyd plays).
     differs: Option<((bool, bool, bool), Instant)>,
@@ -137,6 +141,10 @@ impl Spotify {
             failures: 0,
             pending: None,
             commanded: None,
+            awaiting_pause: false,
+            pause_retries: 0,
+            last_sample: None,
+            buffering_since: None,
             differs: None,
             phase_seen: None,
             song_id: String::new(),
@@ -161,8 +169,48 @@ impl Spotify {
     }
     /// Tell spotifyd; false when it isn't running.
     fn send(&mut self, command: Command) -> bool {
+        self.pause_retries = 0;
         self.commanded = Some(Instant::now());
+        self.differs = None;
+        match command {
+            Command::Pause => self.awaiting_pause = true,
+            Command::Seek(_) => {}
+            _ => self.awaiting_pause = false,
+        }
         self.daemon.as_ref().is_some_and(|d| d.send(command))
+    }
+    // MPRIS reports the same song change for autoplay and for a phone
+    // selection. Only a confirmed pause or an explicit local Play re-arms
+    // Connect. Retry on fresh Playing samples at most three times.
+    fn follow_sample(&mut self, at: Instant, playing: bool) -> bool {
+        if Some(at) < self.commanded || self.last_sample.is_some_and(|last| at <= last) {
+            return false;
+        }
+        self.last_sample = Some(at);
+        if self.awaiting_pause && playing {
+            if self.pause_retries < 3
+                && self.commanded.is_some_and(|sent| {
+                    at.saturating_duration_since(sent) >= SETTLE * (1 << self.pause_retries)
+                })
+            {
+                self.pause_retries += 1;
+                self.commanded = Some(at);
+                if let Some(daemon) = &self.daemon {
+                    daemon.send(Command::Pause);
+                }
+            }
+            return false;
+        }
+        self.awaiting_pause = false;
+        true
+    }
+
+    fn start_expired(&mut self, buffering: bool, now: Instant) -> bool {
+        if !buffering {
+            self.buffering_since = None;
+            return false;
+        }
+        now.duration_since(*self.buffering_since.get_or_insert(now)) >= START_TIMEOUT
     }
     fn settled(&self) -> bool {
         self.commanded.is_none_or(|at| at.elapsed() > SETTLE)
@@ -490,6 +538,7 @@ impl Runtime {
         source: &str,
         image: Option<String>,
     ) -> Result<(), String> {
+        self.watch.select();
         self.save_book();
         if matches!(
             self.model.playback,
@@ -518,6 +567,7 @@ impl Runtime {
         self.model.position_ms = 0;
         // Until spotifyd answers and the sound arrives.
         self.model.playback = PlaybackState::Buffering;
+        self.spotify.buffering_since = None;
         self.spotify.song_id.clear();
         // The list already knows the album while spotifyd is opening the stream.
         if same_song && self.spotify_cover.is_some() {
@@ -528,7 +578,7 @@ impl Runtime {
             self.spotify_art(image.as_deref().unwrap_or(""), false);
         }
         self.ui.spotify.song = Some((track.title.clone(), track.artist.clone()));
-        self.spotify.pending = Some((command, Instant::now()));
+        self.spotify.pending = Some(command);
         self.log.emit(
             Level::Info,
             "spotify",
@@ -547,7 +597,7 @@ impl Runtime {
         if !self.spotify.ready() || self.model.playback == PlaybackState::Paused {
             return Ok(());
         }
-        let Some((command, _)) = self.spotify.pending.take() else {
+        let Some(command) = self.spotify.pending.take() else {
             return Ok(());
         };
         if !self.spotify.send(command) {
@@ -635,8 +685,9 @@ impl Runtime {
         if !self.online() {
             return Some(Err("Connect to Wi-Fi first".into()));
         }
-        if let Some((_, since)) = self.spotify.pending.as_mut() {
-            *since = Instant::now();
+        self.watch.select();
+        self.spotify.buffering_since = None;
+        if self.spotify.pending.is_some() {
             self.model.playback = PlaybackState::Buffering;
             return Some(self.spotify_flush_pending());
         }
@@ -959,18 +1010,16 @@ impl Runtime {
                 }
             }
         }
-        if let Some((_, since)) = self
-            .spotify
-            .pending
-            .as_ref()
-            .filter(|_| self.model.playback == PlaybackState::Buffering)
-        {
-            if since.elapsed() >= START_TIMEOUT {
-                self.pause();
-                self.ui.flash("Spotify timed out. Press Play to retry");
-            } else {
-                self.spotify_start();
-            }
+        // The command can have left pending while the decoder still waits
+        // for the first PCM bytes. Bound that wait even if MPRIS goes away.
+        let buffering = self.model.playback == PlaybackState::Buffering
+            && self.model.current().is_some_and(Track::is_spotify);
+        if self.spotify.start_expired(buffering, Instant::now()) {
+            self.timeout_log("Spotify startup", START_TIMEOUT.as_secs());
+            self.expire_audio();
+            self.ui.flash("Spotify timed out. Press Play to retry");
+        } else if buffering && self.spotify.pending.is_some() {
+            self.spotify_start();
         }
         // Opening Spotify warms spotifyd up for the first song.
         if matches!(
@@ -1060,11 +1109,26 @@ impl Runtime {
         }
         // A status sampled before our play/seek command still describes
         // the previous song or position.
-        if current
-            && self.spotify.pending.is_none()
-            && status.active
-            && status.read_at >= self.spotify.commanded
-        {
+        self.watch.spotify_state = if !status.active {
+            "inactive"
+        } else if status.playing {
+            "playing"
+        } else {
+            "paused"
+        };
+        let Some(at) = status.read_at.filter(|_| status.active) else {
+            self.spotify.differs = None;
+            return;
+        };
+        if self.spotify.last_sample == Some(at) {
+            return;
+        }
+        let follow = self.spotify.follow_sample(at, status.playing);
+        if self.video_owned() {
+            self.spotify.differs = None;
+            return;
+        }
+        if current && self.spotify.pending.is_none() && follow {
             if let Some(song) = &status.song {
                 let position = self.model.queue_position;
                 if self.spotify.song_id != song.id {
@@ -1108,7 +1172,7 @@ impl Runtime {
                 self.model.position_ms = position_ms;
             }
         }
-        if !status.active || !self.spotify.settled() || self.spotify.pending.is_some() {
+        if !follow || !self.spotify.settled() || self.spotify.pending.is_some() {
             self.spotify.differs = None;
             return;
         }
@@ -1120,9 +1184,11 @@ impl Runtime {
         // A song change can show "Paused" for a moment: only a difference
         // that lasts is followed.
         let lasting = match self.spotify.differs {
-            Some((seen, since)) if seen == state => since.elapsed() >= Duration::from_secs(2),
+            Some((seen, since)) if seen == state => {
+                at.saturating_duration_since(since) >= Duration::from_secs(2)
+            }
             _ => {
-                self.spotify.differs = Some((state, Instant::now()));
+                self.spotify.differs = Some((state, at));
                 false
             }
         };
@@ -1339,6 +1405,9 @@ impl Runtime {
                                     json!({}),
                                 );
                                 self.spotify.commanded = None;
+                                self.spotify.last_sample = None;
+                                self.spotify.pause_retries = 0;
+                                self.spotify.differs = None;
                                 self.spotify.refused_seen = 0;
                                 self.spotify.phase_seen = None;
                                 self.spotify.daemon = Some(daemon);
@@ -1487,6 +1556,45 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_pause_survives_autoplay_without_endless_retries() {
+        let mut s = Spotify::load(std::path::Path::new("/nonexistent"));
+        s.send(Command::Pause);
+        let start = Instant::now();
+        for i in 0..900 {
+            let sample = start + Duration::from_secs(i * 60);
+            assert!(!s.follow_sample(sample, true));
+            assert!(!s.follow_sample(sample, false));
+        }
+        assert_eq!(s.pause_retries, 3);
+        assert!(s.follow_sample(start + Duration::from_secs(54000), false));
+        assert!(s.follow_sample(start + Duration::from_secs(54001), true));
+    }
+
+    #[test]
+    fn local_pause_requires_confirmation_before_connect_resume() {
+        let mut s = Spotify::load(std::path::Path::new("/nonexistent"));
+        let before = Instant::now() - Duration::from_secs(1);
+        s.send(Command::Pause);
+        assert!(!s.follow_sample(before, false));
+        assert!(!s.follow_sample(Instant::now(), true));
+        assert!(s.follow_sample(Instant::now(), false));
+        assert!(s.follow_sample(Instant::now(), true));
+        s.send(Command::Pause);
+        s.send(Command::Play);
+        assert!(s.follow_sample(Instant::now(), true));
+    }
+
+    #[test]
+    fn buffering_timeout_survives_dispatch_and_resets_on_playback() {
+        let mut s = Spotify::load(std::path::Path::new("/nonexistent"));
+        let now = Instant::now();
+        assert!(!s.start_expired(true, now));
+        assert!(s.start_expired(true, now + START_TIMEOUT));
+        assert!(!s.start_expired(false, now + START_TIMEOUT));
+        assert!(!s.start_expired(true, now + START_TIMEOUT));
+    }
 
     #[test]
     fn spotifyd_track_paths_resolve_without_reusing_an_old_uri() {

@@ -942,6 +942,8 @@ fn control(pid: u32, inbox: Receiver<Command>, shared: &Shared) {
         }
         next_poll = Instant::now() + Duration::from_secs(1);
         if let Some(mpris) = &bus {
+            // A command can arrive while reading the individual MPRIS properties.
+            let started = Instant::now();
             let read = mpris.read();
             set(&mut |s| match &read {
                 Some((playing, song, position)) => {
@@ -949,7 +951,7 @@ fn control(pid: u32, inbox: Receiver<Command>, shared: &Shared) {
                     s.playing = *playing;
                     s.song = song.clone();
                     s.position_ms = *position;
-                    s.read_at = Some(Instant::now());
+                    s.read_at = Some(started);
                 }
                 None => {
                     s.active = false;
