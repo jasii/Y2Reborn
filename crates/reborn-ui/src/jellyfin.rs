@@ -139,11 +139,8 @@ impl JellyfinState {
         }
     }
 
-    pub fn apply_sessions(
-        &mut self,
-        result: Result<Vec<CastTarget>, String>,
-        active: Option<RemoteState>,
-    ) {
+    /// Discovery only refreshes the picker. Playback is owned after an explicit cast.
+    pub fn apply_sessions(&mut self, result: Result<Vec<CastTarget>, String>) {
         match result {
             Ok(list) => {
                 if let Some(cur) = &self.target {
@@ -156,9 +153,6 @@ impl JellyfinState {
             Err(why) => {
                 self.targets = Load::Failed(why);
             }
-        }
-        if let Some(state) = active {
-            self.remote = state;
         }
     }
 }

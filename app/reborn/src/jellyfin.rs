@@ -54,7 +54,7 @@ enum Reply {
     List(JellyfinRead, Result<Vec<MediaItem>, String>),
     Page(JellyfinRead, PageResult),
     Item(String, Result<MediaItem, String>),
-    Sessions(Result<Vec<CastTarget>, String>, Option<RemoteState>),
+    Sessions(Result<Vec<CastTarget>, String>),
     CastDone(Result<(), String>),
     /// State of one session. `polled` is true for a `Job::Poll` reply, which ends the
     /// outstanding poll.
@@ -159,17 +159,12 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                     id.clone(),
                     client.item(id).map_err(|e| redact(&e.to_string())),
                 ),
-                JellyfinRead::Sessions => match client.sessions() {
-                    Ok(sessions) => {
-                        let active = sessions
-                            .iter()
-                            .find(|s| s.remote.active)
-                            .map(|s| s.remote.clone());
-                        let targets = sessions.into_iter().map(|s| s.target).collect();
-                        Reply::Sessions(Ok(targets), active)
-                    }
-                    Err(e) => Reply::Sessions(Err(redact(&e.to_string())), None),
-                },
+                JellyfinRead::Sessions => Reply::Sessions(
+                    client
+                        .sessions()
+                        .map(|sessions| sessions.into_iter().map(|s| s.target).collect())
+                        .map_err(|e| redact(&e.to_string())),
+                ),
                 JellyfinRead::Root => continue,
             },
             Job::Cast {
@@ -374,7 +369,7 @@ impl Runtime {
                 Reply::List(read, res) => self.ui.jf.apply_list(&read, res),
                 Reply::Page(read, res) => self.ui.jf.apply_page(&read, res),
                 Reply::Item(id, res) => self.ui.jf.apply_item(&id, res),
-                Reply::Sessions(res, active) => {
+                Reply::Sessions(res) => {
                     let mut extra = self.chromecast_cast_targets();
                     extra.extend(self.airplay_cast_targets());
                     let merged = match res {
@@ -385,7 +380,7 @@ impl Runtime {
                         Err(_) if !extra.is_empty() => Ok(extra),
                         Err(e) => Err(e),
                     };
-                    self.ui.jf.apply_sessions(merged, active);
+                    self.ui.jf.apply_sessions(merged);
                 }
                 Reply::CastDone(Err(why)) => self.ui.flash(why),
                 Reply::CastDone(Ok(())) => {}

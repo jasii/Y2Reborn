@@ -26,6 +26,26 @@ fn select(ui: &mut Ui, m: &mut AppModel, key: &str) -> Effect {
 }
 
 #[test]
+fn refreshing_devices_does_not_claim_or_replace_playback() {
+    use reborn_core::video_cast::{CastTarget, CastTargetKind};
+    let (mut ui, _) = signed_in();
+    let list = vec![CastTarget {
+        id: "other".into(),
+        name: "Other TV".into(),
+        client: "Jellyfin".into(),
+        kind: CastTargetKind::JellyfinSession,
+        supports_volume: true,
+    }];
+    ui.jf.apply_sessions(Ok(list.clone()));
+    assert!(!ui.jf.remote.active);
+    ui.jf.remote.target_id = "mine".into();
+    ui.jf.remote.active = true;
+    ui.jf.apply_sessions(Ok(list));
+    assert_eq!(ui.jf.remote.target_id, "mine");
+    assert!(ui.jf.remote.active);
+}
+
+#[test]
 fn the_main_screen_lists_recent_rows_and_customize() {
     let (ui, mut m) = signed_in();
     let shown = keys(&ui, &m);

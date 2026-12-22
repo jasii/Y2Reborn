@@ -705,7 +705,7 @@ fn jellyfin_on(ui: &mut Ui) {
         },
     ];
     ui.jf.target = sessions.first().cloned();
-    ui.jf.apply_sessions(Ok(sessions), None);
+    ui.jf.apply_sessions(Ok(sessions));
 }
 
 fn jellyfin_loaded(ui: &mut Ui) {
