@@ -402,6 +402,7 @@ pub(crate) fn run() -> Result<(), String> {
         dark_since: None,
         sleep_attempt: None,
         cast_idle_since: None,
+        watch: Default::default(),
         sleep_stats_read: None,
         sleep_refusals: 0,
         sleep_refused_for_charger: false,
@@ -1580,6 +1581,9 @@ impl MainLoop {
                 }
                 playback::PlaybackEvent::Core(event) => {
                     if let Event::Position { generation, ms } = event {
+                        if generation == rt.model.generation && !rt.casting() {
+                            rt.watch.audio.pulse(Instant::now());
+                        }
                         // A pending seek's target is the position: a late
                         // report of the held stream would undo it (Previous
                         // after 3 s kept playing on, 8.30 device test).
@@ -1618,6 +1622,21 @@ impl MainLoop {
                         rt.model.navigation.modal = None;
                         rt.model.navigation.context_target = None;
                         rt.model.navigation.context_key = None;
+                    }
+                    let held = rt.model.playback == PlaybackState::Paused && rt.playback.is_held();
+                    if held && (ended || boundary || matches!(event, Event::TrackStarted { .. })) {
+                        // A queued boundary can arrive after hold(true). Keep
+                        // the next entry, but never start it behind a pause.
+                        if boundary {
+                            rt.model.apply(event);
+                            rt.model.playback = PlaybackState::Paused;
+                            rt.hold_art();
+                            rt.dirty.mark_both();
+                        }
+                        if ended || boundary {
+                            rt.release_hold();
+                        }
+                        continue;
                     }
                     rt.model.apply(event);
                     if boundary {

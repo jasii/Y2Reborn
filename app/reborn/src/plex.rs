@@ -36,18 +36,21 @@ enum Job {
         creds: Box<Credentials>,
     },
     Cast {
+        revision: u64,
         client: Client,
         target: CompanionClient,
         item_id: String,
         start_ms: u64,
     },
     Command {
+        revision: u64,
         client: Client,
         target: CompanionClient,
         command: TransportCommand,
         paused: bool,
     },
     Poll {
+        revision: u64,
         client: Client,
         target: CompanionClient,
     },
@@ -78,10 +81,12 @@ enum Reply {
     Page(PlexRead, Result<(Vec<MediaItem>, Option<usize>), String>),
     Item(String, Result<MediaItem, String>),
     Clients(Result<Vec<CompanionClient>, String>),
-    CastDone(Result<(), String>),
+    CastDone(u64, Result<(), String>),
+    CommandFailed(u64, String, String),
     /// State of one companion client. `polled` is true for a `Job::Poll` reply, which ends the
     /// outstanding poll.
     Poll {
+        revision: u64,
         target_id: String,
         remote: Option<RemoteState>,
         polled: bool,
@@ -204,32 +209,41 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
             ),
             Job::OpenServer { creds } => open_server(&creds),
             Job::Cast {
+                revision,
                 client,
                 target,
                 item_id,
                 start_ms,
             } => Reply::CastDone(
+                revision,
                 client
                     .play_on_client(&target, &item_id, start_ms)
                     .map_err(|e| redact(&e.to_string())),
             ),
             Job::Command {
+                revision,
                 client,
                 target,
                 command,
                 paused,
             } => {
                 if let Err(e) = client.send_command(&target, &command, paused) {
-                    Reply::CastDone(Err(redact(&e.to_string())))
+                    Reply::CommandFailed(revision, target.target.id, redact(&e.to_string()))
                 } else {
                     Reply::Poll {
+                        revision,
                         target_id: target.target.id.clone(),
                         remote: client.poll_client(&target).ok(),
                         polled: false,
                     }
                 }
             }
-            Job::Poll { client, target } => Reply::Poll {
+            Job::Poll {
+                revision,
+                client,
+                target,
+            } => Reply::Poll {
+                revision,
                 remote: client.poll_client(&target).ok(),
                 target_id: target.target.id,
                 polled: true,
@@ -580,7 +594,9 @@ impl Runtime {
                     return Ok(());
                 };
                 self.stop_other_casts_for(crate::video_cast::CastOwner::Plex, Some(&target_id));
+                self.watch.new_video();
                 let _ = self.plex.jobs.send(Job::Cast {
+                    revision: self.watch.video_revision,
                     client,
                     target,
                     item_id: bare_id,
@@ -597,7 +613,10 @@ impl Runtime {
                 else {
                     return Ok(());
                 };
+                self.watch
+                    .command(&target_id, &command, self.ui.plex.remote.paused);
                 let _ = self.plex.jobs.send(Job::Command {
+                    revision: self.watch.video_revision,
                     client,
                     target,
                     command,
@@ -613,7 +632,11 @@ impl Runtime {
                 };
                 if !self.plex.poll_inflight {
                     self.plex.poll_inflight = true;
-                    let _ = self.plex.jobs.send(Job::Poll { client, target });
+                    let _ = self.plex.jobs.send(Job::Poll {
+                        revision: self.watch.video_revision,
+                        client,
+                        target,
+                    });
                 }
             }
         }
@@ -791,9 +814,18 @@ impl Runtime {
                         self.ui.plex.apply_clients(Ok(extra));
                     }
                 }
-                Reply::CastDone(Err(why)) => self.ui.flash(why),
-                Reply::CastDone(Ok(())) => self.plex.watching.invalidate(),
+                Reply::CommandFailed(revision, id, why) => {
+                    if revision != self.watch.video_revision {
+                        continue;
+                    }
+                    self.watch.finish_pause(&id, revision);
+                    self.ui.flash(why);
+                }
+                Reply::CastDone(revision, _) if revision != self.watch.video_revision => continue,
+                Reply::CastDone(_, Err(why)) => self.ui.flash(why),
+                Reply::CastDone(_, Ok(())) => self.plex.watching.invalidate(),
                 Reply::Poll {
+                    revision,
                     target_id,
                     remote,
                     polled,
@@ -801,8 +833,21 @@ impl Runtime {
                     if polled {
                         self.plex.poll_inflight = false;
                     }
-                    if target_id != self.ui.plex.remote.target_id {
+                    if revision != self.watch.video_revision
+                        || target_id != self.ui.plex.remote.target_id
+                        || !self.ui.plex.remote.active
+                    {
                         continue;
+                    }
+                    if let Some(state) = &remote {
+                        if state.active && !self.watch.accept(&target_id, state.paused) {
+                            continue;
+                        }
+                        if state.active && !state.paused {
+                            self.watch
+                                .video
+                                .position(state.position_ticks / 10_000, Instant::now());
+                        }
                     }
                     let Some(mut remote) = remote else {
                         continue;
@@ -817,10 +862,12 @@ impl Runtime {
             self.dirty.mark_both();
         }
         self.plex_watch_tick();
-        if self.model.screen == Screen::PlexRemote
-            && self.ui.plex.remote.active
-            && self.plex.last_poll.elapsed() >= POLL_INTERVAL
-        {
+        if crate::playback_watch::poll_due(
+            &self.ui.plex.remote,
+            self.model.screen == Screen::PlexRemote && !self.model.screen_off,
+            self.plex.last_poll.elapsed(),
+            POLL_INTERVAL,
+        ) {
             self.plex.last_poll = Instant::now();
             if let (Some(client), Some(target)) = (
                 self.plex.client.clone(),
@@ -828,7 +875,11 @@ impl Runtime {
             ) {
                 if !self.plex.poll_inflight {
                     self.plex.poll_inflight = true;
-                    let _ = self.plex.jobs.send(Job::Poll { client, target });
+                    let _ = self.plex.jobs.send(Job::Poll {
+                        revision: self.watch.video_revision,
+                        client,
+                        target,
+                    });
                 }
             }
         }
@@ -839,6 +890,7 @@ impl Runtime {
             (self.plex.client.clone(), self.plex.companion(target_id))
         {
             let _ = self.plex.jobs.send(Job::Command {
+                revision: self.watch.video_revision,
                 client,
                 target,
                 command: reborn_core::video_cast::TransportCommand::Stop,

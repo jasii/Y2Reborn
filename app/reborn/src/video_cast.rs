@@ -172,7 +172,7 @@ pub(crate) struct VideoCast {
     ap_load: Option<VideoLoad>,
     ap_disconnected: bool,
     recovering: Option<u64>,
-    position_ms: u64,
+    pub(crate) position_ms: u64,
     paused: bool,
     /// Content type of the last chromecast load, for failure logs.
     content_type: String,
@@ -230,8 +230,20 @@ impl VideoCast {
             .filter(|id| id.starts_with("cc:"))
     }
 
-    pub(crate) fn waiting_for_pin(&self) -> bool {
-        matches!(self.source, Some(VideoSource::Photo)) && self.poll_pending == Some(self.epoch)
+    pub(crate) fn service_name(&self) -> &'static str {
+        match self.source {
+            Some(VideoSource::Plex { .. }) => "Plex",
+            Some(VideoSource::Jellyfin { .. }) => "Jellyfin",
+            Some(VideoSource::Photo | VideoSource::ImmichVideo) => "Immich",
+            None => "Video",
+        }
+    }
+
+    pub(crate) fn playing_video(&self) -> bool {
+        self.has_target()
+            && !self.paused
+            && !self.ap_disconnected
+            && !matches!(self.source, None | Some(VideoSource::Photo))
     }
 
     pub(crate) fn has_target(&self) -> bool {
@@ -342,11 +354,13 @@ impl Runtime {
     /// When `next_target` is the same `cc:<id>` Chromecast, close the outgoing sender
     /// without stopping the receiver app so the incoming cast is not killed by a race.
     pub(crate) fn stop_other_casts_for(&mut self, owner: CastOwner, next_target: Option<&str>) {
+        self.watch.revise();
         let keep_session = |tid: &str| {
             next_target == Some(tid)
                 && (tid.starts_with("cc:") || (owner != CastOwner::Music && tid.starts_with("ap:")))
         };
         if owner != CastOwner::Music {
+            self.watch.select();
             self.ui.video_output = None;
             if matches!(
                 self.model.playback,
@@ -430,10 +444,7 @@ impl Runtime {
     /// so playback continues on the active cast stream.
     /// The caller owns the new load, even when the previous queue was paused.
     pub(crate) fn takeover_cast_for_audio(&mut self, offline_local: bool) -> Result<(), String> {
-        let immich_owning = self.ui.immich.slideshow.active
-            && (self.ui.immich.slideshow.auto_advance
-                || !self.ui.immich.slideshow.target_id.is_empty());
-        let other_active = immich_owning
+        let other_active = crate::playback_watch::slides_own_playback(&self.ui)
             || self.ui.cast_video.active
             || self.ui.jf.remote.active
             || self.ui.plex.remote.active
@@ -739,6 +750,17 @@ impl Runtime {
             self.ui.flash("Nothing playing on that device");
             return;
         }
+        let command = match command {
+            TransportCommand::PlayPause
+                if self.ui.cast_video.active && self.ui.cast_video.paused =>
+            {
+                &TransportCommand::Pause
+            }
+            TransportCommand::PlayPause if self.ui.cast_video.active => &TransportCommand::Play,
+            other => other,
+        };
+        self.watch
+            .command(target_id, command, self.video_cast.paused);
         if self
             .video_cast
             .active_target
@@ -851,6 +873,9 @@ impl Runtime {
     /// The video being reported on changes: Jellyfin hears the old one's play session stop
     /// (where it stood, so its resume place and watched mark follow) and the new one's start.
     pub(crate) fn video_cast_set_source(&mut self, source: Option<VideoSource>, start_ms: u64) {
+        if !matches!(source, Some(VideoSource::Photo)) {
+            self.watch.new_video();
+        }
         if source.is_none() && !self.video_cast.diagnostic_error {
             self.video_cast.diagnostic = None;
         }
@@ -982,6 +1007,18 @@ impl Runtime {
                     changed = true;
                 }
                 Event::Status(st) => {
+                    if !matches!(self.video_cast.source, Some(VideoSource::Photo)) {
+                        if let Some(target) = self.video_cast.active_target.as_deref() {
+                            if !self.watch.accept(target, st.state == PlayerState::Paused) {
+                                continue;
+                            }
+                        }
+                        if st.state == PlayerState::Playing {
+                            if let Some(ms) = st.reported_ms {
+                                self.watch.video.position(ms, Instant::now());
+                            }
+                        }
+                    }
                     if matches!(st.state, PlayerState::Playing | PlayerState::Paused)
                         && st.rate_milli > 0
                         && self.video_cast.pending_rate.is_none()
@@ -1025,6 +1062,11 @@ impl Runtime {
                     changed = true;
                 }
                 Event::Ended { .. } => {
+                    if self.ui.cast_video.paused || self.video_cast.paused {
+                        self.clear_remote_ui();
+                        changed = true;
+                        continue;
+                    }
                     self.video_cast_report_now();
                     if let Some(VideoSource::Jellyfin { item_id, .. }) = &self.video_cast.source {
                         self.jellyfin_mark_played(item_id);
@@ -1177,6 +1219,20 @@ impl Runtime {
                 }
                 AirPlayReply::Info { epoch, info } if epoch == self.video_cast.epoch => {
                     self.video_cast.poll_pending = None;
+                    if !matches!(self.video_cast.source, Some(VideoSource::Photo)) {
+                        if let Some(target) = self.video_cast.active_target.as_deref() {
+                            if !self.watch.accept(target, info.paused) {
+                                continue;
+                            }
+                        }
+                        if !info.paused && info.active {
+                            if info.has_position {
+                                self.watch.video.position(info.position_ms, Instant::now());
+                            } else if info.has_rate {
+                                self.watch.video.clockless(Instant::now(), false);
+                            }
+                        }
+                    }
                     if self.video_cast.recovering.take().is_some() {
                         self.cast_network_event("airplay_video_rejoined");
                         if let Some(queue) = self.video_cast.queue {
@@ -1205,6 +1261,7 @@ impl Runtime {
                     changed = true;
                 }
                 AirPlayReply::Failed { epoch, why, fatal } if epoch == self.video_cast.epoch => {
+                    // A seek failure cannot acknowledge an outstanding Pause.
                     self.video_cast.recovering = Some(epoch);
                     self.video_cast.record_error(&redact(&why));
                     self.ui.flash(redact(&why));
@@ -1215,6 +1272,11 @@ impl Runtime {
                     changed = true;
                 }
                 AirPlayReply::Ended(epoch) if epoch == self.video_cast.epoch => {
+                    if self.ui.cast_video.paused || self.video_cast.paused {
+                        self.clear_remote_ui();
+                        changed = true;
+                        continue;
+                    }
                     self.video_cast_report_now();
                     if let Some(VideoSource::Jellyfin { item_id, .. }) = &self.video_cast.source {
                         self.jellyfin_mark_played(item_id);

@@ -7,7 +7,6 @@ fn presenting(ui: &Ui) -> bool {
         || (ui.plex.remote.active && !ui.plex.remote.paused)
         || (ui.jf.remote.active && !ui.jf.remote.paused)
         || (slide.active && slide.auto_advance && !slide.paused)
-        || (ui.immich.video_target.is_some() && !ui.cast_video.active)
 }
 
 fn expired(since: &mut Option<Instant>, idle: bool, now: Instant, minutes: u16) -> bool {
@@ -35,9 +34,10 @@ impl Runtime {
             && self.any_casting_active()
             && !playing
             && !presenting(&self.ui)
+            && !self.video_cast.playing_video()
             && !self.playback.has_pending_start()
             && self.pending_reconfiguration.is_none()
-            && !self.video_cast.waiting_for_pin()
+            && !self.airplay_pin.video_pending()
             && self.model.platform.busy.is_none()
             && !self.model.platform.battery.cable;
         if self
@@ -72,9 +72,16 @@ impl Runtime {
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
         {
             self.sleep_stats_read = Some(now);
-            let (current, previous, _) = power::sleep_stats();
+            let (current, previous, id) = power::sleep_stats();
             self.ui.sleep_stats = current;
             self.ui.previous_sleep_stats = previous;
+            if !self.watch.read_history {
+                if let Some(id) = id {
+                    self.ui.previous_playback_hold =
+                        crate::playback_watch::previous_hold(&self.root.join("logs"), &id);
+                    self.watch.read_history = true;
+                }
+            }
             self.dirty.mark_render();
         }
         let blocker = if self.model.playback == PlaybackState::Buffering {

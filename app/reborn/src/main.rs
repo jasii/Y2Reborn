@@ -35,6 +35,7 @@ mod navidrome_plays;
 mod outputs;
 mod performance;
 mod playback;
+mod playback_watch;
 mod playlists;
 mod plex;
 mod plezy;
@@ -513,6 +514,7 @@ struct Runtime {
     /// Last request or active work; bounds retries and the pause-to-sleep delay.
     sleep_attempt: Option<Instant>,
     cast_idle_since: Option<Instant>,
+    watch: playback_watch::Watch,
     sleep_stats_read: Option<Instant>,
     /// Sleeps refused in a row after preparation; spaces automatic tries.
     sleep_refusals: u32,

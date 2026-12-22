@@ -359,6 +359,24 @@ impl Runtime {
         self.dirty.mark_both();
     }
 
+    // A station fetched directly by the receiver can keep playing without
+    // this controller. Release its session without sending Pause or Stop.
+    pub(crate) fn release_direct_radio(&mut self) {
+        if let Some(remote) = &self.remote {
+            let _ = remote.requests.send(Request::Release {
+                epoch: remote.epoch,
+            });
+        }
+        if let Some(mut resume) = self.cast_stop_with(false) {
+            self.model.cast_target = CastTarget::ThisPlayer;
+            self.ui.sync_cast_target(None);
+            resume.playing = false;
+            self.cast_resume_local(resume);
+            self.paused_at = Some(Instant::now());
+            self.checkpoint();
+        }
+    }
+
     /// The receiver went: This Player, paused, where the receiver was, and a word about it.
     fn cast_lost(&mut self, loss: Loss) {
         let Some(name) = self.remote.as_ref().map(|r| r.device.name.clone()) else {
@@ -848,6 +866,7 @@ impl Runtime {
 
     /// Play while casting: the receiver continues, or gets the song again after its last one.
     pub(crate) fn cast_play(&mut self) -> Result<(), String> {
+        self.watch.select();
         if let Some(d) = &mut self.cast.routes.direct {
             d.rate(true);
             self.paused_at = None;
@@ -1020,6 +1039,26 @@ impl Runtime {
         };
         if !remote.accept_status(status) {
             return;
+        }
+        if status.state == PlayerState::Playing {
+            let now = Instant::now();
+            let writes = remote
+                .server
+                .as_ref()
+                .and_then(|s| s.live_writes(status.entry));
+            if let Some(count) = writes {
+                if count > 0 {
+                    self.watch.audio.position(u64::from(count), now);
+                }
+            } else if let Some(ms) = status
+                .reported_ms
+                .filter(|ms| *ms > 0 || !self.model.current().is_some_and(Track::is_radio))
+            {
+                self.watch.audio.position(ms, now);
+            } else if self.model.current().is_some_and(Track::is_radio) {
+                // Direct internet stations may have neither a timeline nor a Y2 relay.
+                self.watch.audio.clockless(now, true);
+            }
         }
         let state = match status.state {
             PlayerState::Playing => PlaybackState::Playing,

@@ -16,7 +16,8 @@ fn cast_needs_network(
         || ui.cast_video.active
         || ui.jf.remote.active
         || ui.plex.remote.active
-        || ui.immich.slideshow.active
+        || crate::playback_watch::slides_own_playback(ui)
+        || (ui.immich.slideshow.active && ui.immich.loading_photo)
 }
 
 impl Runtime {
@@ -207,6 +208,7 @@ impl Runtime {
         if self.sleep_prepared {
             return self.publish_awake(AwakeReason::Requested);
         }
+        self.check_playback_progress();
         let playing = matches!(
             self.model.playback,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -471,6 +473,7 @@ impl Runtime {
                 }
             }
             PlaybackAction::Stop => {
+                self.cancel_book_start();
                 self.spotify_pause();
                 self.stop_direct();
                 if self.casting() {
@@ -577,6 +580,23 @@ mod tests {
                 !connected
             );
         }
+    }
+
+    #[test]
+    fn local_photo_only_needs_wifi_while_loading() {
+        let mut ui = Ui::default();
+        ui.immich.slideshow.active = true;
+        ui.immich.loading_photo = true;
+        let needs = |ui: &Ui| cast_needs_network(ui, &AudioOutput::Wired, false, false);
+        assert!(needs(&ui));
+        ui.immich.loading_photo = false;
+        assert!(!needs(&ui));
+        assert!(!crate::playback_watch::slides_own_playback(&ui));
+        ui.immich.slideshow.auto_advance = true;
+        assert!(needs(&ui));
+        ui.immich.slideshow.auto_advance = false;
+        ui.immich.slideshow.target_id = "ap:tv".into();
+        assert!(needs(&ui));
     }
 
     #[test]

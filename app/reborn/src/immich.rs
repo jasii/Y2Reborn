@@ -33,6 +33,7 @@ enum Job {
         dest: PathBuf,
     },
     FetchVideo {
+        ticket: (u64, u64, u64, Screen),
         client: Client,
         asset_id: String,
         title: String,
@@ -56,6 +57,7 @@ enum Reply {
         ok: bool,
     },
     VideoReady {
+        ticket: (u64, u64, u64, Screen),
         asset_id: String,
         title: String,
         path: Result<PathBuf, String>,
@@ -181,6 +183,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 Reply::ThumbReady { thumb, ok }
             }
             Job::FetchVideo {
+                ticket,
                 client,
                 asset_id,
                 title,
@@ -195,6 +198,7 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                         .map_err(|e| redact(&e.to_string()))
                 };
                 Reply::VideoReady {
+                    ticket,
                     asset_id,
                     title,
                     path,
@@ -418,7 +422,14 @@ impl Runtime {
                     .root
                     .join("cache/immich")
                     .join(format!("{asset_id}.mp4"));
+                let ticket = (
+                    self.watch.select(),
+                    self.immich.slide_gen,
+                    self.model.generation,
+                    self.model.screen,
+                );
                 let _ = self.immich.jobs.send(Job::FetchVideo {
+                    ticket,
                     client,
                     asset_id,
                     title,
@@ -450,6 +461,11 @@ impl Runtime {
                 }
             }
             ImmichRequest::SlideshowTogglePause => {
+                if !self.ui.immich.slideshow.paused
+                    && crate::playback_watch::slides_own_playback(&self.ui)
+                {
+                    self.watch.select();
+                }
                 self.immich.clock.restart();
                 self.dirty.mark_both();
             }
@@ -525,9 +541,12 @@ impl Runtime {
     }
 
     fn begin_slides(&mut self, id: &str, auto: bool) {
+        let auto = auto && self.ui.immich.slideshow.assets.len() > 1;
+        self.ui.immich.slideshow.auto_advance = auto;
         if id.is_empty() {
             self.reset_immich_output(true);
             if auto {
+                self.watch.select();
                 self.pause_audio_if_playing();
             }
         } else if !self.begin_immich_output(id, false) {
@@ -653,6 +672,7 @@ impl Runtime {
         }
         self.immich.clock.shown(epoch);
         if self.ui.immich.loading_photo && matches!(self.immich.clock, Clock::Visible(_)) {
+            self.watch.video.pulse(Instant::now());
             self.ui.immich.loading_photo = false;
             self.dirty.mark_render();
         }
@@ -681,6 +701,7 @@ impl Runtime {
             };
             let ss = &self.ui.immich.slideshow;
             self.immich.full_photo_id = ss.assets.get(ss.index).map(|a| a.id.clone());
+            self.watch.video.pulse(Instant::now());
             self.immich.clock = Clock::Visible(Instant::now());
             self.ui.immich.loading_photo = false;
             return Ok(());
@@ -828,43 +849,54 @@ impl Runtime {
                     continue;
                 }
                 Reply::VideoReady {
+                    ticket: (selection, seq, generation, screen),
                     asset_id,
                     title,
                     path,
-                } => match path {
-                    Ok(dest) => {
-                        let size = std::fs::metadata(&dest).map_or(1, |m| m.len().max(1));
-                        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-                        for b in asset_id.bytes() {
-                            hash ^= u64::from(b);
-                            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                        }
-                        let track = reborn_core::Track {
-                            id: -(((hash >> 1) | 2) as i64),
-                            source_id: "immich".into(),
-                            path: dest,
-                            filename: format!("{asset_id}.mp4"),
-                            size,
-                            title,
-                            codec: "h264/aac".into(),
-                            online: true,
-                            ..Default::default()
-                        };
-                        self.save_book();
-                        if let Err(why) = self.model.replace_queue(vec![track], 0) {
-                            self.ui.flash(why);
-                        } else {
-                            self.model.set_source("Immich", None);
-                            self.model.queue_origin = None;
-                            if let Err(why) = self.load() {
+                } => {
+                    if selection != self.watch.selection
+                        || seq != self.immich.slide_gen
+                        || generation != self.model.generation
+                        || screen != self.model.screen
+                        || self.video_owned()
+                    {
+                        continue;
+                    }
+                    match path {
+                        Ok(dest) => {
+                            let size = std::fs::metadata(&dest).map_or(1, |m| m.len().max(1));
+                            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                            for b in asset_id.bytes() {
+                                hash ^= u64::from(b);
+                                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                            }
+                            let track = reborn_core::Track {
+                                id: -(((hash >> 1) | 2) as i64),
+                                source_id: "immich".into(),
+                                path: dest,
+                                filename: format!("{asset_id}.mp4"),
+                                size,
+                                title,
+                                codec: "h264/aac".into(),
+                                online: true,
+                                ..Default::default()
+                            };
+                            self.save_book();
+                            if let Err(why) = self.model.replace_queue(vec![track], 0) {
                                 self.ui.flash(why);
                             } else {
-                                reborn_ui::Ui::go(&mut self.model, Screen::NowPlaying, "");
+                                self.model.set_source("Immich", None);
+                                self.model.queue_origin = None;
+                                if let Err(why) = self.load() {
+                                    self.ui.flash(why);
+                                } else {
+                                    reborn_ui::Ui::go(&mut self.model, Screen::NowPlaying, "");
+                                }
                             }
                         }
+                        Err(why) => self.ui.flash(why),
                     }
-                    Err(why) => self.ui.flash(why),
-                },
+                }
                 Reply::Preload(id, generation, jpeg) => {
                     let ss = &self.ui.immich.slideshow;
                     if generation == self.immich.slide_gen
@@ -904,7 +936,7 @@ impl Runtime {
             targets.extend(self.airplay_screens(true));
             self.ui.immich.apply_targets(Ok(targets));
         }
-        if self.immich.clock.expired() && !self.video_cast.waiting_for_pin() {
+        if self.immich.clock.expired() && !self.airplay_pin.video_pending() {
             self.immich_failed("Receiver didn't confirm the photo");
         }
         if self.ui.immich.slideshow.active

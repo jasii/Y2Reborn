@@ -428,6 +428,7 @@ impl Runtime {
 
     /// Load the player's video at `start_ms` with its options (a reload keeps the place).
     fn video_load(&mut self, start_ms: u64) {
+        self.watch.select();
         self.video_player.load_seq += 1;
         // Late events from the old film must not cancel this load while the
         // server prepares the URL, even for two films on the same server.
@@ -511,7 +512,7 @@ impl Runtime {
         source: VideoSource,
     ) {
         let v = &self.ui.cast_video;
-        if !v.active || v.item_id != item_id {
+        if !v.active || v.item_id != item_id || v.paused {
             return;
         }
         let (url, content_type, thumb) = stream;
@@ -549,6 +550,27 @@ impl Runtime {
             self.ui.cast_video.target_id.clone()
         };
         match command {
+            VideoCommand::Transport(command)
+                if !self.video_cast_is_active(&target_id)
+                    && matches!(
+                        command,
+                        TransportCommand::Pause
+                            | TransportCommand::PlayPause
+                            | TransportCommand::Play
+                    ) =>
+            {
+                // Invalidate preparing jobs on pause. Resume requests a fresh URL.
+                self.video_player.load_seq += 1;
+                let paused = match command {
+                    TransportCommand::Pause => true,
+                    TransportCommand::Play => false,
+                    _ => self.ui.cast_video.paused,
+                };
+                self.ui.cast_video.paused = paused;
+                if !paused {
+                    self.video_load(self.ui.cast_video.position_ms);
+                }
+            }
             VideoCommand::Transport(command) => self.video_cast_command(&target_id, &command),
             VideoCommand::SeekMs(ms) => {
                 self.ui.cast_video.position_ms = ms;

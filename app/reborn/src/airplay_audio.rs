@@ -231,6 +231,9 @@ impl Runtime {
         match event {
             Update::Opening => {}
             Update::Position(ms, paused) => {
+                if !paused {
+                    self.watch.audio.position(ms, Instant::now());
+                }
                 self.model.position_ms = ms;
                 self.model.playback = if paused {
                     PlaybackState::Paused

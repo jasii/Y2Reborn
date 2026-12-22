@@ -42,7 +42,7 @@ pub(crate) struct AbsPlay {
     worker: Worker,
     latest: u64,
     /// The book being opened, by the call that opens it.
-    starting: Option<u64>,
+    starting: Option<(u64, u64, u64)>,
     buffering: Option<(u64, &'static str, Instant)>,
     /// A session being opened again for the item.
     reopening: Option<(u64, String)>,
@@ -187,7 +187,7 @@ impl Runtime {
         if !play.worker.send(job) {
             return Err(NO_WORKER.into());
         }
-        play.starting = Some(play.latest);
+        play.starting = Some((play.latest, self.model.generation, self.watch.select()));
         self.ui.flash("Opening the book");
         self.dirty.mark_render();
         Ok(())
@@ -431,6 +431,7 @@ impl Runtime {
             self.dirty.mark_render();
         }
         if since.elapsed() >= Duration::from_secs(45) {
+            self.record_hold("Audiobookshelf", "stalled", false);
             let message = format!("{label} timed out");
             self.model.apply(Event::PlaybackError {
                 generation,
@@ -455,9 +456,18 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn cancel_book_start(&mut self) {
+        self.abs_play.starting = None;
+    }
+
     fn abs_start_reply(&mut self, reply: Reply) {
-        let current = self.abs_play.starting == Some(reply.sequence);
-        if current {
+        let current = self.abs_play.starting
+            == Some((reply.sequence, self.model.generation, self.watch.selection));
+        if self
+            .abs_play
+            .starting
+            .is_some_and(|(id, ..)| id == reply.sequence)
+        {
             self.abs_play.starting = None;
         }
         match reply.result {

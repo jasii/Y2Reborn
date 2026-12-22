@@ -43,6 +43,7 @@ pub(crate) struct Pairer {
     inbox: Inbox<(u64, Reply)>,
     generation: u64,
     video: Option<VideoPin>,
+    started: Option<Instant>,
     waiting: Option<Waiting>,
 }
 
@@ -54,8 +55,15 @@ impl Default for Pairer {
             inbox,
             generation: 0,
             video: None,
+            started: None,
             waiting: None,
         }
+    }
+}
+
+impl Pairer {
+    pub(crate) fn video_pending(&self) -> bool {
+        self.video.is_some()
     }
 }
 
@@ -72,6 +80,7 @@ impl Runtime {
     }
 
     fn cancel_pin(&mut self) {
+        self.airplay_pin.started = None;
         self.airplay_pin.generation += 1;
         self.airplay_pin.waiting = None;
         if let Some(video) = self.airplay_pin.video.take() {
@@ -87,6 +96,7 @@ impl Runtime {
         video: Option<VideoPin>,
     ) {
         self.cancel_pin();
+        self.airplay_pin.started = Some(Instant::now());
         self.airplay_pin.video = video;
         let replies = self.airplay_pin.replies.clone();
         let generation = self.airplay_pin.generation;
@@ -148,6 +158,21 @@ impl Runtime {
 
     /// Once per tick: take what the workers found out.
     pub(crate) fn airplay_pin_poll(&mut self) {
+        if self
+            .airplay_pin
+            .started
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(120))
+        {
+            if self.ui.keyboard.as_ref().is_some_and(|k| {
+                matches!(k.purpose, reborn_ui::keyboard::Purpose::AirPlayPin { .. })
+            }) {
+                self.ui.keyboard = None;
+            }
+            self.cancel_pin();
+            self.timeout_log("AirPlay pairing", 120);
+            self.ui.flash("AirPlay pairing timed out");
+            self.dirty.mark_both();
+        }
         // A keyboard that is gone gives up the code the receiver is showing.
         if self.airplay_pin.waiting.is_some()
             && !self.ui.keyboard.as_ref().is_some_and(|k| {
@@ -195,6 +220,7 @@ impl Runtime {
                     result: Ok(pairing),
                     ..
                 } => {
+                    self.airplay_pin.started = None;
                     self.airplay.keep_pairing(&device.id, pairing.clone());
                     self.ui.flash(format!("Paired with {}", device.name));
                     if let Some(video) = self.airplay_pin.video.take() {

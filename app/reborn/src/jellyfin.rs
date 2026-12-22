@@ -20,17 +20,20 @@ enum Job {
         read: JellyfinRead,
     },
     Cast {
+        revision: u64,
         client: Client,
         item_id: String,
         target_id: String,
         start_ticks: u64,
     },
     Command {
+        revision: u64,
         client: Client,
         target_id: String,
         command: TransportCommand,
     },
     Poll {
+        revision: u64,
         client: Client,
         target_id: String,
     },
@@ -55,10 +58,12 @@ enum Reply {
     Page(JellyfinRead, PageResult),
     Item(String, Result<MediaItem, String>),
     Sessions(Result<Vec<CastTarget>, String>),
-    CastDone(Result<(), String>),
+    CastDone(u64, Result<(), String>),
+    CommandFailed(u64, String, String),
     /// State of one session. `polled` is true for a `Job::Poll` reply, which ends the
     /// outstanding poll.
     Poll {
+        revision: u64,
         target_id: String,
         remote: Option<RemoteState>,
         polled: bool,
@@ -168,22 +173,25 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                 JellyfinRead::Root => continue,
             },
             Job::Cast {
+                revision,
                 client,
                 item_id,
                 target_id,
                 start_ticks,
             } => Reply::CastDone(
+                revision,
                 client
                     .play_on_session(&target_id, &item_id, start_ticks)
                     .map_err(|e| redact(&e.to_string())),
             ),
             Job::Command {
+                revision,
                 client,
                 target_id,
                 command,
             } => {
                 if let Err(e) = client.send_command(&target_id, &command) {
-                    Reply::CastDone(Err(redact(&e.to_string())))
+                    Reply::CommandFailed(revision, target_id, redact(&e.to_string()))
                 } else {
                     let remote = client
                         .sessions()
@@ -191,19 +199,25 @@ fn worker_loop(jobs: Receiver<Job>, replies: Sender<Reply>) {
                         .and_then(|ss| ss.into_iter().find(|s| s.target.id == target_id))
                         .map(|s| s.remote);
                     Reply::Poll {
+                        revision,
                         target_id,
                         remote,
                         polled: false,
                     }
                 }
             }
-            Job::Poll { client, target_id } => {
+            Job::Poll {
+                revision,
+                client,
+                target_id,
+            } => {
                 let remote = client
                     .sessions()
                     .ok()
                     .and_then(|ss| ss.into_iter().find(|s| s.target.id == target_id))
                     .map(|s| s.remote);
                 Reply::Poll {
+                    revision,
                     target_id,
                     remote,
                     polled: true,
@@ -295,7 +309,9 @@ impl Runtime {
                     return Ok(());
                 }
                 self.stop_other_casts_for(crate::video_cast::CastOwner::Jellyfin, Some(&target_id));
+                self.watch.new_video();
                 let _ = self.jellyfin.jobs.send(Job::Cast {
+                    revision: self.watch.video_revision,
                     client,
                     item_id,
                     target_id,
@@ -310,7 +326,10 @@ impl Runtime {
                 let Some(client) = self.jellyfin.client.clone() else {
                     return Ok(());
                 };
+                self.watch
+                    .command(&target_id, &command, self.ui.jf.remote.paused);
                 let _ = self.jellyfin.jobs.send(Job::Command {
+                    revision: self.watch.video_revision,
                     client,
                     target_id,
                     command,
@@ -322,7 +341,11 @@ impl Runtime {
                 };
                 if !self.jellyfin.poll_inflight {
                     self.jellyfin.poll_inflight = true;
-                    let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
+                    let _ = self.jellyfin.jobs.send(Job::Poll {
+                        revision: self.watch.video_revision,
+                        client,
+                        target_id,
+                    });
                 }
             }
         }
@@ -382,9 +405,18 @@ impl Runtime {
                     };
                     self.ui.jf.apply_sessions(merged);
                 }
-                Reply::CastDone(Err(why)) => self.ui.flash(why),
-                Reply::CastDone(Ok(())) => {}
+                Reply::CommandFailed(revision, id, why) => {
+                    if revision != self.watch.video_revision {
+                        continue;
+                    }
+                    self.watch.finish_pause(&id, revision);
+                    self.ui.flash(why);
+                }
+                Reply::CastDone(revision, _) if revision != self.watch.video_revision => continue,
+                Reply::CastDone(_, Err(why)) => self.ui.flash(why),
+                Reply::CastDone(_, Ok(())) => {}
                 Reply::Poll {
+                    revision,
                     target_id,
                     remote,
                     polled,
@@ -392,8 +424,21 @@ impl Runtime {
                     if polled {
                         self.jellyfin.poll_inflight = false;
                     }
-                    if target_id != self.ui.jf.remote.target_id {
+                    if revision != self.watch.video_revision
+                        || target_id != self.ui.jf.remote.target_id
+                        || !self.ui.jf.remote.active
+                    {
                         continue;
+                    }
+                    if let Some(state) = &remote {
+                        if state.active && !self.watch.accept(&target_id, state.paused) {
+                            continue;
+                        }
+                        if state.active && !state.paused {
+                            self.watch
+                                .video
+                                .position(state.position_ticks / 10_000, Instant::now());
+                        }
                     }
                     if let Some(remote) = remote {
                         self.ui.jf.remote = remote;
@@ -402,16 +447,22 @@ impl Runtime {
             }
             self.dirty.mark_both();
         }
-        if self.model.screen == Screen::JellyfinRemote
-            && self.ui.jf.remote.active
-            && self.jellyfin.last_poll.elapsed() >= POLL_INTERVAL
-        {
+        if crate::playback_watch::poll_due(
+            &self.ui.jf.remote,
+            self.model.screen == Screen::JellyfinRemote && !self.model.screen_off,
+            self.jellyfin.last_poll.elapsed(),
+            POLL_INTERVAL,
+        ) {
             self.jellyfin.last_poll = Instant::now();
             if let Some(client) = self.jellyfin.client.clone() {
                 let target_id = self.ui.jf.remote.target_id.clone();
                 if !target_id.is_empty() && !self.jellyfin.poll_inflight {
                     self.jellyfin.poll_inflight = true;
-                    let _ = self.jellyfin.jobs.send(Job::Poll { client, target_id });
+                    let _ = self.jellyfin.jobs.send(Job::Poll {
+                        revision: self.watch.video_revision,
+                        client,
+                        target_id,
+                    });
                 }
             }
         }
@@ -420,6 +471,7 @@ impl Runtime {
     pub(crate) fn jellyfin_stop_remote(&self, target_id: &str) {
         if let Some(client) = self.jellyfin.client.clone() {
             let _ = self.jellyfin.jobs.send(Job::Command {
+                revision: self.watch.video_revision,
                 client,
                 target_id: target_id.to_owned(),
                 command: reborn_core::video_cast::TransportCommand::Stop,

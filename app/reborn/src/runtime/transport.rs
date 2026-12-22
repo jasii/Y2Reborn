@@ -38,6 +38,7 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
+        self.watch.select();
         self.spotify_yield();
         let offline_local = !self.ui.online()
             && self.model.current().is_some_and(|track| {
@@ -370,6 +371,7 @@ impl Runtime {
                 self.model.settings.playback_heavy(),
                 false,
             ));
+        self.watch.select();
         self.playback.hold(false);
         self.held_since = None;
         self.model.playback = PlaybackState::Playing;
@@ -386,6 +388,7 @@ impl Runtime {
         true
     }
     pub(crate) fn pause(&mut self) {
+        self.cancel_book_start();
         self.spotify_pause();
         self.model.sleep_grace = None;
         if self.casting() {
