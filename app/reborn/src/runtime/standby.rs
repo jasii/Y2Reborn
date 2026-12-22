@@ -72,10 +72,14 @@ impl Runtime {
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
         {
             self.sleep_stats_read = Some(now);
-            self.ui.sleep_stats = power::sleep_stats();
+            let (current, previous, _) = power::sleep_stats();
+            self.ui.sleep_stats = current;
+            self.ui.previous_sleep_stats = previous;
             self.dirty.mark_render();
         }
-        let blocker = if playing {
+        let blocker = if self.model.playback == PlaybackState::Buffering {
+            Some("Buffering")
+        } else if playing {
             Some("Playback")
         } else if self.any_casting_active() {
             Some("Casting")

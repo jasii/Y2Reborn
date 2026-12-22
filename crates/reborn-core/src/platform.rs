@@ -912,6 +912,7 @@ impl Standby {
 pub struct SleepStats {
     pub asleep: u64,
     pub idle: u64,
+    pub dark_playing: u64,
     pub last: Option<(u64, u64)>,
     pub drain_tenths: Option<u64>,
     pub main_hold: Option<&'static str>,

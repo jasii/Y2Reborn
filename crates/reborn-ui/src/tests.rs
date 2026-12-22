@@ -11632,6 +11632,25 @@ fn spotify_can_open_web_setup() {
 }
 
 #[test]
+fn previous_boot_is_visible_while_the_current_checkpoint_is_pending() {
+    let mut m = app(Screen::Battery);
+    let mut ui = Ui::default();
+    ui.select_row(&mut m, &[], "standby");
+    ui.previous_sleep_stats = Some(reborn_core::platform::SleepStats {
+        dark_playing: 31692,
+        main_hold: Some("Playback"),
+        ..Default::default()
+    });
+    ui.previous_playback_hold = Some("Spotify · stalled".into());
+    let text = visible_text(&ui, &m);
+    assert!(text.contains("Prev. playback Spotify · stalled"));
+    assert!(text.contains("Previous boot No sleep"));
+    assert!(text.contains("Prev. dark playback 8h 48m"));
+    assert!(text.contains("Prev. awake reason Playback"));
+    assert!(!text.contains("Prev. est. drain"));
+}
+
+#[test]
 fn standby_defaults_to_no_shutdown_and_cycles_choices() {
     let mut m = app(Screen::Battery);
     let mut ui = Ui::default();

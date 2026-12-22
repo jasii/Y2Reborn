@@ -2673,6 +2673,9 @@ fn standby_page(ui: &Ui, m: &AppModel) -> Page {
             },
         ),
     ];
+    if let Some(hold) = &ui.playback_hold {
+        rows.push(row("Last playback", "last_playback_hold", hold.clone()));
+    }
     if let Some(s) = &ui.sleep_stats {
         if let Some((asleep, awake)) = s.last {
             rows.push(row("Last sleep", "last_sleep", time(asleep)));
@@ -2688,6 +2691,7 @@ fn standby_page(ui: &Ui, m: &AppModel) -> Page {
         }
         rows.push(row("Asleep this boot", "sleep_total", time(s.asleep)));
         rows.push(row("Dark idle", "dark_idle", time(s.idle)));
+        rows.push(row("Dark playback", "dark_playing", time(s.dark_playing)));
         rows.push(row(
             "Top awake reason",
             "sleep_cause",
@@ -2695,6 +2699,46 @@ fn standby_page(ui: &Ui, m: &AppModel) -> Page {
         ));
     } else {
         rows.push(row("Sleep history", "sleep_history", "Pending"));
+    }
+    if let Some(hold) = &ui.previous_playback_hold {
+        rows.push(row(
+            "Prev. playback",
+            "previous_playback_hold",
+            hold.clone(),
+        ));
+    }
+    if let Some(s) = &ui.previous_sleep_stats {
+        rows.push(row(
+            "Previous boot",
+            "previous_sleep",
+            if s.asleep == 0 {
+                "No sleep".to_owned()
+            } else {
+                format!("{} asleep", time(s.asleep))
+            },
+        ));
+        rows.push(row("Prev. dark idle", "previous_idle", time(s.idle)));
+        rows.push(row(
+            "Prev. dark playback",
+            "previous_playing",
+            time(s.dark_playing),
+        ));
+        rows.push(row(
+            "Prev. awake reason",
+            "previous_reason",
+            s.main_hold.unwrap_or("—"),
+        ));
+        if let Some((asleep, awake)) = s.last {
+            rows.push(row("Prev. last sleep", "previous_last", time(asleep)));
+            rows.push(row("Prev. awake during", "previous_awake", time(awake)));
+            if let Some(n) = s.drain_tenths {
+                rows.push(row(
+                    "Prev. est. drain",
+                    "previous_drain",
+                    format!("{}.{:01} mA", n / 10, n % 10),
+                ));
+            }
+        }
     }
     Page::rows(rows)
 }

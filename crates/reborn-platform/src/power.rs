@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use reborn_core::platform::{BatteryState, ChargingState, LowBattery, ShutdownIntent};
+use reborn_core::platform::{BatteryState, ChargingState, LowBattery, ShutdownIntent, SleepStats};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -519,13 +519,53 @@ mod busy_output_tests {
 
 /// Read only when Battery & Sleep is open. The daemon checkpoints every ten
 /// minutes, so this is a historical summary, never a shutdown signal.
-pub fn sleep_stats() -> Option<reborn_core::platform::SleepStats> {
-    let bytes = std::fs::read("/data/system/platform/energy.json").ok()?;
-    energy_stats(&bytes)
+pub fn sleep_stats() -> (Option<SleepStats>, Option<SleepStats>, Option<String>) {
+    let dir = Path::new("/data/system/platform");
+    let Some(boot) = fs::read(dir.join("boot.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<y2p_contract::BootRecord>(&b).ok())
+    else {
+        return (None, None, None);
+    };
+    // The daemon rotates on first checkpoint. Until then energy.json
+    // can still be last night's run and the other file two boots old.
+    let files = ["energy.previous.json", "energy.json"];
+    let records = files.map(|name| fs::read(dir.join(name)).ok());
+    let (current, previous) = history(
+        &boot.boot_id,
+        boot.previous_boot_id.as_deref(),
+        records.iter().flatten().map(Vec::as_slice),
+    );
+    (current, previous, boot.previous_boot_id)
 }
 
-fn energy_stats(bytes: &[u8]) -> Option<reborn_core::platform::SleepStats> {
-    let record: y2p_contract::sleep::EnergySummary = serde_json::from_slice(bytes).ok()?;
+#[derive(Deserialize)]
+struct Checkpoint {
+    boot_id: y2p_contract::lenient::BootId,
+    #[serde(flatten)]
+    summary: y2p_contract::sleep::EnergySummary,
+}
+
+fn history<'a>(
+    boot: &str,
+    previous: Option<&str>,
+    records: impl Iterator<Item = &'a [u8]>,
+) -> (Option<SleepStats>, Option<SleepStats>) {
+    let mut result = (None, None);
+    for bytes in records {
+        let Ok(record) = serde_json::from_slice::<Checkpoint>(bytes) else {
+            continue;
+        };
+        if record.boot_id.is(Some(boot)) {
+            result.0 = Some(summarize(record.summary));
+        } else if previous.is_some() && record.boot_id.is(previous) {
+            result.1 = Some(summarize(record.summary));
+        }
+    }
+    result
+}
+
+fn summarize(record: y2p_contract::sleep::EnergySummary) -> SleepStats {
     let last = record.sleep_runs.last().filter(|s| s.asleep_seconds >= 1.0);
     let main_hold = record
         .awake_seconds
@@ -542,20 +582,55 @@ fn energy_stats(bytes: &[u8]) -> Option<reborn_core::platform::SleepStats> {
             "requested" => "Preparing",
             _ => "Unknown",
         });
-    Some(reborn_core::platform::SleepStats {
+    SleepStats {
         asleep: record.seconds.get("asleep").copied().unwrap_or_default() as u64,
+        dark_playing: record
+            .seconds
+            .get("dark_playing")
+            .copied()
+            .unwrap_or_default() as u64,
         idle: record.seconds.get("dark_idle").copied().unwrap_or_default() as u64,
         main_hold,
         last: last.map(|s| (s.asleep_seconds as u64, s.awake_seconds as u64)),
         drain_tenths: last
             .filter(|s| s.measured_seconds >= 10800.0 && s.ma >= 0.0)
             .map(|s| (s.ma * 10.0).round() as u64),
-    })
+    }
 }
 
 #[cfg(test)]
 mod standby_tests {
-    use super::energy_stats;
+    use super::*;
+    fn energy_stats(bytes: &[u8]) -> Option<SleepStats> {
+        serde_json::from_slice(bytes).ok().map(summarize)
+    }
+
+    #[test]
+    fn overnight_playback_stays_with_its_boot_before_and_after_rotation() {
+        let night = br#"{"boot_id":"prev","seconds":{"dark_playing":31692.24},
+            "awake_seconds":{"playing":31692}}"#
+            .as_slice();
+        let old = br#"{"boot_id":"older","seconds":{"asleep":99}}"#.as_slice();
+        let new = br#"{"boot_id":"new","seconds":{"dark_idle":51}}"#.as_slice();
+        let read = |files: [&[u8]; 2]| history("new", Some("prev"), files.into_iter());
+        let (current, previous) = read([old, night]);
+        assert!(current.is_none());
+        let stats = previous.unwrap();
+        assert_eq!(stats.dark_playing, 31692);
+        assert_eq!(stats.main_hold, Some("Playback"));
+        assert_eq!(stats.last, None);
+        assert_eq!(
+            read([night, new]),
+            (
+                Some(SleepStats {
+                    idle: 51,
+                    ..Default::default()
+                }),
+                Some(stats)
+            )
+        );
+        assert_eq!(read([old, b"bad"]), (None, None));
+    }
     #[test]
     fn distinguishes_sleep_from_dark_idle_and_skips_short_estimates() {
         let stats = energy_stats(
