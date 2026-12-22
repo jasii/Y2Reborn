@@ -5,7 +5,7 @@ members = ["crates/*", "app/reborn"]
 exclude = ["tools/spotify-metadata"]
 
 [workspace.package]
-version = "1.0.0-jasii.42"
+version = "1.0.0-jasii.43"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
