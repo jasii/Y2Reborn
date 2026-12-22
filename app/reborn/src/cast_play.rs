@@ -56,6 +56,8 @@ pub(crate) struct Remote {
     seen: Option<(Status, Instant)>,
     /// The receiver has a song of ours (false after it finished its last one).
     loaded: bool,
+    used_epoch: bool,
+    revision: u64,
     /// The last Play (true) or Pause (false) sent.
     asked: Option<(bool, Instant)>,
     volume_sent: Option<Instant>,
@@ -113,6 +115,8 @@ impl Remote {
             next: None,
             seen: None,
             loaded: false,
+            used_epoch: false,
+            revision: 0,
             asked: None,
             volume_sent: None,
             chapter: None,
@@ -142,14 +146,42 @@ impl Remote {
             return false;
         }
         let playing = status.state != PlayerState::Paused;
-        if self
-            .asked
-            .is_some_and(|(wanted, at)| wanted != playing && at.elapsed() < ASK_GRACE)
-        {
+        if self.asked.is_some_and(|(wanted, at)| {
+            wanted != playing
+                && at.elapsed()
+                    < if wanted {
+                        ASK_GRACE
+                    } else {
+                        crate::playback_watch::CONFIRM
+                    }
+        }) {
             return false;
+        }
+        if self.asked.is_some_and(|(wanted, _)| !wanted) {
+            self.asked = None;
         }
         self.seen = Some((status, Instant::now()));
         true
+    }
+
+    fn paused_transition(&mut self, event: &CastEvent, paused: bool) -> bool {
+        if !paused {
+            return false;
+        }
+        let late = match event {
+            CastEvent::Advanced { entry } => self.next == Some(*entry),
+            CastEvent::Ended { entry }
+            | CastEvent::Failed { entry, .. }
+            | CastEvent::SeekFailed { entry, .. } => self.current == Some(*entry),
+            _ => false,
+        };
+        if late {
+            self.loaded = false;
+            self.current = None;
+            self.next = None;
+            self.seen = None;
+        }
+        late
     }
 
     fn asks(&mut self, playing: bool) {
@@ -161,6 +193,7 @@ impl Remote {
                 }
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         self.asked = Some((playing, Instant::now()));
     }
 }
@@ -746,7 +779,7 @@ impl Runtime {
         let Some(remote) = self.remote.as_mut() else {
             return Err("not casting".into());
         };
-        if remote.current.is_some() {
+        if remote.used_epoch {
             let (epoch, _) = self
                 .video_cast
                 .open_chromecast(remote.address, &remote.device.id)
@@ -754,6 +787,7 @@ impl Runtime {
             remote.epoch = epoch;
             remote.reconnecting = false;
         }
+        remote.used_epoch = true;
         remote.chapter = None;
         remote.books.current = direct_current;
         remote.books.next = direct_next;
@@ -849,6 +883,17 @@ impl Runtime {
 
     // ---------------------------------------------------------------- the transport
 
+    fn cast_transport(&mut self, playing: bool) -> bool {
+        let Some(remote) = self.remote.as_ref() else {
+            return false;
+        };
+        self.cast_send(Request::Transport {
+            epoch: remote.epoch,
+            revision: remote.revision,
+            playing,
+        })
+    }
+
     pub(crate) fn cast_pause(&mut self) {
         self.paused_at = Some(Instant::now());
         if let Some(remote) = self.remote.as_mut() {
@@ -857,7 +902,7 @@ impl Runtime {
         if let Some(d) = &mut self.cast.routes.direct {
             d.rate(false);
         } else {
-            let _ = self.cast_send(Request::Pause);
+            let _ = self.cast_transport(false);
         }
         self.model.playback = PlaybackState::Paused;
         self.dirty.mark_both();
@@ -882,7 +927,7 @@ impl Runtime {
         if let Some(remote) = self.remote.as_mut() {
             remote.asks(true);
         }
-        if self.cast_send(Request::Play) {
+        if self.cast_transport(true) {
             self.model.playback = PlaybackState::Buffering;
         }
         self.dirty.mark_both();
@@ -975,10 +1020,29 @@ impl Runtime {
     }
 
     fn cast_event(&mut self, event: CastEvent) {
+        if self.remote.as_mut().is_some_and(|r| {
+            r.paused_transition(&event, self.model.playback == PlaybackState::Paused)
+        }) {
+            // The next Play reloads the frozen entry at the saved position.
+            let _ = self.cast_send(Request::Pause);
+            return;
+        }
         match event {
             CastEvent::VerifiedPeer(_) | CastEvent::Tracks(_) | CastEvent::SpeedSupported(_) => {}
-            CastEvent::ControlRefused(why) => {
-                self.ui.flash(why);
+            CastEvent::ControlRefused(why) => self.ui.flash(why),
+            CastEvent::Transport {
+                revision,
+                playing,
+                accepted,
+            } => {
+                if let Some(remote) = self.remote.as_mut().filter(|r| {
+                    r.revision == revision && r.asked.is_some_and(|(wanted, _)| wanted == playing)
+                }) {
+                    remote.asked = None;
+                    if !accepted {
+                        self.ui.flash("TV refused playback change");
+                    }
+                }
             }
             CastEvent::Status(status) => self.cast_status(status),
             CastEvent::Advanced { entry } => self.cast_advanced(entry),
@@ -1430,6 +1494,8 @@ mod tests {
             next: None,
             seen: status,
             loaded: true,
+            used_epoch: false,
+            revision: 0,
             asked: None,
             volume_sent: None,
             chapter: None,
@@ -1533,13 +1599,37 @@ mod tests {
         let mut remote = remote_at(Some((status(PlayerState::Playing, 5000), Instant::now())));
         remote.asks(false);
         let frozen = remote.position_ms();
+        remote.asked = Some((false, Instant::now() - ASK_GRACE - Duration::from_secs(5)));
+        assert!(!remote.accept_status(status(PlayerState::Buffering, 9000)));
         assert!(!remote.accept_status(status(PlayerState::Playing, 9000)));
         assert_eq!(remote.position_ms(), frozen);
         assert!(remote.accept_status(status(PlayerState::Paused, 5200)));
         assert!(!remote.accept_status(status(PlayerState::Idle, 0)));
         assert_eq!(remote.position_ms(), Some(5200));
+        assert!(remote.accept_status(status(PlayerState::Playing, 5300)));
     }
 
+    #[test]
+    fn paused_queue_does_not_advance_or_retry_late_events() {
+        for event in [
+            CastEvent::Advanced { entry: 2 },
+            CastEvent::Ended { entry: 1 },
+            CastEvent::Failed {
+                entry: 1,
+                message: "failed".into(),
+            },
+        ] {
+            let mut remote = remote_at(None);
+            remote.next = Some(2);
+            assert!(!remote.paused_transition(&event, false));
+            assert!(remote.paused_transition(&event, true));
+            assert!(!remote.loaded);
+            assert!(!remote.accept_status(status(PlayerState::Playing, 10)));
+        }
+        let mut remote = remote_at(None);
+        remote.asked = Some((false, Instant::now() - crate::playback_watch::CONFIRM));
+        assert!(remote.accept_status(status(PlayerState::Playing, 10)));
+    }
     #[test]
     fn the_position_moves_on_only_while_the_receiver_plays() {
         let ago = Instant::now() - Duration::from_secs(3);

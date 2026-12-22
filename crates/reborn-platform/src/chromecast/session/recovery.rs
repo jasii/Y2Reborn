@@ -63,7 +63,9 @@ impl Session {
         let next_changed = next.as_mut().is_some_and(|item| move_media(item, old, new));
         let mut current = self.queue[0].clone();
         if move_media(&mut current, old, new) {
-            let autoplay = self.want_playing.unwrap_or(self.autoplay);
+            let autoplay = self
+                .want_playing
+                .map_or(self.autoplay, |(playing, _)| playing);
             let rate = self.desired_rate;
             self.load(Load {
                 current,

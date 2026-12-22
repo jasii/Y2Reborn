@@ -144,7 +144,9 @@ pub struct Session {
     idle_since: Option<Instant>,
     /// The end of the queue was told; polls that find the receiver idle say nothing more.
     ended: bool,
-    want_playing: Option<bool>,
+    want_playing: Option<(bool, Option<u64>)>,
+    transport_request: u64,
+    pending_transport: Option<(bool, Option<u64>, Instant)>,
     want_seek: Option<u64>,
     pending_seek: Option<seeking::PendingSeek>,
     seek_reload: Option<u64>,
@@ -197,6 +199,8 @@ impl Session {
             idle_since: None,
             ended: false,
             want_playing: None,
+            transport_request: 0,
+            pending_transport: None,
             want_seek: None,
             pending_seek: None,
             seek_reload: None,
@@ -267,6 +271,8 @@ impl Session {
         self.item_entries.clear();
         self.current_item = None;
         self.want_playing = None;
+        self.transport_request = 0;
+        self.pending_transport = None;
         self.want_seek = None;
         self.pending_seek = None;
         self.seek_reload = None;
@@ -543,24 +549,27 @@ impl Session {
     }
 
     pub fn play(&mut self) -> Result<(), Loss> {
-        self.transport("PLAY", true)
+        self.transport(true, None)
     }
 
     pub fn pause(&mut self) -> Result<(), Loss> {
-        self.transport("PAUSE", false)
+        self.transport(false, None)
     }
 
-    fn transport(&mut self, kind: &str, playing: bool) -> Result<(), Loss> {
+    pub fn transport(&mut self, playing: bool, revision: Option<u64>) -> Result<(), Loss> {
         if let Some(seek) = &mut self.pending_seek {
             seek.autoplay = playing;
         }
         self.autoplay = playing;
-        self.want_playing = Some(playing);
+        self.want_playing = Some((playing, revision));
         let Some(media_session) = self.media_session else {
             return Ok(());
         };
         let request = self.next_request();
         self.want_playing = None;
+        self.transport_request = request;
+        self.pending_transport = Some((playing, revision, Instant::now()));
+        let kind = if playing { "PLAY" } else { "PAUSE" };
         let payload = msg::transport(kind, request, media_session);
         self.send_app(msg::NS_MEDIA, payload)
     }
@@ -936,6 +945,13 @@ impl Session {
                 self.reconcile_edit()
             }
             "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR"
+                if header.request_id == self.transport_request
+                    && self.pending_transport.is_some() =>
+            {
+                self.finish_transport(false, events);
+                Ok(())
+            }
+            "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR"
                 if self.controls.reject(header.request_id, events) =>
             {
                 Ok(())
@@ -963,6 +979,16 @@ impl Session {
         }
     }
 
+    fn finish_transport(&mut self, accepted: bool, events: &mut Vec<Event>) {
+        if let Some((playing, Some(revision), _)) = self.pending_transport.take() {
+            events.push(Event::Transport {
+                revision,
+                playing,
+                accepted,
+            });
+        }
+    }
+
     fn media_status(
         &mut self,
         status: MediaStatus,
@@ -971,7 +997,9 @@ impl Session {
     ) -> Result<(), Loss> {
         // An unsolicited status can precede our LOAD or trail a queue advance.
         // Apply these checks before IDLE can end playback or signal a takeover.
-        if self.queue.is_empty() || (request_id != 0 && request_id < self.load_request) {
+        if self.queue.is_empty()
+            || (request_id != 0 && request_id < self.load_request.max(self.transport_request))
+        {
             return Ok(());
         }
         if let Some(active) = self.media_session {
@@ -1111,7 +1139,20 @@ impl Session {
                     .filter(|_| !changed)
                     .map_or(1000, |s| s.rate_milli)
             });
-        if state != PlayerState::Buffering && self.want_playing.is_none() {
+        if let Some((playing, _, sent)) = self.pending_transport {
+            if request_id == self.transport_request
+                && state != PlayerState::Buffering
+                && playing == (state == PlayerState::Playing)
+            {
+                self.finish_transport(true, events);
+            } else if sent.elapsed() >= Duration::from_secs(15) {
+                self.pending_transport = None;
+            }
+        }
+        if state != PlayerState::Buffering
+            && self.want_playing.is_none()
+            && self.pending_transport.is_none()
+        {
             self.autoplay = state == PlayerState::Playing;
         }
         let position_ms = match status.current_time {
@@ -1274,9 +1315,8 @@ impl Session {
 
     /// Commands that came before the media session existed.
     fn flush_wants(&mut self) -> Result<(), Loss> {
-        if let Some(playing) = self.want_playing.take() {
-            let kind = if playing { "PLAY" } else { "PAUSE" };
-            self.transport(kind, playing)?;
+        if let Some((playing, revision)) = self.want_playing.take() {
+            self.transport(playing, revision)?;
         }
         if let Some(ms) = self.want_seek.take() {
             self.seek(ms)?;

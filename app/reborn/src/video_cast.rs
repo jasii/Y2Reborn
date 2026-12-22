@@ -792,18 +792,14 @@ impl Runtime {
             return;
         }
         match command {
-            TransportCommand::PlayPause => {
-                if self.video_cast.paused {
-                    let _ = self.video_cast.requests.send(Request::Play);
-                } else {
-                    let _ = self.video_cast.requests.send(Request::Pause);
-                }
-            }
-            TransportCommand::Play => {
-                let _ = self.video_cast.requests.send(Request::Play);
-            }
-            TransportCommand::Pause => {
-                let _ = self.video_cast.requests.send(Request::Pause);
+            TransportCommand::PlayPause | TransportCommand::Play | TransportCommand::Pause => {
+                let playing = matches!(command, TransportCommand::Play)
+                    || (matches!(command, TransportCommand::PlayPause) && self.video_cast.paused);
+                let _ = self.video_cast.requests.send(Request::Transport {
+                    epoch: self.video_cast.epoch,
+                    revision: self.watch.video_revision,
+                    playing,
+                });
             }
             TransportCommand::Stop => {
                 let _ = self
@@ -997,6 +993,21 @@ impl Runtime {
                 Event::SpeedSupported(yes) => {
                     self.ui.cast_video.supports_speed = yes;
                     changed = true;
+                }
+                Event::Transport {
+                    revision,
+                    playing,
+                    accepted,
+                } => {
+                    if !playing {
+                        if let Some(id) = self.video_cast.active_target.as_deref() {
+                            self.watch.finish_pause(id, revision);
+                        }
+                    }
+                    if !accepted && revision == self.watch.video_revision {
+                        self.ui.flash("TV refused playback change");
+                        changed = true;
+                    }
                 }
                 Event::ControlRefused(why) => {
                     self.ui.flash(why);

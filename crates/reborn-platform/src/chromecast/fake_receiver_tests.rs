@@ -550,6 +550,10 @@ fn answer(stream: &mut SslStream<TcpStream>, state: &mut State, ns: &str, body: 
             )
         }
         (msg::NS_MEDIA, "PAUSE" | "PLAY") => {
+            if state.queue[state.at].1.contains("reject-transport") {
+                let error = json!({"type":"INVALID_PLAYER_STATE", "requestId":request});
+                return reply(stream, "web-1", ns, error);
+            }
             state.playing = kind == "PLAY";
             reply(
                 stream,
@@ -1828,6 +1832,43 @@ fn audit_playback_rate() {
         .unwrap();
     assert!((71.75..72.75).contains(&target), "target {target}");
 }
+#[test]
+fn releasing_clockless_radio_leaves_the_receiver_playing() {
+    let h = Harness::start(Timing::default());
+    let mut station = item(1, "radio");
+    station.media.live = true;
+    station.media.duration_ms = 0;
+    h.send(load(station, None, 0));
+    h.until(is_playing(1));
+    h.send(Request::Release { epoch: 1 });
+    h.fake.wait_for("CLOSE", 1);
+    assert!(h.fake.got("PAUSE").is_empty());
+    assert!(h.fake.got("STOP").is_empty());
+}
+
+#[test]
+fn transport_result_correlates_with_the_requested_pause() {
+    for (path, accepted) in [("normal", true), ("reject-transport", false)] {
+        let h = Harness::start(Timing::default());
+        h.send(load(plex_movie(path), None, 30_000));
+        h.until(is_playing(1));
+        h.send(Request::Transport {
+            epoch: 1,
+            revision: 42,
+            playing: false,
+        });
+        let result = h.until(|e| matches!(e, Event::Transport { .. }));
+        assert_eq!(
+            result,
+            Event::Transport {
+                revision: 42,
+                playing: false,
+                accepted
+            }
+        );
+    }
+}
+
 #[test]
 fn audit_buffering_after_pause() {
     let h = Harness::start(Timing::default());

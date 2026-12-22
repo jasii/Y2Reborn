@@ -105,6 +105,11 @@ pub enum Request {
     },
     Play,
     Pause,
+    Transport {
+        epoch: u64,
+        revision: u64,
+        playing: bool,
+    },
     Seek(u64),
     /// Relative to the receiver clock or the most recent pending seek.
     SkipSeconds(i32),
@@ -178,6 +183,12 @@ pub enum Event {
     Tracks(Vec<reborn_core::video_player::ReceiverTrack>),
     SpeedSupported(bool),
     ControlRefused(&'static str),
+    /// Only a matching request can confirm or reject this transport change.
+    Transport {
+        revision: u64,
+        playing: bool,
+        accepted: bool,
+    },
     /// A receiver stop is distinct from a completed item.
     Stopped {
         entry: u64,
@@ -459,6 +470,12 @@ impl Worker {
                 new,
             } if asked == epoch => session.rebind(entry, old, new),
             Request::Rebind { .. } => Ok(()),
+            Request::Transport {
+                epoch: owner,
+                revision,
+                playing,
+            } if owner == epoch => session.transport(playing, Some(revision)),
+            Request::Transport { .. } => Ok(()),
             Request::Play => session.play(),
             Request::Pause => session.pause(),
             Request::Seek(ms) => session.seek(ms),
