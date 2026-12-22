@@ -249,6 +249,7 @@ struct Link {
 }
 
 struct Resource {
+    delivered: std::sync::atomic::AtomicU32,
     link: Option<Link>,
     song: Served,
     len: std::sync::OnceLock<u64>,
@@ -266,6 +267,21 @@ pub struct Server {
 }
 
 impl Server {
+    /// Activity on a Y2-hosted live stream. Zero until the first payload write.
+    pub fn live_writes(&self, entry: u64) -> Option<u32> {
+        let files = self.files.lock().ok()?;
+        let resource = files.get(&entry)?;
+        matches!(
+            resource.song.source,
+            Source::Station(_) | Source::Spotify(..)
+        )
+        .then(|| {
+            resource
+                .delivered
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     /// Listen on `host` (the Wi-Fi address) and a port the system picks.
     pub fn start(host: Ipv4Addr) -> io::Result<Server> {
         Self::listen(host, crate::share::random_hex(16)?, Arc::default())
@@ -347,6 +363,7 @@ impl Server {
             files.insert(
                 entry,
                 Arc::new(Resource {
+                    delivered: Default::default(),
                     link,
                     song,
                     len: Default::default(),
@@ -740,6 +757,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
                 &request,
                 || client.open_stream(&url).ok(),
                 song.playable.content_type,
+                None,
             )
         }
         Source::Spotify(peer, relay) => {
@@ -750,6 +768,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             &request,
             || station.open_relay().ok(),
             song.playable.content_type,
+            Some(&resource),
         ),
         Source::AbsStream { client, address } => serve_range_stream(
             stream,
@@ -775,7 +794,7 @@ fn serve_range_stream(
     } else if let Ok((_, len)) = range_chunk(&fetch_range, 0, 0, None) {
         *cached.get_or_init(|| len)
     } else if matches!(request.range.as_deref(), None | Some("bytes=0-")) {
-        return serve_stream(stream, request, || open(None), content_type);
+        return serve_stream(stream, request, || open(None), content_type, None);
     } else {
         return unavailable(&mut stream);
     };
@@ -1064,6 +1083,9 @@ fn serve_spotify(
             return Ok(());
         }
         stream.write_all(&buf[..n])?;
+        resource
+            .delivered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let now = Instant::now();
         due = due.max(now) + Duration::from_secs_f64(n as f64 / (crate::spotify::RATE * 4) as f64);
         if let Some(wait) = due.checked_duration_since(now + Duration::from_millis(500)) {
@@ -1084,6 +1106,7 @@ fn serve_stream(
     request: &Request,
     open: impl FnOnce() -> Option<std::process::Child>,
     content_type: &str,
+    activity: Option<&Resource>,
 ) -> io::Result<()> {
     let head = live_head(content_type);
     if request.head_only {
@@ -1118,6 +1141,11 @@ fn serve_stream(
             sent_head = true;
         }
         stream.write_all(&buffer[..read])?;
+        if let Some(resource) = activity {
+            resource
+                .delivered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     if !sent_head {
         return write_head(&mut stream, "502 Bad Gateway", &[]);

@@ -892,6 +892,7 @@ fn it_connects_launches_the_media_receiver_and_loads_the_queue() {
             entry: 1,
             state: PlayerState::Playing,
             position_ms: 12_500,
+            reported_ms: Some(12_500),
             rate_milli: 1000
         })
     );
@@ -1729,6 +1730,15 @@ fn audit_missing_clock() {
         panic!()
     };
     assert!(s.position_ms >= 90_000, "paused at {}", s.position_ms);
+    assert_eq!(s.reported_ms, None);
+    audit_status(&h, json!({"mediaSessionId":1,"playerState":"PLAYING"}));
+    assert!(matches!(
+        h.until(is_playing(1)),
+        Event::Status(Status {
+            reported_ms: None,
+            ..
+        })
+    ));
 }
 #[test]
 fn audit_cancelled() {

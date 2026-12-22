@@ -139,6 +139,8 @@ pub enum PlayerState {
 /// The receiver's view of the current song.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
+    /// Raw receiver clock, absent when the UI position was estimated.
+    pub reported_ms: Option<u64>,
     pub entry: u64,
     pub state: PlayerState,
     pub rate_milli: u32,

@@ -1128,6 +1128,9 @@ impl Session {
             at: Instant::now(),
         });
         events.push(Event::Status(Status {
+            reported_ms: status
+                .current_time
+                .map(|s| base_ms.saturating_add((s.max(0.0) * 1000.0) as u64)),
             rate_milli,
             entry,
             state,

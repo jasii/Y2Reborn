@@ -1403,6 +1403,7 @@ mod tests {
 
     fn status(state: PlayerState, position_ms: u64) -> Status {
         Status {
+            reported_ms: Some(position_ms),
             entry: 1,
             rate_milli: 1000,
             state,
